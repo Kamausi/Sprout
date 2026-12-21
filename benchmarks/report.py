@@ -20,6 +20,7 @@ DESC = {
     'mandelbrot': '1000×1000 Mandelbrot, 200 iterations: float math in nested loops',
     'nbody': '5-body gravity, 2 million steps: floats in small arrays, `sqrt`',
     'quicksort': 'sort 3 million pseudo-random ints: recursion and swaps',
+    'sort': 'the same 3 million ints through each language\'s own sort (C: `qsort`, Rust: `sort_unstable`, Go: `slices.Sort`)',
     'words': 'count 2 million generated words in a map: strings and hashing',
 }
 
@@ -29,7 +30,7 @@ w('# Sprout against other languages\n')
 w('Two questions: is Sprout fast, and does it stop bugs the others let through? Everything here')
 w('is measured by scripts in [`benchmarks/`](../benchmarks) and can be rerun:\n')
 w('```')
-w('python3 benchmarks/run.py         # speed: 6 programs x 9 implementations')
+w('python3 benchmarks/run.py         # speed: 7 programs x 9 implementations')
 w('python3 benchmarks/bugs/run.py    # the same 4 bugs in 7 languages')
 w('python3 benchmarks/report.py      # rewrites this page from the results')
 w('```\n')
@@ -37,7 +38,7 @@ w('```\n')
 # ---- speed
 w('## Speed\n')
 w('Each program is the same algorithm in every language and prints a checksum; a time only counts')
-w('if the checksum matches the others (it did, for all ' + str(len(PROGS) * len(IMPLS)) + ' runs). Best of 10 runs, the languages taking turns (Python: 1 run), in')
+w('if the checksum matches the others (it did, for all ' + str(len(PROGS) * len(IMPLS)) + ' runs). Best of 25 runs, the languages taking turns (Python: 1 run), in')
 w(f"milliseconds, on {M['cpus']} cores of an {M['machine']} cloud machine. Lower is better.\n")
 w('| program | ' + ' | '.join(IMPLS) + ' |')
 w('|---|' + '---:|' * len(IMPLS))
@@ -116,6 +117,14 @@ w('- **Array variables kept in registers (native).** Each array argument sat in 
 w('  the runtime, so LLVM reloaded the array\'s length, data pointer and stamp on every access. The stores are')
 w('  now written out inline, and arguments are marked as valid, aligned pointers, so those loads move out of')
 w('  loops. nbody went from 188 to 134 ms and quicksort from 331 to 282.')
+w('- **Checked once, not every round (native).** Before a nest of `for` loops, one test decides whether every')
+w('  index stays in range, no write needs undo logging and the arrays don\'t overlap. If so, a copy of the loop')
+w('  with no checks runs. C compilers must assume two array pointers can overlap; Sprout checks. Fuzzed against')
+w('  the JavaScript backend by `tests/fastloops_fuzz.js`.')
+w('- **Recursion unrolled (native).** Small functions that call themselves are inlined into themselves a few')
+w('  levels, which LLVM doesn\'t do. This is why fib is faster than C with its overflow checks on.')
+w('- **`sort` (all backends).** A radix sort for numbers and a merge sort for strings, chosen by type. C\'s `qsort`')
+w('  calls a function for every comparison.')
 w('- **No transaction for read-only code (native and JS).** `if xs[i]` and `xs[i] or d` set up a full')
 w('  transaction every time. A condition that can\'t write anything has nothing to roll back, so it now just')
 w('  jumps to its handler, and on a typed array `xs[i] or d` is a plain bounds test.')

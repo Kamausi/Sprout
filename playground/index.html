@@ -523,6 +523,7 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
     int: [[ANY], INT, ['pure']],
     float: [[ANY], FLOAT, ['pure']],
     push: [[ANY, ANY], VOID, ['mut']],
+    sort: [[ANY], VOID, ['mut']],                          // in place, smallest first; equal values keep their order
     sleep: [[FLOAT], VOID, ['suspends', 'io']],
     now: [[], FLOAT, ['io']],
     random: [[], FLOAT, ['io']],
@@ -1186,6 +1187,8 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
           if (e.callee.builtin && (e.callee.name === 'slice' || e.callee.name === 'concat')) return ats[0] || ANY;
           if (e.callee.builtin && (e.callee.name === 'min' || e.callee.name === 'max') && ats.every(t => t && t.k === 'int')) return INT;
           if (e.callee.builtin && e.callee.name === 'array' && ats[1]) return T('arr', { of: ats[1] });
+          if (e.callee.builtin && e.callee.name === 'sort' && ats[0] && ats[0].k !== 'any' && !(ats[0].k === 'arr' && ['int', 'float', 'str', 'bool', 'any'].includes(ats[0].of.k)))
+            error(e.args[0], `sort takes an array of int, float, str or bool, got ${show(ats[0])}`, 'to order structs, sort an array of their keys or indexes');
           if (e.callee.builtin && e.callee.name === 'pop' && ats[0] && ats[0].k === 'arr') return ats[0].of;
           if (e.callee.builtin && e.callee.name === 'values' && ats[0] && ats[0].k === 'map' && ats[0].of) return T('arr', { of: ats[0].of });
           return ft.ret || ANY;
@@ -1310,7 +1313,7 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
       if (n.kind === 'Ref') { hit = true; return; }
       if (n.kind === 'Call') {
         const c = n.callee;
-        if (c.builtin) { if (['push', 'pop', 'remove'].includes(c.name)) { hit = true; return; } }
+        if (c.builtin) { if (['push', 'pop', 'remove', 'sort'].includes(c.name)) { hit = true; return; } }
         else if (!((c.ty && c.ty.effects) || []).includes('pure')) { hit = true; return; }
       }
       for (const k in n) if (!['rec', 'ty', 'scope', 'module', 'sig', 'modRec', 'refs', 'fn'].includes(k)) walk(n[k]);
@@ -1528,6 +1531,13 @@ const $b = {
   str: (x) => typeof x === 'string' ? x : $show(x),
   int: (x) => typeof x === 'string' ? (Number.isNaN(parseInt(x)) ? 0 : parseInt(x)) : typeof x === 'bigint' ? x : Math.trunc(x),
   float: (x) => Number(x),
+  // smallest first, stable; NaN goes last. Whole numbers take the engine's numeric sort.
+  sort: (a) => {
+    if (!Array.isArray(a)) throw $FAIL;
+    if ($logs(a)) { const o = a.slice(); $L.push(() => { for (let i = 0; i < o.length; i++) a[i] = o[i]; a.length = o.length; }); }
+    if (a.every((v) => Number.isInteger(v) && !Object.is(v, -0))) { const f = Float64Array.from(a).sort(); for (let i = 0; i < f.length; i++) a[i] = f[i]; return; }
+    a.sort((x, y) => (x < y ? -1 : x > y ? 1 : x === y ? 0 : x !== x ? (y !== y ? 0 : 1) : -1));
+  },
   push: (a, v) => { if ($logs(a)) $L.push(() => { a.pop(); }); a.push(v); },
   now: () => (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000,
   random: () => Math.random(),
@@ -4305,7 +4315,8 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       label(ok);
     }
     // int arithmetic that stops the program when the result doesn't fit in 64 bits
-    function intOp(op, a, b, line) {
+    function intOp(op, a, b, line, node) {
+      if (fast && node && fast.nsw.has(node)) { const r = t(); emit(`${r} = ${{ '+': 'add', '-': 'sub', '*': 'mul' }[op]} nsw i64 ${a}, ${b}`); return r; }   // its whole range was tested before the loop
       const name = { '+': 'sadd', '-': 'ssub', '*': 'smul' }[op], p = t(), r = t(), o = t(), bad = L('ovf'), ok = L('ok');
       emit(`${p} = call { i64, i1 } @llvm.${name}.with.overflow.i64(i64 ${a}, i64 ${b})`);
       emit(`${r} = extractvalue { i64, i1 } ${p}, 0`); emit(`${o} = extractvalue { i64, i1 } ${p}, 1`);
@@ -4332,6 +4343,130 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
         emit(`br i1 ${all}, label %${bad}, label %${ok}, !prof !910`);
         label(bad); call('void', '@sprout_contract_fail', `ptr ${strConst(V.stuckText(s))}`); emit('unreachable');
         label(ok); emit(`store i1 1, ptr ${st}`);
+      };
+    }
+    // ---- checked once, not every round ----
+    // Before an outermost `for` over a range, work out the smallest and largest value every array
+    // index in the nest can take. One test up front then decides which of two copies runs:
+    //   fast: every such index is in bounds, no write needs undo logging, and the written arrays are
+    //         different arrays from the others (so LLVM may keep elements in registers and use SIMD);
+    //   slow: the loop as written, with every check.
+    // Both do the same thing. Anything the analysis isn't sure of keeps its checks in both copies.
+    let planned = false;              // inside a slow copy: don't plan its inner loops again
+    let fast = null;                  // while emitting a fast copy: {ok: index nodes, fresh, scopes, nsw}
+    const scopeMeta = []; let scopeId = 1000;
+    function planFast(s) {
+      const NO = {}, assigned = new Set(), loops = new Map(), lets = new Map(), acc = [], writes = new Set(), used = new Set();
+      let size = 0, logs = true;
+      const scan = (n, inner) => {
+        if (!n || typeof n !== 'object') return;
+        if (Array.isArray(n)) { n.forEach((x) => scan(x, inner)); return; }
+        if (n.kind) size++;
+        switch (n.kind) {
+          case 'Call': {
+            const c = n.callee, b = c && c.kind === 'Ident' && c.builtin && Object.hasOwn(V.BUILTINS, c.name) ? V.BUILTINS[c.name] : null;
+            if (!b || !((b[2] || []).includes('pure') || c.name === 'print')) throw NO;   // could change an array's length
+            scan(n.args); return;
+          }
+          case 'Try': case 'Lambda': case 'Match': case 'Arena': case 'Unsafe': case 'Sync': case 'Race': case 'Spawn': case 'Ref': case 'Fn': case 'StructLit': case 'EnumLit': throw NO;
+          case 'Or': if (!readOnly(n.l)) throw NO; break;
+          case 'If': if (!readOnly(n.cond)) throw NO; break;
+          case 'Let': if (!n.rec) throw NO; lets.set(n.rec, n.value); break;
+          case 'For': if (n.byRef) throw NO; if (n.iter.kind === 'Range') loops.set(n.rec, n.iter); else assigned.add(n.rec); break;
+          case 'Assign': {
+            const g = n.target;
+            if (g.kind === 'Ident') assigned.add(g.rec);
+            else if (g.kind === 'Index' && g.obj.ty && g.obj.ty.k === 'arr' && !cnt(g.obj.ty.of)) { if (g.obj.kind === 'Ident') writes.add(g.obj.rec); else logs = false; }
+            else throw NO;
+            break;
+          }
+          case 'Index': if (n.obj.kind === 'Ident' && n.obj.ty && n.obj.ty.k === 'arr') acc.push(n); break;
+        }
+        for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee', 'stuck'].includes(k) && n[k] && typeof n[k] === 'object') scan(n[k]);
+      };
+      try { scan(s); } catch (e) { if (e !== NO) throw e; return null; }
+      if (!acc.length || size > 1500) return null;
+      const steady = (rec) => !assigned.has(rec) && !loops.has(rec) && !lets.has(rec);
+      // Range analysis: build the smallest / largest value of an int expression as arithmetic on values
+      // that don't change in the loop. Returns {lo, hi}: functions that emit it. Null: not known.
+      const memo = new Map(), nsw = new Set();
+      // an operation can't overflow only if both ends of its range were worked out (exactly) in the test
+      const ends = new Map(), tested = (e, bit) => { const b = (ends.get(e) || 0) | bit; ends.set(e, b); if (b === 3) nsw.add(e); };
+      const once = (f) => { let v = null; return (w) => (v === null ? (v = f(w)) : v); };
+      function range(e) {
+        if (memo.has(e)) return memo.get(e);
+        memo.set(e, null); const r = rangeOf(e); memo.set(e, r); return r;
+      }
+      const recRange = (rec) => {
+        if (assigned.has(rec)) return null;
+        if (loops.has(rec)) { const it = loops.get(rec), a = range(it.lo), b = range(it.hi); return a && b && { lo: a.lo, hi: once((w) => w.op('-', b.hi(w), '1')) }; }
+        if (lets.has(rec)) return rec.type && rec.type.k === 'int' ? range(lets.get(rec)) : null;
+        return null;
+      };
+      function rangeOf(e) {
+        if (!e) return null;
+        if (e.kind === 'Num') { if (e.isFloat || !Number.isSafeInteger(Number(e.value))) return null; const c = String(e.value); return { lo: () => c, hi: () => c }; }
+        if (e.kind === 'Ident') {
+          if (!e.rec || !e.rec.type || e.rec.type.k !== 'int') return null;
+          if (!steady(e.rec)) return recRange(e.rec);
+          const v = once(() => { const r = t(); emit(`${r} = load i64, ptr ${slot(e.rec, 'i64')}`); return r; }); return { lo: v, hi: v };
+        }
+        if (e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args[0].kind === 'Ident' && e.args[0].ty && e.args[0].ty.k === 'arr' && steady(e.args[0].rec)) {
+          const v = once(() => alen(arrOf(e.args[0].rec))); return { lo: v, hi: v };
+        }
+        if (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && e.ty && e.ty.k === 'int') {
+          const a = range(e.l), b = range(e.r); if (!a || !b) return null;
+          const lo = once((w) => { tested(e, 1); if (e.op === '*') { w.atLeast0(a.lo(w)); w.atLeast0(b.lo(w)); } return w.op(e.op, a.lo(w), e.op === '-' ? b.hi(w) : b.lo(w)); });
+          const hi = once((w) => { tested(e, 2); if (e.op === '*') { w.atLeast0(a.lo(w)); w.atLeast0(b.lo(w)); } return w.op(e.op, a.hi(w), e.op === '-' ? b.lo(w) : b.hi(w)); });
+          return { lo, hi };
+        }
+        return null;
+      }
+      const arrs = new Map();
+      const arrOf = (rec) => { if (!arrs.has(rec)) { const r = t(); emit(`${r} = load ptr, ptr ${slot(rec, 'ptr')}`); arrs.set(rec, r); } return arrs.get(rec); };
+      const known = acc.map((n) => ({ n, r: steady(n.obj.rec) ? range(n.idx) : null })).filter((x) => x.r);
+      if (!known.length) return null;
+      return {
+        // emit the test; returns the i1 that says the fast copy may run
+        test() {
+          let ok = 'true'; const and = (c) => { const r = t(); emit(`${r} = and i1 ${ok}, ${c}`); ok = r; };
+          const seen = new Set(), need = (key, c) => { if (!seen.has(key)) { seen.add(key); and(c()); } };
+          const cmp = (op, a, b) => { const r = t(); emit(`${r} = icmp ${op} i64 ${a}, ${b}`); return r; };
+          const w = {
+            op(o, a, b) {   // exact, or the fast copy is off
+              if (/^-?\d+$/.test(a) && /^-?\d+$/.test(b)) { const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y; if (z >= -(2n ** 63n) && z < 2n ** 63n) return String(z); }
+              const p2 = t(), r = t(), f = t(), g = t();
+              emit(`${p2} = call { i64, i1 } @llvm.${{ '+': 'sadd', '-': 'ssub', '*': 'smul' }[o]}.with.overflow.i64(i64 ${a}, i64 ${b})`);
+              emit(`${r} = extractvalue { i64, i1 } ${p2}, 0`); emit(`${f} = extractvalue { i64, i1 } ${p2}, 1`); emit(`${g} = xor i1 ${f}, true`); and(g);
+              return r;
+            },
+            atLeast0(v) { if (/^\d+$/.test(v)) return; need('p' + v, () => cmp('sge', v, '0')); },
+          };
+          const lens = new Map(), len = (rec) => { if (!lens.has(rec)) lens.set(rec, alen(arrOf(rec))); return lens.get(rec); };
+          for (const { n, r } of known) {
+            const lo = r.lo(w), hi = r.hi(w); w.atLeast0(lo);
+            need(`${hi}<${len(n.obj.rec)}`, () => cmp('slt', hi, len(n.obj.rec)));
+            used.add(n.obj.rec);
+          }
+          const W = [...writes].filter(steady);
+          if (logs && W.length) {
+            const d = t(), dz = t(), inn = t(); emit(`${d} = load i64, ptr @sprout_tx_depth`); emit(`${dz} = icmp eq i64 ${d}, 0`); emit(`${inn} = load i64, ptr @sprout_tx_inner`);
+            for (const rec of W) { const born = field(arrOf(rec), '%VAF', 5, 'i64'), f = cmp('sge', born, inn), g = t(); emit(`${g} = or i1 ${dz}, ${f}`); and(g); }
+          }
+          const all = [...new Set([...acc.map((n) => n.obj.rec).filter(steady)])];
+          for (const a of W) for (const b of all) if (a !== b && !(W.includes(b) && all.indexOf(b) < all.indexOf(a))) { const r = t(); emit(`${r} = icmp ne ptr ${arrOf(a)}, ${arrOf(b)}`); and(r); }
+          const dom = scopeId++, ids = new Map(all.map((r) => [r, scopeId++]));
+          const lists = new Map(); scopeMeta.push(`!${dom} = distinct !{!${dom}, !"sprout.loop"}`);
+          for (const [, id] of ids) scopeMeta.push(`!${id} = distinct !{!${id}, !${dom}}`);
+          for (const [r, id] of ids) {
+            const mine = scopeId++, others = scopeId++, rest = [...ids.values()].filter((x) => x !== id);
+            scopeMeta.push(`!${mine} = !{!${id}}`, `!${others} = !{${rest.map((x) => '!' + x).join(', ')}}`);
+            lists.set(r, `, !alias.scope !${mine}` + (rest.length ? `, !noalias !${others}` : ''));
+          }
+          // `all` may hold two names of one array when neither is written: harmless, reads don't conflict
+          this.info = { ok: new Set(known.map((k) => k.n.idx)), fresh: new Set(logs ? W : []), scopes: W.length ? lists : new Map(), nsw };
+          return ok;
+        },
       };
     }
     // an unproven loop `decreases`: the measure must be >= 0 and below last round's
@@ -4377,14 +4512,15 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
     let arenaId = 0;
     // Type-based alias tags. Only pointers made below are tagged; anything untagged is still
     // assumed to alias everything, so a missed site costs speed, never correctness.
-    const hdrPtrs = new Set(), eltPtrs = new Set();
+    const hdrPtrs = new Set(), eltPtrs = new Set(), lenPtrs = new Set(), eltScope = new Map();
     const tagged = (s) => {
       if (s === undefined) return s;
       let m = /^%\S+ = load [^,]+, ptr (\S+)$/.exec(s) || /^store [^,]+, ptr (\S+)$/.exec(s);
       if (!m) return s;
       if (m[1] === '@sprout_tx_depth' || m[1] === '@sprout_tx_inner') return s + ', !tbaa !903';
+      if (lenPtrs.has(m[1]) && s[0] === '%') return s + ', !tbaa !901, !range !911';   // a length is never negative: i < len means i + 1 can't overflow
       if (hdrPtrs.has(m[1])) return s + ', !tbaa !901';
-      if (eltPtrs.has(m[1])) return s + ', !tbaa !902';
+      if (eltPtrs.has(m[1])) return s + ', !tbaa !902' + (eltScope.get(m[1]) || '');
       return s;
     };
     const emit = (s) => { if (F.term) label(L('dead')); F.body.push('  ' + tagged(s)); F.term = /^(br|ret|unreachable)\b/.test(s); };
@@ -4415,7 +4551,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       }
       if (!names.has(rec)) {
         const n = nameOf(rec, '%v.'); F.entry.push(`  ${n} = alloca ${type}`); rec.region = F.region;
-        if (cnt(rec.type)) { F.entry.push(`  store ptr null, ptr ${n}`); if (F.counted) F.counted.push({ s: n, c: cc(rec.type), rec }); }
+        if (cnt(rec.type) && !(F.borrowed && F.borrowed.has(rec))) { F.entry.push(`  store ptr null, ptr ${n}`); if (F.counted) F.counted.push({ s: n, c: cc(rec.type), rec }); }
       }
       return names.get(rec);
     };
@@ -4532,7 +4668,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
     }
 
     // ---------------- bytes + arrays: %VB = {i64 len, ptr data}; %VA = {i64 len, i64 cap, ptr data}
-    const field = (p, ty2, idx, ft) => { const g = hdr(t()), r = t(); emit(`${g} = getelementptr ${ty2}, ptr ${p}, i32 0, i32 ${idx}`); emit(`${r} = load ${ft}, ptr ${g}`); return r; };
+    const field = (p, ty2, idx, ft) => { const g = hdr(t()), r = t(); if (idx === 0) lenPtrs.add(g); emit(`${g} = getelementptr ${ty2}, ptr ${p}, i32 0, i32 ${idx}`); emit(`${r} = load ${ft}, ptr ${g}`); return r; };
     const blen = (b) => field(b, '%VB', 0, 'i64');
     const bdata = (b) => field(b, '%VB', 1, 'ptr');
     const alen = (a) => field(a, '%VA', 0, 'i64');
@@ -4546,11 +4682,16 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
     const toBits = (v, tt) => { if (tt === 'i64') return v; const r = t(); emit(tt === 'double' ? `${r} = bitcast double ${v} to i64` : tt === 'ptr' ? `${r} = ptrtoint ptr ${v} to i64` : `${r} = zext i1 ${v} to i64`); return r; };
     const fromBits = (v, tt) => { if (tt === 'i64') return v; const r = t(); emit(tt === 'double' ? `${r} = bitcast i64 ${v} to double` : tt === 'ptr' ? `${r} = inttoptr i64 ${v} to ptr` : `${r} = trunc i64 ${v} to i1`); return r; };
 
+    const inBounds = (i, arr, idxNode) => { if (!(fast && fast.ok.has(idxNode))) checkBounds(i, alen(arr), idxNode); };
+    const scoped = (p, objNode) => { const m = fast && objNode.kind === 'Ident' && fast.scopes.get(objNode.rec); if (m) eltScope.set(p, m); return p; };
+    // xs[i] on a named array of plain values, where neither part can itself fail
+    const cantFail = (e) => e.kind === 'Num' || (e.kind === 'Ident' && e.ty && e.ty.k === 'int') || (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && cantFail(e.l) && cantFail(e.r));
+    const plainIndex = (e) => e.kind === 'Index' && e.obj.kind === 'Ident' && e.obj.ty && e.obj.ty.k === 'arr' && ['int', 'float', 'bool'].includes(e.obj.ty.of && e.obj.ty.of.k) && cantFail(e.idx);
     function elemPtr(objNode, idxNode) {
       const o = expr(objNode), i = expr(idxNode); const k = objNode.ty.k;
       if (k === 'bytes') { checkBounds(i.v, blen(o.v), idxNode); const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${bdata(o.v)}, i64 ${i.v}`); return { p, kind: 'bytes', vb: o.v }; }
-      if (k === 'arr' && boolArr(objNode.ty)) { checkBounds(i.v, alen(o.v), idxNode); const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'bools', arr: o.v, i: i.v }; }
-      if (k === 'arr') { checkBounds(i.v, alen(o.v), idxNode); const p = elt(t()); emit(`${p} = getelementptr i64, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'arr', elt: ty(objNode.ty.of, objNode), arr: o.v, i: i.v }; }
+      if (k === 'arr' && boolArr(objNode.ty)) { inBounds(i.v, o.v, idxNode); const p = scoped(elt(t()), objNode); emit(`${p} = getelementptr i8, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'bools', arr: o.v, i: i.v }; }
+      if (k === 'arr') { inBounds(i.v, o.v, idxNode); const p = scoped(elt(t()), objNode); emit(`${p} = getelementptr i64, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'arr', elt: ty(objNode.ty.of, objNode), arr: o.v, i: i.v }; }
       return no(`indexing ${V.showType(objNode.ty)} isn't native yet`, objNode);
     }
 
@@ -4692,7 +4833,18 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
             handler(failL); exprRaw(e.r); emit(`br label %${end}`);
             label(end); return { v: null, t: 'void' };
           }
-          const rt = ty(e.ty, e); const sl = alloca(rt); const failL = L('or.fail'), end = L('or.end');
+          const rt = ty(e.ty, e); const sl = alloca(rt);
+          if (plainIndex(e.l)) {   // `xs[i] or d`: a bounds test and nothing else
+            const o = expr(e.l.obj), i = expr(e.l.idx), c = t(), yes = L('at'), no2 = L('past'), end = L('or.end');
+            emit(`${c} = icmp ult i64 ${i.v}, ${alen(o.v)}`); emit(`br i1 ${c}, label %${yes}, label %${no2}`);
+            label(yes); const x = t(); let v;
+            if (boolArr(e.l.obj.ty)) { const p = scoped(elt(t()), e.l.obj); emit(`${p} = getelementptr i8, ptr ${adata(o.v)}, i64 ${i.v}`); v = { v: loadBool(p), t: 'i1' }; }
+            else { const p = scoped(elt(t()), e.l.obj), et = ty(e.l.obj.ty.of, e); emit(`${p} = getelementptr i64, ptr ${adata(o.v)}, i64 ${i.v}`); emit(`${x} = load i64, ptr ${p}`); v = { v: fromBits(x, et), t: et }; }
+            emit(`store ${rt} ${conv(v.v, v.t, rt, e)}, ptr ${sl}`); emit(`br label %${end}`);
+            label(no2); const b = expr(e.r); emit(`store ${rt} ${conv(b.v, b.t, rt, e)}, ptr ${sl}`); emit(`br label %${end}`);
+            label(end); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt };
+          }
+          const failL = L('or.fail'), end = L('or.end');
           region(failL, e.l, () => { const a = expr(e.l); emit(`store ${rt} ${conv(a.v, a.t, rt, e)}, ptr ${sl}`); regionOk(failL); });
           emit(`br label %${end}`);
           handler(failL); const b = expr(e.r); emit(`store ${rt} ${conv(b.v, b.t, rt, e)}, ptr ${sl}`); emit(`br label %${end}`);
@@ -4826,7 +4978,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       }
       const op = { '+': ['add', 'fadd'], '-': ['sub', 'fsub'], '*': ['mul', 'fmul'], '/': [null, 'fdiv'], '%': [null, 'frem'] }[e.op];
       if (!op) no(`operator '${e.op}' isn't native yet`, e);
-      if (!isF && a.t === 'i64' && op[0]) return { v: intOp(e.op, a.v, b.v, e.line), t: 'i64' };
+      if (!isF && a.t === 'i64' && op[0]) return { v: intOp(e.op, a.v, b.v, e.line, e), t: 'i64' };
       emit(`${r} = ${isF ? op[1] : op[0]} ${a.t} ${a.v}, ${b.v}`);
       return { v: r, t: a.t };
     }
@@ -5032,6 +5184,10 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
           call('void', K(1) === 'str' ? '@sprout_write_file_str' : '@sprout_write_file', `ptr ${p.v}, ptr ${d.v}`); return { v: null, t: 'void' };
         }
         case 'exists': return { v: call('i1', '@sprout_exists', `ptr ${A(0).v}`), t: 'i1' };
+        case 'sort': {
+          if (K(0) !== 'arr' || !['int', 'float', 'str', 'bool'].includes(e.args[0].ty.of.k)) no('sorting this type isn\'t native yet', e);
+          call('void', '@sprout_arr_sort', `ptr ${A(0).v}, i8 ${e.args[0].ty.of.k.charCodeAt(0)}`); return { v: null, t: 'void' };
+        }
         case 'push': {
           if (K(0) !== 'arr') no('push onto non-arrays isn\'t native', e);
           const a = A(0), et = ty(e.args[0].ty.of, e), ec = cnt(e.args[0].ty.of); let x = storable(e.args[1]);
@@ -5254,6 +5410,18 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
         }
         case 'For': {
           const range = s.iter.kind === 'Range';
+          if (range && !fast && !planned && !F.arenas.length) {
+            const plan = planFast(s);
+            if (plan) {
+              const f = L('loop.fast'), g = L('loop.slow'), done = L('loop.done');
+              const ok = plan.test(); emit(`br i1 ${ok}, label %${f}, label %${g}`);
+              label(f); fast = plan.info; try { stmt(s); } finally { fast = null; }
+              if (!F.term) emit(`br label %${done}`);
+              label(g); planned = true; try { stmt(s); } finally { planned = false; }
+              if (!F.term) emit(`br label %${done}`);
+              label(done); return;
+            }
+          }
           const iter = range ? null : expr(s.iter);
           if (iter && cnt(s.iter.ty) && s.iter.ty.k !== 'str') { const hold = countedSlot(s.iter.ty); call('void', '@sprout_set', `ptr ${hold}, ptr ${iter.v}, i8 ${cc(s.iter.ty)}, i1 0`); }   // the loop keeps it alive
           const ik = range ? 'range' : s.iter.ty.k;
@@ -5439,11 +5607,11 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
         if (ep.kind === 'bools') {
           const cur = s.op !== '=' ? loadBool(ep.p) : null;
           const v = rhs(cur, 'i1'), z = t(); emit(`${z} = zext i1 ${v} to i8`);
-          txLog(2, ep.arr, ep.i); emit(`store i8 ${z}, ptr ${ep.p}`); return;
+          if (!(fast && tg.obj.kind === 'Ident' && fast.fresh.has(tg.obj.rec))) txLog(2, ep.arr, ep.i); emit(`store i8 ${z}, ptr ${ep.p}`); return;
         }
         let cur = null; if (s.op !== '=') { const x = t(); emit(`${x} = load i64, ptr ${ep.p}`); cur = fromBits(x, ep.elt); }
         const nv = toBits(rhs(cur, ep.elt), ep.elt);
-        txLog(2, ep.arr, ep.i); emit(`store i64 ${nv}, ptr ${ep.p}`); return;
+        if (!(fast && tg.obj.kind === 'Ident' && fast.fresh.has(tg.obj.rec))) txLog(2, ep.arr, ep.i); emit(`store i64 ${nv}, ptr ${ep.p}`); return;
       }
       if (tg.kind === 'Field') {
         const fp = fieldPtr(tg.obj, tg.name, s);
@@ -5454,6 +5622,35 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       no('only variables, elements and fields can be assigned natively', s);
     }
 
+    function walkNodes(n, visit) {
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach((x) => walkNodes(x, visit)); return; }
+      if (n.kind) visit(n);
+      for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'stuck'].includes(k) && n[k] && typeof n[k] === 'object') walkNodes(n[k], visit);
+    }
+    // True if running f can't drop the last reference to anything that existed before the call: it (and
+    // everything it calls) assigns only its own locals and plain numbers inside arrays.
+    const freeing = new Map();
+    function freesNothing(f) {
+      if (freeing.has(f)) return freeing.get(f);
+      const seen = new Set([f]), todo = [f]; let ok = true;
+      while (ok && todo.length) walkNodes(todo.pop().body, (n) => {
+        if (!ok) return;
+        if (n.kind === 'Assign') {
+          const g = n.target;
+          if (g.kind === 'Ident') { if (!g.rec || g.rec.global || g.rec.inout || g.rec.byRef) ok = false; }
+          else if (!(g.kind === 'Index' && g.obj.ty && (g.obj.ty.k === 'bytes' || (g.obj.ty.k === 'arr' && !cnt(g.obj.ty.of))))) ok = false;
+        } else if (n.kind === 'Call') {
+          const c = n.callee;
+          if (c.builtin) { const b = Object.hasOwn(V.BUILTINS, c.name) ? V.BUILTINS[c.name] : null; if (!b || !((b[2] || []).includes('pure') || c.name === 'print' || c.name === 'now')) ok = false; }
+          else {
+            const r = c.kind === 'Ident' ? c.rec : c.modRec;
+            if (!r || r.kind !== 'fn' || !r.fn) ok = false; else if (!seen.has(r.fn)) { seen.add(r.fn); todo.push(r.fn); }
+          }
+        } else if (['Ref', 'Lambda', 'Arena', 'Unsafe', 'Sync', 'Race', 'Spawn', 'Try'].includes(n.kind) || (n.kind === 'For' && n.byRef)) ok = false;
+      });
+      freeing.set(f, ok); return ok;
+    }
     function fnDef(f) {
       if (f.effects.includes('suspends')) no(`<suspends> functions aren't native yet`, f);
       const ret = ty(f.sig.ret, f);
@@ -5461,10 +5658,14 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       F.exitL = 'fn.exit'; F.retType = f.sig.ret;
       if (ret !== 'void') { F.retSlot = '%ret.slot'; F.entry.push(`  %ret.slot = alloca ${ret}`, `  store ${ret} ${zero(ret)}, ptr %ret.slot`); }
       const ps = f.params.map(p => ({ p, pt: ty(p.type, p) }));
-      // Parameters hold their own reference for the call (inout ones too: the box stays alive).
+      // Parameters hold their own reference for the call (inout ones too: the box stays alive), unless
+      // nothing the call can do would free them: then the caller's reference is enough.
+      const keeps = freesNothing(f), reassigned = new Set();
+      if (keeps) walkNodes(f.body, (n) => { if (n.kind === 'Assign' && n.target.kind === 'Ident') reassigned.add(n.target.rec); });
       ps.forEach(({ p, pt }) => {
+        if (keeps && !p.inout && ['arr', 'bytes', 'str', 'map'].includes(p.type.k) && !reassigned.has(p.rec)) (F.borrowed = F.borrowed || new Set()).add(p.rec);
         const sl = slot(p.rec, pt);
-        if (cnt(p.type)) F.body.push(`  call void @sprout_retain(ptr %arg.${p.name}, i8 ${cc(p.type)})`, `  store ptr %arg.${p.name}, ptr ${sl}`);   // the slot is still null
+        if (cnt(p.type) && !(F.borrowed && F.borrowed.has(p.rec))) F.body.push(`  call void @sprout_retain(ptr %arg.${p.name}, i8 ${cc(p.type)})`, `  store ptr %arg.${p.name}, ptr ${sl}`);   // the slot is still null
         else F.body.push(`  store ${pt} %arg.${p.name}, ptr ${sl}`);
       });
       for (const c of f.requires || []) checkClause(c, 'requires', f.name);
@@ -5497,7 +5698,14 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       for (const { s: sl, c } of F.counted) { const v = t(); emit(`${v} = load ptr, ptr ${sl}`); call('void', '@sprout_release', `ptr ${v}, i8 ${c}`); }
       if (ret === 'void') emit('ret void'); else { const r = t(); emit(`${r} = load ${ret}, ptr %ret.slot`); emit(`ret ${ret} ${r}`); }
       const head = `define ${ret} @${nameOf(f.rec, 'sprout.')}(${ps.map(({ p, pt }) => `${pt}${headAttr(p.type)} %arg.${p.name}`).join(', ')}) {`;
-      fns.push([head, 'entry:', ...F.entry, ...F.body, '}'].join('\n'));
+      const text = [head, 'entry:', ...F.entry, ...F.body, '}'];
+      // A small function that calls itself: unroll the recursion a few levels. Copies of it, inlined into
+      // it, stand in for the first calls and the last copy calls the real one, so there are fewer calls
+      // and the same work. (LLVM doesn't inline a function into itself.)
+      const me = `@${nameOf(f.rec, 'sprout.')}`, lines = text.length, calls = text.filter((x) => x.includes(`${me}(`)).length - 1;
+      const levels = !calls || calls > 3 ? 0 : lines < 70 ? 3 : lines < 160 ? 2 : lines < 320 ? 1 : 0;
+      const as = (own, next) => text.map((x, i) => (i === 0 ? x.replace('define ', own === me ? 'define ' : 'define internal ').replace(`${me}(`, `${own}(`).replace(/ \{$/, own === me ? ' {' : ' alwaysinline {') : x.split(`${me}(`).join(`${next}(`))).join('\n');
+      for (let k = 0; k <= levels; k++) fns.push(as(k ? `${me}.r${k}` : me, k < levels ? `${me}.r${k + 1}` : me));
     }
 
     // Functions: everything the user wrote, plus only the module functions that are reachable.
@@ -5544,11 +5752,11 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       'declare ptr @sprout_str_char(i64)', 'declare i64 @sprout_str_code(ptr)', 'declare i64 @sprout_str_parse_int(ptr)', 'declare double @sprout_str_number(ptr)',
       'declare ptr @sprout_str_of_float_js(double)', 'declare ptr @sprout_str_of_val(i64, ptr)', 'declare ptr @sprout_join_vals(ptr, ptr, ptr)', 'declare void @sprout_fail_die(ptr)',
       'declare ptr @sprout_map_new()', 'declare ptr @sprout_map_get(ptr, ptr)', 'declare i1 @sprout_map_has(ptr, ptr)', 'declare ptr @sprout_map_slot(ptr, ptr, ptr)', 'declare void @sprout_map_put(ptr, i64)', 'declare void @sprout_map_remove(ptr, ptr)',
-      'declare i64 @sprout_map_len(ptr)', 'declare ptr @sprout_map_keys(ptr)', 'declare ptr @sprout_map_values(ptr)', 'declare ptr @sprout_arr_concat(ptr, ptr)', 'declare ptr @sprout_arr_slice(ptr, i64, i64)',
+      'declare void @sprout_arr_sort(ptr, i8)', 'declare i64 @sprout_map_len(ptr)', 'declare ptr @sprout_map_keys(ptr)', 'declare ptr @sprout_map_values(ptr)', 'declare ptr @sprout_arr_concat(ptr, ptr)', 'declare ptr @sprout_arr_slice(ptr, i64, i64)',
     ];
-    const tbaa = ['!910 = !{!"branch_weights", i32 1, i32 1000000}', '!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
+    const tbaa = ['!911 = !{i64 0, i64 1152921504606846976}', '!910 = !{!"branch_weights", i32 1, i32 1000000}', '!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
       '!901 = !{!904, !904, i64 0}', '!902 = !{!905, !905, i64 0}', '!903 = !{!906, !906, i64 0}'];
-    const ir = ['; generated by the Sprout compiler', ...rt, ...globals, '', ...decls, '', ...fns, '', ...tbaa, ''].join('\n');
+    const ir = ['; generated by the Sprout compiler', ...rt, ...globals, '', ...decls, '', ...fns, '', ...tbaa, ...scopeMeta, ''].join('\n');
     return { ir, libs: [...libs] };
   }
   const fmtF = (x) => { const s = x.toExponential(16); return s.replace(/e\+?/, 'e'); };
@@ -6503,6 +6711,55 @@ VA *sprout_map_keys(sprout_map *m){
   VA *a = sprout_arr_new(0); a->ed = "s";
   for (int64_t i = 0; i < m->n; i++) if (m->e[i].live) sprout_push_str(a, sprout_keep(m->e[i].k));
   return a;
+}
+/* ---- sort: in place, smallest first, stable ----
+   Numbers go through a radix sort, 8 bits at a time, skipping bytes that are the same in every
+   element; strings through a merge sort. Inside a failure context the old order is logged. */
+static inline uint64_t sort_key(int64_t v, char k){
+  if (k == 'i') return (uint64_t)v ^ (1ull << 63);
+  double d; memcpy(&d, &v, 8);
+  if (d != d) return ~0ull;                         /* NaN last */
+  if (d == 0) return 1ull << 63;                    /* -0 and 0 are equal */
+  uint64_t u = (uint64_t)v; return u >> 63 ? ~u : u | (1ull << 63);
+}
+static void sort_nums(int64_t *a, int64_t n, char k){
+  if (n < 48) {
+    for (int64_t i = 1; i < n; i++) { int64_t v = a[i], j = i; uint64_t kv = sort_key(v, k); while (j > 0 && sort_key(a[j - 1], k) > kv) { a[j] = a[j - 1]; j--; } a[j] = v; }
+    return;
+  }
+  int64_t i = 1; while (i < n && sort_key(a[i - 1], k) <= sort_key(a[i], k)) i++;
+  if (i == n) return;                               /* already sorted */
+  int64_t (*c)[256] = calloc(8, sizeof *c), *tmp = malloc((size_t)n * 8), *from = a, *to = tmp; if (!c || !tmp) { fputs("out of memory\n", stderr); exit(1); }
+  for (i = 0; i < n; i++) { uint64_t u = sort_key(a[i], k); for (int b = 0; b < 8; b++) c[b][u >> (b * 8) & 255]++; }
+  uint64_t u0 = sort_key(a[0], k);
+  for (int b = 0; b < 8; b++) {
+    if (c[b][u0 >> (b * 8) & 255] == n) continue;   /* every element has this byte in common */
+    int64_t at = 0; for (int x = 0; x < 256; x++) { int64_t m = c[b][x]; c[b][x] = at; at += m; }
+    for (i = 0; i < n; i++) to[c[b][sort_key(from[i], k) >> (b * 8) & 255]++] = from[i];
+    int64_t *t = from; from = to; to = t;
+  }
+  if (from != a) memcpy(a, from, (size_t)n * 8);
+  free(tmp); free(c);
+}
+static void sort_strs(int64_t *a, int64_t *tmp, int64_t n){
+  if (n < 12) { for (int64_t i = 1; i < n; i++) { int64_t v = a[i], j = i; while (j > 0 && sprout_str_cmp((char *)(intptr_t)a[j - 1], (char *)(intptr_t)v) > 0) { a[j] = a[j - 1]; j--; } a[j] = v; } return; }
+  int64_t m = n / 2; sort_strs(a, tmp, m); sort_strs(a + m, tmp, n - m);
+  if (sprout_str_cmp((char *)(intptr_t)a[m - 1], (char *)(intptr_t)a[m]) <= 0) return;
+  memcpy(tmp, a, (size_t)m * 8);
+  int64_t i = 0, j = m, o = 0;
+  while (i < m && j < n) a[o++] = sprout_str_cmp((char *)(intptr_t)tmp[i], (char *)(intptr_t)a[j]) <= 0 ? tmp[i++] : a[j++];
+  while (i < m) a[o++] = tmp[i++];
+}
+void sprout_arr_sort(VA *a, char k){
+  int64_t n = a->len; if (n < 2) return;
+  if (sprout_tx_depth && !VA_FRESH(a)) {
+    char c = k == 's' ? 's' : 0;                    /* the log takes over each slot's reference */
+    for (int64_t i = 0; i < n; i++) sprout_tx_log(2, a, i, c);
+    if (c) for (int64_t i = 0; i < n; i++) sprout_retain((void *)(intptr_t)a->data[i], c);
+  }
+  if (a->w == 1) { uint8_t *b = (uint8_t *)a->data; int64_t t = 0; for (int64_t i = 0; i < n; i++) t += b[i] != 0; memset(b, 0, (size_t)(n - t)); memset(b + n - t, 1, (size_t)t); return; }
+  if (k == 's') { int64_t *tmp = malloc((size_t)n * 8); if (!tmp) { fputs("out of memory\n", stderr); exit(1); } sort_strs(a->data, tmp, n); free(tmp); }
+  else sort_nums(a->data, n, k == 'f' ? 'f' : 'i');
 }
 /* same keys with equal values; order doesn't matter */
 static _Bool sprout_map_eq(void *a, void *b, const char *d){

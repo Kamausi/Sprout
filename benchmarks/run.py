@@ -2,7 +2,7 @@
 """Run the same six programs in Sprout (3 backends) and in C, Rust, Go, Java, JavaScript and Python.
 
 Every program prints a checksum; a run only counts if its output matches the expected one.
-Times are the fastest of 10 interleaved runs (Python: 1 run, capped at 180 s) and include process startup,
+Times are the fastest of 25 interleaved runs (Python: 1 run, capped at 180 s) and include process startup,
 except Sprout's JS and mixed modes, which are timed inside Node (excluding the Sprout compiler)
 plus Node's own startup, so they compare like-for-like with `node file.js`.
 Writes benchmarks/results.json and docs/benchmarks.md."""
@@ -10,11 +10,11 @@ import json, os, re, subprocess, sys, time, platform
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 B = os.path.join(ROOT, 'benchmarks'); O = os.path.join(B, 'other'); BIN = '/tmp/sprout-bench-bin'
 os.makedirs(BIN, exist_ok=True)
-PROGRAMS = ['fib', 'sieve', 'mandelbrot', 'nbody', 'quicksort', 'words']
-JAVA = {'fib': 'Fib', 'sieve': 'Sieve', 'mandelbrot': 'Mandelbrot', 'nbody': 'Nbody', 'quicksort': 'Quicksort', 'words': 'Words'}
-EXPECT = {'fib': '2178309', 'sieve': '1270607', 'mandelbrot': '254537', 'nbody': '[-169075164, -169026286]', 'quicksort': '278624831', 'words': '242500917'}
+PROGRAMS = ['fib', 'sieve', 'mandelbrot', 'nbody', 'quicksort', 'sort', 'words']
+JAVA = {'fib': 'Fib', 'sieve': 'Sieve', 'mandelbrot': 'Mandelbrot', 'nbody': 'Nbody', 'quicksort': 'Quicksort', 'sort': 'Sort', 'words': 'Words'}
+EXPECT = {'fib': '2178309', 'sieve': '1270607', 'mandelbrot': '254537', 'nbody': '[-169075164, -169026286]', 'quicksort': '278624831', 'sort': '278624831', 'words': '242500917'}
 ENV = dict(os.environ); ENV.pop('JAVA_TOOL_OPTIONS', None); ENV.pop('_JAVA_OPTIONS', None)
-ROUNDS = 10
+ROUNDS = 25
 def sh(cmd, **kw): return subprocess.run(cmd, capture_output=True, text=True, env=ENV, **kw)
 def timed(cmd, timeout):
     t0 = time.perf_counter()

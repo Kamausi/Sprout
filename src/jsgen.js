@@ -103,6 +103,13 @@ const $b = {
   str: (x) => typeof x === 'string' ? x : $show(x),
   int: (x) => typeof x === 'string' ? (Number.isNaN(parseInt(x)) ? 0 : parseInt(x)) : typeof x === 'bigint' ? x : Math.trunc(x),
   float: (x) => Number(x),
+  // smallest first, stable; NaN goes last. Whole numbers take the engine's numeric sort.
+  sort: (a) => {
+    if (!Array.isArray(a)) throw $FAIL;
+    if ($logs(a)) { const o = a.slice(); $L.push(() => { for (let i = 0; i < o.length; i++) a[i] = o[i]; a.length = o.length; }); }
+    if (a.every((v) => Number.isInteger(v) && !Object.is(v, -0))) { const f = Float64Array.from(a).sort(); for (let i = 0; i < f.length; i++) a[i] = f[i]; return; }
+    a.sort((x, y) => (x < y ? -1 : x > y ? 1 : x === y ? 0 : x !== x ? (y !== y ? 0 : 1) : -1));
+  },
   push: (a, v) => { if ($logs(a)) $L.push(() => { a.pop(); }); a.push(v); },
   now: () => (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000,
   random: () => Math.random(),

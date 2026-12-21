@@ -3,7 +3,7 @@
 'use strict';
 const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process'), crypto = require('crypto');
 // tuned for this machine's CPU, or (portable) for any CPU of the same family
-const flags = (portable) => ['-O2', '-w', '-Wno-override-module', ...(portable ? [] : ['-march=native'])];
+const flags = (portable) => ['-O3', '-w', '-Wno-override-module', ...(portable ? [] : ['-march=native'])];
 const fail = (what, r) => { throw new Error(r.error && r.error.code === 'ENOENT' ? 'native builds need clang, which isn\'t installed (sprout run works without it)' : `${what}: ${(r.stderr || String(r.error || '')).trim()}`); };
 const cacheDir = () => process.env.SPROUT_CACHE || path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'sprout');
 

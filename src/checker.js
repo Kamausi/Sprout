@@ -29,6 +29,7 @@
     int: [[ANY], INT, ['pure']],
     float: [[ANY], FLOAT, ['pure']],
     push: [[ANY, ANY], VOID, ['mut']],
+    sort: [[ANY], VOID, ['mut']],                          // in place, smallest first; equal values keep their order
     sleep: [[FLOAT], VOID, ['suspends', 'io']],
     now: [[], FLOAT, ['io']],
     random: [[], FLOAT, ['io']],
@@ -692,6 +693,8 @@
           if (e.callee.builtin && (e.callee.name === 'slice' || e.callee.name === 'concat')) return ats[0] || ANY;
           if (e.callee.builtin && (e.callee.name === 'min' || e.callee.name === 'max') && ats.every(t => t && t.k === 'int')) return INT;
           if (e.callee.builtin && e.callee.name === 'array' && ats[1]) return T('arr', { of: ats[1] });
+          if (e.callee.builtin && e.callee.name === 'sort' && ats[0] && ats[0].k !== 'any' && !(ats[0].k === 'arr' && ['int', 'float', 'str', 'bool', 'any'].includes(ats[0].of.k)))
+            error(e.args[0], `sort takes an array of int, float, str or bool, got ${show(ats[0])}`, 'to order structs, sort an array of their keys or indexes');
           if (e.callee.builtin && e.callee.name === 'pop' && ats[0] && ats[0].k === 'arr') return ats[0].of;
           if (e.callee.builtin && e.callee.name === 'values' && ats[0] && ats[0].k === 'map' && ats[0].of) return T('arr', { of: ats[0].of });
           return ft.ret || ANY;
@@ -816,7 +819,7 @@
       if (n.kind === 'Ref') { hit = true; return; }
       if (n.kind === 'Call') {
         const c = n.callee;
-        if (c.builtin) { if (['push', 'pop', 'remove'].includes(c.name)) { hit = true; return; } }
+        if (c.builtin) { if (['push', 'pop', 'remove', 'sort'].includes(c.name)) { hit = true; return; } }
         else if (!((c.ty && c.ty.effects) || []).includes('pure')) { hit = true; return; }
       }
       for (const k in n) if (!['rec', 'ty', 'scope', 'module', 'sig', 'modRec', 'refs', 'fn'].includes(k)) walk(n[k]);
