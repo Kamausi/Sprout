@@ -1,0 +1,21 @@
+  ✓  largest: 24 obligations proven, and it always terminates
+  ✓  index_of: 19 obligations proven, and it always terminates
+  ✓  search: 18 obligations proven, and it always terminates
+  ✓  fill: 12 obligations proven, and it always terminates
+  ✓  total: 7 obligations proven, and it always terminates
+error: can't prove this index is inside the array (contracts may only read elements that exist)
+  --> arrays.sp:78:54
+   |
+77 | # A bug: this "first" reads before checking the array has anything in it.
+78 | fn first_or_zero(xs: [int]) -> int ensures result == xs[0] {
+   |                                                      ^^
+   = help: counterexample: xs = []
+error: can't prove `ensures result == xs[0]` of 'first_or_zero'
+  --> arrays.sp:78:44
+   |
+77 | # A bug: this "first" reads before checking the array has anything in it.
+78 | fn first_or_zero(xs: [int]) -> int ensures result == xs[0] {
+   |                                            ^^^^^^
+   = help: counterexample: xs = [], result = 0
+  ✓  (top level): 4 obligations proven, and it always terminates
+84 proven, 2 with counterexamples. 7 of 7 checked always terminate. 14 contract clauses proven for every caller, so `--verify` builds skip their runtime checks.

@@ -1,0 +1,29 @@
+level.json -> json (application/json)
+settings.toml -> toml/ini (application/toml)
+gradient.png -> png (image/png)
+photo.jpg -> jpeg (image/jpeg)
+anim.gif -> gif (image/gif)
+tri.glb -> glb (model/gltf-binary)
+blip.wav -> wav (audio/wav)
+assets.zip -> zip (application/zip)
+
+level: Clock Tower  boss hp: 120
+settings: Skull Toss  volume: 0.8  jump key: space
+enemy: Clockwork Knight  attacks: 2  weak to: ["rust", "water"]
+as JSON: {"name":"Slash","damage":12}
+zip entry: readme.txt 160 bytes
+zip entry: level.json 125 bytes
+from zip: 95
+
+image: 16 x 16  pixel(15,15): [240, 240, 128, 255]
+QOI: 1001 bytes, lossless: true  BMP: 822 bytes
+jpeg: 53 x 37  pixel(10,10): [208, 141, 184, 255]
+gif frame: 9 x 6 shown for N ms
+gif frame: 9 x 6 shown for N ms
+gif frame: 9 x 6 shown for N ms
+
+obj: 8 vertices, 7 triangles, bounds [[-1, -1, -1], [1, 1, 1]]
+glb: [{"name": "Triangle", "primitives": 1, "vertices": 3, "triangles": 1}]  positions: [0, 0, 0, 1, 0, 0, 0, 1, 0]
+
+wav: 8000 Hz, 16 bit, 0.05 seconds
+wrote saw.wav: wav

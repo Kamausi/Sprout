@@ -1,0 +1,556 @@
+
+
+// Sprout -> JavaScript backend. Stands on V8/SpiderMonkey JITs the way the native backend
+// stands on LLVM: typed numeric code becomes plain JS arithmetic the JIT can specialise.
+//
+// Failure + rollback: every write that could be inside a live transaction is logged as an
+// undo closure. When a failure context fails, the log is unwound back to its mark.
+(function (V) {
+  const RUNTIME = `
+const $FAIL = { sprout: 'fail' }, $CANCEL = { sprout: 'cancel' };
+let $D = 0, $TX = 0, $T = 0; const $L = [], $S = [];
+// Objects born inside the current transaction need no undo log: if it fails they're unreachable.
+const $new = (x) => { if ($D) x.$tx = $TX; return x; };
+const $logs = (o) => $D && o.$tx !== $TX;
+const $enter = () => { $D++; $S.push($TX); $TX = ++$T; return $L.length; };
+const $ok = () => { $TX = $S.pop(); if (--$D === 0) $L.length = 0; };
+const $undo = (m) => { while ($L.length > m) $L.pop()(); $TX = $S.pop(); if (--$D === 0) $L.length = 0; $why = null; };
+// Checked boundaries: an untyped value going into a typed function's parameter is checked first.
+let $why = null;
+const $ck = (v, ok, fn, i, p, want, line) => ok(v) ? v : $bad(fn, i, p, want, v, line);
+const $bad = (fn, i, p, want, v, line) => { $why = fn + "() wants " + want + " for '" + p + "' (argument " + i + (line ? ", line " + line : "") + "), but got " + $kind(v) + (typeof v === 'string' ? ' ' + JSON.stringify(v.length > 40 ? v.slice(0, 40) + '…' : v) : typeof v === 'number' || typeof v === 'boolean' ? ' ' + v : ''); throw $FAIL; };
+const $idx = (a, i) => {
+  if (a instanceof Map) { if (a.has(i)) return a.get(i); throw $FAIL; }
+  if (a != null && Number.isInteger(i) && i >= 0 && i < a.length) return a[i]; throw $FAIL; };
+const $set = (a, i, v) => {
+  if (a instanceof Map) {
+    if ($logs(a)) { const had = a.has(i), o = a.get(i); $L.push(() => { if (had) a.set(i, o); else a.delete(i); }); }
+    a.set(i, v); return; }
+  if (!(Number.isInteger(i) && i >= 0 && i < a.length)) throw $FAIL;
+  if ($logs(a)) { const o = a[i]; $L.push(() => { a[i] = o; }); } a[i] = v; };
+// Structs are values: storing one copies it (nested structs too; arrays stay shared).
+const $cp = (v) => {
+  if (v === null || typeof v !== 'object' || v.$s === undefined || v.$v !== undefined) return v;   // enum values never change: shared
+  const o = { $s: v.$s }; for (const k in v) if (k[0] !== '$') o[k] = $cp(v[k]); return $new(o); };
+// Assigning a whole struct through an inout parameter or 'for &x' overwrites it in place.
+const $setall = (o, v) => { for (const k in v) if (k[0] !== '$') $setf(o, k, v[k]); };
+const $setf = (o, k, v) => { if ($logs(o)) { const p = o[k]; $L.push(() => { o[k] = p; }); } o[k] = v; };
+// Untyped division: two whole numbers divide like ints (as typed code would); otherwise float.
+const $ddiv = (a, b) => Number.isInteger(a) && Number.isInteger(b) ? $div(a, b) : a / b;
+const $div = (a, b) => { if (b === 0) throw $FAIL; return Math.trunc(a / b); };
+const $mod = (a, b) => { if (b === 0) throw $FAIL; return a % b; };
+const $eq = (a, b) => {
+  if (a === b) return true;
+  if ((Array.isArray(a) && Array.isArray(b)) || (a instanceof Uint8Array && b instanceof Uint8Array)) return a.length === b.length && a.every((x, i) => $eq(x, b[i]));
+  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && $eq(v, b.get(k)));
+  if (a && b && typeof a === 'object' && a.$s && a.$s === b.$s && a.$v === b.$v) return Object.keys(a).every(k => k[0] === '$' || $eq(a[k], b[k]));
+  return false; };
+const $isv = (v, e, c) => v !== null && typeof v === 'object' && v.$s === e && v.$v === c;
+const $iter = (x) => x instanceof Map ? x.keys() : x;
+const $kind = (v) => v === null || v === undefined ? 'null' : typeof v === 'string' ? 'str' : typeof v === 'boolean' ? 'bool'
+  : typeof v === 'number' ? (Number.isInteger(v) ? 'int' : 'float') : Array.isArray(v) ? 'array' : v instanceof Map ? 'map'
+  : v instanceof Uint8Array ? 'bytes' : typeof v === 'function' ? 'fn' : v.$s ? v.$s : 'object';
+const $show = (v) => v === null ? 'null' : v instanceof Map ? '{' + [...v].map(([k, x]) => JSON.stringify(k) + ': ' + $showIn(x)).join(', ') + '}'
+  : v instanceof Uint8Array ? 'bytes[' + Array.from(v.subarray(0, 16)).join(', ') + (v.length > 16 ? ', … ' + v.length + ' total' : '') + ']'
+  : v && v.$file ? '<file ' + v.$file + '>'
+  : Array.isArray(v) ? '[' + v.map($showIn).join(', ') + ']'
+  : v && typeof v === 'object' && v.$v !== undefined ? v.$s + '.' + v.$v + (Object.keys(v).some(k => k[0] !== '$') ? '(' + Object.keys(v).filter(k => k[0] !== '$').map(k => k + ': ' + $showIn(v[k])).join(', ') + ')' : '')
+  : v && typeof v === 'object' && v.$s ? v.$s + '{' + Object.keys(v).filter(k => k[0] !== '$').map(k => k + ': ' + $showIn(v[k])).join(', ') + '}'
+  : typeof v === 'function' ? '<fn>' : v === undefined ? 'void' : String(v);
+const $showIn = (v) => typeof v === 'string' ? JSON.stringify(v) : $show(v);
+const $showf = (v) => Number.isInteger(v) ? v.toFixed(1) : String(v);
+const $native = (name, lib) => () => { throw new Error("'" + name + "' is a C function from lib" + lib.replace(/^:/, '') + ": it runs in native builds (sprout build), not on the JS backend"); };
+const $nativeOnly = (name) => () => { throw new Error(name + '() works with raw C memory: it runs in native builds (sprout build)'); };
+// A broken contract is a bug, not a failure: it stops the program with the clause and the values.
+// a contract that reads outside an array is broken, not failed
+const $cok = (f) => { try { return f(); } catch (e) { if (e === $FAIL) return false; throw e; } };
+const $snap = (v) => (Array.isArray(v) ? v.slice() : v);
+const $contract = (kind, fn, text, line, vals) => {
+  const shown = vals ? Object.entries(vals).map(([k, v]) => k + ' = ' + $showIn(v)).join(', ') : '';
+  throw new Error('contract broken: ' + kind + ' ' + text + (fn ? " of '" + fn + "'" : '') + ' (line ' + line + ')' + (shown ? ' with ' + shown : ''));
+};
+const $b64 = (s) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const $cancelled = (t) => { for (; t; t = t.p) if (t.c) return true; return false; };
+const $b = {
+  print: (...a) => { $out(a.join(' ')); },
+  len: (x) => x instanceof Map ? x.size : x.length,
+  str: (x) => typeof x === 'string' ? x : $show(x),
+  int: (x) => typeof x === 'string' ? (Number.isNaN(parseInt(x)) ? 0 : parseInt(x)) : Math.trunc(x),
+  float: (x) => Number(x),
+  push: (a, v) => { if ($logs(a)) $L.push(() => { a.pop(); }); a.push(v); },
+  now: () => (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000,
+  random: () => Math.random(),
+  sqrt: Math.sqrt, abs: Math.abs, floor: Math.floor, round: Math.round,
+  sin: Math.sin, cos: Math.cos, tan: Math.tan, atan2: Math.atan2, pow: Math.pow, exp: Math.exp, log: Math.log,
+  min: Math.min, max: Math.max,
+  bytes_of: (s) => $new(new TextEncoder().encode(s)),
+  text: (b) => new TextDecoder().decode(b),
+  slice: (x, a, b) => {
+    if (!(Number.isInteger(a) && Number.isInteger(b) && 0 <= a && a <= b && b <= x.length)) throw $FAIL;
+    return x instanceof Uint8Array ? x.subarray(a, b) : x.slice(a, b); },   // bytes: a view, no copy
+  read_file: (p) => { const d = $fs.read(p); if (!d) throw $FAIL; return d; },
+  py_exec: (c) => { if (!$py().exec(c)) throw $FAIL; },
+  py_eval: (e, j) => { const r = $py().eval(e, j); if (r == null) throw $FAIL; return r; },
+  py_set: (n, j) => { if (!$py().set(n, j)) throw $FAIL; },
+  py_error: () => $host.py ? $host.py.error() : '',
+  map_file: (p) => { const d = $fs.map ? $fs.map(p) : $fs.read(p); if (!d) throw $FAIL; return d; },
+  write_file: (p, d) => { $fs.write(p, typeof d === 'string' ? new TextEncoder().encode(d) : d); },
+  exists: (p) => $fs.exists(p),
+  open: (p) => { const h = $fs.open(p); if (!h) throw $FAIL; h.$file = p; return h; },
+  read_chunk: async (t, h, n) => { const r = await h.read(n); if ($cancelled(t)) throw $CANCEL; return r; },
+  close: (h) => { h.close(); },
+  dict: () => $new(new Map()),
+  keys: (m) => [...m.keys()],
+  values: (m) => [...m.values()],
+  has: (m, k) => m.has(k),
+  remove: (m, k) => { if ($logs(m) && m.has(k)) { const o = m.get(k); $L.push(() => { m.set(k, o); }); } m.delete(k); },
+  kind: (v) => $kind(v),
+  split: (s, sep) => $new(s.split(sep)),
+  join: (xs, sep) => xs.map(x => typeof x === 'string' ? x : $show(x)).join(sep),
+  trim: (s) => s.trim(), lower: (s) => s.toLowerCase(), upper: (s) => s.toUpperCase(),
+  find: (s, sub) => { const i = s.indexOf(sub); if (i < 0) throw $FAIL; return i; },
+  replace: (s, a, b) => s.split(a).join(b),
+  starts_with: (s, p) => s.startsWith(p), ends_with: (s, p) => s.endsWith(p),
+  char: (c) => String.fromCodePoint(c),
+  code: (s) => { if (!s.length) throw $FAIL; return s.codePointAt(0); },
+  repeat: (s, n) => s.repeat(Math.max(0, n)),
+  to_int: (s) => { const t = s.trim().replace(/_/g, ''); if (!/^[-+]?(0x[0-9a-fA-F]+|0b[01]+|0o[0-7]+|[0-9]+)$/.test(t)) throw $FAIL;
+    const neg = t[0] === '-', u = t.replace(/^[-+]/, ''); const n = /^0[box]/.test(u) ? parseInt(u.slice(2), { b: 2, o: 8, x: 16 }[u[1]]) : parseInt(u, 10); return neg ? -n : n; },
+  to_float: (s) => { const t = s.trim(); if (!/^[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$|^[-+]?(inf|nan)$/.test(t)) throw $FAIL;
+    return /inf/.test(t) ? (t[0] === '-' ? -Infinity : Infinity) : /nan/.test(t) ? NaN : Number(t); },
+  new_bytes: (n) => $new(new Uint8Array(Math.max(0, n))),
+  bytes_from: (xs) => $new(Uint8Array.from(xs)),
+  concat: (a, b) => { if (a instanceof Uint8Array) { const r = new Uint8Array(a.length + b.length); r.set(a); r.set(b, a.length); return $new(r); } return typeof a === 'string' ? a + b : $new(a.concat(b)); },
+  array: (n, v) => $new(Array.from({ length: Math.max(0, n) }, () => $cp(v))),
+  pop: (a) => { if (!a.length) throw $FAIL; const v = a.pop(); if ($logs(a)) $L.push(() => { a.push(v); }); return v; },
+  read_f32: (b, i) => { if (!(Number.isInteger(i) && i >= 0 && i + 4 <= b.length)) throw $FAIL; return new DataView(b.buffer, b.byteOffset).getFloat32(i, true); },
+  read_f64: (b, i) => { if (!(Number.isInteger(i) && i >= 0 && i + 8 <= b.length)) throw $FAIL; return new DataView(b.buffer, b.byteOffset).getFloat64(i, true); },
+  f32_bytes: (x) => { const b = new Uint8Array(4); new DataView(b.buffer).setFloat32(0, x, true); return b; },
+  f64_bytes: (x) => { const b = new Uint8Array(8); new DataView(b.buffer).setFloat64(0, x, true); return b; },
+  null_ptr: () => null, is_null: (p) => p == null,
+  read_ptr: $nativeOnly('read_ptr'), ptr_cell: $nativeOnly('ptr_cell'), ptr_str: $nativeOnly('ptr_str'), ptr_bytes: $nativeOnly('ptr_bytes'),
+  sleep: async (t, s) => { await new Promise(r => setTimeout(r, s * 1000)); if ($cancelled(t)) throw $CANCEL; },
+};
+const $py = () => { if (!$host.py) throw new Error("Python isn't available here: std/py runs with 'sprout run' (Python 3 installed), in native builds, and in the playground"); return $host.py; };
+const $sync = (t, fs) => Promise.all(fs.map(f => f({ c: false, p: t })));
+const $race = (t, fs) => new Promise((res, rej) => {
+  const kids = fs.map(() => ({ c: false, p: t })); let done = false;
+  fs.forEach((f, i) => f(kids[i]).then(v => {
+    if (done) return; done = true; kids.forEach((k, j) => { if (j !== i) k.c = true; }); res(v);
+  }, e => { if (done) return; done = true; kids.forEach(k => { k.c = true; }); rej(e); }));
+});
+const $tasks = [];
+const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if (e !== $CANCEL) $out('task error: ' + (e === $FAIL ? 'unhandled failure' + ($why ? ': ' + $why : '') : e)); })); };
+`;
+
+  const RESERVED = new Set('break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await async arguments eval undefined NaN Infinity Math'.split(' '));
+
+  function genJS(prog, opts = {}) {
+    // opts.budget: count steps (loop turns, calls) so compile-time code can't run forever
+    const tick = opts.budget ? () => emit('$tick();') : () => {};
+    let lines = [], ind = 1, tmp = 0; const shaken = [];
+    const used = new Map(); // per-function name counts
+    const emit = (s) => lines.push('  '.repeat(ind) + s);
+    const fresh = (p = 't') => `$${p}${tmp++}`;
+    const declare = (rec) => {
+      let base = RESERVED.has(rec.name) || rec.name.startsWith('$') ? rec.name + '_' : rec.name;
+      const n = used.get(base) || 0; used.set(base, n + 1);
+      rec.js = n ? `${base}$${n}` : base;
+      return rec.js;
+    };
+    const effectsOf = (t) => (t && t.effects) || [];
+    const suspends = (t) => effectsOf(t).includes('suspends');
+
+    // Run a generator into a separate buffer (for nested functions / loop conditions)
+    function capture(f) {
+      const saved = lines, savedInd = ind; lines = []; ind = 0;
+      const r = f(); const out = lines; lines = saved; ind = savedInd;
+      return [out, r];
+    }
+    const pushLines = (ls) => ls.forEach(l => lines.push('  '.repeat(ind) + l));
+
+    // The transaction pattern used by if/try/or:  run `body`; on failure roll back, run `onFail`.
+    function transaction(body, onFail) {
+      const f = fresh('f'), m = fresh('m');
+      emit(`let ${f} = false; const ${m} = $enter();`);
+      emit('try {'); ind++; body(); ind--;
+      emit(`} catch ($e) { ${f} = true; $undo(${m}); if ($e !== $FAIL) throw $e; } finally { if (!${f}) $ok(); }`);
+      if (onFail) { emit(`if (${f}) {`); ind++; onFail(); ind--; emit('}'); }
+      return f;
+    }
+
+    function fnText(name, params, body, retType, isAsync, eff) {
+      const savedUsed = new Map(used);
+      const ps = params.map(p => declare(p.rec));
+      if (isAsync) ps.unshift('$t');
+      const [out] = capture(() => {
+        ind = 1;
+        tick();
+        // A parameter aliases the caller's struct; copy it if this body could change that struct.
+        if (params.some(p => !p.inout && V.mayHoldStruct(p.type)) && V.mayMutate(body))
+          params.forEach((p, i) => { if (!p.inout && V.mayHoldStruct(p.type)) emit(`${ps[i + (isAsync ? 1 : 0)]} = $cp(${ps[i + (isAsync ? 1 : 0)]});`); });
+        genBody(body, retType);
+      });
+      used.clear(); savedUsed.forEach((v, k) => used.set(k, v));
+      const head = `${isAsync ? 'async ' : ''}function ${name || ''}(${ps.join(', ')}) {`;
+      return [head, ...out, '}'];
+    }
+
+    function genBody(body, retType) {
+      const stmts = body.stmts;
+      if (!stmts.length) return;
+      predeclare(stmts);
+      stmts.slice(0, -1).forEach(stmt);
+      const last = stmts[stmts.length - 1];
+      if (last.kind === 'ExprStmt' && (!retType || retType.k !== 'void') && last.expr.ty && last.expr.ty.k !== 'void') {
+        emit(`return ${cpRet(last.expr)};`);
+      } else stmt(last);
+    }
+
+    function stmt(s) {
+      switch (s.kind) {
+        case 'Fn': {
+          const name = s.rec.js || declare(s.rec);
+          if (s.wasmName && prog.wasm && prog.wasm.bytes) {
+            // Mixed mode: call the WebAssembly version; untyped callers passing other values get the JS one.
+            pushLines(V.wasmWrapper(s, name, prog.wasm.types).split('\n'));
+            pushLines(fnText(name + '$js', s.params, s.body, s.sig.ret, false));
+            return;
+          }
+          const live = (cs) => (cs || []).filter(c => !c.proven);
+          if (!live(s.requires).length && !live(s.ensures).length) { pushLines(fnText(name, s.params, s.body, s.sig.ret, suspends(s.sig))); return; }
+          // contracts: a checking wrapper around the real body
+          const impl = `${name}$impl`, isAsync = suspends(s.sig);
+          pushLines(fnText(impl, s.params, s.body, s.sig.ret, isAsync));
+          const savedUsed = new Map(used);
+          const ps = s.params.map(p => declare(p.rec));
+          const vals = `{ ${s.params.map(p => `${JSON.stringify(p.name)}: ${p.rec.js}`).join(', ')} }`;
+          const [out] = capture(() => {
+            ind = 1;
+            for (const c of live(s.requires)) emit(`if (!${cond(c)}) $contract('requires', ${JSON.stringify(s.name)}, ${JSON.stringify(c.text)}, ${c.line}, ${vals});`);
+            // old(...) in ensures: copy the parameters (arrays by value) before the body runs
+            oldSnaps = new Map();
+            if (live(s.ensures).some(c => hasOld(c.expr))) for (const p of s.params) { const n = fresh('old_' + p.name); emit(`const ${n} = $snap(${p.rec.js});`); oldSnaps.set(p.rec, n); }
+            const res = s.resultRec ? declare(s.resultRec) : fresh('r');
+            emit(`const ${res} = ${isAsync ? 'await ' : ''}${impl}(${(isAsync ? ['$t', ...ps] : ps).join(', ')});`);
+            for (const c of live(s.ensures)) emit(`if (!${cond(c)}) $contract('ensures', ${JSON.stringify(s.name)}, ${JSON.stringify(c.text)}, ${c.line}, Object.assign(${vals}, { result: ${res} }));`);
+            oldSnaps = new Map();
+            emit(`return ${res};`);
+          });
+          used.clear(); savedUsed.forEach((v, k) => used.set(k, v));
+          pushLines([`${isAsync ? 'async ' : ''}function ${name}(${(isAsync ? ['$t', ...ps] : ps).join(', ')}) {`, ...out, '}']);
+          return;
+        }
+        case 'Struct': case 'Extern': case 'Enum': return;
+        case 'Import': {
+          const m = s.module;
+          if (m.emitted) return; m.emitted = true;
+          emit(`// ---- module ${s.name} (std) ----`);
+          for (const r of m.checked.vars.values()) if (r.fn && !r.js) r.js = `${s.name}$${r.name}`;
+          for (const x of m.body) {
+            if (x.kind === 'Fn' && !x.rec.reachable) { shaken.push(`${s.name}.${x.name}`); continue; }
+            stmt(x);
+          }
+          emit(`// ---- end ${s.name} ----`);
+          return;
+        }
+        case 'Let': { const v = cpVal(s.value); emit(`let ${declare(s.rec)} = ${v};`); return; }
+        case 'Assign': return assign(s);
+        case 'Return': emit(s.value ? `return ${cpRet(s.value)};` : 'return;'); return;
+        case 'Fail': emit('throw $FAIL;'); return;
+        case 'Assert': if (!s.clause.proven) emit(`if (!${cond(s.clause)}) $contract('assert', '', ${JSON.stringify(s.clause.text)}, ${s.clause.line});`); return;
+        case 'Break': emit('break;'); return;
+        case 'Continue': emit('continue;'); return;
+        case 'While': {
+          const invs = (s.invariants || []).filter(c => !c.proven);
+          const [pre, c] = capture(() => expr(s.cond));
+          if (invs.length) {
+            emit('while (true) {'); ind++;
+            for (const iv of invs) emit(`if (!${cond(iv)}) $contract('invariant', '', ${JSON.stringify(iv.text)}, ${iv.line});`);
+            pushLines(pre); emit(`if (!(${c})) break;`);
+          }
+          else if (!pre.length) { emit(`while (${c}) {`); ind++; }
+          else { emit('while (true) {'); ind++; pushLines(pre); emit(`if (!(${c})) break;`); }
+          tick(); blockStmts(s.body); ind--; emit('}'); return;
+        }
+        case 'For': {
+          if (s.iter.kind === 'Range') {
+            const lo = expr(s.iter.lo), hi = expr(s.iter.hi), h = fresh('h');
+            const v = declare(s.rec);
+            emit(`for (let ${v} = ${lo}, ${h} = ${hi}; ${v} < ${h}; ${v}++) {`);
+          } else {
+            const it = s.iter.ty && s.iter.ty.k;
+            const src = it === 'arr' || it === 'str' || it === 'bytes' ? expr(s.iter) : `$iter(${expr(s.iter)})`;
+            const copy = !s.byRef && V.mayHoldStruct(s.rec.type) && V.mayMutate(s.body);
+            emit(`for (${copy ? 'let' : 'const'} ${declare(s.rec)} of ${src}) {`);
+            if (copy) emit(`  ${s.rec.js} = $cp(${s.rec.js});`);
+          }
+          ind++; tick();
+          for (const iv of (s.invariants || []).filter(c => !c.proven)) emit(`if (!${cond(iv)}) $contract('invariant', '', ${JSON.stringify(iv.text)}, ${iv.line});`);
+          blockStmts(s.body); ind--; emit('}'); return;
+        }
+        case 'ExprStmt': {
+          const e = s.expr;
+          if (['If', 'Try', 'Block', 'Unsafe', 'Arena', 'Match'].includes(e.kind)) { valueOf(e, null); return; }
+          emit(`${expr(e)};`); return;
+        }
+      }
+      throw new Error('jsgen: unknown statement ' + s.kind);
+    }
+
+    function predeclare(stmts) { for (const s of stmts) if (s.kind === 'Fn' && s.rec && !s.rec.js) declare(s.rec); }
+    function blockStmts(b) { predeclare(b.stmts); b.stmts.forEach(stmt); }
+
+    const cpVal = (e) => V.needsCopy(e) ? `$cp(${expr(e)})` : expr(e);
+    const cpRet = (e) => V.needsCopyOnReturn(e) ? `$cp(${expr(e)})` : expr(e);
+    function assign(s) {
+      const t = s.target;
+      const rhs = (cur) => s.op === '=' ? cpVal(s.value) : `(${cur} ${s.op[0]} ${expr(s.value)})`;
+      if (t.kind === 'Ident' && s.op === '=' && (t.rec.inout || t.rec.byRef)) { emit(`$setall(${t.rec.js}, ${cpVal(s.value)});`); return; }
+      if (t.kind === 'Ident') {
+        const n = t.rec.js;
+        if (s.log) emit(`if ($D) { const $o = ${n}; $L.push(() => { ${n} = $o; }); }`);
+        emit(`${n} = ${rhs(n)};`);
+      } else if (t.kind === 'Index') {
+        const a = fresh('a'), i = fresh('i');
+        emit(`const ${a} = ${expr(t.obj)}, ${i} = ${expr(t.idx)};`);
+        emit(`$set(${a}, ${i}, ${rhs(`$idx(${a}, ${i})`)});`);
+      } else {
+        const o = fresh('o');
+        emit(`const ${o} = ${expr(t.obj)};`);
+        emit(`$setf(${o}, ${JSON.stringify(t.name)}, ${rhs(`${o}.${t.name}`)});`);
+      }
+    }
+
+    // Generate a block-shaped expression; if `target` is a temp name, assign its value there.
+    function valueOf(e, target) {
+      const put = (v) => { if (target) emit(`${target} = ${v};`); else if (v && !/^[\w$.]+$/.test(v)) emit(`${v};`); };
+      switch (e.kind) {
+        case 'Block': case 'Unsafe': case 'Arena': {   // arena: the GC already manages memory here
+          const b = e.kind === 'Unsafe' || e.kind === 'Arena' ? e.body : e;
+          emit('{'); ind++;
+          const stmts = b.stmts;
+          predeclare(stmts);
+          stmts.forEach((s, i) => {
+            if (i === stmts.length - 1 && target && s.kind === 'ExprStmt') put(exprOrValue(s.expr));
+            else stmt(s);
+          });
+          ind--; emit('}'); return;
+        }
+        case 'If': {
+          const branch = (blk) => { if (!blk) return; valueOf(blk, target); };
+          if (!e.condFails && !e.bind) {
+            const c = expr(e.cond);
+            emit(`if (${c})`); branch(e.then);
+            if (e.else) { emit('else'); branch(e.else); }
+            return;
+          }
+          const v = fresh('v');
+          emit(`let ${v};`);
+          const f = transaction(() => emit(`${v} = ${expr(e.cond)};`));
+          const ok = e.bind ? `!${f}` : `!${f} && ${v}`;
+          emit(`if (${ok}) {`); ind++;
+          if (e.bind) emit(`const ${declare(e.rec)} = ${V.needsCopy(e.cond) ? `$cp(${v})` : v};`);
+          valueOf(e.then, target); ind--; emit('}');
+          if (e.else) { emit('else'); valueOf(e.else, target); }
+          return;
+        }
+        case 'Try': {
+          transaction(() => valueOf(e.body, target), () => valueOf(e.else, target));
+          return;
+        }
+        case 'Match': {
+          const m = fresh('m');
+          emit(`const ${m} = ${expr(e.subj)};`);
+          const typed = e.subj.ty && e.subj.ty.k === 'enum';
+          e.arms.forEach((arm, i) => {
+            const p = arm.pat;
+            const last = i === e.arms.length - 1 && typed && !e.mayMiss;
+            const test = p.wild ? null : typed ? `${m}.$v === ${JSON.stringify(p.name)}` : `$isv(${m}, ${JSON.stringify(p.en)}, ${JSON.stringify(p.name)})`;
+            emit(i === 0 ? (test && !last ? `if (${test}) {` : '{') : (test && !last ? `else if (${test}) {` : 'else {'));
+            ind++;
+            if (!p.wild && p.recs) {
+              const en = prog.enums.get(p.en), v = en.variants[p.idx];
+              p.recs.forEach((r, k) => { if (r) emit(`const ${declare(r)} = ${m}.${v.fields[k].name};`); });
+            }
+            valueOf(arm.body, target);
+            ind--; emit('}');
+          });
+          if (e.mayMiss) emit('else throw $FAIL;');
+          return;
+        }
+      }
+      put(expr(e));
+    }
+    const exprOrValue = (e) => {
+      if (['If', 'Try', 'Block', 'Unsafe', 'Arena', 'Match'].includes(e.kind)) { const r = fresh('r'); emit(`let ${r};`); valueOf(e, r); return r; }
+      return expr(e);
+    };
+
+    // Checked boundaries: a test per parameter type, as an expression on `v` (composite types get a function).
+    const checkers = new Map();
+    function typeTest(t, v) {
+      switch (t.k) {
+        case 'int': return `Number.isInteger(${v})`;
+        case 'float': return `typeof ${v} === 'number'`;
+        case 'bool': return `typeof ${v} === 'boolean'`;
+        case 'str': return `typeof ${v} === 'string'`;
+        case 'bytes': return `${v} instanceof Uint8Array`;
+        case 'fn': return `typeof ${v} === 'function'`;
+        case 'void': case 'any': case 'ptr': case 'file': case 'type': return 'true';
+      }
+      const key = V.showType(t), fn = '$is_' + key.replace(/\W/g, (c) => '_' + c.charCodeAt(0).toString(16));
+      if (!checkers.has(key)) {
+        checkers.set(key, '');
+        let body;
+        if (t.k === 'arr') body = `Array.isArray(v) && v.every(x => ${typeTest(t.of, 'x')})`;
+        else if (t.k === 'map') body = `v instanceof Map${t.of && t.of.k !== 'any' ? ` && [...v.values()].every(x => ${typeTest(t.of, 'x')})` : ''}`;
+        else if (t.k === 'struct') {
+          const st = prog.structs && prog.structs.get(t.name);
+          body = `v !== null && typeof v === 'object' && v.$s === ${JSON.stringify(t.name)} && v.$v === undefined${st ? st.fields.map(f => ` && ${typeTest(f.type, `v.${f.name}`)}`).join('') : ''}`;
+        } else if (t.k === 'enum') {
+          const en = prog.enums && prog.enums.get(t.name);
+          body = `v !== null && typeof v === 'object' && v.$s === ${JSON.stringify(t.name)} && (${en.variants.map(c => `(v.$v === ${JSON.stringify(c.name)}${c.fields.map(f => ` && ${typeTest(f.type, `v.${f.name}`)}`).join('')})`).join(' || ')})`;
+        } else body = 'true';
+        checkers.set(key, `function ${fn}(v) { return ${body}; }`);
+      }
+      return `${fn}(${v})`;
+    }
+    function callArgs(e) {
+      if (!e.checks) return e.args.map(expr);
+      return e.args.map((a, i) => {
+        const c = e.checks.find(x => x.i === i);
+        if (!c) return expr(a);
+        return `$ck(${expr(a)}, ${checker(c.t)}, ${JSON.stringify(e.checkFn)}, ${i + 1}, ${JSON.stringify(c.name || 'arg')}, ${JSON.stringify(article(V.showType(c.t)))}, ${JSON.stringify(e.file ? `${e.line} of ${e.file}` : String(e.line))})`;
+      });
+    }
+    const checker = (t) => { const key = 'fn:' + V.showType(t); if (!checkers.has(key)) { const n = `$ck${checkers.size}`; checkers.set(key, ''); checkers.set(key, `function ${n}(v) { return ${typeTest(t, 'v')}; }`); } return checkers.get(key).match(/function (\$\w+)/)[1]; };
+    const article = (n) => n.startsWith('[') ? 'an array ' + n : /^(map|fn)/.test(n) ? n : (/^[aeiouAEIOU]/.test(n) ? 'an ' : 'a ') + n;
+
+    // a contract clause as a JS condition; clauses that index arrays run guarded, so a read
+    // outside the array makes the clause false instead of failing the program
+    let oldSnaps = new Map();
+    const hasOld = (e) => JSON.stringify(e, (k, v) => (['rec', 'ty', 'scope', 'sig', 'fn', 'module', 'modRec', 'refs', 'resultRec'].includes(k) ? undefined : v)).includes('"kind":"Old"');
+    const indexes = (e) => JSON.stringify(e, (k, v) => (['rec', 'ty', 'scope', 'sig', 'fn', 'module', 'modRec', 'refs', 'resultRec'].includes(k) ? undefined : v)).includes('"kind":"Index"');
+    const cond = (c) => (indexes(c.expr) ? `$cok(() => (${expr(c.expr)}))` : `(${expr(c.expr)})`);
+    function expr(e) {
+      switch (e.kind) {
+        case 'Num': return e.isFloat && Number.isInteger(e.value) ? e.value.toFixed(1) : String(e.value);
+        case 'Str': return JSON.stringify(e.value);
+        case 'Bool': return String(e.value);
+        case 'Null': return 'null';
+        case 'Ident': return e.constInt ? (e.constInt[0] === '-' ? '(-9223372036854775808)' : '9223372036854775807') : e.constPI ? 'Math.PI' : e.builtin ? `$b.${e.name}`
+          : e.rec.kind === 'extern' ? (e.rec.fn.lib ? `$native(${JSON.stringify(e.name)}, ${JSON.stringify(e.rec.fn.lib)})` : `$host.${e.name}`) : e.rec.js;
+        case 'Array': return `$new([${e.items.map(cpVal).join(', ')}])`;
+        case 'StructLit': {
+          // Fields keep the declared order (as printing and native code do) but are evaluated in the order written.
+          const inOrder = !e.order || e.fields.every((f, i) => f.name === e.order[i]);
+          if (inOrder) return `$new({ $s: ${JSON.stringify(e.name)}, ${e.fields.map(f => `${f.name}: ${cpVal(f.value)}`).join(', ')} })`;
+          return `((${e.fields.map(f => '$' + f.name).join(', ')}) => $new({ $s: ${JSON.stringify(e.name)}, ${e.order.filter(n => e.fields.some(f => f.name === n)).map(n => `${n}: $${n}`).join(', ')} }))(${e.fields.map(f => cpVal(f.value)).join(', ')})`;
+        }
+        case 'Ref': return expr(e.e);   // inout: the callee works on the caller's struct itself
+        case 'Unary': return `(${e.op}${expr(e.e)})`;
+        case 'Bin': {
+          const a = expr(e.l), b = expr(e.r);
+          if (e.idiv) {
+            const safe = e.r.kind === 'Num' && e.r.value !== 0;
+            if (e.op === '/') return safe ? `Math.trunc(${a} / ${b})` : `$div(${a}, ${b})`;
+            return safe ? `(${a} % ${b})` : `$mod(${a}, ${b})`;
+          }
+          if (e.dyndiv) return `$ddiv(${a}, ${b})`;
+          if (e.op === '==' || e.op === '!=') {
+            const prim = ['int', 'float', 'bool', 'str'].includes(e.l.ty && e.l.ty.k);
+            const eq = prim ? `(${a} === ${b})` : `$eq(${a}, ${b})`;
+            return e.op === '==' ? eq : `!${eq}`;
+          }
+          return `(${a} ${e.op} ${b})`;
+        }
+        case 'Index': return `$idx(${expr(e.obj)}, ${expr(e.idx)})`;
+        case 'Quant': {
+          const v = declare(e.rec), lo = fresh('lo'), hi = fresh('hi');
+          const body = expr(e.body);
+          return e.q === 'forall'
+            ? `((${lo}, ${hi}) => { for (let ${v} = ${lo}; ${v} < ${hi}; ${v}++) if (!(${body})) return false; return true; })(${expr(e.lo)}, ${expr(e.hi)})`
+            : `((${lo}, ${hi}) => { for (let ${v} = ${lo}; ${v} < ${hi}; ${v}++) if (${body}) return true; return false; })(${expr(e.lo)}, ${expr(e.hi)})`;
+        }
+        case 'Old': {
+          // the wrapper copied the parameters at entry; read them instead of the live ones
+          const saved = new Map(); for (const [rec, snap] of oldSnaps) { saved.set(rec, rec.js); rec.js = snap; }
+          try { return expr(e.expr); } finally { for (const [rec, js] of saved) rec.js = js; }
+        }
+        case 'Field': return e.modRec ? e.modRec.js : `${expr(e.obj)}.${e.name}`;
+        case 'Call': {
+          const ft = e.callee.ty;
+          if (e.callee.builtin) {
+            const n = e.callee.name;
+            if (n === 'print') return `$b.print(${e.args.map(a => (a.ty && a.ty.k === 'float') ? `$showf(${expr(a)})` : (a.ty && a.ty.k === 'str') ? expr(a) : `$show(${expr(a)})`).join(', ')})`;
+            if (n === 'str' && e.args[0] && e.args[0].ty && e.args[0].ty.k === 'float') return `$showf(${expr(e.args[0])})`;
+            if (n === 'embed') return JSON.stringify(e.embedded);
+            if (n === 'embed_bytes') return `$b64(${JSON.stringify(e.embedded)})`;
+            if (n === 'push') return `$b.push(${expr(e.args[0])}, ${cpVal(e.args[1])})`;
+            if (suspends(ft)) return `(await $b.${n}($t, ${callArgs(e).join(', ')}))`;
+            return `$b.${n}(${callArgs(e).join(', ')})`;
+          }
+          const callee = expr(e.callee);
+          const args = callArgs(e);
+          if (suspends(ft)) return `(await ${callee}($t${args.length ? ', ' : ''}${args.join(', ')}))`;
+          return `${callee}(${args.join(', ')})`;
+        }
+        case 'Lambda': {
+          const ls = fnText('', e.params, e.body, e.sig.ret, suspends(e.sig));
+          return '(' + ls.join('\n' + '  '.repeat(ind)) + ')';
+        }
+        case 'Or': {
+          const r = fresh('r');
+          emit(`let ${r};`);
+          transaction(() => emit(`${r} = ${expr(e.l)};`), () => emit(`${r} = ${expr(e.r)};`));
+          return r;
+        }
+        case 'If': case 'Try': case 'Block': case 'Unsafe': case 'Arena': case 'Match': return exprOrValue(e);
+        case 'EnumLit': {
+          const en = prog.enums && prog.enums.get(e.en), v = en.variants[e.idx];
+          return `$new({ $s: ${JSON.stringify(e.en)}, $v: ${JSON.stringify(e.tag)}${v.fields.map((f, i) => `, ${f.name}: ${cpVal(e.args[i])}`).join('')} })`;
+        }
+        case 'Sync': case 'Race': {
+          const thunks = e.branches.map(b => {
+            const [out] = capture(() => {
+              ind = 1;
+              if (b.kind === 'ExprStmt') emit(`return ${exprOrValue(b.expr)};`); else stmt(b);
+            });
+            return ['async ($t) => {', ...out, '}'].join('\n' + '  '.repeat(ind));
+          });
+          return `(await $${e.kind === 'Sync' ? 'sync' : 'race'}($t, [${thunks.join(', ')}]))`;
+        }
+        case 'Spawn': {
+          const [out] = capture(() => { ind = 1; blockStmts(e.body); });
+          return `$spawn($t, async ($t) => {\n${out.map(l => '  '.repeat(ind) + l).join('\n')}\n${'  '.repeat(ind)}})`;
+        }
+      }
+      throw new Error('jsgen: unknown expression ' + e.kind);
+    }
+
+    // Top level: declare function names first so recursion and forward calls work.
+    predeclare(prog.body);
+    // Sprout.load: hand the host this file's functions before the top level runs (function
+    // declarations are hoisted), so a game loop or an editor can call them, and call new ones later.
+    if (prog.exportFns) {
+      const fs = prog.body.filter(s => s.kind === 'Fn' && s.rec && s.rec.js).map(s => `${JSON.stringify(s.name)}: ${s.rec.js}`);
+      emit(`if ($host.$exports) $host.$exports({ fns: { ${fs.join(', ')} }, fail: $FAIL, stats: typeof $wa !== 'undefined' ? $wa.stats : null });`);
+    }
+    prog.body.forEach(stmt);
+    for (const c of checkers.values()) emit(c);
+    prog.shaken = shaken;
+    return { runtime: RUNTIME, body: lines.join('\n') };
+  }
+
+  // Compile a whole program to a standalone JS function body.
+  function toJS(prog) {
+    const { runtime, body } = genJS(prog);
+    const hasW = prog.wasm && prog.wasm.bytes;
+    const w = hasW ? `${V.WASM_RUNTIME}\n${V.wasmLayouts(prog.wasm.types)}\n` : '';
+    const init = hasW ? `  const $W = await $wasmInit(${JSON.stringify(V.wasmB64(prog.wasm.bytes))}, ${JSON.stringify(prog.wasm.strs || [])});\n` : '';
+    return `${runtime}\n${w}async function $main($t) {\n${init}${body}\n}\nreturn $main({ c: false, p: null }).then(() => Promise.all($tasks)).catch(e => { throw e === $FAIL ? new Error('unhandled failure' + ($why ? ': ' + $why : '')) : e; });`;
+  }
+
+  V.genJS = genJS; V.toJS = toJS; V.JS_RUNTIME = RUNTIME;
+})(globalThis.Sprout = globalThis.Sprout || {});

@@ -1,0 +1,57 @@
+#!/usr/bin/env node
+// sprout-verify: prove a file's contracts (requires / ensures / invariant / assert) with the built-in solver.
+// Standalone tool on the 0.4 compiler API; the same functions back `sprout verify` and
+// `--verify` builds (call V.applyVerification(ast, ...) before code generation).
+//   sprout-verify file.sp          report: proven / counterexamples / not verifiable yet
+//   sprout-verify file.sp --js     print the JavaScript with proven checks removed
+//   sprout-verify file.sp --z3     use the Z3 solver (pip install z3-solver) instead of the built-in one
+const fs = require('fs'), path = require('path'), cp = require('child_process');
+const red = (s) => process.stdout.isTTY ? `\x1b[31m${s}\x1b[0m` : s;
+delete globalThis.Sprout;
+const SRC = path.join(__dirname, '..', 'src');
+for (const m of ['lexer', 'parser', 'checker', 'jsgen', 'comptime', 'wasm', 'llvm', 'verify', 'smt', 'fmt', 'lint', 'index']) (0, eval)(fs.readFileSync(path.join(SRC, m + '.js'), 'utf8'));
+(0, eval)(fs.readFileSync(path.join(SRC, 'stdlib_bundle.js'), 'utf8'));
+const V = globalThis.Sprout;
+// Z3, only with --z3. The built-in solver (src/smt.js) needs nothing installed.
+const Z3_HELPER = `
+import sys, json
+try:
+    import z3
+except ImportError:
+    print(json.dumps({"error": "z3"})); sys.exit(0)
+out = []
+for q in json.load(sys.stdin):
+    s = z3.Solver(); s.set("timeout", 15000)
+    s.from_string(q)
+    r = s.check()
+    if r == z3.unsat: out.append({"status": "proven"})
+    elif r == z3.sat:
+        m = s.model(); vals = []
+        for d in sorted(m.decls(), key=lambda d: int(d.name().split(".")[1]) if d.name().startswith("w.") else 0):
+            n = d.name()
+            if not n.startswith("w."): continue
+            v = m[d]
+            if z3.is_int_value(v): vals.append([n.split(".", 2)[2], str(v.as_long())])
+            elif z3.is_bv_value(v):
+                x = v.as_long(); x = x - (1 << 64) if x >= (1 << 63) else x; vals.append([n.split(".", 2)[2], str(x)])
+            else: vals.append([n.split(".", 2)[2], str(v).lower()])
+        out.append({"status": "counterexample", "values": vals})
+    else: out.append({"status": "unknown"})
+print(json.dumps(out))
+`;
+function z3All(queries) {
+  const r = cp.spawnSync('python3', ['-c', Z3_HELPER], { input: JSON.stringify(queries), maxBuffer: 1 << 28 });
+  const parsed = JSON.parse(String(r.stdout || '{}') || '{}');
+  if (parsed.error === 'z3' || !Array.isArray(parsed)) { console.error(red('--z3 needs the Z3 solver: pip install z3-solver (or leave out --z3)')); process.exit(2); }
+  return parsed;
+}
+const [file, ...rest] = process.argv.slice(2);
+if (!file) { console.log('usage: sprout-verify <file.sp> [--js] [--z3]'); process.exit(1); }
+const src = fs.readFileSync(file, 'utf8');
+const r = V.compile(src, { official: true });
+if (r.errors.length) { for (const e of r.errors) console.error(red(V.report(src, e, path.basename(file))) + '\n'); process.exit(1); }
+const out = V.verifyAll(r.ast, src, path.basename(file), rest.includes('--z3') ? { solveAll: z3All } : {});
+if (rest.includes('--js')) { console.log(V.toJS(r.ast)); process.exit(0); }
+if (out.gen.fns.length) console.log(`verifying ${path.basename(file)} (exact integers, no 64-bit overflow; termination where loops and recursion have decreases)`);
+for (const l of out.lines) console.log(l.kind === 'error' ? red(l.text) : (l.kind === 'summary' && out.gen.fns.length ? '\n' : '') + l.text);
+process.exit(out.broken ? 1 : 0);

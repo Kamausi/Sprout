@@ -1,1 +1,114 @@
 # Sprout
+
+Sprout is a programming language that is easy when you sketch and fast when you're sure.
+It aims to solve the two-language problem: you prototype untyped, add types where speed
+matters, and the same code runs as JavaScript, as WebAssembly in the browser, or as
+native code through LLVM. Contracts on top of that are proven for every input, with a
+prover that runs on any device. There is nothing to install.
+
+```
+import arrays
+
+fn spread(xs: [int]) -> int requires len(xs) > 0
+    requires forall i in 0..len(xs): -1000000 <= xs[i] && xs[i] <= 1000000
+    ensures result >= 0 {
+  arrays.largest(xs) - arrays.smallest(xs)
+}
+
+print(spread([12, -3, 40, 7, 7]))   # 43, and `ensures result >= 0` is proven, not tested
+```
+
+## What's in the language
+
+- **Gradual types.** Leave them off to prototype. Fully typed functions compile to
+  WebAssembly in the browser and to native code through LLVM.
+- **Failure is control flow.** Anything that can fail (an index, a division, a parse) has to
+  be handled: `x or default`, `if let`, or `try { } else { }`. A failed `try` undoes its writes.
+- **Effects.** `<pure>`, `<fails>`, `<suspends>` and `<unsafe>` say what a function may do,
+  and the checker enforces them.
+- **Structured concurrency.** `sync`, `race` and `spawn`.
+- **Memory.** Reference counting by default, plus `arena { }` blocks for hot code.
+- **Data and formats.** Structs, enums with exhaustive `match`, generics and compile-time
+  code. Raw bytes and memory-mapped files are in the core, and file formats are libraries.
+- **C interop.** Calls over the C ABI, with official packages that wrap zlib, SQLite,
+  libwebp, poppler and FFmpeg.
+- **Contracts, proven.** `requires`, `ensures`, `invariant`, `assert` and `decreases`, with
+  `forall`, `exists` and `old(...)` in specs. They are checked at runtime, or proven for
+  every input, in which case the checks are left out of the build. See
+  [docs/verification.md](docs/verification.md).
+
+## The prover
+
+`sprout verify` turns each contract into a question for an SMT solver: "can this be false
+here?" Sprout ships its own solver, written in JavaScript ([src/smt.js](src/smt.js)), so proofs
+run in the browser, on a phone or in Node, with no install.
+
+- **Integers are exact.** Every `+ - * /` must be proven to stay within 64 bits, so nothing
+  overflows silently on any backend.
+- **Arrays are shared references, as in the language.** The prover tracks which arrays a call
+  or a loop can change.
+- **A counterexample is checked before it is shown.** When a counterexample depends on
+  `forall`/`exists`, it is labelled "possible" instead.
+- **It is tested against Z3.** It agrees with Z3 on every example obligation. On 2,000 random
+  queries against the current version, it never claimed a proof Z3 refutes, or a
+  counterexample Z3 rules out.
+- **Z3 is optional.** `bin/sprout-verify file.sp --z3` uses Z3 if it's installed.
+
+## The standard library
+
+`std/` holds modules written in Sprout. Every `ensures`, `invariant` and `assert` in them is
+proven, and the test suite fails if one stops proving. That is why they cost nothing at
+runtime. Their `requires` are still checked when you call them, unless your own code is
+verified, in which case the prover checks each call site instead.
+
+| Module | What's in it |
+|---|---|
+| `arrays` | `largest`, `smallest`, `index_of`, `contains`, `count`, `sum`, `is_sorted`, `binary_search`, `copy`, `reversed`, `fill`, `swap` |
+
+The compiled standard library also includes `bin`, `csv`, `json` and `zlib`.
+
+## Try it
+
+- **Playground:** open `playground/index.html` in any browser. It works offline, and the
+  Proofs tab proves your code on the device.
+- **Node (18 or later):**
+
+```
+node -e "require('./src/load.js').run(require('fs').readFileSync('examples/06.sp', 'utf8'))"
+bin/sprout-verify examples/verify/arrays.sp
+```
+
+- **Native builds** need clang. Without it, typed code still compiles to WebAssembly.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `src/` | The compiler: lexer, parser, checker, JS / WebAssembly / LLVM backends, comptime, formatter, linter, verifier (`verify.js`) and solver (`smt.js`) |
+| `src/stdlib_bundle.js` | The compiled standard library and official packages, with sample files |
+| `std/` | Standard modules written as Sprout files, all proven |
+| `bin/sprout-verify` | The prover on the command line |
+| `examples/` | Example programs; `examples/verify/` are the contract examples |
+| `playground/` | `build.py` makes `index.html` from `template.html` and the sources |
+| `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked |
+
+## Tests
+
+```
+node tests/run.js              # examples (JS, WebAssembly, native with clang), proofs, std
+node tests/std_property.js     # 400 random programs through std, every contract live
+python3 playground/build.py    # rebuild the playground (fails if a script doesn't parse)
+```
+
+## Not here yet
+
+- The `sprout` command (packages, linter, test, bench, `sprout add`) and the VS Code
+  extension. This repository holds the compiler, prover, library and playground.
+- Proofs about strings, maps, floats and structs: functions using them keep their contracts
+  as runtime checks.
+- Termination proofs for mutual recursion.
+- Rust-style ownership checking.
+
+## License
+
+MIT

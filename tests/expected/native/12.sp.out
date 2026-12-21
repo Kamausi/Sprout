@@ -1,0 +1,6 @@
+6 0.75
+{"name":"scout","hp":12,"pos":{"x":1.5,"y":-2.0},"tags":["fast"]}
+scout -2.0 true
+["hp: 12 -> 7"]
+25 primes below 100, the last is 97
+[exit 0]

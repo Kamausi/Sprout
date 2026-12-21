@@ -1,0 +1,9 @@
+  ✓  mid: 5 obligations proven, and it always terminates
+  ✓  abs: 3 obligations proven, and it always terminates
+  ✓  clamp: 1 obligation proven, and it always terminates
+  ✓  isqrt: 10 obligations proven, and it always terminates
+  ✓  triangle: 5 obligations proven, and it always terminates
+  ✓  gcd: 4 obligations proven, and it always terminates
+  ✓  checked_div: 2 obligations proven, and it always terminates
+  ✓  (top level): 10 obligations proven, and it always terminates
+40 proven, 0 with counterexamples. 8 of 8 checked always terminate. 15 contract clauses proven for every caller, so `--verify` builds skip their runtime checks.

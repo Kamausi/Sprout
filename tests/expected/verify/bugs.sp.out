@@ -1,0 +1,62 @@
+error: this addition can overflow: its result might not fit in a 64-bit int
+ --> bugs.sp:5:7
+  |
+4 | fn mid(lo: int, hi: int) -> int <pure> requires lo <= hi ensures lo <= result && result <= hi {
+5 |   (lo + hi) / 2
+  |       ^
+  = help: counterexample: lo = 1, hi = 9223372036854775807
+error: this subtraction can overflow: its result might not fit in a 64-bit int
+  --> bugs.sp:10:12
+   |
+ 9 | fn mid_fixed(lo: int, hi: int) -> int <pure> requires lo <= hi ensures lo <= result && result <= hi {
+10 |   lo + (hi - lo) / 2
+   |            ^
+   = help: counterexample: lo = -9223372036854775808, hi = 0
+error: this negation can overflow: its result might not fit in a 64-bit int
+  --> bugs.sp:15:21
+   |
+14 | fn abs(x: int) -> int <pure> ensures result >= 0 {
+15 |   if x < 0 { return -x }
+   |                     ^
+   = help: counterexample: x = -9223372036854775808
+error: can't prove `invariant i >= 0 && i < n` holds when the loop starts
+  --> bugs.sp:22:25
+   |
+21 |   var i = 0
+22 |   while i < n invariant i >= 0 && i < n {
+   |                         ^
+   = help: counterexample: n = 0
+error: can't prove `invariant i >= 0 && i < n` is kept by every iteration
+  --> bugs.sp:22:25
+   |
+21 |   var i = 0
+22 |   while i < n invariant i >= 0 && i < n {
+   |                         ^
+   = help: counterexample: n = 2
+     not proven to terminate: the loop at line 22 has no decreases clause
+error: this multiplication can overflow: its result might not fit in a 64-bit int
+  --> bugs.sp:30:8
+   |
+29 | fn percent(part: int, whole: int) -> int <pure, fails> requires whole > 0 && part >= 0 && part <= whole ensures result >= 0 && result <= 100 {
+30 |   part * 100 / whole
+   |        ^
+   = help: counterexample: part = 9223372036854775807, whole = 9223372036854775807
+error: can't prove this call meets `requires whole > 0 && part >= 0 && part <= whole` of 'percent'
+  --> bugs.sp:32:43
+   |
+31 | }
+32 | fn report(done: int, total: int) -> int { percent(done, total) or 0 }
+   |                                           ^^^^^^^
+   = help: counterexample: done = 0, total = 0
+error: can't prove `decreases n - i` goes down on every iteration
+  --> bugs.sp:37:42
+   |
+36 |   var i = 0
+37 |   while i < n invariant 0 <= i decreases n - i {
+   |                                          ^
+   = help: counterexample: n = 1, step = 0
+  ✓  (top level): 4 obligations proven
+     not proven to terminate: it calls 'count_up', which isn't proven to end: the loop at line 22 has no decreases clause
+     note: calls 'report', which has no ensures, so the prover knows nothing about its result
+     note: calls 'walk', which has no ensures, so the prover knows nothing about its result
+19 proven, 8 with counterexamples. 5 of 8 checked always terminate. 9 contract clauses proven for every caller, so `--verify` builds skip their runtime checks.

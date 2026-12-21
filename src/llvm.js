@@ -1,0 +1,2117 @@
+
+
+// Sprout -> LLVM IR backend.
+// Covers: int/float/bool, str (UTF-8, NUL-terminated, with a header just before the bytes that
+// holds the length in UTF-16 units so len/index/slice match the JS backend), typed maps (map[T]),
+// bytes, arrays [T], structs, raw C
+// pointers, failure (<fails> fns, if/if let/try/or) with rollback of writes, modules (only
+// reachable fns), and extern C functions with exact C ABI types (i32, u8, f32, ...) linked
+// from real libraries.
+// Structs are values: heap boxes of 8-byte slots, one per field, copied (deeply for nested
+// structs; arrays inside stay shared) whenever they are stored, exactly where the JS backend
+// copies. `inout` parameters and `for &x` pass the box itself.
+// Not native yet (falls back to the JS backend, with the exact line named): untyped maps, any,
+// closures, concurrency.
+// Memory: structs, arrays, maps, strings and bytes are reference counted and freed when the last
+// owner lets go (no pauses). Inside a failure context, frees wait until it commits or rolls back.
+// Opt-in manual memory: inside `arena { ... }`, structs and strings come from a bump allocator and
+// are freed all at once when the block ends; whatever outlives the block is copied to the heap.
+(function (V) {
+  class NotNative extends Error { constructor(msg, n) { super(msg); this.line = n && n.line; this.file = n && n.file; } }
+  const C_TYPES = { i8: 'i8', u8: 'i8', i16: 'i16', u16: 'i16', i32: 'i32', u32: 'i32', i64: 'i64', u64: 'i64', isize: 'i64', usize: 'i64', f32: 'float', f64: 'double' };
+  const UNSIGNED = new Set(['u8', 'u16', 'u32']);
+
+  function genLLVM(prog) {
+    const no = (msg, n) => { throw new NotNative(msg, n); };
+    const ty = (t, n) => {
+      if (!t) no('a value of unknown type', n);
+      switch (t.k) {
+        case 'int': return 'i64'; case 'float': return 'double'; case 'bool': return 'i1'; case 'void': return 'void';
+        case 'str': case 'bytes': case 'arr': case 'ptr': return 'ptr';
+        case 'any': return no('untyped code (any) has no native form; add type annotations', n);
+        case 'map': if (!t.of || t.of.k === 'any') return no('a plain map holds values of any type, which has no native form; declare it with a value type, like `map[int]`', n); ty(t.of, n); return 'ptr';
+        case 'struct': { const st = structDefs.get(t.name); if (!st) no(`unknown struct '${t.name}'`, n); st.fields.forEach(f => ty(f.type, n)); return 'ptr'; }
+        case 'enum': { const en = enumDefs.get(t.name); if (!en) no(`unknown enum '${t.name}'`, n); if (!checkedEnums.has(t.name)) { checkedEnums.add(t.name); en.variants.forEach(v => v.fields.forEach(f => ty(f.type, n))); } return 'ptr'; }
+        case 'fn': return no('closures and function values aren\'t native yet', n);
+      }
+      return no(`type '${V.showType(t)}' has no native form yet`, n);
+    };
+    const structDefs = prog.structs || new Map(), enumDefs = prog.enums || new Map(), checkedEnums = new Set();
+    const cnt = (type) => !type ? null : type.k === 'struct' || type.k === 'enum' ? 'S' : type.k === 'arr' ? 'a' : type.k === 'map' ? 'm' : type.k === 'str' ? 's' : type.k === 'bytes' ? 'y' : null;
+    const cc = (type) => cnt(type).charCodeAt(0);
+    const STR = { k: 'str' };
+    const zero = (t) => t === 'double' ? '0.0' : t === 'ptr' ? 'null' : '0';
+    const countedGlobals = [], globals = [], strings = new Map(), decls = new Set(), fns = [], libs = new Set();
+    let tmp = 0, lbl = 0;
+    const names = new Map(), uniq = new Map();
+    const nameOf = (rec, prefix) => {
+      if (!names.has(rec)) {
+        const base = (rec.module ? rec.module + '.' : '') + rec.name;
+        const k = uniq.get(prefix + base) || 0; uniq.set(prefix + base, k + 1);
+        names.set(rec, `${prefix}${base}${k ? '.' + k : ''}`);
+      }
+      return names.get(rec);
+    };
+    const declare = (d) => decls.add(d);
+
+    // Contracts: a broken clause stops the program with its text (exit code 3).
+    function checkClause(c, kind, fname) {
+      if (!c || c.proven) return;
+      if (/"kind":"(Index|Quant|Old)"/.test(JSON.stringify(c.expr, (k, v) => (['rec', 'ty', 'scope', 'sig', 'fn', 'module', 'modRec', 'refs', 'resultRec'].includes(k) ? undefined : v))))
+        no(`this ${kind} reads an array or uses forall/exists/old, so it runs natively once \`sprout verify\` proves it; until then it's checked in JavaScript`, c);
+      const x = expr(c.expr); const ok = L('c.ok'), bad = L('c.bad');
+      emit(`br i1 ${x.v}, label %${ok}, label %${bad}`);
+      label(bad);
+      const msg = `contract broken: ${kind} ${c.text}${fname ? ` of '${fname}'` : ''} (line ${c.line})`;
+      call('void', '@sprout_contract_fail', `ptr ${strConst(msg)}`); emit('unreachable');
+      label(ok);
+    }
+    function strConst(s) {
+      if (!strings.has(s)) {
+        const bytes = [...new TextEncoder().encode(s), 0];
+        const enc = bytes.map(b => (b >= 32 && b < 127 && b !== 34 && b !== 92) ? String.fromCharCode(b) : '\\' + b.toString(16).padStart(2, '0')).join('');
+        // Same layout as runtime strings: { rc (-1: never freed), bytes, UTF-16 length, hash, room, owner }, then the text.
+        const g = `@.str.${strings.size}`;
+        globals.push(`${g} = private global { i64, i64, i64, i64, i64, ptr, [${bytes.length} x i8] } { i64 -1, i64 ${bytes.length - 1}, i64 ${s.length}, i64 0, i64 ${bytes.length - 1}, ptr null, [${bytes.length} x i8] c"${enc}" }, align 8`);
+        strings.set(s, `getelementptr inbounds (i8, ptr ${g}, i64 48)`);
+      }
+      return strings.get(s);
+    }
+
+    // ---------------- per-function state
+    let F;
+    const newF = (ret, fails, main) => ({ entry: [], body: [], ret, fails, loops: [], failTo: [], failArenas: [], arenas: [], region: 0, term: false, counted: main ? null : [] });
+    // Programs with an `arena` block anywhere (modules included) store counted values through
+    // arena-aware runtime calls; programs without one compile exactly as before.
+    const usesArena = (function find(n, seen) {
+      if (!n || typeof n !== 'object') return false;
+      if (Array.isArray(n)) return n.some(x => find(x, seen));
+      if (n.kind === 'Arena') return true;
+      if (n.kind === 'Import' && n.module && !seen.has(n.module)) { seen.add(n.module); if (find(n.module.body, seen)) return true; }
+      for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn'].includes(k) && find(n[k], seen)) return true;
+      return false;
+    })(prog.body, new Set());
+    let arenaId = 0;
+    const emit = (s) => { if (F.term) label(L('dead')); F.body.push('  ' + s); F.term = /^(br|ret|unreachable)\b/.test(s); };
+    const label = (l) => { F.body.push(`${l}:`); F.term = false; };
+    const t = () => `%t${tmp++}`;
+    const L = (p) => `${p}${lbl++}`;
+    const alloca = (type) => { const s = `%s${tmp++}`; F.entry.push(`  ${s} = alloca ${type}`); return s; };
+    const call = (rt, fn, args) => { if (rt === 'void') { emit(`call void ${fn}(${args})`); return null; } const r = t(); emit(`${r} = call ${rt} ${fn}(${args})`); return r; };
+
+    const slot = (rec, type) => {
+      if (rec.global) {
+        const g = nameOf(rec, '@g.');
+        if (!rec.llvmGlobal) { rec.llvmGlobal = true; globals.push(`${g} = internal global ${type} ${zero(type)}`); if (cnt(rec.type)) countedGlobals.push({ s: g, c: cc(rec.type), rec }); }
+        return g;
+      }
+      if (!names.has(rec)) {
+        const n = nameOf(rec, '%v.'); F.entry.push(`  ${n} = alloca ${type}`); rec.region = F.region;
+        if (cnt(rec.type)) { F.entry.push(`  store ptr null, ptr ${n}`); if (F.counted) F.counted.push({ s: n, c: cc(rec.type), rec }); }
+      }
+      return names.get(rec);
+    };
+    const conv = (v, from, to, n) => {
+      if (from === to) return v;
+      if (from === 'i64' && to === 'double') { const r = t(); emit(`${r} = sitofp i64 ${v} to double`); return r; }
+      return no(`can't convert ${from} to ${to} natively`, n);
+    };
+
+    // ---------------- failure
+    // A failure jumps to the innermost handler; with none, a <fails> function sets the global
+    // flag and returns, and its caller checks the flag right after the call.
+    function failHere(n) {
+      const to = F.failTo[F.failTo.length - 1];
+      if (to) { leaveArenas(F.failArenas[F.failArenas.length - 1]); emit(`br label %${to}`); return; }
+      if (F.fails) { leaveArenas(0); emit('store i1 1, ptr @sprout.failed'); emit(`br label %${F.exitL}`); return; }
+      no('a failure here has no handler', n);
+    }
+    // A failure context ("region"): locals it may overwrite are snapshotted on entry, heap and
+    // global writes go to the runtime undo log, and a failure restores both before the handler.
+    const regions = new Map();
+    function region(failL, nodes, body) {
+      const snaps = [];
+      const seen = new Set();
+      (function walk(n) {
+        if (!n || typeof n !== 'object') return;
+        if (Array.isArray(n)) { n.forEach(walk); return; }
+        if (n.kind === 'Assign' && n.target.kind === 'Ident') {
+          const rec = n.target.rec;
+          if (rec && !rec.global && names.has(rec) && !seen.has(rec)) { seen.add(rec); snaps.push(rec); }
+        }
+        if (n.kind === 'Fn' || n.kind === 'Lambda') return;
+        for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn'].includes(k)) walk(n[k]);
+      })(nodes);
+      const saved = snaps.map(rec => {
+        const type = ty(rec.type); const v = t();
+        emit(`${v} = load ${type}, ptr ${names.get(rec)}`);
+        if (cnt(rec.type)) { const sh = countedSlot(rec.type); call('void', '@sprout_set', `ptr ${sh}, ptr ${v}, i8 ${cc(rec.type)}, i1 0`); return { rec, type, sh, c: cc(rec.type) }; }
+        const sh = alloca(type); emit(`store ${type} ${v}, ptr ${sh}`);
+        return { rec, type, sh };
+      });
+      const mark = call('i64', '@sprout_tx_enter', '');
+      regions.set(failL, { mark, saved });
+      F.failTo.push(failL); F.failArenas.push(F.arenas.length); F.region++;
+      try { return body(); } finally { F.region--; F.failTo.pop(); F.failArenas.pop(); }
+    }
+    const txOk = () => call('void', '@sprout_tx_ok', '');
+    // A region finished without failing: drop its snapshots and commit.
+    function regionOk(failL) {
+      const r = regions.get(failL);
+      for (const sv of (r ? r.saved : [])) if (sv.c) call('void', '@sprout_set', `ptr ${sv.sh}, ptr null, i8 ${sv.c}, i1 1`);
+      txOk();
+    }
+    // Log a write for rollback. The depth test is inline, so code outside any failure context
+    // pays one predictable branch instead of a call.
+    function txLog(kind, p, i, cflag = 0) {
+      const args = `i32 ${kind}, ptr ${p}, i64 ${i}, i8 ${cflag}`;
+      const d = t(), c = t(), lg = L('log'), go = L('st');
+      emit(`${d} = load i64, ptr @sprout_tx_depth`); emit(`${c} = icmp ne i64 ${d}, 0`);
+      emit(`br i1 ${c}, label %${lg}, label %${go}`);
+      label(lg); call('void', '@sprout_tx_log', args); emit(`br label %${go}`);
+      label(go);
+    }
+    function handler(l) {
+      label(l);
+      const r = regions.get(l);
+      if (r) {
+        for (const { rec, type, sh, c } of r.saved) {
+          const v = t(); emit(`${v} = load ${type}, ptr ${sh}`);
+          if (c) { call('void', '@sprout_set', `ptr ${names.get(rec)}, ptr ${v}, i8 ${c}, i1 0`); call('void', '@sprout_set', `ptr ${sh}, ptr null, i8 ${c}, i1 1`); }
+          else emit(`store ${type} ${v}, ptr ${names.get(rec)}`);
+        }
+        call('void', '@sprout_tx_undo', `i64 ${r.mark}`);
+      }
+      emit('store i1 0, ptr @sprout.failed');
+    }
+    function checkBounds(i, len, n) {
+      const ok = L('in'), bad = L('oob'), c = t();
+      emit(`${c} = icmp ult i64 ${i}, ${len}`); emit(`br i1 ${c}, label %${ok}, label %${bad}`);
+      label(bad); failHere(n); label(ok);
+    }
+
+    // ---------------- bytes + arrays: %VB = {i64 len, ptr data}; %VA = {i64 len, i64 cap, ptr data}
+    const field = (p, ty2, idx, ft) => { const g = t(), r = t(); emit(`${g} = getelementptr ${ty2}, ptr ${p}, i32 0, i32 ${idx}`); emit(`${r} = load ${ft}, ptr ${g}`); return r; };
+    const blen = (b) => field(b, '%VB', 0, 'i64');
+    const bdata = (b) => field(b, '%VB', 1, 'ptr');
+    const alen = (a) => field(a, '%VA', 0, 'i64');
+    const adata = (a) => field(a, '%VA', 2, 'ptr');
+    const toBits = (v, tt) => { if (tt === 'i64') return v; const r = t(); emit(tt === 'double' ? `${r} = bitcast double ${v} to i64` : tt === 'ptr' ? `${r} = ptrtoint ptr ${v} to i64` : `${r} = zext i1 ${v} to i64`); return r; };
+    const fromBits = (v, tt) => { if (tt === 'i64') return v; const r = t(); emit(tt === 'double' ? `${r} = bitcast i64 ${v} to double` : tt === 'ptr' ? `${r} = inttoptr i64 ${v} to ptr` : `${r} = trunc i64 ${v} to i1`); return r; };
+
+    function elemPtr(objNode, idxNode) {
+      const o = expr(objNode), i = expr(idxNode); const k = objNode.ty.k;
+      if (k === 'bytes') { checkBounds(i.v, blen(o.v), idxNode); const p = t(); emit(`${p} = getelementptr i8, ptr ${bdata(o.v)}, i64 ${i.v}`); return { p, kind: 'bytes' }; }
+      if (k === 'arr') { checkBounds(i.v, alen(o.v), idxNode); const p = t(); emit(`${p} = getelementptr i64, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'arr', elt: ty(objNode.ty.of, objNode), arr: o.v, i: i.v }; }
+      return no(`indexing ${V.showType(objNode.ty)} isn't native yet`, objNode);
+    }
+
+    function fieldPtr(objNode, name, n) {
+      const ot = objNode.ty;
+      if (!ot || ot.k !== 'struct') no(`fields of ${ot ? V.showType(ot) : '?'} aren't native`, n);
+      const st = structDefs.get(ot.name); const k = st.fields.findIndex(f => f.name === name);
+      if (k < 0) no(`${ot.name} has no field '${name}'`, n);
+      const o = expr(objNode); const p = t();
+      emit(`${p} = getelementptr i64, ptr ${o.v}, i64 ${k}`);
+      return { p, ft: ty(st.fields[k].type, n) };
+    }
+
+    const clone = (v, type) => call('ptr', '@sprout_struct_clone', `ptr ${v}, ptr ${strConst(desc(type))}`);
+    // Copies come back owned (+1).
+    const cp = (node, x) => (!x.own && V.needsCopy(node) && node.ty.k === 'struct') ? { v: clone(x.v, node.ty), t: x.t, own: true } : x;
+    const cpRet = (node, x) => (!x.own && V.needsCopyOnReturn(node) && node.ty.k === 'struct') ? { v: clone(x.v, node.ty), t: x.t, own: true } : x;
+
+    // ---------------- reference counting (structs, arrays, maps and strings)
+    // Every place that holds a struct, array, map or string (variable, field, element, undo-log entry) owns
+    // one reference. Expression results are borrowed; a result that comes back owned (a call's
+    // return, a copy) is parked in a per-site slot that is released when the site runs again or
+    // the function returns.
+    function countedSlot(type) { const s2 = alloca('ptr'); F.entry.push(`  store ptr null, ptr ${s2}`); if (F.counted) F.counted.push({ s: s2, c: cc(type) }); return s2; }
+    function fresh(v, type) { if (!cnt(type) || v == null) return v; const s2 = countedSlot(type); call('void', '@sprout_set', `ptr ${s2}, ptr ${v}, i8 ${cc(type)}, i1 1`); return v; }
+    function expr(e) { const x = exprRaw(e); return x.own ? { v: fresh(x.v, e.ty), t: x.t } : x; }
+    // The value to store somewhere: copied if it's a struct someone else can see; may be owned.
+    const storable = (node) => cp(node, exprRaw(node));
+    // Store into a variable slot (logged: a global inside a failure context).
+    function setSlot(sl, x, type, logged) { call('void', logged ? '@sprout_set_logged' : '@sprout_set', `ptr ${sl}, ptr ${x.v}, i8 ${cc(type)}, i1 ${x.own ? 1 : 0}`); }
+    // Assigning a variable: one declared outside the current arena block takes a lifted value;
+    // a global declared inside it needs only the undo log.
+    function setVar(rec, sl, x) {
+      const fn = rec.global ? (F.arenas.length && !outerVar(rec) ? '@sprout_set_logged_keep' : '@sprout_set_logged') : outerVar(rec) ? '@sprout_set_out' : '@sprout_set';
+      call('void', fn, `ptr ${sl}, ptr ${x.v}, i8 ${cc(rec.type)}, i1 ${x.own ? 1 : 0}`);
+    }
+    const retainV = (v, type) => { if (cnt(type)) call('void', '@sprout_retain', `ptr ${v}, i8 ${cc(type)}`); };
+    // Return through the function's exit block, which releases every counted slot.
+    function retVia(x, type) {
+      if (x && x.v != null) { if (cnt(type) && !x.own) retainV(x.v, type); emit(`store ${F.ret} ${x.v}, ptr ${F.retSlot}`); }
+      emit(`br label %${F.exitL}`);
+    }
+
+    // ---------------- arenas (see the runtime): `arena { ... }`
+    // Every way out of the block (its end, return, break, continue, a failure) releases what the
+    // block's own variables and temporaries hold, then ends the arena. The exit code is written
+    // once the whole block is generated, so it covers slots that appear after an early exit.
+    function leaveArenas(depth) {
+      if (F.arenas.length <= depth) return;
+      if (F.term) label(L('dead'));
+      for (let i = F.arenas.length - 1; i >= depth; i--) F.body.push(`  ;@arena-exit ${F.arenas[i].id}`);
+    }
+    // A variable declared before (outside) the innermost arena block of this function.
+    const outerVar = (rec) => F.arenas.length > 0 && !((rec.arenaLevel || 0) >= F.arenas.length);
+    // The value as one that may outlive any arena: a +1 heap reference.
+    const keepV = (v, type, own) => ({ v: call('ptr', '@sprout_arena_keep', `ptr ${v}, i8 ${cc(type)}, i1 ${own ? 1 : 0}`), own: true });
+    function arenaBlock(e, into, rt) {
+      const tok = alloca('i64'); emit(`store i64 ${call('i64', '@sprout_arena_enter', '')}, ptr ${tok}`);
+      const a = { id: arenaId++, tok, start: F.counted.length, gstart: countedGlobals.length, level: F.arenas.length + 1 };
+      F.arenas.push(a);
+      const inner = into ? alloca(rt) : null;
+      if (into) blockInto(e.body, inner, rt); else block(e.body);
+      if (!F.term) {
+        if (into) {
+          const r = t(); emit(`${r} = load ${rt}, ptr ${inner}`);
+          emit(`store ${rt} ${cnt(e.ty) ? keepV(r, e.ty, false).v : r}, ptr ${into}`);
+        }
+        leaveArenas(a.level - 1);
+      }
+      F.arenas.pop();
+      const lines = [];
+      for (const { s: sl, c } of F.counted.slice(a.start)) lines.push(`  call void @sprout_set(ptr ${sl}, ptr null, i8 ${c}, i1 1)`);
+      for (const { s: sl, c, rec } of countedGlobals.slice(a.gstart)) if (rec && rec.arenaLevel >= a.level) lines.push(`  call void @sprout_set(ptr ${sl}, ptr null, i8 ${c}, i1 1)`);
+      const mark = `  ;@arena-exit ${a.id}`;
+      F.body = F.body.flatMap(l => { if (l !== mark) return [l]; const x = t(); return [...lines, `  ${x} = load i64, ptr ${tok}`, `  call void @sprout_arena_exit(i64 ${x})`]; });
+    }
+
+    // ---------------- expressions -> { v, t }
+    function exprRaw(e) {
+      switch (e.kind) {
+        case 'Num': return e.isFloat || (e.ty && e.ty.k === 'float') ? { v: fmtF(e.value), t: 'double' } : { v: e.raw || String(e.value), t: 'i64' };
+        case 'Bool': return { v: e.value ? '1' : '0', t: 'i1' };
+        case 'Str': return { v: strConst(e.value), t: 'ptr' };
+        case 'Null': return no('null has no native form; use null_ptr() for C pointers', e);
+        case 'Ident': {
+          if (e.constPI) return { v: fmtF(Math.PI), t: 'double' };
+          if (e.constInt) return { v: e.constInt, t: 'i64' };
+          if (!e.rec || e.rec.kind) no(`'${e.name}' can't be used as a value natively`, e);
+          const type = ty(e.rec.type, e); const r = t();
+          emit(`${r} = load ${type}, ptr ${slot(e.rec, type)}`);
+          if (e.rec.type.k === 'str') { const o = t(); emit(`${o} = getelementptr i8, ptr ${r}, i64 -8`); emit(`store ptr null, ptr ${o}`); }   // read: no longer only the variable's (see sprout_str_append)
+          return { v: r, t: type };
+        }
+        case 'Unary': {
+          const a = expr(e.e); const r = t();
+          if (e.op === '!') emit(`${r} = xor i1 ${a.v}, 1`);
+          else emit(a.t === 'double' ? `${r} = fneg double ${a.v}` : `${r} = sub i64 0, ${a.v}`);
+          return { v: r, t: a.t };
+        }
+        case 'Bin': return bin(e);
+        case 'Call': return callExpr(e);
+        case 'Index': {
+          const ok = e.obj.ty && e.obj.ty.k;
+          if (ok === 'str') { const x = expr(e.obj), i = expr(e.idx); const v = call('ptr', '@sprout_str_at', `ptr ${x.v}, i64 ${i.v}`); nullFails(v, e); return { v, t: 'ptr', own: true }; }
+          if (ok === 'map') {
+            const et = ty(e.obj.ty.of, e); ty(e.obj.ty, e); const m = expr(e.obj), k = expr(e.idx);
+            const p = call('ptr', '@sprout_map_get', `ptr ${m.v}, ptr ${k.v}`); nullFails(p, e);
+            const x = t(); emit(`${x} = load i64, ptr ${p}`); return { v: fromBits(x, et), t: et };
+          }
+          const ep = elemPtr(e.obj, e.idx); const r = t();
+          if (ep.kind === 'bytes') { const x = t(); emit(`${x} = load i8, ptr ${ep.p}`); emit(`${r} = zext i8 ${x} to i64`); return { v: r, t: 'i64' }; }
+          emit(`${r} = load i64, ptr ${ep.p}`); return { v: fromBits(r, ep.elt), t: ep.elt };
+        }
+        case 'Array': {
+          const a = call('ptr', '@sprout_arr_new', 'i64 0');
+          if (!e.items.length) return { v: a, t: 'ptr', own: true };   // [] fits any element type
+          const et = ty(e.ty.of, e); fresh(a, e.ty);   // parked first, so a failing item can't leak it
+          if (cnt(e.ty.of)) call('void', '@sprout_arr_set_desc', `ptr ${a}, ptr ${strConst(desc(e.ty.of))}`);
+          for (const it of e.items) {
+            let x = storable(it);
+            if (usesArena && cnt(e.ty.of)) x = { ...x, ...keepV(x.v, e.ty.of, x.own) };   // arrays live on the heap
+            else if (!x.own) retainV(x.v, e.ty.of);
+            call('void', '@sprout_arr_push', `ptr ${a}, i64 ${toBits(conv(x.v, x.t, et, it), et)}`);
+          }
+          return { v: a, t: 'ptr' };
+        }
+        case 'Or': {
+          if (e.ty && e.ty.k === 'void') {   // a statement like  py.exec(code) or print("no python")
+            const failL = L('or.fail'), end = L('or.end');
+            region(failL, e.l, () => { exprRaw(e.l); regionOk(failL); });
+            emit(`br label %${end}`);
+            handler(failL); exprRaw(e.r); emit(`br label %${end}`);
+            label(end); return { v: null, t: 'void' };
+          }
+          const rt = ty(e.ty, e); const sl = alloca(rt); const failL = L('or.fail'), end = L('or.end');
+          region(failL, e.l, () => { const a = expr(e.l); emit(`store ${rt} ${conv(a.v, a.t, rt, e)}, ptr ${sl}`); regionOk(failL); });
+          emit(`br label %${end}`);
+          handler(failL); const b = expr(e.r); emit(`store ${rt} ${conv(b.v, b.t, rt, e)}, ptr ${sl}`); emit(`br label %${end}`);
+          label(end); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt };
+        }
+        case 'If': { const rt = ty(e.ty, e); const sl = alloca(rt); ifStmt(e, sl, rt); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt }; }
+        case 'Arena': {
+          const rt = ty(e.ty, e);
+          if (rt === 'void') { arenaBlock(e, null); return { v: null, t: 'void' }; }
+          const sl = alloca(rt); arenaBlock(e, sl, rt);
+          const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt, own: !!cnt(e.ty) };
+        }
+        case 'Block': case 'Unsafe': case 'Try': {
+          const rt = ty(e.ty, e); const sl = alloca(rt);
+          if (e.kind === 'Try') tryStmt(e, sl, rt); else blockInto(e.kind === 'Unsafe' ? e.body : e, sl, rt);
+          const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt };
+        }
+        case 'Field': {
+          if (e.modRec) no(`module functions can't be used as values natively`, e);
+          const fp = fieldPtr(e.obj, e.name, e); const r = t();
+          emit(`${r} = load i64, ptr ${fp.p}`); return { v: fromBits(r, fp.ft), t: fp.ft };
+        }
+        case 'Ref': return expr(e.e);   // inout: the callee works on the caller's struct itself
+        case 'EnumLit': {
+          ty(e.ty, e);
+          const v = enumDefs.get(e.en).variants[e.idx];
+          if (!v.fields.length) return { v: caseConst(e.en, e.idx, e), t: 'ptr' };
+          const box = call('ptr', '@sprout_struct_new', `i64 ${v.fields.length + 1}, ptr ${strConst(caseDesc(e.en, e.idx, e))}`);
+          fresh(box, e.ty);
+          emit(`store i64 ${e.idx}, ptr ${box}`);
+          v.fields.forEach((f, k) => {
+            const ft = ty(f.type, e); const x = storable(e.args[k]);
+            if (usesArena && cnt(f.type)) { call('void', '@sprout_field_init', `ptr ${box}, i64 ${k + 1}, ptr ${x.v}, i8 ${cc(f.type)}, i1 ${x.own ? 1 : 0}`); return; }
+            if (!x.own) retainV(x.v, f.type);
+            const p = t(); emit(`${p} = getelementptr i64, ptr ${box}, i64 ${k + 1}`); emit(`store i64 ${toBits(conv(x.v, x.t, ft, e.args[k]), ft)}, ptr ${p}`);
+          });
+          return { v: box, t: 'ptr' };
+        }
+        case 'Match': {
+          const rt = ty(e.ty, e);
+          if (rt === 'void') { matchStmt(e, null); return { v: null, t: 'void' }; }
+          const sl = alloca(rt); matchStmt(e, sl, rt); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt };
+        }
+        case 'StructLit': {
+          const st = structDefs.get(e.name); if (!st) no(`unknown struct '${e.name}'`, e);
+          const box = call('ptr', '@sprout_struct_new', `i64 ${Math.max(1, st.fields.length)}, ptr ${strConst(desc(e.ty))}`);
+          fresh(box, e.ty);   // parked first, so a failing field can't leak it
+          st.fields.forEach((f, k) => {
+            const g = e.fields.find(x => x.name === f.name); const ft = ty(f.type, e);
+            const x = storable(g.value);
+            if (usesArena && cnt(f.type)) { call('void', '@sprout_field_init', `ptr ${box}, i64 ${k}, ptr ${x.v}, i8 ${cc(f.type)}, i1 ${x.own ? 1 : 0}`); return; }
+            if (!x.own) retainV(x.v, f.type);
+            const p = t(); emit(`${p} = getelementptr i64, ptr ${box}, i64 ${k}`); emit(`store i64 ${toBits(conv(x.v, x.t, ft, g.value), ft)}, ptr ${p}`);
+          });
+          return { v: box, t: 'ptr' };
+        }
+      }
+      return no(`${e.kind === 'Lambda' ? 'closures' : e.kind === 'Sync' || e.kind === 'Race' || e.kind === 'Spawn' ? 'concurrency' : e.kind} isn't native yet`, e);
+    }
+
+    function bin(e) {
+      if (e.op === '&&' || e.op === '||') {
+        const sl = alloca('i1');
+        const a = expr(e.l); emit(`store i1 ${a.v}, ptr ${sl}`);
+        const rhs = L('sc.rhs'), end = L('sc.end');
+        emit(e.op === '&&' ? `br i1 ${a.v}, label %${rhs}, label %${end}` : `br i1 ${a.v}, label %${end}, label %${rhs}`);
+        label(rhs); const b = expr(e.r); emit(`store i1 ${b.v}, ptr ${sl}`); emit(`br label %${end}`);
+        label(end); const r = t(); emit(`${r} = load i1, ptr ${sl}`); return { v: r, t: 'i1' };
+      }
+      const lk = e.l.ty && e.l.ty.k, rk = e.r.ty && e.r.ty.k;
+      if (lk === 'str' || rk === 'str') {
+        if (e.op === '+') {
+          const a = toStr(e.l, false), b = toStr(e.r, false);
+          return { v: call('ptr', '@sprout_str_concat', `ptr ${a}, ptr ${b}`), t: 'ptr', own: true };
+        }
+        if (lk === 'str' && rk === 'str' && (e.op === '==' || e.op === '!=')) {
+          const a = expr(e.l), b = expr(e.r); const c = call('i1', '@sprout_str_eq', `ptr ${a.v}, ptr ${b.v}`);
+          if (e.op === '==') return { v: c, t: 'i1' }; const r = t(); emit(`${r} = xor i1 ${c}, 1`); return { v: r, t: 'i1' };
+        }
+        if (lk === 'str' && rk === 'str' && ['<', '<=', '>', '>='].includes(e.op)) {
+          const a = expr(e.l), b = expr(e.r); const c = call('i32', '@sprout_str_cmp', `ptr ${a.v}, ptr ${b.v}`); const r = t();
+          emit(`${r} = icmp ${{ '==': 'eq', '!=': 'ne', '<': 'slt', '<=': 'sle', '>': 'sgt', '>=': 'sge' }[e.op]} i32 ${c}, 0`); return { v: r, t: 'i1' };
+        }
+      }
+      if (lk === 'enum' && rk === 'enum' && (e.op === '==' || e.op === '!=')) {
+        const a = expr(e.l), b = expr(e.r); const c = call('i1', '@sprout_val_eq', `i64 ${toBits(a.v, 'ptr')}, i64 ${toBits(b.v, 'ptr')}, ptr ${strConst(desc(e.l.ty, e))}`);
+        if (e.op === '==') return { v: c, t: 'i1' }; const r = t(); emit(`${r} = xor i1 ${c}, 1`); return { v: r, t: 'i1' };
+      }
+      if ((lk === 'struct' || lk === 'map') && (e.op === '==' || e.op === '!=')) no(`comparing ${lk === 'map' ? 'maps' : 'structs'} isn't native yet`, e);
+      if ((lk === 'bytes' || lk === 'arr') && (e.op === '==' || e.op === '!=')) {
+        if (lk !== 'bytes') no('comparing arrays isn\'t native yet', e);
+        const a = expr(e.l), b = expr(e.r); const c = call('i1', '@sprout_bytes_eq', `ptr ${a.v}, ptr ${b.v}`);
+        if (e.op === '==') return { v: c, t: 'i1' }; const r = t(); emit(`${r} = xor i1 ${c}, 1`); return { v: r, t: 'i1' };
+      }
+      let a = expr(e.l), b = expr(e.r);
+      const isF = a.t === 'double' || b.t === 'double';
+      if (isF) { a = { v: conv(a.v, a.t, 'double', e), t: 'double' }; b = { v: conv(b.v, b.t, 'double', e), t: 'double' }; }
+      const r = t();
+      const cmp = { '==': ['eq', 'oeq'], '!=': ['ne', 'une'], '<': ['slt', 'olt'], '<=': ['sle', 'ole'], '>': ['sgt', 'ogt'], '>=': ['sge', 'oge'] }[e.op];
+      if (cmp) { emit(isF ? `${r} = fcmp ${cmp[1]} double ${a.v}, ${b.v}` : `${r} = icmp ${cmp[0]} ${a.t} ${a.v}, ${b.v}`); return { v: r, t: 'i1' }; }
+      if ((e.op === '/' || e.op === '%') && !isF) {
+        if (!(e.r.kind === 'Num' && e.r.value !== 0)) {
+          const z = t(), ok = L('div.ok'), bad = L('div.zero');
+          emit(`${z} = icmp eq i64 ${b.v}, 0`); emit(`br i1 ${z}, label %${bad}, label %${ok}`);
+          label(bad); failHere(e); label(ok);
+        }
+        emit(`${r} = ${e.op === '/' ? 'sdiv' : 'srem'} i64 ${a.v}, ${b.v}`); return { v: r, t: 'i64' };
+      }
+      const bits = { '&': 'and', '|': 'or', '^': 'xor', '<<': 'shl', '>>': 'ashr' }[e.op];
+      if (bits) { emit(`${r} = ${bits} i64 ${a.v}, ${b.v}`); return { v: r, t: 'i64' }; }
+      const op = { '+': ['add', 'fadd'], '-': ['sub', 'fsub'], '*': ['mul', 'fmul'], '/': [null, 'fdiv'], '%': [null, 'frem'] }[e.op];
+      if (!op) no(`operator '${e.op}' isn't native yet`, e);
+      emit(`${r} = ${isF ? op[1] : op[0]} ${a.t} ${a.v}, ${b.v}`);
+      return { v: r, t: a.t };
+    }
+
+    // Type descriptor for the runtime printer: i f b s y(bytes) a<elem>
+    // Structs: S<name>{<field>=<desc>;...}
+    // An enum value is a struct box whose slot 0 holds the case number; each case has its own
+    // descriptor (the box carries it), and an enum-typed slot elsewhere is just 'E'.
+    const caseDescs = new Map();
+    function caseDesc(name, vi, n) {
+      const k = name + '.' + vi;
+      if (!caseDescs.has(k)) {
+        const v = enumDefs.get(name).variants[vi];
+        caseDescs.set(k, `S${name}.${v.name}{#=i;${v.fields.map(f => `${f.name}=${desc(f.type, n)};`).join('')}}`);
+      }
+      return caseDescs.get(k);
+    }
+    const caseConsts = new Map();
+    function caseConst(name, vi, n) {   // a case without fields: one shared box that is never freed
+      const k = name + '.' + vi;
+      if (!caseConsts.has(k)) {
+        const g = `@.case.${caseConsts.size}`;
+        globals.push(`${g} = private global { i64, ptr, i64 } { i64 -1, ptr ${strConst(caseDesc(name, vi, n))}, i64 ${vi} }, align 8`);
+        caseConsts.set(k, `getelementptr inbounds (i8, ptr ${g}, i64 16)`);
+      }
+      return caseConsts.get(k);
+    }
+    function desc(tp, n, seen = new Set()) {
+      switch (tp.k) {
+        case 'enum': ty(tp, n); return 'E'; case 'int': return 'i'; case 'float': return 'f'; case 'bool': return 'b'; case 'str': return 's'; case 'bytes': return 'y'; case 'arr': return 'a' + desc(tp.of, n, seen);
+        case 'map': ty(tp, n); return 'm' + desc(tp.of, n, seen);
+        case 'struct': {
+          if (seen.has(tp.name)) no(`printing a struct that contains itself isn't native yet`, n);
+          const st = structDefs.get(tp.name); const inner = new Set([...seen, tp.name]);
+          return `S${tp.name}{${st.fields.map(f => `${f.name}=${desc(f.type, n, inner)};`).join('')}}`;
+        }
+      }
+      return no(`printing ${V.showType(tp)} isn't native yet`, n);
+    }
+
+    // Text of a value. top: str(x), where a whole float keeps its ".0" and arrays, structs and maps
+    // print as they would; otherwise "a" + x, which follows JavaScript's String(x).
+    function toStr(n, top) {
+      const k = n.ty && n.ty.k;
+      if (!top && !['str', 'int', 'float', 'bool'].includes(k)) no(`'+' between a string and ${V.showType(n.ty)} isn't native`, n);
+      const d = (k === 'arr' || k === 'struct' || k === 'map' || k === 'bytes' || k === 'enum') ? desc(n.ty, n) : null;
+      const x = expr(n);
+      if (k === 'str') return x.v;
+      // a new string: parked in a temporary that releases it (the result is borrowed)
+      if (x.t === 'i64') return fresh(call('ptr', '@sprout_str_of_int', `i64 ${x.v}`), STR);
+      if (x.t === 'double') return fresh(call('ptr', top ? '@sprout_str_of_float' : '@sprout_str_of_float_js', `double ${x.v}`), STR);
+      if (x.t === 'i1') return fresh(call('ptr', '@sprout_str_of_bool', `i1 ${x.v}`), STR);
+      if (d) return fresh(call('ptr', '@sprout_str_of_val', `i64 ${toBits(x.v, 'ptr')}, ptr ${strConst(d)}`), STR);
+      return no(`can't turn ${V.showType(n.ty)} into text natively yet`, n);
+    }
+
+    const MATH1 = { sqrt: 'llvm.sqrt.f64', abs: 'llvm.fabs.f64', sin: 'llvm.sin.f64', cos: 'llvm.cos.f64', exp: 'llvm.exp.f64', log: 'llvm.log.f64' };
+
+    function callExpr(e) {
+      let rec = null, name;
+      if (e.callee.kind === 'Ident') { name = e.callee.name; rec = e.callee.rec; }
+      else if (e.callee.kind === 'Field' && e.callee.modRec) { rec = e.callee.modRec; name = rec.name; }
+      else no('only direct calls are native', e);
+      if (e.callee.builtin) return builtin(e, name);
+      const sig = rec.type;
+      if (rec.kind === 'extern') return externCall(e, rec);
+      if (!rec.fn || rec.kind !== 'fn') no('only direct calls are native', e);
+      const args = e.args.map((a, i) => {
+        const x = expr(a); const want = ty(sig.params[i], a);
+        // a later argument could replace what this one borrows from: hold a reference to it
+        if (cnt(a.ty) && e.args.slice(i + 1).some(b => V.mayMutate(b))) { retainV(x.v, a.ty); fresh(x.v, a.ty); }
+        return `${want} ${conv(x.v, x.t, want, a)}`;
+      });
+      const rt = ty(sig.ret, e);
+      const r = call(rt, `@${nameOf(rec, 'sprout.')}`, args.join(', '));
+      if ((sig.effects || []).includes('fails')) {
+        const f = t(), bad = L('call.fail'), ok = L('call.ok');
+        emit(`${f} = load i1, ptr @sprout.failed`); emit(`br i1 ${f}, label %${bad}, label %${ok}`);
+        label(bad); failHere(e); label(ok);
+      }
+      return { v: r, t: rt, own: !!cnt(sig.ret) };
+    }
+
+    function externCall(e, rec) {
+      const f = rec.fn; if (f.lib) libs.add(f.lib);
+      const cty = (vt, n) => (vt.c ? C_TYPES[vt.c] : ty(vt, n));
+      const ps = f.params.map(p => cty(p.type, p));
+      const rt = f.sig.ret && f.sig.ret.k !== 'void' ? cty(f.sig.ret, f) : 'void';
+      declare(`declare ${rt} @${f.name}(${ps.join(', ')})`);
+      const args = e.args.map((a, i) => {
+        const pt = f.params[i].type, want = ps[i];
+        const x = expr(a);
+        if (pt.k === 'bytes') return `ptr ${bdata(x.v)}`;          // C sees the buffer's first byte
+        if (pt.k === 'str' || pt.k === 'ptr' || pt.k === 'arr') return `ptr ${x.v}`;
+        if (x.t === 'i64' && want !== 'i64') {
+          if (want === 'double' || want === 'float') { const r = t(); emit(`${r} = sitofp i64 ${x.v} to ${want}`); return `${want} ${r}`; }
+          const r = t(); emit(`${r} = trunc i64 ${x.v} to ${want}`); return `${want} ${r}`;
+        }
+        if (x.t === 'double' && want === 'float') { const r = t(); emit(`${r} = fptrunc double ${x.v} to float`); return `float ${r}`; }
+        if (x.t === 'i1' && want !== 'i1') { const r = t(); emit(`${r} = zext i1 ${x.v} to ${want}`); return `${want} ${r}`; }
+        return `${want} ${conv(x.v, x.t, want, a)}`;
+      });
+      const r = call(rt, `@${f.name}`, args.join(', '));
+      if (rt === 'void') return { v: null, t: 'void' };
+      const vt = f.sig.ret;
+      if (vt.k === 'str') return { v: call('ptr', '@sprout_ptr_str', `ptr ${r}`), t: 'ptr', own: true };   // C text: copy into a Sprout string
+      if (rt === 'float') { const x = t(); emit(`${x} = fpext float ${r} to double`); return { v: x, t: 'double' }; }
+      if (['i8', 'i16', 'i32'].includes(rt)) { const x = t(); emit(`${x} = ${UNSIGNED.has(vt.c) ? 'zext' : 'sext'} ${rt} ${r} to i64`); return { v: x, t: 'i64' }; }
+      return { v: r, t: rt };
+    }
+
+    function builtin(e, name) {
+      const A = (i) => expr(e.args[i]);
+      const K = (i) => e.args[i].ty && e.args[i].ty.k;
+      const r = t();
+      switch (name) {
+        case 'print': {
+          e.args.forEach((a, i) => {
+            if (i) call('void', '@sprout_sp', '');
+            const k = a.ty && a.ty.k;
+            if (k === 'str') { call('void', '@sprout_print_s', `ptr ${expr(a).v}`); return; }
+            const x = expr(a);
+            if (x.t === 'double') call('void', '@sprout_print_f', `double ${x.v}`);
+            else if (x.t === 'i1') call('void', '@sprout_print_b', `i1 ${x.v}`);
+            else if (x.t === 'i64') call('void', '@sprout_print_i', `i64 ${x.v}`);
+            else if (k === 'bytes') call('void', '@sprout_print_bytes', `ptr ${x.v}`);
+            else if (k === 'arr' || k === 'struct' || k === 'map' || k === 'enum') call('void', '@sprout_print_arr', `ptr ${x.v}, ptr ${strConst(desc(a.ty, a))}`);
+            else no(`printing ${V.showType(a.ty)} isn't native yet`, a);
+          });
+          call('void', '@sprout_nl', ''); return { v: null, t: 'void' };
+        }
+        case 'len': {
+          const x = A(0);
+          if (K(0) === 'str') return { v: call('i64', '@sprout_str_len', `ptr ${x.v}`), t: 'i64' };
+          if (K(0) === 'bytes') return { v: blen(x.v), t: 'i64' };
+          if (K(0) === 'arr') return { v: alen(x.v), t: 'i64' };
+          if (K(0) === 'map') { ty(e.args[0].ty, e); return { v: call('i64', '@sprout_map_len', `ptr ${x.v}`), t: 'i64' }; }
+          return no(`len of ${V.showType(e.args[0].ty)} isn't native yet`, e);
+        }
+        case 'str': return { v: toStr(e.args[0], true), t: 'ptr' };
+        case 'float': { if (K(0) === 'str') return { v: call('double', '@sprout_str_number', `ptr ${A(0).v}`), t: 'double' }; const x = A(0); return { v: conv(x.v, x.t, 'double', e), t: 'double' }; }
+        case 'int': { if (K(0) === 'str') return { v: call('i64', '@sprout_str_parse_int', `ptr ${A(0).v}`), t: 'i64' }; const x = A(0); if (x.t === 'i64') return x; if (x.t !== 'double') no(`int() of ${V.showType(e.args[0].ty)} isn't native`, e); emit(`${r} = fptosi double ${x.v} to i64`); return { v: r, t: 'i64' }; }
+        case 'floor': case 'round': {
+          const x = A(0); const v = conv(x.v, x.t, 'double', e); const f2 = t(); const intr = `llvm.${name}.f64`;
+          declare(`declare double @${intr}(double)`); emit(`${f2} = call double @${intr}(double ${v})`); emit(`${r} = fptosi double ${f2} to i64`); return { v: r, t: 'i64' };
+        }
+        case 'pow': case 'atan2': case 'min': case 'max': {
+          if ((name === 'min' || name === 'max') && e.ty.k === 'int') {
+            const a = A(0), b = A(1), c = t(); emit(`${c} = icmp ${name === 'min' ? 'slt' : 'sgt'} i64 ${a.v}, ${b.v}`); emit(`${r} = select i1 ${c}, i64 ${a.v}, i64 ${b.v}`); return { v: r, t: 'i64' };
+          }
+          const a = A(0), b = A(1); const av = conv(a.v, a.t, 'double', e), bv = conv(b.v, b.t, 'double', e);
+          const fn = { pow: 'llvm.pow.f64', atan2: 'atan2', min: 'llvm.minnum.f64', max: 'llvm.maxnum.f64' }[name];
+          declare(`declare double @${fn}(double, double)`); emit(`${r} = call double @${fn}(double ${av}, double ${bv})`); return { v: r, t: 'double' };
+        }
+        case 'now': declare('declare double @sprout_now()'); emit(`${r} = call double @sprout_now()`); return { v: r, t: 'double' };
+        case 'new_bytes': return { v: call('ptr', '@sprout_bytes_new', `i64 ${A(0).v}`), t: 'ptr', own: true };
+        case 'bytes_from': return { v: call('ptr', '@sprout_bytes_from_arr', `ptr ${A(0).v}`), t: 'ptr', own: true };
+        case 'f32_bytes': case 'f64_bytes': {   // little-endian IEEE float, 4 or 8 bytes
+          const x = A(0); const w = name === 'f32_bytes' ? 4 : 8;
+          const b = call('ptr', '@sprout_bytes_new', `i64 ${w}`); fresh(b, { k: 'bytes' });
+          const p = bdata(b);
+          if (w === 4) { const f = t(); emit(`${f} = fptrunc double ${conv(x.v, x.t, 'double', e)} to float`); emit(`store float ${f}, ptr ${p}`); }
+          else emit(`store double ${conv(x.v, x.t, 'double', e)}, ptr ${p}`);
+          return { v: b, t: 'ptr' };
+        }
+        case 'bytes_of': return { v: call('ptr', '@sprout_bytes_of', `ptr ${A(0).v}`), t: 'ptr', own: true };
+        case 'text': return { v: call('ptr', '@sprout_text', `ptr ${A(0).v}`), t: 'ptr', own: true };
+        case 'concat': {
+          if (K(0) === 'str') return { v: call('ptr', '@sprout_str_concat', `ptr ${A(0).v}, ptr ${A(1).v}`), t: 'ptr', own: true };
+          if (K(0) === 'arr') { ty(e.args[0].ty, e); return { v: call('ptr', '@sprout_arr_concat', `ptr ${A(0).v}, ptr ${A(1).v}`), t: 'ptr', own: true }; }
+          if (K(0) !== 'bytes') no(`concat of ${V.showType(e.args[0].ty)} isn't native`, e);
+          return { v: call('ptr', '@sprout_bytes_concat', `ptr ${A(0).v}, ptr ${A(1).v}`), t: 'ptr', own: true };
+        }
+        case 'slice': {
+          if (K(0) !== 'bytes' && K(0) !== 'str' && K(0) !== 'arr') no(`slicing ${V.showType(e.args[0].ty)} isn't native`, e);
+          if (K(0) === 'arr') ty(e.args[0].ty, e);
+          const x = A(0), a = A(1), b = A(2);
+          const v = call('ptr', { str: '@sprout_str_slice', bytes: '@sprout_bytes_slice', arr: '@sprout_arr_slice' }[K(0)], `ptr ${x.v}, i64 ${a.v}, i64 ${b.v}`);
+          nullFails(v, e); return { v, t: 'ptr', own: true };
+        }
+        case 'read_file': { const v = call('ptr', '@sprout_read_file', `ptr ${A(0).v}`); nullFails(v, e); return { v, t: 'ptr', own: true }; }
+        case 'py_exec': { const ok = call('i1', '@sprout_py_exec', `ptr ${A(0).v}`); const good = L('py.ok'), bad = L('py.bad'); emit(`br i1 ${ok}, label %${good}, label %${bad}`); label(bad); failHere(e); label(good); return { v: null, t: 'void' }; }
+        case 'py_set': { const ok = call('i1', '@sprout_py_set', `ptr ${A(0).v}, ptr ${A(1).v}`); const good = L('py.ok'), bad = L('py.bad'); emit(`br i1 ${ok}, label %${good}, label %${bad}`); label(bad); failHere(e); label(good); return { v: null, t: 'void' }; }
+        case 'py_eval': { const v = call('ptr', '@sprout_py_eval', `ptr ${A(0).v}, i1 ${A(1).v}`); nullFails(v, e); return { v, t: 'ptr', own: true }; }
+        case 'py_error': return { v: call('ptr', '@sprout_py_error', ''), t: 'ptr', own: true };
+        case 'map_file': { const v = call('ptr', '@sprout_map_file', `ptr ${A(0).v}`); nullFails(v, e); return { v, t: 'ptr', own: true }; }
+        case 'write_file': {
+          const p = A(0), d = A(1);
+          call('void', K(1) === 'str' ? '@sprout_write_file_str' : '@sprout_write_file', `ptr ${p.v}, ptr ${d.v}`); return { v: null, t: 'void' };
+        }
+        case 'exists': return { v: call('i1', '@sprout_exists', `ptr ${A(0).v}`), t: 'i1' };
+        case 'push': {
+          if (K(0) !== 'arr') no('push onto non-arrays isn\'t native', e);
+          const a = A(0), et = ty(e.args[0].ty.of, e), ec = cnt(e.args[0].ty.of); let x = storable(e.args[1]);
+          if (ec && usesArena) x = { ...x, ...keepV(x.v, e.args[0].ty.of, x.own) };   // arrays live on the heap
+          else if (ec && !x.own) retainV(x.v, e.args[0].ty.of);
+          txLog(4, a.v, 0, ec ? cc(e.args[0].ty.of) : 0);   // length + the slot a pop may have left
+          if (ec) call('void', '@sprout_arr_set_desc', `ptr ${a.v}, ptr ${strConst(desc(e.args[0].ty.of))}`);
+          call('void', '@sprout_arr_push', `ptr ${a.v}, i64 ${toBits(conv(x.v, x.t, et, e), et)}`); return { v: null, t: 'void' };
+        }
+        case 'pop': {
+          if (K(0) !== 'arr') no('pop from non-arrays isn\'t native', e);
+          const a = A(0), et = ty(e.args[0].ty.of, e);
+          const len = alen(a.v), c = t(), ok = L('pop.ok'), bad = L('pop.empty');
+          emit(`${c} = icmp eq i64 ${len}, 0`); emit(`br i1 ${c}, label %${bad}, label %${ok}`);
+          label(bad); failHere(e); label(ok);
+          if (cnt(e.args[0].ty.of)) {   // the popped element's reference moves to the caller
+            const b = call('i64', '@sprout_arr_pop_c', `ptr ${a.v}, i8 ${cc(e.args[0].ty.of)}`);
+            return { v: fromBits(b, et), t: et, own: true };
+          }
+          txLog(3, a.v, 0);
+          const n = t(), lp = t(), p = t(), x = t();
+          emit(`${n} = sub i64 ${len}, 1`); emit(`${lp} = getelementptr %VA, ptr ${a.v}, i32 0, i32 0`); emit(`store i64 ${n}, ptr ${lp}`);
+          emit(`${p} = getelementptr i64, ptr ${adata(a.v)}, i64 ${n}`); emit(`${x} = load i64, ptr ${p}`);
+          return { v: fromBits(x, et), t: et };
+        }
+        case 'array': {
+          const n = A(0), x = A(1), et = ty(e.ty.of, e);
+          if (e.ty.of.k === 'struct') return { v: call('ptr', '@sprout_arr_fill_structs', `i64 ${n.v}, ptr ${x.v}, ptr ${strConst(desc(e.ty.of))}`), t: 'ptr', own: true };
+          if (cnt(e.ty.of)) return { v: call('ptr', '@sprout_arr_fill_c', `i64 ${n.v}, ptr ${x.v}, ptr ${strConst(desc(e.ty.of))}`), t: 'ptr', own: true };
+          return { v: call('ptr', '@sprout_arr_fill', `i64 ${n.v}, i64 ${toBits(conv(x.v, x.t, et, e), et)}`), t: 'ptr', own: true };
+        }
+        case 'to_int': { const ok = alloca('i1'); const v = call('i64', '@sprout_to_int', `ptr ${A(0).v}, ptr ${ok}`); okFails(ok, e); return { v, t: 'i64' }; }
+        case 'to_float': { const ok = alloca('i1'); const v = call('double', '@sprout_to_float', `ptr ${A(0).v}, ptr ${ok}`); okFails(ok, e); return { v, t: 'double' }; }
+        case 'null_ptr': return { v: 'null', t: 'ptr' };
+        case 'is_null': { emit(`${r} = icmp eq ptr ${A(0).v}, null`); return { v: r, t: 'i1' }; }
+        case 'read_ptr': {
+          const b = A(0), i = A(1); const end = t(); emit(`${end} = add i64 ${i.v}, 8`);
+          const ok = t(), len = blen(b.v); emit(`${ok} = icmp ule i64 ${end}, ${len}`);
+          const good = L('rp.ok'), bad = L('rp.bad'); emit(`br i1 ${ok}, label %${good}, label %${bad}`);
+          label(bad); failHere(e); label(good);
+          const p = t(); emit(`${p} = getelementptr i8, ptr ${bdata(b.v)}, i64 ${i.v}`); emit(`${r} = load ptr, ptr ${p}`); return { v: r, t: 'ptr' };
+        }
+        case 'ptr_str': return { v: call('ptr', '@sprout_ptr_str', `ptr ${A(0).v}`), t: 'ptr', own: true };
+        case 'replace': return { v: call('ptr', '@sprout_str_replace', `ptr ${A(0).v}, ptr ${A(1).v}, ptr ${A(2).v}`), t: 'ptr', own: true };
+        case 'trim': case 'lower': case 'upper': return { v: call('ptr', `@sprout_str_${name}`, `ptr ${A(0).v}`), t: 'ptr', own: true };
+        case 'starts_with': case 'ends_with': return { v: call('i1', `@sprout_str_${name}`, `ptr ${A(0).v}, ptr ${A(1).v}`), t: 'i1' };
+        case 'repeat': return { v: call('ptr', '@sprout_str_repeat', `ptr ${A(0).v}, i64 ${A(1).v}`), t: 'ptr', own: true };
+        case 'split': return { v: call('ptr', '@sprout_str_split', `ptr ${A(0).v}, ptr ${A(1).v}`), t: 'ptr', own: true };
+        case 'join': {
+          const at = e.args[0].ty;
+          if (!at || at.k !== 'arr') no(`join of ${V.showType(at)} isn't native`, e);
+          if (at.of.k === 'str') return { v: call('ptr', '@sprout_str_join', `ptr ${A(0).v}, ptr ${A(1).v}`), t: 'ptr', own: true };
+          const d = desc(at.of, e);      // other elements print the way JavaScript's join shows them
+          return { v: call('ptr', '@sprout_join_vals', `ptr ${A(0).v}, ptr ${A(1).v}, ptr ${strConst(d)}`), t: 'ptr', own: true };
+        }
+        case 'char': return { v: call('ptr', '@sprout_str_char', `i64 ${A(0).v}`), t: 'ptr', own: true };
+        case 'code': { const v = call('i64', '@sprout_str_code', `ptr ${A(0).v}`); const c = t(), ok = L('c.ok'), bad = L('c.bad'); emit(`${c} = icmp slt i64 ${v}, 0`); emit(`br i1 ${c}, label %${bad}, label %${ok}`); label(bad); failHere(e); label(ok); return { v, t: 'i64' }; }
+        case 'kind': {
+          const at = e.args[0].ty; const x = A(0);
+          if (at.k === 'float') {      // a whole float is an "int", as on the JS backend
+            declare('declare double @llvm.floor.f64(double)'); declare('declare double @llvm.fabs.f64(double)');
+            const f2 = t(), w = t(), ab = t(), fin = t(), both = t();
+            emit(`${f2} = call double @llvm.floor.f64(double ${x.v})`); emit(`${w} = fcmp oeq double ${f2}, ${x.v}`);
+            emit(`${ab} = call double @llvm.fabs.f64(double ${x.v})`); emit(`${fin} = fcmp one double ${ab}, 0x7FF0000000000000`);
+            emit(`${both} = and i1 ${w}, ${fin}`); emit(`${r} = select i1 ${both}, ptr ${strConst('int')}, ptr ${strConst('float')}`); return { v: r, t: 'ptr' };
+          }
+          ty(at, e);
+          const k = { int: 'int', bool: 'bool', str: 'str', arr: 'array', map: 'map', bytes: 'bytes' }[at.k] || (at.k === 'struct' || at.k === 'enum' ? at.name : null);
+          if (!k) no(`kind(${V.showType(at)}) isn't native`, e);
+          return { v: strConst(k), t: 'ptr' };
+        }
+        case 'dict': return { v: call('ptr', '@sprout_map_new', ''), t: 'ptr', own: true };
+        case 'keys': case 'values': case 'has': case 'remove': {
+          ty(e.args[0].ty, e); const m = A(0);
+          if (name === 'keys') return { v: call('ptr', '@sprout_map_keys', `ptr ${m.v}`), t: 'ptr', own: true };
+          if (name === 'values') return { v: call('ptr', '@sprout_map_values', `ptr ${m.v}`), t: 'ptr', own: true };
+          const k = A(1);
+          if (name === 'has') return { v: call('i1', '@sprout_map_has', `ptr ${m.v}, ptr ${k.v}`), t: 'i1' };
+          call('void', '@sprout_map_remove', `ptr ${m.v}, ptr ${k.v}`); return { v: null, t: 'void' };
+        }
+        case 'find': { const v = call('i64', '@sprout_str_find', `ptr ${A(0).v}, ptr ${A(1).v}`); const c = t(), ok = L('f.ok'), bad = L('f.bad'); emit(`${c} = icmp slt i64 ${v}, 0`); emit(`br i1 ${c}, label %${bad}, label %${ok}`); label(bad); failHere(e); label(ok); return { v, t: 'i64' }; }
+        case 'ptr_cell': return { v: call('ptr', '@sprout_ptr_cell', `ptr ${A(0).v}`), t: 'ptr', own: true };
+        case 'ptr_bytes': return { v: call('ptr', '@sprout_bytes_from_ptr', `ptr ${A(0).v}, i64 ${A(1).v}`), t: 'ptr', own: true };
+        case 'read_f32': case 'read_f64': {
+          const b = A(0), i = A(1); const w = name === 'read_f32' ? 4 : 8; const end = t(); emit(`${end} = add i64 ${i.v}, ${w}`);
+          const ok = t(); emit(`${ok} = icmp ule i64 ${end}, ${blen(b.v)}`);
+          const good = L('rf.ok'), bad = L('rf.bad'); emit(`br i1 ${ok}, label %${good}, label %${bad}`);
+          label(bad); failHere(e); label(good);
+          const p = t(); emit(`${p} = getelementptr i8, ptr ${bdata(b.v)}, i64 ${i.v}`);
+          if (w === 4) { const f = t(); emit(`${f} = load float, ptr ${p}`); emit(`${r} = fpext float ${f} to double`); } else emit(`${r} = load double, ptr ${p}`);
+          return { v: r, t: 'double' };
+        }
+      }
+      if (MATH1[name]) {
+        const x = A(0); const v = conv(x.v, x.t, 'double', e);
+        declare(`declare double @${MATH1[name]}(double)`); emit(`${r} = call double @${MATH1[name]}(double ${v})`); return { v: r, t: 'double' };
+      }
+      return no(`builtin '${name}' isn't native yet`, e);
+    }
+    function nullFails(v, n) { const c = t(), ok = L('nn.ok'), bad = L('nn.bad'); emit(`${c} = icmp eq ptr ${v}, null`); emit(`br i1 ${c}, label %${bad}, label %${ok}`); label(bad); failHere(n); label(ok); }
+    function okFails(okSlot, n) { const c = t(), ok = L('ok.ok'), bad = L('ok.bad'); emit(`${c} = load i1, ptr ${okSlot}`); emit(`br i1 ${c}, label %${ok}, label %${bad}`); label(bad); failHere(n); label(ok); }
+    // ---------------- statements
+    function ifStmt(e, into, rt) {
+      const thenL = L('if.then'), elseL = L('if.else'), endL = L('if.end'), failL = L('if.fail');
+      let c;
+      if (e.condFails || e.bind) {
+        region(failL, e.cond, () => {
+          const x = expr(e.cond);
+          if (e.bind) {
+            const bt = ty(e.rec.type, e); const xc = cp(e.cond, x); e.rec.arenaLevel = F.arenas.length;
+            if (cnt(e.rec.type)) setSlot(slot(e.rec, bt), xc, e.rec.type, false); else emit(`store ${bt} ${conv(xc.v, xc.t, bt, e)}, ptr ${slot(e.rec, bt)}`);
+            regionOk(failL); emit(`br label %${thenL}`); }
+          else { regionOk(failL); emit(`br i1 ${x.v}, label %${thenL}, label %${elseL}`); }
+        });
+        handler(failL); emit(`br label %${elseL}`);
+      } else { c = expr(e.cond); emit(`br i1 ${c.v}, label %${thenL}, label %${elseL}`); }
+      label(thenL); if (into) blockInto(e.then, into, rt); else block(e.then); if (!F.term) emit(`br label %${endL}`);
+      label(elseL); if (e.else) { if (into) blockInto(e.else, into, rt); else block(e.else); } if (!F.term) emit(`br label %${endL}`);
+      label(endL);
+    }
+    function tryStmt(e, into, rt) {
+      const failL = L('try.fail'), endL = L('try.end');
+      region(failL, e.body, () => { if (into) blockInto(e.body, into, rt); else block(e.body); if (!F.term) regionOk(failL); });
+      if (!F.term) emit(`br label %${endL}`);
+      handler(failL); if (into) blockInto(e.else, into, rt); else block(e.else); if (!F.term) emit(`br label %${endL}`);
+      label(endL);
+    }
+    // match: one switch on the case number; each case reads its fields into the names it binds
+    function matchStmt(e, into, rt) {
+      if (!e.subj.ty || e.subj.ty.k !== 'enum') no('a match on an untyped value has no native form; give the value an enum type', e);
+      const en = enumDefs.get(e.subj.ty.name);
+      const x = expr(e.subj); const tag = t(); emit(`${tag} = load i64, ptr ${x.v}`);
+      const endL = L('match.end'), dflt = L('match.none');
+      const labels = e.arms.map(() => L('match.case'));
+      const wild = e.arms.findIndex(a => a.pat.wild);
+      const cases = e.arms.map((a, i) => a.pat.wild ? '' : `i64 ${a.pat.idx}, label %${labels[i]}`).filter(Boolean);
+      emit(`switch i64 ${tag}, label %${wild >= 0 ? labels[wild] : dflt} [ ${cases.join(' ')} ]`);
+      e.arms.forEach((a, i) => {
+        label(labels[i]);
+        const p = a.pat;
+        if (!p.wild && p.recs) {
+          const v = en.variants[p.idx];
+          p.recs.forEach((r, k) => {
+            if (!r) return;
+            const ft = ty(v.fields[k].type, a); const g = t(), bits = t();
+            emit(`${g} = getelementptr i64, ptr ${x.v}, i64 ${k + 1}`); emit(`${bits} = load i64, ptr ${g}`);
+            const val = fromBits(bits, ft); r.arenaLevel = F.arenas.length;
+            if (cnt(r.type)) setSlot(slot(r, ft), { v: val, own: false }, r.type, false); else emit(`store ${ft} ${val}, ptr ${slot(r, ft)}`);
+          });
+        }
+        if (a.body.kind === 'Block') { if (into) blockInto(a.body, into, rt); else block(a.body); }
+        else if (into) { const y = expr(a.body); if (!F.term && y.v !== null) emit(`store ${rt} ${conv(y.v, y.t, rt, a.body)}, ptr ${into}`); }
+        else if (['If', 'Try'].includes(a.body.kind)) stmt({ kind: 'ExprStmt', expr: a.body, line: a.line });
+        else expr(a.body);
+        if (!F.term) emit(`br label %${endL}`);
+      });
+      label(dflt); emit('unreachable');
+      label(endL);
+    }
+    function blockInto(b, into, rt) {
+      b.stmts.forEach((s, i) => {
+        if (i === b.stmts.length - 1 && s.kind === 'ExprStmt') {
+          const k = s.expr.kind;
+          if (k === 'If') { ifStmt(s.expr, into, rt); return; }
+          if (k === 'Try') { tryStmt(s.expr, into, rt); return; }
+          if (k === 'Match') { matchStmt(s.expr, into, rt); return; }
+          if (k === 'Block' || k === 'Unsafe') { blockInto(k === 'Unsafe' ? s.expr.body : s.expr, into, rt); return; }
+          const x = expr(s.expr); if (!F.term && x.v !== null) emit(`store ${rt} ${conv(x.v, x.t, rt, s)}, ptr ${into}`);
+        } else stmt(s);
+      });
+    }
+    function block(b) { for (const s of b.stmts) stmt(s); }
+
+    function stmt(s) {
+      switch (s.kind) {
+        case 'Fn': case 'Extern': case 'Struct': case 'Enum': return;
+        case 'Import': {
+          const m = s.module; if (m.nativeEmitted) return; m.nativeEmitted = true;
+          for (const x of m.body) if (x.kind !== 'Fn') stmt(x);
+          return;
+        }
+        case 'Let': {
+          const type = ty(s.rec.type, s); const x = storable(s.value); s.rec.arenaLevel = F.arenas.length;
+          if (cnt(s.rec.type)) { setSlot(slot(s.rec, type), x, s.rec.type, false); return; }
+          emit(`store ${type} ${conv(x.v, x.t, type, s)}, ptr ${slot(s.rec, type)}`); return;
+        }
+        case 'Assign': return assign(s);
+        case 'Return': {
+          if (!s.value) { for (let i = 0; i < F.region; i++) txOk(); leaveArenas(0); retVia(null); return; }
+          const x = cpRet(s.value, exprRaw(s.value)); let v = conv(x.v, x.t, F.ret, s);
+          if (cnt(F.retType) && F.arenas.length) v = keepV(v, F.retType, x.own).v;   // the value outlives this function's arenas
+          else if (cnt(F.retType) && !x.own) retainV(v, F.retType);   // hold it while the regions commit
+          for (let i = 0; i < F.region; i++) txOk();
+          leaveArenas(0);
+          retVia({ v, own: true }, F.retType); return;
+        }
+        case 'Fail': failHere(s); return;
+        case 'Assert': checkClause(s.clause, 'assert'); return;
+        case 'Break': case 'Continue': {
+          const lp = F.loops[F.loops.length - 1];
+          for (let i = lp.region; i < F.region; i++) txOk();
+          leaveArenas(lp.arenas);
+          emit(`br label %${s.kind === 'Break' ? lp.end : lp.next}`); return;
+        }
+        case 'While': {
+          const head = L('while.head'), body = L('while.body'), end = L('while.end');
+          emit(`br label %${head}`); label(head);
+          for (const iv of s.invariants || []) checkClause(iv, 'invariant');
+          const c = expr(s.cond); emit(`br i1 ${c.v}, label %${body}, label %${end}`);
+          label(body); F.loops.push({ end, next: head, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
+          if (!F.term) emit(`br label %${head}`); label(end); return;
+        }
+        case 'For': {
+          const range = s.iter.kind === 'Range';
+          const iter = range ? null : expr(s.iter);
+          if (iter && cnt(s.iter.ty) && s.iter.ty.k !== 'str') { const hold = countedSlot(s.iter.ty); call('void', '@sprout_set', `ptr ${hold}, ptr ${iter.v}, i8 ${cc(s.iter.ty)}, i1 0`); }   // the loop keeps it alive
+          const ik = range ? 'range' : s.iter.ty.k;
+          if (!range && ik === 'str') return forStr(s, iter);
+          if (!range && ik === 'map') return forMap(s, iter);
+          if (!range && ik !== 'bytes' && ik !== 'arr') no(`looping over ${V.showType(s.iter.ty)} isn't native yet`, s);
+          const iv = alloca('i64'), hi = alloca('i64');
+          if (range) { const lo = expr(s.iter.lo), h = expr(s.iter.hi); emit(`store i64 ${lo.v}, ptr ${iv}`); emit(`store i64 ${h.v}, ptr ${hi}`); }
+          else { emit(`store i64 0, ptr ${iv}`); emit(`store i64 ${ik === 'bytes' ? blen(iter.v) : alen(iter.v)}, ptr ${hi}`); }
+          const head = L('for.head'), body = L('for.body'), next = L('for.next'), end = L('for.end');
+          emit(`br label %${head}`); label(head);
+          const a = t(), b = t(), c = t();
+          emit(`${a} = load i64, ptr ${iv}`); emit(`${b} = load i64, ptr ${hi}`); emit(`${c} = icmp slt i64 ${a}, ${b}`);
+          emit(`br i1 ${c}, label %${body}, label %${end}`);
+          label(body);
+          const et = ty(s.rec.type, s); const vs = slot(s.rec, et); s.rec.arenaLevel = F.arenas.length;
+          if (range) emit(`store i64 ${a}, ptr ${vs}`);
+          else if (ik === 'bytes') { const p = t(), x = t(), z = t(); emit(`${p} = getelementptr i8, ptr ${bdata(iter.v)}, i64 ${a}`); emit(`${x} = load i8, ptr ${p}`); emit(`${z} = zext i8 ${x} to i64`); emit(`store i64 ${z}, ptr ${vs}`); }
+          else {
+            const p = t(), x = t(); emit(`${p} = getelementptr i64, ptr ${adata(iter.v)}, i64 ${a}`); emit(`${x} = load i64, ptr ${p}`);
+            let ev = fromBits(x, et);
+            let own = false;
+            if (!s.byRef && s.rec.type.k === 'struct' && V.mayMutate(s.body)) { ev = clone(ev, s.rec.type); own = true; }   // the loop variable is a snapshot
+            if (cnt(s.rec.type)) setSlot(vs, { v: ev, own }, s.rec.type, false); else emit(`store ${et} ${ev}, ptr ${vs}`);
+          }
+          for (const iv of s.invariants || []) checkClause(iv, 'invariant');
+          F.loops.push({ end, next, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
+          if (!F.term) emit(`br label %${next}`);
+          label(next); const d = t(), e2 = t(); emit(`${d} = load i64, ptr ${iv}`); emit(`${e2} = add i64 ${d}, 1`); emit(`store i64 ${e2}, ptr ${iv}`); emit(`br label %${head}`);
+          label(end); return;
+        }
+        case 'ExprStmt': {
+          const k = s.expr.kind;
+          if (k === 'If') { ifStmt(s.expr, null); return; }
+          if (k === 'Try') { tryStmt(s.expr, null); return; }
+          if (k === 'Match') { matchStmt(s.expr, null); return; }
+          if (k === 'Block') { block(s.expr); return; }
+          if (k === 'Unsafe') { block(s.expr.body); return; }
+          if (k === 'Arena') { arenaBlock(s.expr, null); return; }
+          expr(s.expr); return;
+        }
+      }
+      no(`'${s.kind}' isn't native yet`, s);
+    }
+
+    // for c in s: code points, as JavaScript's string iterator does.
+    function forStr(s, iter) {
+      const sv = countedSlot(STR), pos = alloca('i64');   // holds the string while the loop runs
+      call('void', '@sprout_set', `ptr ${sv}, ptr ${iter.v}, i8 115, i1 0`); emit(`store i64 0, ptr ${pos}`);
+      const head = L('fs.head'), body = L('fs.body'), next = L('fs.next'), end = L('fs.end');
+      emit(`br label %${head}`); label(head);
+      const p = t(), sp = t(), c = t(); emit(`${sp} = load ptr, ptr ${sv}`); emit(`${p} = load i64, ptr ${pos}`);
+      const n = call('i64', '@sprout_str_bytes', `ptr ${sp}`);
+      emit(`${c} = icmp slt i64 ${p}, ${n}`); emit(`br i1 ${c}, label %${body}, label %${end}`);
+      label(body); s.rec.arenaLevel = F.arenas.length;
+      setSlot(slot(s.rec, 'ptr'), { v: call('ptr', '@sprout_str_next', `ptr ${sp}, ptr ${pos}`), own: true }, STR, false);
+      F.loops.push({ end, next, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
+      if (!F.term) emit(`br label %${next}`);
+      label(next); emit(`br label %${head}`);
+      label(end);
+    }
+    // for k in m: keys in insertion order (a key removed during the loop is skipped).
+    function forMap(s, iter) {
+      ty(s.iter.ty, s);
+      const ms = alloca('ptr'), ks = countedSlot({ k: 'arr' }), iv = alloca('i64');   // the key snapshot is released with the function's temporaries
+      emit(`store ptr ${iter.v}, ptr ${ms}`); call('void', '@sprout_set', `ptr ${ks}, ptr ${call('ptr', '@sprout_map_keys', `ptr ${iter.v}`)}, i8 97, i1 1`); emit(`store i64 0, ptr ${iv}`);
+      const head = L('fm.head'), body = L('fm.body'), live = L('fm.live'), next = L('fm.next'), end = L('fm.end');
+      emit(`br label %${head}`); label(head);
+      const i = t(), ka = t(), c = t(); emit(`${i} = load i64, ptr ${iv}`); emit(`${ka} = load ptr, ptr ${ks}`);
+      emit(`${c} = icmp slt i64 ${i}, ${alen(ka)}`); emit(`br i1 ${c}, label %${body}, label %${end}`);
+      label(body);
+      const kp = t(), kb = t(); emit(`${kp} = getelementptr i64, ptr ${adata(ka)}, i64 ${i}`); emit(`${kb} = load i64, ptr ${kp}`);
+      const k = fromBits(kb, 'ptr'), mv = t(); emit(`${mv} = load ptr, ptr ${ms}`);
+      const h = call('i1', '@sprout_map_has', `ptr ${mv}, ptr ${k}`); emit(`br i1 ${h}, label %${live}, label %${next}`);
+      label(live); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: k, own: false }, STR, false);
+      F.loops.push({ end, next, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
+      if (!F.term) emit(`br label %${next}`);
+      label(next); const d = t(), e2 = t(); emit(`${d} = load i64, ptr ${iv}`); emit(`${e2} = add i64 ${d}, 1`); emit(`store i64 ${e2}, ptr ${iv}`); emit(`br label %${head}`);
+      label(end);
+    }
+
+    // `x = x + a + b` (or x += a) on a str variable: the parts after x, if x can append in place.
+    function appendParts(s) {
+      const tg = s.target;
+      if (tg.kind !== 'Ident' || !tg.rec || !tg.rec.type || tg.rec.type.k !== 'str') return null;
+      const ok = (n) => ['str', 'int', 'float', 'bool'].includes(n.ty && n.ty.k);
+      if (s.op === '+=') return ok(s.value) ? [s.value] : null;
+      if (s.op !== '=') return null;
+      const parts = [];
+      let e = s.value;
+      while (e.kind === 'Bin' && e.op === '+' && e.ty && e.ty.k === 'str') { parts.unshift(e.r); e = e.l; }
+      if (!(e.kind === 'Ident' && e.rec === tg.rec) || !parts.length || !parts.every(ok)) return null;
+      // A part that reads x (or, for a global x, calls anything) would see the in-place change: plain concat then.
+      let bad = false;
+      (function walk(n) {
+        if (bad || !n || typeof n !== 'object') return;
+        if (Array.isArray(n)) { n.forEach(walk); return; }
+        if ((n.kind === 'Ident' && n.rec === tg.rec) || (n.kind === 'Call' && tg.rec.global && !n.callee.builtin)) { bad = true; return; }
+        for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn'].includes(k)) walk(n[k]);
+      })(parts);
+      return bad ? null : parts;
+    }
+
+    function assign(s) {
+      const tg = s.target;
+      const parts = appendParts(s);
+      if (parts) {
+        const sl = slot(tg.rec, 'ptr');
+        // each part goes straight back into the variable (the parts don't read it), so the next one can append in place
+        for (const p of parts) {
+          const v = toStr(p, false), cur = t(); emit(`${cur} = load ptr, ptr ${sl}`);
+          setVar(tg.rec, sl, { v: call('ptr', '@sprout_str_append', `ptr ${cur}, ptr ${v}, ptr ${sl}`), own: true });
+        }
+        return;
+      }
+      const rhs = (cur, type) => {
+        const x = s.op === '=' ? cp(s.value, expr(s.value)) : expr(s.value); let v = conv(x.v, x.t, type, s);
+        if (s.op === '=') return v;
+        const r = t(); const op = { '+=': ['add', 'fadd'], '-=': ['sub', 'fsub'], '*=': ['mul', 'fmul'] }[s.op];
+        if (type === 'ptr') { if (s.op !== '+=') no('only += works on text', s); return call('ptr', '@sprout_str_concat', `ptr ${cur}, ptr ${v}`); }
+        emit(`${r} = ${type === 'double' ? op[1] : op[0]} ${type} ${cur}, ${v}`); return r;
+      };
+      // s += x on a string that isn't a plain append: the new string replaces the old reference
+      const strPlus = (cur) => ({ v: call('ptr', '@sprout_str_concat', `ptr ${cur}, ptr ${toStr(s.value, false)}`), own: true });
+      const tgt = tg.kind === 'Ident' ? tg.rec && tg.rec.type : tg.ty, plusStr = s.op === '+=' && tgt && tgt.k === 'str';
+      if (tg.kind === 'Ident' && s.op === '=' && (tg.rec.inout || tg.rec.byRef)) {
+        // overwrite the caller's (or the array's) struct in place, field by field, logged for rollback
+        const x = storable(s.value);
+        const dst = t(); emit(`${dst} = load ptr, ptr ${slot(tg.rec, 'ptr')}`);
+        call('void', '@sprout_struct_set', `ptr ${dst}, ptr ${x.v}, ptr ${strConst(desc(tg.rec.type))}, i1 ${x.own ? 1 : 0}`); return;
+      }
+      if (tg.kind === 'Ident' && cnt(tg.rec.type)) {
+        const sl = slot(tg.rec, 'ptr'); let x;
+        if (plusStr) { const cur = t(); emit(`${cur} = load ptr, ptr ${sl}`); x = strPlus(cur); } else x = storable(s.value);
+        setVar(tg.rec, sl, x); return;
+      }
+      if (tg.kind === 'Index' && tg.obj.ty && tg.obj.ty.k === 'arr' && cnt(tg.obj.ty.of)) {
+        const ep = elemPtr(tg.obj, tg.idx); let x;
+        if (plusStr) { const cur = t(); emit(`${cur} = load ptr, ptr ${ep.p}`); x = strPlus(cur); } else x = storable(s.value);
+        call('void', '@sprout_set_elem', `ptr ${ep.arr}, i64 ${ep.i}, ptr ${x.v}, i8 ${cc(tg.obj.ty.of)}, i1 ${x.own ? 1 : 0}`); return;
+      }
+      if (tg.kind === 'Field' && cnt(tg.ty)) {
+        const fp = fieldPtr(tg.obj, tg.name, s); let x;
+        if (plusStr) { const cur = t(); emit(`${cur} = load ptr, ptr ${fp.p}`); x = strPlus(cur); } else x = storable(s.value);
+        call('void', '@sprout_set_logged', `ptr ${fp.p}, ptr ${x.v}, i8 ${cc(tg.ty)}, i1 ${x.own ? 1 : 0}`); return;
+      }
+      if (tg.kind === 'Ident') {
+        const type = ty(tg.rec.type, s); const sl = slot(tg.rec, type);
+        if (tg.rec.global) txLog(type === 'i1' ? 1 : 0, sl, 0);
+        let cur = null; if (s.op !== '=') { cur = t(); emit(`${cur} = load ${type}, ptr ${sl}`); }
+        emit(`store ${type} ${rhs(cur, type)}, ptr ${sl}`); return;
+      }
+      if (tg.kind === 'Index' && tg.obj.ty && tg.obj.ty.k === 'map') {
+        const vt = tg.obj.ty.of, et = ty(vt, s); ty(tg.obj.ty, s); const m = expr(tg.obj), k = expr(tg.idx);
+        const d = strConst(desc(vt, s));
+        if (s.op === '=') {      // the value first, then the slot, as on the JS backend
+          if (cnt(vt)) {
+            const x = storable(s.value); const p = call('ptr', '@sprout_map_slot', `ptr ${m.v}, ptr ${k.v}, ptr ${d}`);
+            call('void', '@sprout_set_logged', `ptr ${p}, ptr ${x.v}, i8 ${cc(vt)}, i1 ${x.own ? 1 : 0}`); return;
+          }
+          const nv = toBits(rhs(null, et), et); const p = call('ptr', '@sprout_map_slot', `ptr ${m.v}, ptr ${k.v}, ptr ${d}`);
+          call('void', '@sprout_map_put', `ptr ${p}, i64 ${nv}`); return;
+        }
+        const p = call('ptr', '@sprout_map_get', `ptr ${m.v}, ptr ${k.v}`);
+        const c = t(), ok = L('mk.ok'), bad = L('mk.missing'); emit(`${c} = icmp eq ptr ${p}, null`); emit(`br i1 ${c}, label %${bad}, label %${ok}`);
+        label(bad);
+        if (F.failTo.length || F.fails) failHere(s);      // the JS backend throws here; with nothing to catch it, stop
+        else { call('void', '@sprout_fail_die', `ptr ${strConst(`'${s.op}' on a missing map key (line ${s.line})`)}`); emit('unreachable'); }
+        label(ok);
+        const x = t(); emit(`${x} = load i64, ptr ${p}`); const cur = fromBits(x, et);
+        if (plusStr) { call('void', '@sprout_set_logged', `ptr ${p}, ptr ${strPlus(cur).v}, i8 115, i1 1`); return; }
+        call('void', '@sprout_map_put', `ptr ${p}, i64 ${toBits(rhs(cur, et), et)}`); return;
+      }
+      if (tg.kind === 'Index') {
+        const ep = elemPtr(tg.obj, tg.idx);
+        if (ep.kind === 'bytes') {
+          let cur = null; if (s.op !== '=') { const x = t(); cur = t(); emit(`${x} = load i8, ptr ${ep.p}`); emit(`${cur} = zext i8 ${x} to i64`); }
+          const v = rhs(cur, 'i64'); const tr = t(); emit(`${tr} = trunc i64 ${v} to i8`);
+          txLog(1, ep.p, 0); emit(`store i8 ${tr}, ptr ${ep.p}`); return;
+        }
+        let cur = null; if (s.op !== '=') { const x = t(); emit(`${x} = load i64, ptr ${ep.p}`); cur = fromBits(x, ep.elt); }
+        const nv = toBits(rhs(cur, ep.elt), ep.elt);
+        txLog(2, ep.arr, ep.i); emit(`store i64 ${nv}, ptr ${ep.p}`); return;
+      }
+      if (tg.kind === 'Field') {
+        const fp = fieldPtr(tg.obj, tg.name, s);
+        let cur = null; if (s.op !== '=') { const x = t(); emit(`${x} = load i64, ptr ${fp.p}`); cur = fromBits(x, fp.ft); }
+        const nv = toBits(rhs(cur, fp.ft), fp.ft);
+        txLog(0, fp.p, 0); emit(`store i64 ${nv}, ptr ${fp.p}`); return;
+      }
+      no('only variables, elements and fields can be assigned natively', s);
+    }
+
+    function fnDef(f) {
+      if (f.effects.includes('suspends')) no(`<suspends> functions aren't native yet`, f);
+      const ret = ty(f.sig.ret, f);
+      F = newF(ret, f.effects.includes('fails'));
+      F.exitL = 'fn.exit'; F.retType = f.sig.ret;
+      if (ret !== 'void') { F.retSlot = '%ret.slot'; F.entry.push(`  %ret.slot = alloca ${ret}`, `  store ${ret} ${zero(ret)}, ptr %ret.slot`); }
+      const ps = f.params.map(p => ({ p, pt: ty(p.type, p) }));
+      // Parameters hold their own reference for the call (inout ones too: the box stays alive).
+      ps.forEach(({ p, pt }) => {
+        const sl = slot(p.rec, pt);
+        if (cnt(p.type)) F.body.push(`  call void @sprout_set(ptr ${sl}, ptr %arg.${p.name}, i8 ${cc(p.type)}, i1 0)`);
+        else F.body.push(`  store ${pt} %arg.${p.name}, ptr ${sl}`);
+      });
+      for (const c of f.requires || []) checkClause(c, 'requires', f.name);
+      // A parameter aliases the caller's struct; copy it if this body could change that struct.
+      if (V.mayMutate(f.body)) ps.forEach(({ p }) => {
+        if (p.inout || p.type.k !== 'struct') return;
+        const sl = slot(p.rec, 'ptr'); const v = t(); emit(`${v} = load ptr, ptr ${sl}`); setSlot(sl, { v: clone(v, p.type), own: true }, p.type, false);
+      });
+      const stmts = f.body.stmts;
+      stmts.forEach((s, i) => {
+        const last = i === stmts.length - 1;
+        if (last && s.kind === 'ExprStmt' && ret !== 'void' && s.expr.ty && s.expr.ty.k !== 'void') {
+          const rs = alloca(ret);
+          blockInto({ stmts: [s] }, rs, ret);
+          if (!F.term) { const r = t(); emit(`${r} = load ${ret}, ptr ${rs}`); retVia(cpRet(s.expr, { v: r, t: ret }), f.sig.ret); }
+        } else stmt(s);
+      });
+      if (!F.term) retVia(null);
+      // exit: release every counted local, parameter and parked temporary, then return
+      label(F.exitL);
+      // ensures: checked once, here, on the way out of a successful call (failures exit here too)
+      if ((f.ensures || []).some(c => !c.proven)) {
+        const fl = t(), chk = L('ens.chk'), done = L('ens.done');
+        emit(`${fl} = load i1, ptr @sprout.failed`); emit(`br i1 ${fl}, label %${done}, label %${chk}`);
+        label(chk);
+        if (ret !== 'void' && f.resultRec) { const r = t(); emit(`${r} = load ${ret}, ptr %ret.slot`); emit(`store ${ret} ${r}, ptr ${slot(f.resultRec, ret)}`); }
+        for (const c of f.ensures) checkClause(c, 'ensures', f.name);
+        emit(`br label %${done}`); label(done);
+      }
+      for (const { s: sl, c } of F.counted) { const v = t(); emit(`${v} = load ptr, ptr ${sl}`); call('void', '@sprout_release', `ptr ${v}, i8 ${c}`); }
+      if (ret === 'void') emit('ret void'); else { const r = t(); emit(`${r} = load ${ret}, ptr %ret.slot`); emit(`ret ${ret} ${r}`); }
+      const head = `define ${ret} @${nameOf(f.rec, 'sprout.')}(${ps.map(({ p, pt }) => `${pt} %arg.${p.name}`).join(', ')}) {`;
+      fns.push([head, 'entry:', ...F.entry, ...F.body, '}'].join('\n'));
+    }
+
+    // Functions: everything the user wrote, plus only the module functions that are reachable.
+    const allFns = [];
+    const walk = (stmts, inModule) => stmts.forEach(s => {
+      if (s.kind === 'Fn') { if (!inModule || (s.rec && s.rec.reachable)) allFns.push(s); walk(s.body.stmts, inModule); }
+      if (s.kind === 'Import' && s.module && !s.module.walked) { s.module.walked = true; walk(s.module.body, true); }
+    });
+    walk(prog.body, false);
+    allFns.forEach(fnDef);
+    F = newF('i32', false);
+    prog.body.forEach(s => stmt(s));
+    if (!F.term) {   // tidy up main's parked temporaries (and the program's globals)
+      for (const { s: sl, c } of [...F.counted, ...countedGlobals]) { const v = t(); emit(`${v} = load ptr, ptr ${sl}`); call('void', '@sprout_release', `ptr ${v}, i8 ${c}`); }
+      emit('ret i32 0');
+    }
+    fns.push(['define i32 @main() {', 'entry:', ...F.entry, ...F.body, '}'].join('\n'));
+
+    const rt = [
+      '%VB = type { i64, ptr, i64, ptr }', '%VA = type { i64, i64, ptr }',
+      '@sprout.failed = internal global i1 0',
+      'declare void @sprout_contract_fail(ptr)', 'declare void @sprout_print_i(i64)', 'declare void @sprout_print_f(double)', 'declare void @sprout_print_b(i1)',
+      'declare void @sprout_print_s(ptr)', 'declare void @sprout_print_bytes(ptr)', 'declare void @sprout_print_arr(ptr, ptr)', 'declare void @sprout_sp()', 'declare void @sprout_nl()',
+      'declare ptr @sprout_str_concat(ptr, ptr)', 'declare i32 @sprout_str_cmp(ptr, ptr)', 'declare i64 @sprout_str_len(ptr)',
+      'declare ptr @sprout_str_of_int(i64)', 'declare ptr @sprout_str_of_float(double)', 'declare ptr @sprout_str_of_bool(i1)',
+      'declare ptr @sprout_str_slice(ptr, i64, i64)', 'declare ptr @sprout_ptr_str(ptr)', 'declare ptr @sprout_ptr_cell(ptr)',
+      'declare ptr @sprout_str_replace(ptr, ptr, ptr)', 'declare ptr @sprout_str_trim(ptr)', 'declare ptr @sprout_str_lower(ptr)', 'declare ptr @sprout_str_upper(ptr)',
+      'declare i1 @sprout_str_starts_with(ptr, ptr)', 'declare i1 @sprout_str_ends_with(ptr, ptr)', 'declare ptr @sprout_str_repeat(ptr, i64)',
+      'declare ptr @sprout_str_split(ptr, ptr)', 'declare ptr @sprout_str_join(ptr, ptr)', 'declare i64 @sprout_str_find(ptr, ptr)',
+      'declare ptr @sprout_bytes_new(i64)', 'declare ptr @sprout_bytes_from_arr(ptr)', 'declare ptr @sprout_bytes_of(ptr)', 'declare ptr @sprout_text(ptr)',
+      'declare ptr @sprout_bytes_slice(ptr, i64, i64)', 'declare ptr @sprout_bytes_concat(ptr, ptr)', 'declare i1 @sprout_bytes_eq(ptr, ptr)',
+      'declare ptr @sprout_bytes_from_ptr(ptr, i64)', 'declare ptr @sprout_read_file(ptr)', 'declare ptr @sprout_map_file(ptr)', 'declare i1 @sprout_py_exec(ptr)', 'declare i1 @sprout_py_set(ptr, ptr)', 'declare ptr @sprout_py_eval(ptr, i1)', 'declare ptr @sprout_py_error()', 'declare void @sprout_write_file(ptr, ptr)',
+      'declare void @sprout_write_file_str(ptr, ptr)', 'declare i1 @sprout_exists(ptr)',
+      'declare ptr @sprout_struct_new(i64, ptr)', 'declare ptr @sprout_struct_clone(ptr, ptr)', 'declare void @sprout_struct_set(ptr, ptr, ptr, i1)', 'declare ptr @sprout_arr_fill_structs(i64, ptr, ptr)',
+      'declare i64 @sprout_arena_enter()', 'declare void @sprout_arena_exit(i64)', 'declare ptr @sprout_arena_keep(ptr, i8, i1)', 'declare void @sprout_field_init(ptr, i64, ptr, i8, i1)', 'declare void @sprout_set_out(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged_keep(ptr, ptr, i8, i1)',
+      'declare void @sprout_retain(ptr, i8)', 'declare void @sprout_release(ptr, i8)', 'declare void @sprout_set(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged(ptr, ptr, i8, i1)',
+      'declare void @sprout_set_elem(ptr, i64, ptr, i8, i1)', 'declare void @sprout_arr_set_desc(ptr, ptr)', 'declare ptr @sprout_arr_fill_c(i64, ptr, ptr)', 'declare i64 @sprout_arr_pop_c(ptr, i8)', 'declare ptr @sprout_arr_new(i64)', 'declare ptr @sprout_arr_fill(i64, i64)', 'declare void @sprout_arr_push(ptr, i64)',
+      '@sprout_tx_depth = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_tx_log(i32, ptr, i64, i8)',
+      'declare i64 @sprout_to_int(ptr, ptr)', 'declare double @sprout_to_float(ptr, ptr)',
+      // strings, maps, text of values (the text runtime)
+      'declare i1 @sprout_val_eq(i64, i64, ptr)', 'declare i1 @sprout_str_eq(ptr, ptr)', 'declare ptr @sprout_str_append(ptr, ptr, ptr)', 'declare ptr @sprout_str_at(ptr, i64)', 'declare ptr @sprout_str_next(ptr, ptr)', 'declare i64 @sprout_str_bytes(ptr)',
+      'declare ptr @sprout_str_char(i64)', 'declare i64 @sprout_str_code(ptr)', 'declare i64 @sprout_str_parse_int(ptr)', 'declare double @sprout_str_number(ptr)',
+      'declare ptr @sprout_str_of_float_js(double)', 'declare ptr @sprout_str_of_val(i64, ptr)', 'declare ptr @sprout_join_vals(ptr, ptr, ptr)', 'declare void @sprout_fail_die(ptr)',
+      'declare ptr @sprout_map_new()', 'declare ptr @sprout_map_get(ptr, ptr)', 'declare i1 @sprout_map_has(ptr, ptr)', 'declare ptr @sprout_map_slot(ptr, ptr, ptr)', 'declare void @sprout_map_put(ptr, i64)', 'declare void @sprout_map_remove(ptr, ptr)',
+      'declare i64 @sprout_map_len(ptr)', 'declare ptr @sprout_map_keys(ptr)', 'declare ptr @sprout_map_values(ptr)', 'declare ptr @sprout_arr_concat(ptr, ptr)', 'declare ptr @sprout_arr_slice(ptr, i64, i64)',
+    ];
+    const ir = ['; generated by the Sprout compiler', ...rt, ...globals, '', ...decls, '', ...fns, ''].join('\n');
+    return { ir, libs: [...libs] };
+  }
+  const fmtF = (x) => { const s = x.toExponential(16); return s.replace(/e\+?/, 'e'); };
+
+  function nativeReport(prog) {
+    try { const { ir, libs } = genLLVM(prog); return { ok: true, ir, libs }; }
+    catch (e) { if (e instanceof NotNative) return { ok: false, reason: e.message, line: e.line, file: e.file }; throw e; }
+  }
+
+  // The C runtime linked into native binaries (C ABI, libc only).
+  const C_RUNTIME = String.raw`#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
+#include <errno.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+typedef struct VB { int64_t len; uint8_t *data; int64_t rc; struct VB *base; } VB;
+#define SPROUT_MAPPED ((struct VB *)1)   /* base marker: data is a memory-mapped file, unmapped on free */   /* base: the bytes whose buffer a slice views (held), or null */
+typedef struct { int64_t len, cap; int64_t *data; int64_t rc; const char *ed; } VA;   /* ed: element descriptor when elements are counted */
+/* All output goes through sprout_emit (text runtime, at the end), so str(x) can capture it. */
+void sprout_emit(const char *p, int64_t n);
+static void print_quoted(const char *s);
+struct sprout_map; static void print_map(struct sprout_map *m, const char *d);
+void sprout_print_i(int64_t x){ char b[24]; sprout_emit(b, snprintf(b, sizeof b, "%lld", (long long)x)); }
+void sprout_print_b(_Bool b){ sprout_emit(b ? "true" : "false", b ? 4 : 5); }
+void sprout_sp(void){ sprout_emit(" ", 1); }
+void sprout_nl(void){ sprout_emit("\n", 1); }
+/* Numbers print exactly like JavaScript's String(x): shortest round-trip digits. */
+static void fmt_js(char *out, size_t n, double x){
+  if (x != x) { snprintf(out, n, "NaN"); return; }
+  if (isinf(x)) { snprintf(out, n, x > 0 ? "Infinity" : "-Infinity"); return; }
+  if (x == 0) { snprintf(out, n, "0"); return; }
+  char buf[64], dg[32], *o = out; int nd = 0, p;
+  for (p = 1; p <= 17; p++) { snprintf(buf, sizeof buf, "%.*e", p - 1, x); if (strtod(buf, 0) == x) break; }
+  int neg = buf[0] == '-'; char *q = buf + neg;
+  for (; *q && *q != 'e'; q++) if (*q != '.') dg[nd++] = *q;
+  int ex = atoi(q + 1);
+  while (nd > 1 && dg[nd - 1] == '0') nd--;
+  if (neg) *o++ = '-';
+  if (ex >= 21 || ex < -6) {
+    *o++ = dg[0]; if (nd > 1) { *o++ = '.'; memcpy(o, dg + 1, nd - 1); o += nd - 1; }
+    o += sprintf(o, "e%c%d", ex < 0 ? '-' : '+', ex < 0 ? -ex : ex);
+  } else if (ex < 0) {
+    *o++ = '0'; *o++ = '.'; for (int i = 0; i < -ex - 1; i++) *o++ = '0'; memcpy(o, dg, nd); o += nd;
+  } else {
+    for (int i = 0; i <= ex || i < nd; i++) { if (i == ex + 1) *o++ = '.'; *o++ = i < nd ? dg[i] : '0'; }
+  }
+  *o = 0;
+}
+/* A float on its own keeps ".0" on whole numbers, like the JS backend's print and str(). */
+static void fmt_f(char *buf, size_t n, double x){
+  if (x == floor(x) && fabs(x) < 1e21) { snprintf(buf, n, "%.1f", x == 0 ? 0.0 : x); return; }
+  fmt_js(buf, n, x);
+}
+void sprout_print_f(double x){ char b[64]; fmt_f(b, sizeof b, x); sprout_emit(b, (int64_t)strlen(b)); }
+void sprout_print_bytes(VB *b){
+  char t[64]; sprout_emit("bytes[", 6);
+  for (int64_t i = 0; i < b->len && i < 16; i++) sprout_emit(t, snprintf(t, sizeof t, i ? ", %d" : "%d", b->data[i]));
+  if (b->len > 16) sprout_emit(t, snprintf(t, sizeof t, ", … %lld total", (long long)b->len));
+  sprout_emit("]", 1);
+}
+static const char *skip_desc(const char *d){
+  if (*d == 'a' || *d == 'm') return skip_desc(d + 1);
+  if (*d != 'S') return d + 1;
+  while (*d != '{') d++; d++;
+  while (*d != '}') { while (*d != '=') d++; d = skip_desc(d + 1); d++; /* ';' */ }
+  return d + 1;
+}
+static void print_val(int64_t bits, const char *d){
+  union { int64_t i; double f; void *p; } u; u.i = bits;
+  if (*d == 'i') sprout_print_i(u.i);
+  else if (*d == 'f') { char b[64]; fmt_js(b, sizeof b, u.f); sprout_emit(b, (int64_t)strlen(b)); }   /* nested: like JS String(x) */
+  else if (*d == 'b') sprout_print_b(u.i != 0);
+  else if (*d == 's') print_quoted(u.p); else if (*d == 'y') sprout_print_bytes(u.p);
+  else if (*d == 'a') { VA *a = u.p; sprout_emit("[", 1); for (int64_t k = 0; k < a->len; k++) { if (k) sprout_emit(", ", 2); print_val(a->data[k], d + 1); } sprout_emit("]", 1); }
+  else if (*d == 'm') print_map(u.p, d + 1);
+  else if (*d == 'E') {   /* an enum value: its case's own descriptor, Name.Case(field: value, ...) */
+    int64_t *box = u.p; const char *q = (const char *)(intptr_t)box[-1] + 1;
+    const char *nm = q; while (*q != '{') q++; sprout_emit(nm, q - nm);
+    q++; while (*q != '=') q++; q = skip_desc(q + 1) + 1;   /* skip the case number */
+    int any = *q != '}';
+    if (any) sprout_emit("(", 1);
+    for (int k = 1; *q != '}'; k++) {
+      if (k > 1) sprout_emit(", ", 2);
+      const char *fn = q; while (*q != '=') q++; sprout_emit(fn, q - fn);
+      sprout_emit(": ", 2); q++;
+      print_val(box[k], q); q = skip_desc(q) + 1;
+    }
+    if (any) sprout_emit(")", 1);
+  }
+  else if (*d == 'S') {
+    int64_t *box = u.p; d++;
+    const char *nm = d; while (*d != '{') d++; sprout_emit(nm, d - nm);
+    sprout_emit("{", 1); d++;
+    for (int k = 0; *d != '}'; k++) {
+      if (k) sprout_emit(", ", 2);
+      const char *fn = d; while (*d != '=') d++; sprout_emit(fn, d - fn);
+      sprout_emit(": ", 2); d++;
+      print_val(box[k], d); d = skip_desc(d) + 1;
+    }
+    sprout_emit("}", 1);
+  }
+}
+/* == on values with a descriptor (enums, and what they hold) */
+_Bool sprout_str_eq(const char *ap, const char *bp);
+_Bool sprout_bytes_eq(VB *a, VB *b);
+_Bool sprout_val_eq(int64_t a, int64_t b, const char *d){
+  union { int64_t i; double f; void *p; } x, y; x.i = a; y.i = b;
+  switch (*d) {
+    case 'i': case 'b': return a == b;
+    case 'f': return x.f == y.f;
+    case 's': return sprout_str_eq(x.p, y.p);
+    case 'y': return sprout_bytes_eq(x.p, y.p);
+    case 'a': { VA *p = x.p, *q = y.p; if (p == q) return 1; if (p->len != q->len) return 0; for (int64_t k = 0; k < p->len; k++) if (!sprout_val_eq(p->data[k], q->data[k], d + 1)) return 0; return 1; }
+    case 'S': case 'E': {
+      int64_t *p = x.p, *q = y.p; if (p == q) return 1;
+      const char *r = *d == 'E' ? (const char *)(intptr_t)p[-1] : d;
+      if (*d == 'E' && (p[0] != q[0])) return 0;
+      while (*r != '{') r++; r++;
+      for (int k = 0; *r != '}'; k++) { while (*r != '=') r++; r++; if (!sprout_val_eq(p[k], q[k], r)) return 0; r = skip_desc(r) + 1; }
+      return 1;
+    }
+  }
+  return 0;
+}
+void sprout_print_arr(VA *a, const char *d){ union { int64_t i; void *p; } u; u.p = a; print_val(u.i, d); }
+/* ---- reference counting: structs are boxes with a 2-slot header [count, descriptor] before
+   the fields; arrays carry the count in their header. Every owner holds one reference. */
+static int64_t sprout_tx_depth_;
+#define TXD sprout_tx_depth_
+static void **sprout_dfr; static char *sprout_dfc; static int64_t sprout_dfn, sprout_dfcap;
+static void sprout_free_obj(void *p, char c);
+int64_t *sprout_map_rc(void *m);
+void sprout_map_free(void *m);
+int64_t *sprout_str_rc(void *s);
+void sprout_str_free(void *s);
+static int64_t *sprout_rc_of(void *p, char c){ return c == 'S' || c == 'E' ? &((int64_t *)p)[-2] : c == 'm' ? sprout_map_rc(p) : c == 's' ? sprout_str_rc(p) : c == 'y' ? &((VB *)p)->rc : &((VA *)p)->rc; }
+void sprout_retain(void *p, char c){ if (!p) return; int64_t *rc = sprout_rc_of(p, c); if (*rc >= 0) ++*rc; }   /* rc < 0: a string that is never freed */
+void sprout_contract_fail(const char *msg){ fflush(stdout); fprintf(stderr, "%s\n", msg); exit(3); }
+void sprout_release(void *p, char c){
+  if (!p) return;
+  int64_t *rc = sprout_rc_of(p, c);
+  if (*rc < 0 || --*rc > 0) return;
+  if (TXD) {   /* inside a failure context the undo log may still point into it: free later */
+    if (sprout_dfn == sprout_dfcap) { sprout_dfcap = sprout_dfcap ? sprout_dfcap * 2 : 64; sprout_dfr = realloc(sprout_dfr, sprout_dfcap * sizeof *sprout_dfr); sprout_dfc = realloc(sprout_dfc, sprout_dfcap); }
+    sprout_dfr[sprout_dfn] = p; sprout_dfc[sprout_dfn++] = c; return;
+  }
+  sprout_free_obj(p, c);
+}
+static int counted_desc(const char *d){ return *d == 'S' || *d == 'E' || *d == 'a' || *d == 'm' || *d == 's' || *d == 'y'; }
+static void release_bits(int64_t bits, const char *d){ if (counted_desc(d)) sprout_release((void *)(intptr_t)bits, *d); }
+static void sprout_free_obj(void *p, char c){
+  if (c == 'S' || c == 'E') {
+    int64_t *b = p; const char *q = (const char *)(intptr_t)b[-1]; while (*q != '{') q++; q++;
+    for (int k = 0; *q != '}'; k++) { while (*q != '=') q++; q++; release_bits(b[k], q); q = skip_desc(q) + 1; }
+    free(b - 2);
+  } else if (c == 'm') sprout_map_free(p);
+  else if (c == 's') sprout_str_free(p);
+  else if (c == 'y') { VB *b = p; if (b->base == SPROUT_MAPPED) munmap(b->data, b->len); else if (b->base) sprout_release(b->base, 'y'); else free(b->data); free(b); }
+  else {
+    VA *a = p;
+    if (a->ed && counted_desc(a->ed)) for (int64_t i = 0; i < a->len; i++) release_bits(a->data[i], a->ed);
+    free(a->data); free(a);
+  }
+}
+static void sprout_flush_deferred(void){ while (sprout_dfn && !TXD) { void *p = sprout_dfr[--sprout_dfn]; sprout_free_obj(p, sprout_dfc[sprout_dfn]); } }
+/* ---- arenas: opt-in manual memory for hot code, arena { ... } ----
+   While an arena is on, new structs and strings come from a bump allocator, carry rc = -2 (so
+   retain and release skip them) and are all freed at once when the block that turned it on ends.
+   Arrays, maps and bytes stay counted on the heap even inside an arena: they are shared and
+   changeable, so copying one out would change what the program means. Structs (copied on every
+   store anyway) and strings (never changed) are copied to the heap ("lifted") when they outlive the
+   block: stored into anything on the heap, a global or an older variable, returned, or the block's
+   value. Arena structs hold no counted references: a heap value stored in one is pinned (one
+   reference, released when the block ends). The arena only turns on outside failure contexts, so
+   the undo log never points into it; inside try/if/or, and inside another arena, the block is
+   ordinary code. Build with -DSPROUT_ARENA_CHECK to free the memory at every exit (for valgrind). */
+#define SPROUT_ARENA_RC (-2)
+typedef struct sprout_chunk { struct sprout_chunk *next; int64_t size, used; char *base; } sprout_chunk;
+static struct { int on; sprout_chunk *first, *cur; void **pin; char *pinc; int64_t npin, pincap, peak; } VAR;
+static sprout_chunk *sprout_chunk_new(int64_t size){
+  sprout_chunk *c = malloc(sizeof *c); if (c) c->base = malloc((size_t)size);
+  if (!c || !c->base) { fputs("out of memory\n", stderr); exit(1); }
+  c->next = 0; c->size = size; c->used = 0; return c;
+}
+static void *sprout_arena_alloc(int64_t n){
+  n = (n + 15) & ~(int64_t)15;
+  sprout_chunk *c = VAR.cur;
+  while (c->used + n > c->size) {
+    if (!c->next) { int64_t sz = c->size * 2; while (sz < n) sz *= 2; c->next = sprout_chunk_new(sz); }
+    c = c->next;
+  }
+  VAR.cur = c; void *p = c->base + c->used; c->used += n; return p;
+}
+static int sprout_in_arena(void *p, char c){
+  if (!VAR.on || !p) return 0;
+  if (c == 'S' || c == 'E') return ((int64_t *)p)[-2] == SPROUT_ARENA_RC;
+  if (c == 's') return *sprout_str_rc(p) == SPROUT_ARENA_RC;
+  return 0;
+}
+static int sprout_arena_mem(const void *slot){
+  for (sprout_chunk *c = VAR.first; c; c = c->next) if ((const char *)slot >= c->base && (const char *)slot < c->base + c->used) return 1;
+  return 0;
+}
+static void sprout_pin(void *v, char c, _Bool own){   /* a heap value an arena struct holds: keep it until the block ends */
+  if (!v) return;
+  if (!own) sprout_retain(v, c);
+  if (VAR.npin == VAR.pincap) { VAR.pincap = VAR.pincap ? VAR.pincap * 2 : 64; VAR.pin = realloc(VAR.pin, VAR.pincap * sizeof *VAR.pin); VAR.pinc = realloc(VAR.pinc, VAR.pincap); }
+  VAR.pin[VAR.npin] = v; VAR.pinc[VAR.npin++] = c;
+}
+char *sprout_str_lift(const char *p);
+static int64_t *sprout_struct_heap(int64_t n, const char *d){
+  int64_t *b = calloc((size_t)n + 2, 8); if (!b) { fputs("out of memory\n", stderr); exit(1); }
+  b[0] = 1; b[1] = (int64_t)(intptr_t)d; return b + 2;
+}
+void *sprout_arena_keep(void *v, char c, _Bool own);
+/* A heap copy of a struct (+1): nested structs copied, arena strings lifted, the rest retained. */
+static int64_t *sprout_struct_lift(int64_t *box, const char *d){
+  if (!box) return box;
+  int n = 0; const char *q = d + 1; while (*q != '{') q++; q++;
+  for (const char *r = q; *r != '}'; n++) { while (*r != '=') r++; r = skip_desc(r + 1) + 1; }
+  int64_t *c = sprout_struct_heap(n ? n : 1, d);
+  for (int k = 0; *q != '}'; k++) {
+    while (*q != '=') q++; q++;
+    if (*q == 'S') c[k] = (int64_t)(intptr_t)sprout_struct_lift((int64_t *)(intptr_t)box[k], q);
+    else if (counted_desc(q)) c[k] = (int64_t)(intptr_t)sprout_arena_keep((void *)(intptr_t)box[k], *q, 0);
+    else c[k] = box[k];
+    q = skip_desc(q) + 1;
+  }
+  return c;
+}
+/* The value as one that may outlive the arena: a +1 heap reference (lifted if it is in the arena). */
+void *sprout_arena_keep(void *v, char c, _Bool own){
+  if (sprout_in_arena(v, c)) return c == 'S' || c == 'E' ? (void *)sprout_struct_lift(v, (const char *)(intptr_t)((int64_t *)v)[-1]) : (void *)sprout_str_lift(v);
+  if (!own) sprout_retain(v, c);
+  return v;
+}
+int64_t sprout_arena_enter(void){
+  if (VAR.on || TXD) return 0;
+  if (!VAR.first) VAR.first = VAR.cur = sprout_chunk_new(64 << 10);
+  VAR.on = 1; return 1;
+}
+void sprout_arena_exit(int64_t tok){
+  if (!tok) return;
+  VAR.on = 0;
+  for (int64_t i = 0; i < VAR.npin; i++) sprout_release(VAR.pin[i], VAR.pinc[i]);
+  VAR.npin = 0;
+  int64_t used = 0;
+  for (sprout_chunk *c = VAR.first; c; c = c->next) { used += c->used; c->used = 0; }
+  if (used > VAR.peak) VAR.peak = used;
+#ifdef SPROUT_ARENA_CHECK
+  for (sprout_chunk *c = VAR.first, *nx; c; c = nx) { nx = c->next; free(c->base); free(c); }
+  VAR.first = 0; free(VAR.pin); free(VAR.pinc); VAR.pin = 0; VAR.pinc = 0; VAR.pincap = 0;
+#endif
+  VAR.cur = VAR.first;
+}
+int64_t sprout_arena_peak(void){ return VAR.peak; }
+#ifdef SPROUT_ARENA_STATS
+__attribute__((destructor)) static void sprout_arena_stats(void){ fprintf(stderr, "arena: most memory used by one block: %lld bytes\n", (long long)VAR.peak); }
+#endif
+/* a struct literal's counted field: arena structs pin heap values, heap ones own a reference */
+void sprout_field_init(int64_t *box, int64_t k, void *v, char c, _Bool own){
+  if (box[-2] == SPROUT_ARENA_RC) { if (!sprout_in_arena(v, c)) sprout_pin(v, c, own); }
+  else if (sprout_in_arena(v, c)) v = sprout_arena_keep(v, c, own);
+  else if (!own) sprout_retain(v, c);
+  box[k] = (int64_t)(intptr_t)v;
+}
+int64_t *sprout_struct_new(int64_t n, const char *d){
+  if (VAR.on) {
+    int64_t *b = sprout_arena_alloc((n + 2) * 8);
+    b[0] = SPROUT_ARENA_RC; b[1] = (int64_t)(intptr_t)d; memset(b + 2, 0, (size_t)n * 8); return b + 2;
+  }
+  return sprout_struct_heap(n, d);
+}
+void sprout_tx_log(int kind, void *p, int64_t i, char c);
+/* store into a slot owned by a variable; owned values transfer, others are retained */
+void sprout_set(void **slot, void *v, char c, _Bool own){ if (!own) sprout_retain(v, c); void *old = *slot; *slot = v; sprout_release(old, c); }
+/* a variable older than the arena it is set in: the value is lifted out of the arena */
+void sprout_set_out(void **slot, void *v, char c, _Bool own){ if (sprout_in_arena(v, c)) { v = sprout_arena_keep(v, c, own); own = 1; } sprout_set(slot, v, c, own); }
+/* globals and fields: inside a failure context the undo log takes the old reference */
+void sprout_set_logged_keep(void **slot, void *v, char c, _Bool own){
+  if (!own) sprout_retain(v, c);
+  if (TXD) sprout_tx_log(0, slot, 0, c); else sprout_release(*slot, c);
+  *slot = v;
+}
+void sprout_set_logged(void **slot, void *v, char c, _Bool own){
+  if (VAR.on) {
+    if (sprout_arena_mem(slot)) {   /* a field of an arena struct: holds no counted reference */
+      if (!sprout_in_arena(v, c)) sprout_pin(v, c, own);
+      sprout_tx_log(0, slot, 0, 0); *slot = v; return;
+    }
+    if (sprout_in_arena(v, c)) { v = sprout_arena_keep(v, c, own); own = 1; }
+  }
+  sprout_set_logged_keep(slot, v, c, own);
+}
+void sprout_set_elem(VA *a, int64_t i, void *v, char c, _Bool own){
+  if (sprout_in_arena(v, c)) { v = sprout_arena_keep(v, c, own); own = 1; }
+  if (!own) sprout_retain(v, c);
+  if (TXD) sprout_tx_log(2, a, i, c); else sprout_release((void *)(intptr_t)a->data[i], c);
+  a->data[i] = (int64_t)(intptr_t)v;
+}
+void sprout_arr_set_desc(VA *a, const char *d){ if (!a->ed) a->ed = d; }
+/* field-by-field overwrite of a struct (inout / for & assignment), logged for rollback */
+void sprout_struct_set(int64_t *dst, int64_t *src, const char *d, _Bool own){
+  const char *q = d + 1; while (*q != '{') q++; q++;
+  for (int k = 0; *q != '}'; k++) {
+    while (*q != '=') q++; q++;
+    if (counted_desc(q)) sprout_set_logged((void **)&dst[k], (void *)(intptr_t)src[k], *q, 0);
+    else { sprout_tx_log(0, &dst[k], 0, 0); dst[k] = src[k]; }
+    q = skip_desc(q) + 1;
+  }
+  if (own) sprout_release(src, 'S');
+}
+/* Copy a struct value: nested structs are copied, arrays inside are shared (retained).
+   Inside an arena the copy is an arena struct, which pins the heap values it shares. */
+int64_t *sprout_struct_clone(int64_t *box, const char *d){
+  if (!box) return box;
+  if (!VAR.on) return sprout_struct_lift(box, d);
+  int n = 0; const char *q = d + 1; while (*q != '{') q++; q++;
+  for (const char *r = q; *r != '}'; n++) { while (*r != '=') r++; r = skip_desc(r + 1) + 1; }
+  int64_t *c = sprout_struct_new(n ? n : 1, d);
+  for (int k = 0; *q != '}'; k++) {
+    while (*q != '=') q++; q++;
+    if (*q == 'S') c[k] = (int64_t)(intptr_t)sprout_struct_clone((int64_t *)(intptr_t)box[k], q);
+    else { c[k] = box[k]; if (counted_desc(q) && !sprout_in_arena((void *)(intptr_t)box[k], *q)) sprout_pin((void *)(intptr_t)box[k], *q, 0); }   /* arrays, maps and strings inside stay shared */
+    q = skip_desc(q) + 1;
+  }
+  return c;
+}
+VA *sprout_arr_new(int64_t n);
+VA *sprout_arr_fill_structs(int64_t n, int64_t *v, const char *d){   /* arrays live on the heap, so their structs do too */
+  if (n < 0) n = 0; VA *a = sprout_arr_new(n); a->ed = d;
+  for (int64_t i = 0; i < n; i++) a->data[i] = (int64_t)(intptr_t)sprout_struct_lift(v, d);
+  return a;
+}
+VA *sprout_arr_fill_c(int64_t n, void *v, const char *d){
+  if (n < 0) n = 0; VA *a = sprout_arr_new(n); a->ed = d;
+  v = sprout_arena_keep(v, *d, 0);
+  for (int64_t i = 0; i < n; i++) { sprout_retain(v, *d); a->data[i] = (int64_t)(intptr_t)v; }
+  sprout_release(v, *d);
+  return a;
+}
+/* pop a counted element: the array's reference moves to the caller. Inside a failure context
+   the array keeps it until commit, and the caller gets its own. */
+int64_t sprout_arr_pop_c(VA *a, char c){
+  int64_t v = a->data[a->len - 1];
+  if (TXD) { sprout_tx_log(5, a, a->len, c); sprout_retain((void *)(intptr_t)v, c); }
+  a->len--;
+  return v;
+}
+double sprout_now(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+VB *sprout_bytes_new(int64_t n){ if (n < 0) n = 0; VB *b = malloc(sizeof *b); b->len = n; b->data = calloc(n ? n : 1, 1); b->rc = 1; b->base = 0; return b; }
+VB *sprout_bytes_from_arr(VA *a){ VB *b = sprout_bytes_new(a->len); for (int64_t i = 0; i < a->len; i++) b->data[i] = (uint8_t)a->data[i]; return b; }   /* like Uint8Array.from: each number wraps to 0..255 */
+VB *sprout_bytes_from_ptr(const void *p, int64_t n){ VB *b = sprout_bytes_new(p ? n : 0); if (p && n > 0) memcpy(b->data, p, n); return b; }
+#include <ctype.h>
+VB *sprout_ptr_cell(void *p){ VB *b = sprout_bytes_new(8); memcpy(b->data, &p, 8); return b; }
+/* a slice views the same buffer (zero-copy) and holds the bytes that own it */
+VB *sprout_bytes_slice(VB *s, int64_t a, int64_t e){
+  if (a < 0 || e < a || e > s->len) return 0;
+  VB *b = malloc(sizeof *b); b->len = e - a; b->data = s->data + a; b->rc = 1; b->base = s->base && s->base != SPROUT_MAPPED ? s->base : s; b->base->rc++; return b;
+}
+VB *sprout_bytes_concat(VB *a, VB *c){ VB *b = sprout_bytes_new(a->len + c->len); memcpy(b->data, a->data, a->len); memcpy(b->data + a->len, c->data, c->len); return b; }
+_Bool sprout_bytes_eq(VB *a, VB *b){ return a->len == b->len && memcmp(a->data, b->data, a->len) == 0; }
+VB *sprout_read_file(const char *path){
+  FILE *f = fopen(path, "rb"); if (!f) return 0;
+  fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+  VB *b = sprout_bytes_new(n); if (n > 0 && fread(b->data, 1, n, f) != (size_t)n) { fclose(f); free(b->data); free(b); return 0; }
+  fclose(f); return b;
+}
+/* map_file: the OS pages the file in as it's read; nothing is copied. Private mapping: writes to
+   the bytes change this program's view only, never the file. */
+VB *sprout_map_file(const char *path){
+  int fd = open(path, O_RDONLY); if (fd < 0) return 0;
+  struct stat st; if (fstat(fd, &st) != 0) { close(fd); return 0; }
+  if (st.st_size == 0) { close(fd); return sprout_bytes_new(0); }
+  int flags = MAP_PRIVATE;
+#ifdef MAP_NORESERVE
+  flags |= MAP_NORESERVE;   /* don't reserve memory for the whole file up front, so files bigger than RAM map */
+#endif
+  void *m = mmap(0, (size_t)st.st_size, PROT_READ | PROT_WRITE, flags, fd, 0); close(fd);
+  if (m == MAP_FAILED) return sprout_read_file(path);
+  VB *b = malloc(sizeof *b); b->len = st.st_size; b->data = m; b->rc = 1; b->base = SPROUT_MAPPED; return b;
+}
+void sprout_write_file(const char *path, VB *b){ FILE *f = fopen(path, "wb"); if (!f) { fprintf(stderr, "runtime error: can't write %s\n", path); exit(1); } fwrite(b->data, 1, b->len, f); fclose(f); }
+_Bool sprout_exists(const char *path){ FILE *f = fopen(path, "rb"); if (f) fclose(f); return f != 0; }
+VA *sprout_arr_new(int64_t n){ VA *a = malloc(sizeof *a); a->len = n; a->cap = n > 4 ? n : 4; a->data = calloc(a->cap, 8); a->rc = 1; a->ed = 0; return a; }
+VA *sprout_arr_fill(int64_t n, int64_t v){ if (n < 0) n = 0; VA *a = sprout_arr_new(n); for (int64_t i = 0; i < n; i++) a->data[i] = v; return a; }
+void sprout_arr_push(VA *a, int64_t v){ if (a->len == a->cap) { a->cap *= 2; a->data = realloc(a->data, a->cap * 8); } a->data[a->len++] = v; }
+/* Undo log for failure contexts. Arrays are logged by (array, index), not address, so a later
+   reallocation can't make an undo write to stale memory. */
+/* kinds: 0 int64 at p, 1 byte at p, 2 array element (p = array, i = index), 3 array length,
+   4 push (length + the reused slot), 5 pop of a counted element. c != 0 marks a slot holding a
+   counted reference: the log owns the old reference until commit (released) or undo (restored). */
+typedef struct { int kind; char c; void *p; int64_t i, old; } UE;
+static UE *ulog; static int64_t ulen, ucap; int64_t sprout_tx_depth;
+int64_t sprout_tx_enter(void){ sprout_tx_depth++; TXD = sprout_tx_depth; return ulen; }
+static void sprout_commit_all(void){
+  for (int64_t k = 0; k < ulen; k++) { UE *e = &ulog[k]; if (e->c && e->kind != 4) sprout_release((void *)(intptr_t)e->old, e->c); }
+  ulen = 0;
+}
+void sprout_tx_ok(void){
+  if (--sprout_tx_depth == 0) { TXD = 0; sprout_commit_all(); sprout_flush_deferred(); } else TXD = sprout_tx_depth;
+}
+void sprout_tx_log(int kind, void *p, int64_t i, char c){
+  if (!sprout_tx_depth) return;
+  if (kind == 4) { VA *a = p; i = a->len; }   /* push: remember the length and the slot it reuses */
+  int64_t old = kind == 0 ? *(int64_t *)p : kind == 1 ? *(uint8_t *)p : kind == 2 ? ((VA *)p)->data[i]
+    : kind == 4 ? (i < ((VA *)p)->cap ? ((VA *)p)->data[i] : 0) : kind == 5 ? ((VA *)p)->data[i - 1] : ((VA *)p)->len;
+  if (kind == 4 && c && i >= ((VA *)p)->len) {}   /* slot past the end holds no reference */
+  if (ulen == ucap) { ucap = ucap ? ucap * 2 : 64; ulog = realloc(ulog, ucap * sizeof *ulog); }
+  ulog[ulen++] = (UE){ kind, c, p, i, old };
+}
+void sprout_tx_undo(int64_t mark){
+  while (ulen > mark) {
+    UE e = ulog[--ulen];
+    if (e.kind == 0) { if (e.c) sprout_release(*(void **)e.p, e.c); *(int64_t *)e.p = e.old; }
+    else if (e.kind == 1) *(uint8_t *)e.p = (uint8_t)e.old;
+    else if (e.kind == 2) { VA *a = e.p; if (e.c) sprout_release((void *)(intptr_t)a->data[e.i], e.c); a->data[e.i] = e.old; }
+    else if (e.kind == 4) { VA *a = e.p; if (e.c) sprout_release((void *)(intptr_t)a->data[e.i], e.c); a->data[e.i] = e.old; a->len = e.i; }
+    else if (e.kind == 5) { VA *a = e.p; a->len = e.i; }   /* the element is back in the array, which still owns it */
+    else ((VA *)e.p)->len = e.old;
+  }
+  if (--sprout_tx_depth == 0) { TXD = 0; sprout_commit_all(); sprout_flush_deferred(); } else TXD = sprout_tx_depth;
+}
+
+/*<runtime-text>*/
+/* ---- text output, strings and maps (copied into C_RUNTIME by tools/bundle.js) ----
+   A Sprout string is a char* to NUL-terminated UTF-8, so C functions take it directly. Just before
+   the bytes sits a header: { rc, len (bytes), u16 (length in UTF-16 units: what len() returns), hash }.
+   Indexes, slices and lengths count UTF-16 units, exactly like the JS backend; when u16 == len the
+   text is ASCII and everything takes the byte fast path. A lone surrogate (from char() or cutting a
+   pair) is kept in its 3-byte form, so every JS string has exactly one native spelling.
+   cap and owner make "s = s + x" in a loop append in place: owner is the variable that holds the
+   string and nobody else has read it since (every other read of a string variable clears owner), and
+   cap is the room behind the bytes. Outside failure contexts only, so rollback never sees it.
+   Strings are reference counted like arrays (type code 's'): rc < 0 marks a string that is never
+   freed (literals, one-character strings). Every builtin that returns a string returns a reference
+   of its own (+1), even when the result is one of its arguments, so callers can always take it. */
+#include <stddef.h>
+#include <wctype.h>
+#include <locale.h>
+typedef struct { int64_t rc, len, u16; uint64_t h; int64_t cap; void *owner; char d[]; } sprout_str;
+#define VS(p) ((sprout_str *)((char *)(p) - offsetof(sprout_str, d)))
+int64_t *sprout_str_rc(void *p){ return &VS(p)->rc; }
+void sprout_str_free(void *p){ free(VS(p)); }
+static char *sprout_keep(const char *p){ sprout_str *s = VS(p); if (s->rc >= 0) s->rc++; return (char *)p; }   /* hand out another reference */
+static void sprout_die(const char *m){ fflush(stdout); fprintf(stderr, "runtime error: %s\n", m); exit(1); }
+void sprout_fail_die(const char *what){ sprout_die(what); }
+
+/* All program output goes through sprout_emit, so str(x) and join() can capture it. */
+typedef struct { char *b; int64_t n, cap; } sprout_sb;
+static sprout_sb sprout_caps[64]; static int sprout_ncap = 0;
+static void sprout_sb_add(sprout_sb *s, const char *p, int64_t n){
+  if (s->n + n > s->cap) { int64_t c = s->cap ? s->cap : 64; while (c < s->n + n) c *= 2; s->b = realloc(s->b, (size_t)c); if (!s->b) sprout_die("out of memory"); s->cap = c; }
+  memcpy(s->b + s->n, p, (size_t)n); s->n += n;
+}
+void sprout_emit(const char *p, int64_t n){ if (sprout_ncap) sprout_sb_add(&sprout_caps[sprout_ncap - 1], p, n); else fwrite(p, 1, (size_t)n, stdout); }
+static void sprout_puts(const char *s){ sprout_emit(s, (int64_t)strlen(s)); }
+static const char *sprout_memmem(const char *h, int64_t hn, const char *n, int64_t nn){
+  if (nn == 0) return h;
+  for (const char *p = h, *end = h + hn - nn; p <= end; p++) { p = memchr(p, n[0], (size_t)(end - p + 1)); if (!p) return 0; if (!memcmp(p, n, (size_t)nn)) return p; }
+  return 0;
+}
+
+/* ---- making strings ---- */
+static int64_t sprout_u16_of(const unsigned char *p, int64_t n){
+  int64_t u = 0;
+  for (int64_t i = 0; i < n; ) { unsigned c = p[i]; int k = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4; u += k == 4 ? 2 : 1; i += k; }
+  return u;
+}
+/* A lone high surrogate followed by a lone low one is one character: join them into 4 bytes. */
+static int64_t sprout_fix_pairs(unsigned char *p, int64_t n){
+  if (!memchr(p, 0xED, (size_t)n)) return n;
+  int64_t o = 0;
+  for (int64_t i = 0; i < n; ) {
+    if (i + 6 <= n && p[i] == 0xED && (p[i+1] & 0xF0) == 0xA0 && p[i+3] == 0xED && (p[i+4] & 0xF0) == 0xB0) {
+      unsigned hi = 0xD000 | ((p[i+1] & 0x3F) << 6) | (p[i+2] & 0x3F), lo = 0xD000 | ((p[i+4] & 0x3F) << 6) | (p[i+5] & 0x3F);
+      unsigned cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+      p[o++] = 0xF0 | (cp >> 18); p[o++] = 0x80 | ((cp >> 12) & 0x3F); p[o++] = 0x80 | ((cp >> 6) & 0x3F); p[o++] = 0x80 | (cp & 0x3F); i += 6;
+    } else p[o++] = p[i++];
+  }
+  p[o] = 0; return o;
+}
+static sprout_str *sprout_raw_heap(int64_t n){
+  sprout_str *s = malloc(sizeof *s + (size_t)n + 1); if (!s) sprout_die("out of memory");
+  s->rc = 1; s->len = n; s->h = 0; s->cap = n; s->owner = 0; s->d[n] = 0; return s;
+}
+/* New strings come from the arena while one is on (rc -2: never counted, freed with the arena). */
+static sprout_str *sprout_raw(int64_t n){
+  if (!VAR.on) return sprout_raw_heap(n);
+  sprout_str *s = sprout_arena_alloc((int64_t)sizeof *s + n + 1);
+  s->rc = SPROUT_ARENA_RC; s->len = n; s->h = 0; s->cap = n; s->owner = 0; s->d[n] = 0; return s;
+}
+/* A heap copy (+1) of an arena string, for a place that outlives the arena. */
+char *sprout_str_lift(const char *p){
+  sprout_str *s = VS(p), *r = sprout_raw_heap(s->len);
+  memcpy(r->d, s->d, (size_t)s->len); r->u16 = s->u16; r->h = s->h; return r->d;
+}
+static char *sprout_done(sprout_str *s){ s->len = sprout_fix_pairs((unsigned char *)s->d, s->len); s->u16 = sprout_u16_of((unsigned char *)s->d, s->len); return s->d; }
+char *sprout_str_new(const char *p, int64_t n){ sprout_str *s = sprout_raw(n); memcpy(s->d, p, (size_t)n); return sprout_done(s); }
+static sprout_str *sprout_ascii1[128];
+static char *sprout_byte_str(unsigned char c){ if (!sprout_ascii1[c]) { sprout_str *s = sprout_raw_heap(1); s->d[0] = (char)c; sprout_done(s); s->rc = -1; sprout_ascii1[c] = s; } return sprout_ascii1[c]->d; }
+static struct { int64_t rc, len, u16; uint64_t h; int64_t cap; void *owner; char d[8]; } sprout_empty_s = { -1, 0, 0, 0, 0, 0, "" }, sprout_true_s = { -1, 4, 4, 0, 4, 0, "true" }, sprout_false_s = { -1, 5, 5, 0, 5, 0, "false" };
+#define SPROUT_EMPTY (sprout_empty_s.d)
+void sprout_cap_begin(void){ if (sprout_ncap == 64) sprout_die("output capture nested too deeply"); sprout_caps[sprout_ncap++].n = 0; }
+char *sprout_cap_end(void){ sprout_sb *s = &sprout_caps[--sprout_ncap]; return sprout_str_new(s->b ? s->b : "", s->n); }
+/* Text from C (a char* a library returned): copy it, since C often reuses the buffer. */
+char *sprout_ptr_str(const char *p){ return p ? sprout_str_new(p, (int64_t)strlen(p)) : SPROUT_EMPTY; }
+
+/* ---- UTF-16 views, for the rare non-ASCII index/slice/compare ---- */
+static unsigned sprout_cp_at(const unsigned char *p, int64_t *k){   /* decode one code point, set its byte length */
+  unsigned c = p[0];
+  if (c < 0x80) { *k = 1; return c; }
+  if (c < 0xE0) { *k = 2; return ((c & 0x1F) << 6) | (p[1] & 0x3F); }
+  if (c < 0xF0) { *k = 3; return ((c & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F); }
+  *k = 4; return ((c & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+}
+static uint16_t *sprout_to16(sprout_str *s){
+  uint16_t *u = malloc((size_t)(s->u16 + 1) * 2); if (!u) sprout_die("out of memory");
+  const unsigned char *p = (const unsigned char *)s->d; int64_t n = 0;
+  for (int64_t i = 0, k; i < s->len; i += k) {
+    unsigned cp = sprout_cp_at(p + i, &k);
+    if (cp >= 0x10000) { cp -= 0x10000; u[n++] = 0xD800 + (cp >> 10); u[n++] = 0xDC00 + (cp & 0x3FF); } else u[n++] = (uint16_t)cp;
+  }
+  return u;
+}
+static int sprout_put_cp(unsigned char *o, unsigned cp){
+  if (cp < 0x80) { o[0] = cp; return 1; }
+  if (cp < 0x800) { o[0] = 0xC0 | (cp >> 6); o[1] = 0x80 | (cp & 0x3F); return 2; }
+  if (cp < 0x10000) { o[0] = 0xE0 | (cp >> 12); o[1] = 0x80 | ((cp >> 6) & 0x3F); o[2] = 0x80 | (cp & 0x3F); return 3; }
+  o[0] = 0xF0 | (cp >> 18); o[1] = 0x80 | ((cp >> 12) & 0x3F); o[2] = 0x80 | ((cp >> 6) & 0x3F); o[3] = 0x80 | (cp & 0x3F); return 4;
+}
+static char *sprout_from16(const uint16_t *u, int64_t n){
+  sprout_str *s = sprout_raw(n * 3); unsigned char *o = (unsigned char *)s->d; int64_t k = 0;
+  for (int64_t i = 0; i < n; i++) {
+    unsigned c = u[i];
+    if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && u[i+1] >= 0xDC00 && u[i+1] < 0xE000) { c = 0x10000 + ((c - 0xD800) << 10) + (u[i+1] - 0xDC00); i++; }
+    k += sprout_put_cp(o + k, c);
+  }
+  s->len = k; s->d[k] = 0; s->u16 = n; return s->d;
+}
+
+/* ---- the string builtins (arguments and results are Sprout strings) ---- */
+int64_t sprout_str_len(const char *a){ return VS(a)->u16; }
+char *sprout_str_concat(const char *ap, const char *bp){
+  sprout_str *a = VS(ap), *b = VS(bp);
+  if (!a->len) return sprout_keep(bp); if (!b->len) return sprout_keep(ap);
+  sprout_str *s = sprout_raw(a->len + b->len); memcpy(s->d, a->d, (size_t)a->len); memcpy(s->d + a->len, b->d, (size_t)b->len);
+  if ((unsigned char)a->d[a->len - 1] >= 0x80 && (unsigned char)b->d[0] == 0xED) return sprout_done(s);   /* may join surrogates */
+  s->u16 = a->u16 + b->u16; return s->d;
+}
+/* x = x + b, where slot is x's variable (the caller stores the result back into it). In place only
+   when nobody else holds the string: the variable's own reference is the only one. */
+extern int64_t sprout_tx_depth;
+char *sprout_str_append(const char *ap, const char *bp, void *slot){
+  sprout_str *a = VS(ap), *b = VS(bp);
+  if (!b->len) return sprout_keep(ap);
+  int pair = a->len && (unsigned char)a->d[a->len - 1] >= 0x80 && (unsigned char)b->d[0] == 0xED;
+  if (!pair && a->owner == slot && a->rc == 1 && !sprout_tx_depth && a->len + b->len <= a->cap) {
+    memcpy(a->d + a->len, b->d, (size_t)b->len); a->len += b->len; a->u16 += b->u16; a->h = 0; a->d[a->len] = 0;
+    return sprout_keep(a->d);
+  }
+  int64_t n = a->len + b->len, cap = n < 16 ? 32 : n * 2;
+  sprout_str *s = malloc(sizeof *s + (size_t)cap + 1); if (!s) sprout_die("out of memory");
+  s->rc = 1; s->len = n; s->h = 0; s->cap = cap; s->owner = slot;
+  memcpy(s->d, a->d, (size_t)a->len); memcpy(s->d + a->len, b->d, (size_t)b->len); s->d[n] = 0;
+  if (pair) sprout_done(s); else s->u16 = a->u16 + b->u16;
+  return s->d;
+}
+int sprout_str_cmp(const char *ap, const char *bp){          /* UTF-16 code-unit order, like JavaScript */
+  sprout_str *a = VS(ap), *b = VS(bp);
+  if (a == b) return 0;
+  if (a->u16 == a->len && b->u16 == b->len) {
+    int64_t n = a->len < b->len ? a->len : b->len; int c = memcmp(a->d, b->d, (size_t)n);
+    return c ? (c < 0 ? -1 : 1) : (a->len < b->len ? -1 : a->len > b->len);
+  }
+  if (a->len == b->len && !memcmp(a->d, b->d, (size_t)a->len)) return 0;
+  uint16_t *x = sprout_to16(a), *y = sprout_to16(b); int64_t n = a->u16 < b->u16 ? a->u16 : b->u16; int r = 0;
+  for (int64_t i = 0; i < n && !r; i++) if (x[i] != y[i]) r = x[i] < y[i] ? -1 : 1;
+  if (!r) r = a->u16 < b->u16 ? -1 : a->u16 > b->u16;
+  free(x); free(y); return r;
+}
+_Bool sprout_str_eq(const char *ap, const char *bp){ sprout_str *a = VS(ap), *b = VS(bp); return a == b || (a->len == b->len && !memcmp(a->d, b->d, (size_t)a->len)); }
+char *sprout_str_at(const char *p, int64_t i){              /* s[i]: one UTF-16 unit; null = out of range */
+  sprout_str *s = VS(p);
+  if (i < 0 || i >= s->u16) return 0;
+  if (s->u16 == s->len) return sprout_byte_str((unsigned char)s->d[i]);
+  uint16_t *u = sprout_to16(s); char *r = sprout_from16(u + i, 1); free(u); return r;
+}
+char *sprout_str_slice(const char *p, int64_t a, int64_t b){   /* null = bad range (fails) */
+  sprout_str *s = VS(p);
+  if (a < 0 || a > b || b > s->u16) return 0;
+  if (a == b) return SPROUT_EMPTY;
+  if (a == 0 && b == s->u16) return sprout_keep(p);
+  if (s->u16 == s->len) { sprout_str *r = sprout_raw(b - a); memcpy(r->d, s->d + a, (size_t)(b - a)); r->u16 = b - a; return r->d; }
+  uint16_t *u = sprout_to16(s); char *r = sprout_from16(u + a, b - a); free(u); return r;
+}
+/* for c in s: code points, as JavaScript's string iterator does. *pos is a byte offset. */
+char *sprout_str_next(const char *p, int64_t *pos){
+  unsigned char c = (unsigned char)p[*pos];
+  int k = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+  char *r = k == 1 ? sprout_byte_str(c) : sprout_str_new(p + *pos, k);
+  *pos += k; return r;
+}
+int64_t sprout_str_bytes(const char *p){ return VS(p)->len; }
+int64_t sprout_str_find(const char *p, const char *q){       /* -1 = not found (fails) */
+  sprout_str *s = VS(p), *sub = VS(q);
+  if (!sub->len) return 0;
+  const char *at = sprout_memmem(s->d, s->len, sub->d, sub->len);
+  if (!at) return -1;
+  return s->u16 == s->len ? at - s->d : sprout_u16_of((const unsigned char *)s->d, at - s->d);
+}
+_Bool sprout_str_starts_with(const char *p, const char *q){ sprout_str *s = VS(p), *x = VS(q); return x->len <= s->len && !memcmp(s->d, x->d, (size_t)x->len); }
+_Bool sprout_str_ends_with(const char *p, const char *q){ sprout_str *s = VS(p), *x = VS(q); return x->len <= s->len && !memcmp(s->d + s->len - x->len, x->d, (size_t)x->len); }
+char *sprout_str_repeat(const char *p, int64_t n){
+  sprout_str *s = VS(p);
+  if (n <= 0 || !s->len) return SPROUT_EMPTY;
+  sprout_str *r = sprout_raw(s->len * n);
+  for (int64_t i = 0; i < n; i++) memcpy(r->d + i * s->len, s->d, (size_t)s->len);
+  if ((unsigned char)s->d[0] == 0xED) return sprout_done(r);
+  r->u16 = s->u16 * n; return r->d;
+}
+static int sprout_js_space(unsigned cp){                     /* String.prototype.trim's whitespace */
+  return cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 32 || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A)
+    || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF;
+}
+static void sprout_trim_range(sprout_str *s, int64_t *a, int64_t *b){
+  const unsigned char *p = (const unsigned char *)s->d; int64_t i = 0, j = s->len, k;
+  while (i < j && sprout_js_space(sprout_cp_at(p + i, &k))) i += k;
+  while (j > i) { int64_t q = j - 1; while (q > i && (p[q] & 0xC0) == 0x80) q--; if (!sprout_js_space(sprout_cp_at(p + q, &k))) break; j = q; }
+  *a = i; *b = j;
+}
+char *sprout_str_trim(const char *p){
+  sprout_str *s = VS(p); int64_t a, b; sprout_trim_range(s, &a, &b);
+  return a == 0 && b == s->len ? sprout_keep(p) : sprout_str_new(s->d + a, b - a);
+}
+static char *sprout_case(const char *src, int up){
+  sprout_str *s = VS(src), *r = sprout_raw(s->len * 3); unsigned char *o = (unsigned char *)r->d; int64_t n = 0;
+  const unsigned char *p = (const unsigned char *)s->d;
+  for (int64_t i = 0, k; i < s->len; i += k) {
+    unsigned c = sprout_cp_at(p + i, &k);
+    if (c < 0x80) { o[n++] = up ? (c >= 'a' && c <= 'z' ? c - 32 : c) : (c >= 'A' && c <= 'Z' ? c + 32 : c); continue; }
+    if (up && c == 0xDF) { o[n++] = 'S'; o[n++] = 'S'; continue; }      /* German sharp s, as JavaScript does */
+    if (c >= 0xD800 && c < 0xE000) { memcpy(o + n, p + i, (size_t)k); n += k; continue; }
+    n += sprout_put_cp(o + n, (unsigned)(up ? towupper((wint_t)c) : towlower((wint_t)c)));
+  }
+  r->len = n; r->d[n] = 0; return sprout_done(r);
+}
+char *sprout_str_upper(const char *s){ return sprout_case(s, 1); }
+char *sprout_str_lower(const char *s){ return sprout_case(s, 0); }
+char *sprout_str_char(int64_t c){                            /* String.fromCodePoint */
+  if (c < 0 || c > 0x10FFFF) sprout_die("char(): not a valid code point");
+  if (c < 0x80) return sprout_byte_str((unsigned char)c);
+  unsigned char b[4]; int k = sprout_put_cp(b, (unsigned)c); return sprout_str_new((char *)b, k);
+}
+int64_t sprout_str_code(const char *p){ sprout_str *s = VS(p); int64_t k; return s->len ? (int64_t)sprout_cp_at((const unsigned char *)s->d, &k) : -1; }
+VA *sprout_arr_new(int64_t n);
+void sprout_arr_push(VA *a, int64_t v);
+static void sprout_push_str(VA *a, char *s){ union { int64_t i; void *p; } u; u.p = sprout_in_arena(s, 's') ? sprout_str_lift(s) : s; sprout_arr_push(a, u.i); }   /* arrays live on the heap */
+VA *sprout_str_split(const char *sp, const char *sepp){
+  sprout_str *s = VS(sp), *sep = VS(sepp); VA *a = sprout_arr_new(0); a->ed = "s";
+  if (!sep->len) { for (int64_t i = 0; i < s->u16; i++) sprout_push_str(a, sprout_str_at(sp, i)); return a; }   /* "" splits into UTF-16 units */
+  const char *p = s->d, *end = s->d + s->len;
+  for (;;) {
+    const char *q = (end - p >= sep->len) ? sprout_memmem(p, end - p, sep->d, sep->len) : 0;
+    if (!q) { sprout_push_str(a, sprout_str_new(p, end - p)); return a; }
+    sprout_push_str(a, sprout_str_new(p, q - p)); p = q + sep->len;
+  }
+}
+char *sprout_str_join(VA *xs, const char *sepp){             /* join for [str] */
+  sprout_str *sep = VS(sepp); int64_t n = 0;
+  for (int64_t i = 0; i < xs->len; i++) n += VS((char *)(intptr_t)xs->data[i])->len + (i ? sep->len : 0);
+  sprout_str *r = sprout_raw(n); char *o = r->d;
+  for (int64_t i = 0; i < xs->len; i++) {
+    sprout_str *x = VS((char *)(intptr_t)xs->data[i]);
+    if (i) { memcpy(o, sep->d, (size_t)sep->len); o += sep->len; }
+    memcpy(o, x->d, (size_t)x->len); o += x->len;
+  }
+  return sprout_done(r);
+}
+char *sprout_str_replace(const char *s, const char *a, const char *b){   /* s.split(a).join(b) */
+  VA *parts = sprout_str_split(s, a); char *r = sprout_str_join(parts, b); sprout_release(parts, 'a'); return r;
+}
+
+/* to_int: the JS backend's rules (trim, drop _, optional sign, then 0x / 0b / 0o or decimal digits). */
+int64_t sprout_to_int(const char *sp, _Bool *ok){
+  sprout_str *s = VS(sp); int64_t a, b; sprout_trim_range(s, &a, &b);
+  char buf[128]; int64_t n = 0; *ok = 0;
+  for (int64_t i = a; i < b; i++) { if (s->d[i] == '_') continue; if (n == 127) return 0; buf[n++] = s->d[i]; }
+  buf[n] = 0; if (!n) return 0;
+  int neg = 0; char *p = buf; if (*p == '-' || *p == '+') { neg = *p == '-'; p++; }
+  int base = 10;
+  if (p[0] == '0' && (p[1] == 'x' || p[1] == 'b' || p[1] == 'o')) { base = p[1] == 'x' ? 16 : p[1] == 'b' ? 2 : 8; p += 2; }
+  if (!*p) return 0;
+  uint64_t v = 0; int big = 0;
+  for (; *p; p++) {
+    int d = *p >= '0' && *p <= '9' ? *p - '0' : *p >= 'a' && *p <= 'f' ? *p - 'a' + 10 : *p >= 'A' && *p <= 'F' ? *p - 'A' + 10 : 99;
+    if (d >= base) return 0;
+    if (v > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) big = 1; else v = v * (uint64_t)base + (uint64_t)d;
+  }
+  *ok = 1;
+  if (big || v > (uint64_t)INT64_MAX) return neg ? INT64_MIN : INT64_MAX;
+  return neg ? -(int64_t)v : (int64_t)v;
+}
+/* to_float: decimal with optional exponent, or inf / nan (the JS backend's rules) */
+double sprout_to_float(const char *sp, _Bool *ok){
+  sprout_str *s = VS(sp); int64_t a, b; sprout_trim_range(s, &a, &b);
+  char buf[512]; int64_t n = b - a; *ok = 0; if (n <= 0 || n > 510) return 0;
+  memcpy(buf, s->d + a, (size_t)n); buf[n] = 0;
+  char *p = buf; int neg = 0; if (*p == '-' || *p == '+') { neg = *p == '-'; p++; }
+  if (!strcmp(p, "inf")) { *ok = 1; return neg ? -INFINITY : INFINITY; }
+  if (!strcmp(p, "nan")) { *ok = 1; return NAN; }
+  int digits = 0, i = 0;
+  while (p[i] >= '0' && p[i] <= '9') { i++; digits++; }
+  if (p[i] == '.') { i++; while (p[i] >= '0' && p[i] <= '9') { i++; digits++; } }
+  if (!digits) return 0;
+  if (p[i] == 'e' || p[i] == 'E') { i++; if (p[i] == '+' || p[i] == '-') i++; if (!(p[i] >= '0' && p[i] <= '9')) return 0; while (p[i] >= '0' && p[i] <= '9') i++; }
+  if (p[i]) return 0;
+  *ok = 1; return strtod(buf, 0);
+}
+/* int("...") is JavaScript's parseInt, with NaN read as 0 */
+int64_t sprout_str_parse_int(const char *sp){
+  sprout_str *s = VS(sp); int64_t a, b; sprout_trim_range(s, &a, &b);
+  const char *p = s->d + a, *e = s->d + b; int neg = 0, base = 10;
+  if (p < e && (*p == '-' || *p == '+')) { neg = *p == '-'; p++; }
+  if (e - p >= 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { base = 16; p += 2; }
+  double v = 0; int any = 0;
+  for (; p < e; p++) {
+    int c = *p | 32, d = *p >= '0' && *p <= '9' ? *p - '0' : c >= 'a' && c <= 'z' ? c - 'a' + 10 : 99;
+    if (d >= base) break; v = v * base + d; any = 1;
+  }
+  if (!any) return 0;
+  v = neg ? -v : v;
+  return v >= 9.2233720368547758e18 ? INT64_MAX : v <= -9.2233720368547758e18 ? INT64_MIN : (int64_t)v;
+}
+/* float("...") is JavaScript's Number(...) */
+double sprout_str_number(const char *sp){
+  sprout_str *s = VS(sp); int64_t a, b; sprout_trim_range(s, &a, &b);
+  int64_t n = b - a; if (!n) return 0;
+  char buf[512]; if (n > 510) return NAN; memcpy(buf, s->d + a, (size_t)n); buf[n] = 0;
+  char *p = buf;
+  if (p[0] == '0' && ((p[1] | 32) == 'x' || (p[1] | 32) == 'o' || (p[1] | 32) == 'b')) {
+    int base = (p[1] | 32) == 'x' ? 16 : (p[1] | 32) == 'o' ? 8 : 2; double v = 0; p += 2; if (!*p) return NAN;
+    for (; *p; p++) { int c = *p | 32, d = *p >= '0' && *p <= '9' ? *p - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 99; if (d >= base) return NAN; v = v * base + d; }
+    return v;
+  }
+  int neg = 0; if (*p == '-' || *p == '+') { neg = *p == '-'; p++; }
+  if (!strcmp(p, "Infinity")) return neg ? -INFINITY : INFINITY;
+  int digits = 0, i = 0;
+  while (p[i] >= '0' && p[i] <= '9') { i++; digits++; }
+  if (p[i] == '.') { i++; while (p[i] >= '0' && p[i] <= '9') { i++; digits++; } }
+  if (!digits) return NAN;
+  if (p[i] == 'e' || p[i] == 'E') { i++; if (p[i] == '+' || p[i] == '-') i++; if (!(p[i] >= '0' && p[i] <= '9')) return NAN; while (p[i] >= '0' && p[i] <= '9') i++; }
+  if (p[i]) return NAN;
+  return strtod(buf, 0);
+}
+
+/* ---- numbers and values as text ---- */
+char *sprout_str_of_int(int64_t x){
+  char b[24], *p = b + 24; uint64_t u = x < 0 ? -(uint64_t)x : (uint64_t)x;
+  do { *--p = (char)('0' + u % 10); u /= 10; } while (u);
+  if (x < 0) *--p = '-';
+  if (b + 24 - p == 1) return sprout_byte_str((unsigned char)*p);
+  sprout_str *s = sprout_raw(b + 24 - p); memcpy(s->d, p, (size_t)s->len); s->u16 = s->len; return s->d;
+}
+char *sprout_str_of_float(double x){ char b[64]; fmt_f(b, sizeof b, x); return sprout_str_new(b, (int64_t)strlen(b)); }     /* str(x): 2.0 */
+char *sprout_str_of_float_js(double x){ char b[64]; fmt_js(b, sizeof b, x); return sprout_str_new(b, (int64_t)strlen(b)); }  /* "" + x: 2 */
+char *sprout_str_of_bool(_Bool b){ return b ? sprout_true_s.d : sprout_false_s.d; }
+static void print_val(int64_t bits, const char *d);
+char *sprout_str_of_val(int64_t bits, const char *d){ sprout_cap_begin(); print_val(bits, d); return sprout_cap_end(); }
+char *sprout_join_vals(VA *xs, const char *sep, const char *d){   /* join for arrays of non-strings */
+  sprout_cap_begin();
+  for (int64_t i = 0; i < xs->len; i++) { if (i) sprout_emit(sep, VS(sep)->len); print_val(xs->data[i], d); }
+  return sprout_cap_end();
+}
+
+/* ---- bytes <-> text ---- */
+VB *sprout_bytes_from_ptr(const void *p, int64_t n);
+VB *sprout_bytes_of(const char *s){ return sprout_bytes_from_ptr(s, VS(s)->len); }
+/* text(b) decodes like TextDecoder: each invalid sequence becomes U+FFFD */
+char *sprout_text(VB *b){
+  sprout_str *r = sprout_raw(b->len * 3); const unsigned char *p = b->data; unsigned char *o = (unsigned char *)r->d; int64_t n = 0, i = 0;
+  while (i < b->len) {
+    unsigned c = p[i]; int need = 0; unsigned cp = 0, lo = 0x80, hi = 0xBF;
+    if (c < 0x80) { o[n++] = c; i++; continue; }
+    if (c >= 0xC2 && c <= 0xDF) { need = 1; cp = c & 0x1F; }
+    else if (c >= 0xE0 && c <= 0xEF) { need = 2; cp = c & 0x0F; if (c == 0xE0) lo = 0xA0; if (c == 0xED) hi = 0x9F; }
+    else if (c >= 0xF0 && c <= 0xF4) { need = 3; cp = c & 0x07; if (c == 0xF0) lo = 0x90; if (c == 0xF4) hi = 0x8F; }
+    else { o[n++] = 0xEF; o[n++] = 0xBF; o[n++] = 0xBD; i++; continue; }
+    int64_t j = i + 1; int good = 1;
+    for (int k = 0; k < need; k++, j++) {
+      if (j >= b->len || p[j] < lo || p[j] > hi) { good = 0; break; }
+      cp = (cp << 6) | (p[j] & 0x3F); lo = 0x80; hi = 0xBF;
+    }
+    if (good) { n += sprout_put_cp(o + n, cp); i = j; }
+    else { o[n++] = 0xEF; o[n++] = 0xBF; o[n++] = 0xBD; i = j; }
+  }
+  r->len = n; r->d[n] = 0; r->u16 = sprout_u16_of((unsigned char *)r->d, n); return r->d;
+}
+void sprout_write_file_str(const char *path, const char *s){ FILE *f = fopen(path, "wb"); if (!f) { fprintf(stderr, "runtime error: can't write %s\n", path); exit(1); } fwrite(s, 1, (size_t)VS(s)->len, f); fclose(f); }
+
+/* ---- printing ---- */
+void sprout_print_s(const char *s){ if (s) sprout_emit(s, VS(s)->len); }
+static void print_quoted(const char *sp){                   /* JSON.stringify(s) */
+  sprout_str *s = VS(sp); sprout_emit("\"", 1);
+  const unsigned char *p = (const unsigned char *)s->d; int64_t run = 0;
+  for (int64_t i = 0; i < s->len; i++) {
+    unsigned c = p[i]; char esc[8]; int en = 0;
+    if (c == '"') { esc[0] = '\\'; esc[1] = '"'; en = 2; }
+    else if (c == '\\') { esc[0] = '\\'; esc[1] = '\\'; en = 2; }
+    else if (c < 0x20) {
+      const char *named = c == 8 ? "\\b" : c == 9 ? "\\t" : c == 10 ? "\\n" : c == 12 ? "\\f" : c == 13 ? "\\r" : 0;
+      if (named) { memcpy(esc, named, 2); en = 2; } else en = snprintf(esc, sizeof esc, "\\u%04x", c);
+    } else if (c == 0xED && i + 2 < s->len && (p[i+1] & 0xE0) == 0xA0) {   /* lone surrogate */
+      en = snprintf(esc, sizeof esc, "\\u%04x", 0xD000 | ((p[i+1] & 0x3F) << 6) | (p[i+2] & 0x3F));
+      sprout_emit((const char *)p + i - run, run); run = 0; sprout_emit(esc, en); i += 2; continue;
+    }
+    if (en) { sprout_emit((const char *)p + i - run, run); run = 0; sprout_emit(esc, en); } else run++;
+  }
+  sprout_emit((const char *)p + s->len - run, run);
+  sprout_emit("\"", 1);
+}
+
+/* ---- maps: str keys, insertion-ordered (like a JS Map), 8-byte value slots like arrays ----
+   Maps are reference counted like arrays (code 'm'); ed describes the values once one is stored,
+   so a freed map releases counted values (structs, arrays, maps, strings). Each entry holds a
+   reference to its key, kept after a remove until the entry is dropped (grow) or the map is freed.
+   Inside a failure context every change is logged, and the old arrays stay alive. */
+typedef struct { char *k; uint64_t h; int64_t v; int64_t live; } sprout_ent;
+typedef struct sprout_map { int64_t count, n, cap; sprout_ent *e; int64_t *ix; int64_t icap; int64_t rc; const char *ed; } sprout_map;
+int64_t *sprout_map_rc(void *m){ return &((sprout_map *)m)->rc; }
+static uint64_t sprout_hash(const char *p){
+  sprout_str *s = VS(p);
+  if (s->h) return s->h;
+  uint64_t h = 1469598103934665603ULL; for (int64_t i = 0; i < s->len; i++) { h ^= (unsigned char)s->d[i]; h *= 1099511628211ULL; }
+  return s->h = h | 1;
+}
+sprout_map *sprout_map_new(void){ sprout_map *m = calloc(1, sizeof *m); if (!m) sprout_die("out of memory"); m->rc = 1; return m; }
+void sprout_map_free(void *p){
+  sprout_map *m = p;
+  if (m->ed && counted_desc(m->ed)) for (int64_t i = 0; i < m->n; i++) if (m->e[i].live) release_bits(m->e[i].v, m->ed);
+  for (int64_t i = 0; i < m->n; i++) sprout_release(m->e[i].k, 's');
+  free(m->e); free(m->ix); free(m);
+}
+static int64_t sprout_map_find(sprout_map *m, const char *k, uint64_t h, int64_t *slot){
+  if (!m->icap) { *slot = -1; return -1; }
+  for (int64_t j = (int64_t)(h & (uint64_t)(m->icap - 1)); ; j = (j + 1) & (m->icap - 1)) {
+    int64_t x = m->ix[j];
+    if (x < 0) { *slot = j; return -1; }
+    sprout_ent *e = &m->e[x];
+    if (e->live && e->h == h && (e->k == k || sprout_str_eq(e->k, k))) { *slot = j; return x; }
+  }
+}
+/* Grow (dropping removed entries). Inside a failure context the old arrays stay alive and every
+   header field is logged, so a failure puts the map back exactly as it was. */
+static void sprout_map_grow(sprout_map *m){
+  int64_t cap = 8; while (cap < m->count * 2 + 2) cap *= 2;
+  int64_t icap = cap * 2;
+  for (int k = 0; k < 6; k++) sprout_tx_log(0, (int64_t *)m + k, 0, 0);
+  sprout_ent *e = calloc((size_t)cap, sizeof *e); int64_t *ix = malloc((size_t)icap * 8); if (!e || !ix) sprout_die("out of memory");
+  memset(ix, 0xFF, (size_t)icap * 8);
+  int64_t n = 0;
+  if (!sprout_tx_depth) for (int64_t i = 0; i < m->n; i++) if (!m->e[i].live) sprout_release(m->e[i].k, 's');   /* dropped entries */
+  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live) {
+    e[n] = m->e[i];
+    int64_t j = (int64_t)(e[n].h & (uint64_t)(icap - 1)); while (ix[j] >= 0) j = (j + 1) & (icap - 1);
+    ix[j] = n++;
+  }
+  if (!sprout_tx_depth) { free(m->e); free(m->ix); }   /* (a few bytes leak if a grow is rolled back) */
+  m->e = e; m->ix = ix; m->icap = icap; m->cap = cap; m->n = n;
+}
+int64_t *sprout_map_get(sprout_map *m, const char *k){        /* the value slot; null = missing (fails) */
+  int64_t s, x = sprout_map_find(m, k, sprout_hash(k), &s); return x < 0 ? 0 : &m->e[x].v;
+}
+_Bool sprout_map_has(sprout_map *m, const char *k){ return sprout_map_get(m, k) != 0; }
+/* m[k] = ...: the slot, made (holding 0) if missing. d describes the values. */
+int64_t *sprout_map_slot(sprout_map *m, const char *k, const char *d){
+  if (!m->ed) m->ed = d;
+  uint64_t h = sprout_hash(k); int64_t s, x = sprout_map_find(m, k, h, &s);
+  if (x >= 0) return &m->e[x].v;
+  if (m->n == m->cap || (m->n + 1) * 2 > m->icap) { sprout_map_grow(m); sprout_map_find(m, k, h, &s); }
+  sprout_tx_log(0, &m->count, 0, 0); sprout_tx_log(0, &m->n, 0, 0); sprout_tx_log(0, &m->ix[s], 0, 0);
+  sprout_ent *e = &m->e[m->n]; e->k = 0; sprout_tx_log(0, &e->k, 0, 's');   /* the entry's key reference: dropped again on undo */
+  e->k = sprout_in_arena((void *)k, 's') ? sprout_str_lift(k) : sprout_keep(k); e->h = h; e->v = 0; e->live = 1;   /* maps live on the heap */
+  m->ix[s] = m->n++; m->count++;
+  return &e->v;
+}
+/* Store a plain (uncounted) value into a slot, logged for rollback. */
+void sprout_map_put(int64_t *slot, int64_t v){ sprout_tx_log(0, slot, 0, 0); *slot = v; }
+void sprout_map_remove(sprout_map *m, const char *k){
+  int64_t s, x = sprout_map_find(m, k, sprout_hash(k), &s); if (x < 0) return;
+  sprout_ent *e = &m->e[x];
+  char c = m->ed && counted_desc(m->ed) ? *m->ed : 0;
+  sprout_tx_log(0, &e->live, 0, 0); sprout_tx_log(0, &m->count, 0, 0);
+  if (c) { if (sprout_tx_depth) sprout_tx_log(0, &e->v, 0, c); else sprout_release((void *)(intptr_t)e->v, c); e->v = 0; }
+  e->live = 0; m->count--;
+}
+int64_t sprout_map_len(sprout_map *m){ return m->count; }
+VA *sprout_map_keys(sprout_map *m){
+  VA *a = sprout_arr_new(0); a->ed = "s";
+  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live) sprout_push_str(a, sprout_keep(m->e[i].k));
+  return a;
+}
+VA *sprout_map_values(sprout_map *m){                          /* a new array sharing the values (counted ones retained) */
+  VA *a = sprout_arr_new(0);
+  char c = m->ed && counted_desc(m->ed) ? *m->ed : 0;
+  if (c) a->ed = m->ed;
+  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live) { if (c) sprout_retain((void *)(intptr_t)m->e[i].v, c); sprout_arr_push(a, m->e[i].v); }
+  return a;
+}
+static void print_map(struct sprout_map *m, const char *d){
+  sprout_emit("{", 1); int first = 1;
+  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live) {
+    if (!first) sprout_emit(", ", 2); first = 0;
+    print_quoted(m->e[i].k); sprout_emit(": ", 2); print_val(m->e[i].v, d);
+  }
+  sprout_emit("}", 1);
+}
+__attribute__((constructor)) static void sprout_init_locale(void){ setlocale(LC_CTYPE, "C.UTF-8"); }
+/* concat and slice on arrays: new arrays, like the JS backend; counted elements are shared (retained) */
+static VA *sprout_arr_share(VA *r, VA *from){
+  if (from->ed && counted_desc(from->ed)) { r->ed = from->ed; for (int64_t i = 0; i < r->len; i++) sprout_retain((void *)(intptr_t)r->data[i], *from->ed); }
+  return r;
+}
+VA *sprout_arr_concat(VA *a, VA *b){ VA *r = sprout_arr_new(a->len + b->len); memcpy(r->data, a->data, (size_t)a->len * 8); memcpy(r->data + a->len, b->data, (size_t)b->len * 8); return sprout_arr_share(r, a->ed ? a : b); }
+VA *sprout_arr_slice(VA *a, int64_t i, int64_t j){ if (i < 0 || i > j || j > a->len) return 0; VA *r = sprout_arr_new(j - i); memcpy(r->data, a->data + i, (size_t)(j - i) * 8); return sprout_arr_share(r, a); }
+/* ---- Python bridge (std/py), linked only when a program uses it: sprout build adds -DSPROUT_PYTHON
+   and python3-config's flags. One interpreter per program; code and values cross as text. ---- */
+#ifdef SPROUT_PYTHON
+#include <Python.h>
+static PyObject *sprout_py_g; static char *sprout_py_last;
+static void sprout_py_init(void){
+  if (!Py_IsInitialized()) Py_InitializeEx(0);
+  if (!sprout_py_g) { PyObject *m = PyImport_AddModule("__main__"); sprout_py_g = PyModule_GetDict(m); }
+}
+static void sprout_py_fail(void){
+  PyObject *t, *v, *tb; PyErr_Fetch(&t, &v, &tb); PyErr_NormalizeException(&t, &v, &tb);
+  PyObject *s = v ? PyObject_Str(v) : 0; const char *msg = s ? PyUnicode_AsUTF8(s) : "error";
+  const char *name = t ? ((PyTypeObject *)t)->tp_name : "Error";
+  free(sprout_py_last); size_t n = strlen(name) + strlen(msg ? msg : "") + 3; sprout_py_last = malloc(n); snprintf(sprout_py_last, n, "%s: %s", name, msg ? msg : "");
+  Py_XDECREF(s); Py_XDECREF(t); Py_XDECREF(v); Py_XDECREF(tb);
+}
+_Bool sprout_py_exec(const char *code){
+  sprout_py_init(); PyObject *r = PyRun_String(code, Py_file_input, sprout_py_g, sprout_py_g);
+  if (!r) { sprout_py_fail(); return 0; } Py_DECREF(r); return 1;
+}
+char *sprout_py_eval(const char *expr, _Bool as_json){
+  sprout_py_init(); PyObject *r = PyRun_String(expr, Py_eval_input, sprout_py_g, sprout_py_g);
+  if (!r) { sprout_py_fail(); return 0; }
+  PyObject *s = 0;
+  if (as_json) { PyObject *json = PyImport_ImportModule("json"); s = json ? PyObject_CallMethod(json, "dumps", "O", r) : 0; Py_XDECREF(json); }
+  else s = PyObject_Str(r);
+  Py_DECREF(r);
+  if (!s) { sprout_py_fail(); return 0; }
+  Py_ssize_t n; const char *u = PyUnicode_AsUTF8AndSize(s, &n);
+  char *out = u ? sprout_str_new(u, (int64_t)n) : 0; Py_DECREF(s); if (!out) sprout_py_fail(); return out;
+}
+_Bool sprout_py_set(const char *name, const char *json_text){
+  sprout_py_init(); PyObject *json = PyImport_ImportModule("json");
+  PyObject *v = json ? PyObject_CallMethod(json, "loads", "s", json_text) : 0; Py_XDECREF(json);
+  if (!v) { sprout_py_fail(); return 0; }
+  int bad = PyDict_SetItemString(sprout_py_g, name, v); Py_DECREF(v);
+  if (bad) { sprout_py_fail(); return 0; } return 1;
+}
+char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : ""; return sprout_str_new(e, (int64_t)strlen(e)); }
+#endif
+/*</runtime-text>*/
+`;
+
+  V.genLLVM = genLLVM; V.nativeReport = nativeReport; V.C_RUNTIME = C_RUNTIME;
+})(globalThis.Sprout = globalThis.Sprout || {});

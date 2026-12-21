@@ -1,0 +1,64 @@
+#!/usr/bin/env node
+// Sprout's tests: every example runs on the JS backend (with WebAssembly for typed code) and its
+// output must match tests/expected; every file in examples/verify must prove (or fail to prove)
+// exactly as tests/expected says; with clang installed, native builds must match too.
+//   node tests/run.js            check everything
+//   node tests/run.js --update   rewrite tests/expected from the current build
+// The standard library (std/*.sp) must prove completely: its proven checks are dropped.
+const fs = require('fs'), path = require('path'), cp = require('child_process');
+const S = require('../src/load.js');
+const root = path.join(__dirname, '..'), exp = path.join(__dirname, 'expected');
+const update = process.argv.includes('--update');
+const norm = (s) => s.replace(/\d+(\.\d+)? ms/g, 'N ms');   // timings differ run to run
+const sample = () => Object.fromEntries(Object.entries(S.SAMPLE_FILES || {}).map(([k, v]) => [k, Uint8Array.from(Buffer.from(v, 'base64'))]));
+const hasClang = cp.spawnSync('clang', ['--version']).status === 0;
+let pass = 0, fail = 0;
+function check(name, got) {
+  const f = path.join(exp, name);
+  if (update) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, got); pass++; return; }
+  const want = fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : null;
+  if (want === got) { pass++; return; }
+  fail++; console.log(`FAIL ${name}\n--- expected\n${want}\n--- got\n${got}`);
+}
+function native(code) {
+  const c = S.compile(code, { official: true }); if (c.errors.length) return null;
+  const rep = S.nativeReport(c.ast); if (!rep.ok) return null;
+  const d = fs.mkdtempSync('/tmp/sprout-');
+  fs.writeFileSync(d + '/p.ll', rep.ir); fs.writeFileSync(d + '/rt.c', S.C_RUNTIME);
+  const b = cp.spawnSync('clang', ['-O2', '-w', '-Wno-override-module', '-o', d + '/a.out', d + '/p.ll', d + '/rt.c', '-lm', ...(rep.libs || []).map((l) => '-l' + l)], { encoding: 'utf8' });
+  if (b.status) return null;   // a C library the machine doesn't have
+  const o = cp.spawnSync(d + '/a.out', { encoding: 'utf8', cwd: d, timeout: 60000 });
+  return norm((o.stdout + o.stderr).trim()) + `\n[exit ${o.status}]\n`;
+}
+(async () => {
+  const dir = path.join(root, 'examples');
+  for (const f of fs.readdirSync(dir).filter((f) => f.endsWith('.sp')).sort()) {
+    const code = fs.readFileSync(path.join(dir, f), 'utf8'), lines = [];
+    try {
+      const r = await S.run(code, { fs: S.memoryFS(sample()), official: true, out: (s) => lines.push(s) });
+      if (r.errors && r.errors.length) lines.push('ERRORS: ' + r.errors.map((e) => e.message).join(' | '));
+    } catch (e) { lines.push('RUNTIME: ' + (e.message || e)); }
+    check(`run/${f}.out`, norm(lines.join('\n')) + '\n');
+    if (hasClang && !code.startsWith('# native-only')) { const n = native(code); if (n !== null) check(`native/${f}.out`, n); }
+  }
+  const vdir = path.join(dir, 'verify');
+  for (const f of fs.readdirSync(vdir).filter((f) => f.endsWith('.sp')).sort()) {
+    const code = fs.readFileSync(path.join(vdir, f), 'utf8');
+    const c = S.compile(code, { official: true });
+    const v = S.verifyAll(c.ast, code, f);
+    check(`verify/${f}.out`, v.lines.map((l) => l.text).join('\n') + '\n');
+  }
+  // the standard library skips its own runtime checks, so every std module must prove completely
+  const sdir = path.join(root, 'std');
+  for (const f of fs.readdirSync(sdir).filter((f) => f.endsWith('.sp')).sort()) {
+    const code = fs.readFileSync(path.join(sdir, f), 'utf8');
+    const c = S.compile(code, { official: true });
+    const v = S.verifyAll(c.ast, code, f);
+    const unproven = v.broken + v.unknown, skipped = v.gen.fns.filter((x) => x.status !== 'verified').length;
+    const ends = v.ending === v.gen.fns.length;
+    if (!unproven && !skipped && ends) pass++;
+    else { fail++; console.log(`FAIL std/${f}: ${unproven} unproven, ${skipped} not verifiable, ${v.gen.fns.length - v.ending} not proven to terminate\n` + v.lines.map((l) => l.text).join('\n')); }
+  }
+  console.log(`${pass} passed, ${fail} failed${hasClang ? '' : ' (no clang: native builds skipped)'}`);
+  process.exit(fail ? 1 : 0);
+})();

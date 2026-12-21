@@ -1,0 +1,6 @@
+points inside the Mandelbrot set: 30526 30526
+primes below 200000: 17984 17984
+3 Mandelbrot frames  typed (WebAssembly): N ms   untyped (JavaScript): N ms
+primes               typed (WebAssembly): N ms   untyped (JavaScript): N ms
+particles, mean height: 12948 12948
+100 particle steps   typed (WebAssembly): N ms   untyped (JavaScript): N ms

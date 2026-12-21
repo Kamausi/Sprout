@@ -1,0 +1,16 @@
+// Load the Sprout compiler in Node: the same modules, in the same order, as the playground page.
+//   const Sprout = require('./src/load.js')
+const fs = require('fs'), path = require('path');
+delete globalThis.Sprout;
+for (const m of ['lexer', 'parser', 'checker', 'jsgen', 'comptime', 'wasm', 'llvm', 'verify', 'smt', 'fmt', 'lint', 'index'])
+  (0, eval)(fs.readFileSync(path.join(__dirname, m + '.js'), 'utf8'));
+(0, eval)(fs.readFileSync(path.join(__dirname, 'stdlib_bundle.js'), 'utf8'));
+// standard modules written as files (std/*.sp), each proven by the test suite
+const S = globalThis.Sprout, stdDir = path.join(__dirname, '..', 'std');
+S.PROVEN_STD = S.PROVEN_STD || new Set();
+for (const f of fs.existsSync(stdDir) ? fs.readdirSync(stdDir).filter((f) => f.endsWith('.sp')) : []) {
+  const name = f.slice(0, -3);
+  S.STDLIB[name] = fs.readFileSync(path.join(stdDir, f), 'utf8');
+  S.PROVEN_STD.add(name);
+}
+module.exports = S;

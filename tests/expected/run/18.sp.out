@@ -1,0 +1,1 @@
+ERRORS: 'n' is declared int but this is str | indexing can fail, and nothing here handles the failure | a <pure> function can't call 'print', which isn't pure | 'puts' is foreign code (extern), so its safety can't be checked | 'k' can't be changed: it was declared with 'let' | nothing named 'totl' is in scope

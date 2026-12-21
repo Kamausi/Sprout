@@ -1,0 +1,12 @@
+rows: 4  header: ["player", "score", "level"]
+ - Ava
+ - Kai, the Swift
+ - Mo
+PNG image: 4 x 3
+signature: PNG  hex: 504e47
+streamed 63 bytes in 4 chunks
+SPROUT ~ fast when typed, easy when not
+embedded icon: 73 bytes, same as on disk: true
+wrote: player,score
+Zoe,2048
+

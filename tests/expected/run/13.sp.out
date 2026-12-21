@@ -1,0 +1,1 @@
+RUNTIME: 'zlibVersion' is a C function from libz: it runs in native builds (sprout build), not on the JS backend
