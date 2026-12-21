@@ -1,3 +1,5 @@
+![Sprout: a programming language](docs/assets/banner.png)
+
 # Sprout
 
 Sprout is a programming language that is easy when you sketch and fast when you're sure.
