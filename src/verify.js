@@ -34,7 +34,9 @@
   class Unsupported extends Error { constructor(msg, n) { super(msg); this.line = n && n.line; } }
   const MAX_PATHS = 4000;
 
-  function verifyGen(prog) {
+  // opts.all: check every function (overflow, division, bounds in specs, termination), not only
+  // the ones with contracts.
+  function verifyGen(prog, opts = {}) {
     const fns = [];
     let uid = 0;
     const sym = (base) => `|${base}.${uid++}|`;
@@ -202,6 +204,12 @@
           }
         }
         if (result && f.sig && f.sig.ret && isIntLike(f.sig.ret)) w.push(['result', result, f.sig.ret.k === 'bool' ? 'bool' : 'int']);
+        // inside a loop the inputs alone don't pin down the failing round: show the locals too
+        if (st.round) {
+          const ps = new Set(params.map((p) => p.rec));
+          for (const [rec, term] of st.round) if (!ps.has(rec) && rec.name && isIntLike(rec.type) && typeof term === 'string' && !/^-?\d+$/.test(term))
+            w.push(['@' + rec.name, term, rec.type.k === 'bool' ? 'bool' : 'int']);
+        }
         return w;
       }
       // a clause as an SMT term; reads it makes must be in bounds (spec-index obligations)
@@ -486,7 +494,7 @@
       }
 
       // ---- statements, in continuation-passing style so every path is followed
-      const clone = (st) => ({ env: new Map(st.env), pc: st.pc.slice(), init: st.init, heap: snapHeap(st.heap), allocs: (st.allocs || []).slice(), old: st.old, tryFail: st.tryFail, tryBase: st.tryBase });
+      const clone = (st) => ({ env: new Map(st.env), pc: st.pc.slice(), init: st.init, heap: snapHeap(st.heap), allocs: (st.allocs || []).slice(), old: st.old, tryFail: st.tryFail, tryBase: st.tryBase, round: st.round });
       const fresh = (rec) => { const n = declare(sym(rec.name), rec.type.k === 'bool' ? 'Bool' : 'Int'); return n; };
 
       function block(stmts, i, st, k) {
@@ -646,7 +654,7 @@
         for (const iv of invs) h.pc.push(spec(iv.expr, { ...h, silent: true }));
         const c = ev(s.cond, h);
         const exitSt = clone(h); exitSt.pc.push(`(not ${c})`);
-        const bodySt = clone(h); bodySt.pc.push(c);
+        const bodySt = clone(h); bodySt.pc.push(c); bodySt.round = new Map(h.env);   // the locals as a round starts
         const dec = (s.decreases || [])[0];
         let d0 = null;
         if (dec) { d0 = spec(dec.expr, bodySt); oblige('decreases-bound', dec, bodySt, `(>= ${d0} 0)`); }
@@ -801,7 +809,7 @@
     const callsContracted = (body) => { let h = false; (function w(x) { if (h || !x || typeof x !== 'object') return; if (Array.isArray(x)) { x.forEach(w); return; } if (x.kind === 'Call' && x.callee.rec && x.callee.rec.fn && ((x.callee.rec.fn.requires || []).length)) h = true; for (const k in x) if (!['rec', 'scope', 'ty', 'sig'].includes(k)) w(x[k]); })(body); return h; };
     const all = [];
     (function walk(stmts) { for (const s of stmts) if (s.kind === 'Fn') { all.push(s); walk(s.body.stmts); } })(prog.body);
-    for (const f of all) if (hasContracts(f) || callsContracted(f.body)) fns.push(analyze(f, false));
+    for (const f of all) if (opts.all || hasContracts(f) || callsContracted(f.body)) fns.push(analyze(f, false));
     if (callsContracted(prog.body) || mentions(prog.body.filter(s => s.kind !== 'Fn'), ['Assert']) || hasDecreases(prog.body.filter(s => s.kind !== 'Fn'))) fns.push(analyze({ body: prog.body.filter(s => s.kind !== 'Fn'), line: 1 }, true));
     return { fns, all };
   }
@@ -867,7 +875,7 @@
         if (!x || typeof x !== 'object') return;
         if (Array.isArray(x)) { x.forEach(walk); return; }
         if (x.kind === 'Assert') { const s = status.get(x.clause); x.clause.proven = supported.has(f) && !!s && s[0] === s[1]; }
-        if ((x.kind === 'While' || x.kind === 'For')) for (const c of x.invariants || []) { const s = status.get(c); c.proven = supported.has(f) && !!s && s[0] === s[1]; }
+        if ((x.kind === 'While' || x.kind === 'For')) for (const c of [...(x.invariants || []), ...(x.decreases || [])]) { const s = status.get(c); c.proven = supported.has(f) && !!s && s[0] === s[1]; }
         for (const key in x) if (!['rec', 'scope', 'ty', 'sig', 'module', 'modRec', 'refs', 'fn', 'resultRec'].includes(key)) walk(x[key]);
       })(f.body);
     }
@@ -877,7 +885,7 @@
       if (Array.isArray(x)) { x.forEach(walk); return; }
       if (x.kind === 'Fn') return;
       if (x.kind === 'Assert') { const s = status.get(x.clause); x.clause.proven = !!s && s[0] === s[1]; }
-      if (x.kind === 'While' || x.kind === 'For') for (const c of x.invariants || []) { const s = status.get(c); c.proven = !!s && s[0] === s[1]; }
+      if (x.kind === 'While' || x.kind === 'For') for (const c of [...(x.invariants || []), ...(x.decreases || [])]) { const s = status.get(c); c.proven = !!s && s[0] === s[1]; }
       for (const key in x) if (!['rec', 'scope', 'ty', 'sig', 'module', 'modRec', 'refs', 'fn', 'resultRec'].includes(key)) walk(x[key]);
     })(prog.body);
     return status;

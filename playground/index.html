@@ -1342,6 +1342,10 @@ const $bad = (fn, i, p, want, v, line) => { $why = fn + "() wants " + want + " f
 const $idx = (a, i) => {
   if (a instanceof Map) { if (a.has(i)) return a.get(i); throw $FAIL; }
   if (a != null && Number.isInteger(i) && i >= 0 && i < a.length) return a[i]; throw $FAIL; };
+// Arrays and bytes the checker has typed, with an int index: one shape each, so V8 inlines them.
+// (An int past 2^53 is a BigInt and compares false with any length: still out of bounds.)
+const $ia = (a, i) => { if (i >= 0 && i < a.length) return a[i]; throw $FAIL; };
+const $lg = (a, i) => { const o = a[i]; $L.push(() => { a[i] = o; }); };   // cold: writes are inlined, logging isn't
 const $set = (a, i, v) => {
   if (a instanceof Map) {
     if ($logs(a)) { const had = a.has(i), o = a.get(i); $L.push(() => { if (had) a.set(i, o); else a.delete(i); }); }
@@ -1357,6 +1361,25 @@ const $setall = (o, v) => { for (const k in v) if (k[0] !== '$') $setf(o, k, v[k
 const $setf = (o, k, v) => { if ($logs(o)) { const p = o[k]; $L.push(() => { o[k] = p; }); } o[k] = v; };
 // Untyped division: two whole numbers divide like ints (as typed code would); otherwise float.
 const $ddiv = (a, b) => Number.isInteger(a) && Number.isInteger(b) ? $div(a, b) : a / b;
+// int is 64-bit on every backend. Here an int is a plain number while JavaScript holds it exactly
+// (|x| <= 2^53 - 1) and a BigInt beyond that, always in that one form, so === stays right. Past
+// 64 bits it wraps, exactly as native code does.
+const $MS = 9007199254740991;
+const $In = (x) => (x >= -9007199254740991n && x <= 9007199254740991n ? Number(x) : x);
+const $Iw = (x) => $In(BigInt.asIntN(64, x));
+const $iadd = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a + b; if (r <= $MS && r >= -$MS) return r; } return $Iw(BigInt(a) + BigInt(b)); };
+const $isub = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a - b; if (r <= $MS && r >= -$MS) return r; } return $Iw(BigInt(a) - BigInt(b)); };
+const $imul = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a * b; if (r <= $MS && r >= -$MS) return r; } return $Iw(BigInt(a) * BigInt(b)); };
+const $ineg = (a) => (typeof a === 'number' ? -a : $Iw(-a));
+const $idiv = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { if (b === 0) throw $FAIL; return Math.trunc(a / b); } const B = BigInt(b); if (B === 0n) throw $FAIL; return $Iw(BigInt(a) / B); };
+const $imod = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { if (b === 0) throw $FAIL; return a % b; } const B = BigInt(b); if (B === 0n) throw $FAIL; return $In(BigInt(a) % B); };
+// contracts use mathematical integers, as the prover does: no wrapping, any size
+const $sadd = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a + b; if (r <= $MS && r >= -$MS) return r; } return $In(BigInt(a) + BigInt(b)); };
+const $ssub = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a - b; if (r <= $MS && r >= -$MS) return r; } return $In(BigInt(a) - BigInt(b)); };
+const $smul = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a * b; if (r <= $MS && r >= -$MS) return r; } return $In(BigInt(a) * BigInt(b)); };
+const $sneg = (a) => (typeof a === 'number' ? -a : $In(-a));
+const $sdiv = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { if (b === 0) throw $FAIL; return Math.trunc(a / b); } const B = BigInt(b); if (B === 0n) throw $FAIL; return $In(BigInt(a) / B); };
+const $i32 = (x) => (typeof x === 'bigint' ? Number(BigInt.asIntN(32, x)) : x);   // bit operations work on 32 bits
 const $div = (a, b) => { if (b === 0) throw $FAIL; return Math.trunc(a / b); };
 const $mod = (a, b) => { if (b === 0) throw $FAIL; return a % b; };
 const $eq = (a, b) => {
@@ -1395,7 +1418,7 @@ const $b = {
   print: (...a) => { $out(a.join(' ')); },
   len: (x) => x instanceof Map ? x.size : x.length,
   str: (x) => typeof x === 'string' ? x : $show(x),
-  int: (x) => typeof x === 'string' ? (Number.isNaN(parseInt(x)) ? 0 : parseInt(x)) : Math.trunc(x),
+  int: (x) => typeof x === 'string' ? (Number.isNaN(parseInt(x)) ? 0 : parseInt(x)) : typeof x === 'bigint' ? x : Math.trunc(x),
   float: (x) => Number(x),
   push: (a, v) => { if ($logs(a)) $L.push(() => { a.pop(); }); a.push(v); },
   now: () => (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000,
@@ -1435,13 +1458,19 @@ const $b = {
   code: (s) => { if (!s.length) throw $FAIL; return s.codePointAt(0); },
   repeat: (s, n) => s.repeat(Math.max(0, n)),
   to_int: (s) => { const t = s.trim().replace(/_/g, ''); if (!/^[-+]?(0x[0-9a-fA-F]+|0b[01]+|0o[0-7]+|[0-9]+)$/.test(t)) throw $FAIL;
-    const neg = t[0] === '-', u = t.replace(/^[-+]/, ''); const n = /^0[box]/.test(u) ? parseInt(u.slice(2), { b: 2, o: 8, x: 16 }[u[1]]) : parseInt(u, 10); return neg ? -n : n; },
+    const neg = t[0] === '-', u = t.replace(/^[-+]/, '');
+    if (u.length > 15) { const v = BigInt(u); return $Iw(neg ? -v : v); }   // exact past 2^53
+    const n = /^0[box]/.test(u) ? parseInt(u.slice(2), { b: 2, o: 8, x: 16 }[u[1]]) : parseInt(u, 10); return neg ? -n : n; },
   to_float: (s) => { const t = s.trim(); if (!/^[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$|^[-+]?(inf|nan)$/.test(t)) throw $FAIL;
     return /inf/.test(t) ? (t[0] === '-' ? -Infinity : Infinity) : /nan/.test(t) ? NaN : Number(t); },
   new_bytes: (n) => $new(new Uint8Array(Math.max(0, n))),
   bytes_from: (xs) => $new(Uint8Array.from(xs)),
   concat: (a, b) => { if (a instanceof Uint8Array) { const r = new Uint8Array(a.length + b.length); r.set(a); r.set(b, a.length); return $new(r); } return typeof a === 'string' ? a + b : $new(a.concat(b)); },
-  array: (n, v) => $new(Array.from({ length: Math.max(0, n) }, () => $cp(v))),
+  array: (n, v) => {
+    n = Math.max(0, Number(n));
+    if (v === null || typeof v !== 'object') return $new(new Array(n).fill(v));   // plain values need no copy
+    return $new(Array.from({ length: n }, () => $cp(v)));
+  },
   pop: (a) => { if (!a.length) throw $FAIL; const v = a.pop(); if ($logs(a)) $L.push(() => { a.push(v); }); return v; },
   read_f32: (b, i) => { if (!(Number.isInteger(i) && i >= 0 && i + 4 <= b.length)) throw $FAIL; return new DataView(b.buffer, b.byteOffset).getFloat32(i, true); },
   read_f64: (b, i) => { if (!(Number.isInteger(i) && i >= 0 && i + 8 <= b.length)) throw $FAIL; return new DataView(b.buffer, b.byteOffset).getFloat64(i, true); },
@@ -1490,7 +1519,34 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     const pushLines = (ls) => ls.forEach(l => lines.push('  '.repeat(ind) + l));
 
     // The transaction pattern used by if/try/or:  run `body`; on failure roll back, run `onFail`.
-    function transaction(body, onFail) {
+    // Code that can't write anything has nothing to roll back: a failure in it just jumps to
+    // the handler, with no transaction (the same rule as the native backend's light regions).
+    const PURE_KINDS = new Set(['Ident', 'Num', 'Bool', 'Str', 'Null', 'Bin', 'Unary', 'Index', 'Field', 'Or', 'Range', 'Fail']);
+    function readOnly(n) {
+      if (!n || typeof n !== 'object') return true;
+      if (Array.isArray(n)) return n.every(readOnly);
+      if (n.kind === 'Call') {
+        const c = n.callee; if (!c || c.kind !== 'Ident') return false;
+        let pure = false;
+        if (c.builtin) { const b = V.BUILTINS[c.name]; pure = !!(b && b[2] && b[2].includes('pure')); }
+        else if (c.rec && c.rec.kind === 'fn' && c.rec.type && c.rec.type.k === 'fn') {
+          const sg = c.rec.type; pure = (sg.effects || []).includes('pure') && !(sg.inout || []).some(Boolean);
+        }
+        return pure && n.args.every(readOnly);
+      }
+      if (!PURE_KINDS.has(n.kind)) return false;
+      for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee'].includes(k) && n[k] && typeof n[k] === 'object' && !readOnly(n[k])) return false;
+      return true;
+    }
+    function transaction(body, onFail, nodes) {
+      if (nodes !== undefined && readOnly(nodes)) {
+        const f = fresh('f');
+        emit(`let ${f} = false;`);
+        emit('try {'); ind++; body(); ind--;
+        emit(`} catch ($e) { if ($e !== $FAIL) throw $e; ${f} = true; }`);
+        if (onFail) { emit(`if (${f}) {`); ind++; onFail(); ind--; emit('}'); }
+        return f;
+      }
       const f = fresh('f'), m = fresh('m');
       emit(`let ${f} = false; const ${m} = $enter();`);
       emit('try {'); ind++; body(); ind--;
@@ -1583,11 +1639,23 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         case 'Continue': emit('continue;'); return;
         case 'While': {
           const invs = (s.invariants || []).filter(c => !c.proven);
+          // an unproven `decreases` is checked as the loop runs: the measure must stay >= 0 and
+          // go down every round, so a loop that would never end stops with a broken contract
+          const dec = (s.decreases || []).find(c => !c.proven);
           const [pre, c] = capture(() => expr(s.cond));
-          if (invs.length) {
+          if (invs.length || dec) {
+            const dv = dec ? fresh('d') : null;
+            if (dv) emit(`let ${dv} = null;`);
             emit('while (true) {'); ind++;
             for (const iv of invs) emit(`if (!${cond(iv)}) $contract('invariant', '', ${JSON.stringify(iv.text)}, ${iv.line});`);
             pushLines(pre); emit(`if (!(${c})) break;`);
+            if (dv) {
+              const m = fresh('m'), saved = specMode; specMode = true;
+              let me; try { me = expr(dec.expr); } finally { specMode = saved; }
+              emit(`const ${m} = $cok(() => (${me}));`);
+              emit(`if (typeof ${m} === 'boolean' || ${m} < 0 || (${dv} !== null && ${m} >= ${dv})) $contract('decreases', '', ${JSON.stringify(dec.text)}, ${dec.line}, { measure: ${m}, before: ${dv} });`);
+              emit(`${dv} = ${m};`);
+            }
           }
           else if (!pre.length) { emit(`while (${c}) {`); ind++; }
           else { emit('while (true) {'); ind++; pushLines(pre); emit(`if (!(${c})) break;`); }
@@ -1625,7 +1693,8 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     const cpRet = (e) => V.needsCopyOnReturn(e) ? `$cp(${expr(e)})` : expr(e);
     function assign(s) {
       const t = s.target;
-      const rhs = (cur) => s.op === '=' ? cpVal(s.value) : `(${cur} ${s.op[0]} ${expr(s.value)})`;
+      const intOp = { '+': '$iadd', '-': '$isub', '*': '$imul' }[s.op[0]];
+      const rhs = (cur) => s.op === '=' ? cpVal(s.value) : (intOp && isInt(s.value) && (isInt(s.target) || (s.target.rec && s.target.rec.type && s.target.rec.type.k === 'int')) ? `${intOp}(${cur}, ${expr(s.value)})` : `(${cur} ${s.op[0]} ${expr(s.value)})`);
       if (t.kind === 'Ident' && s.op === '=' && (t.rec.inout || t.rec.byRef)) { emit(`$setall(${t.rec.js}, ${cpVal(s.value)});`); return; }
       if (t.kind === 'Ident') {
         const n = t.rec.js;
@@ -1634,7 +1703,15 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
       } else if (t.kind === 'Index') {
         const a = fresh('a'), i = fresh('i');
         emit(`const ${a} = ${expr(t.obj)}, ${i} = ${expr(t.idx)};`);
-        emit(`$set(${a}, ${i}, ${rhs(`$idx(${a}, ${i})`)});`);
+        if (dense(t)) {
+          // same order as $set: a plain `=` evaluates its value first, `+=` reads the element first
+          const v = fresh('v');
+          if (s.op === '=') emit(`const ${v} = ${rhs(null)};`);
+          emit(`if (!(${i} >= 0 && ${i} < ${a}.length)) throw $FAIL;`);
+          if (s.op !== '=') emit(`const ${v} = ${rhs(`${a}[${i}]`)};`);
+          emit(`if ($D && ${a}.$tx !== $TX) $lg(${a}, ${i});`);
+          emit(`${a}[${i}] = ${v};`);
+        } else emit(`$set(${a}, ${i}, ${rhs(`$idx(${a}, ${i})`)});`);
       } else {
         const o = fresh('o');
         emit(`const ${o} = ${expr(t.obj)};`);
@@ -1667,7 +1744,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           }
           const v = fresh('v');
           emit(`let ${v};`);
-          const f = transaction(() => emit(`${v} = ${expr(e.cond)};`));
+          const f = transaction(() => emit(`${v} = ${expr(e.cond)};`), undefined, e.cond);
           const ok = e.bind ? `!${f}` : `!${f} && ${v}`;
           emit(`if (${ok}) {`); ind++;
           if (e.bind) emit(`const ${declare(e.rec)} = ${V.needsCopy(e.cond) ? `$cp(${v})` : v};`);
@@ -1676,7 +1753,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           return;
         }
         case 'Try': {
-          transaction(() => valueOf(e.body, target), () => valueOf(e.else, target));
+          transaction(() => valueOf(e.body, target), () => valueOf(e.else, target), e.body);
           return;
         }
         case 'Match': {
@@ -1752,14 +1829,22 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     let oldSnaps = new Map();
     const hasOld = (e) => JSON.stringify(e, (k, v) => (['rec', 'ty', 'scope', 'sig', 'fn', 'module', 'modRec', 'refs', 'resultRec'].includes(k) ? undefined : v)).includes('"kind":"Old"');
     const indexes = (e) => JSON.stringify(e, (k, v) => (['rec', 'ty', 'scope', 'sig', 'fn', 'module', 'modRec', 'refs', 'resultRec'].includes(k) ? undefined : v)).includes('"kind":"Index"');
-    const cond = (c) => (indexes(c.expr) ? `$cok(() => (${expr(c.expr)}))` : `(${expr(c.expr)})`);
+    let specMode = false;
+    const cond = (c) => {
+      const saved = specMode; specMode = true;
+      try { return indexes(c.expr) ? `$cok(() => (${expr(c.expr)}))` : `(${expr(c.expr)})`; } finally { specMode = saved; }
+    };
+    const isInt = (n) => !!(n && n.ty && n.ty.k === 'int');
+    const dense = (e) => !!(e.obj && e.obj.ty && (e.obj.ty.k === 'arr' || e.obj.ty.k === 'bytes') && isInt(e.idx));
     function expr(e) {
       switch (e.kind) {
-        case 'Num': return e.isFloat && Number.isInteger(e.value) ? e.value.toFixed(1) : String(e.value);
+        case 'Num':
+          if (!e.isFloat && e.raw && !Number.isSafeInteger(Number(e.raw.replace(/_/g, '')))) return `${BigInt(e.raw.replace(/_/g, ''))}n`;
+          return e.isFloat && Number.isInteger(e.value) ? e.value.toFixed(1) : String(e.value);
         case 'Str': return JSON.stringify(e.value);
         case 'Bool': return String(e.value);
         case 'Null': return 'null';
-        case 'Ident': return e.constInt ? (e.constInt[0] === '-' ? '(-9223372036854775808)' : '9223372036854775807') : e.constPI ? 'Math.PI' : e.builtin ? `$b.${e.name}`
+        case 'Ident': return e.constInt ? (e.constInt[0] === '-' ? '(-9223372036854775808n)' : '9223372036854775807n') : e.constPI ? 'Math.PI' : e.builtin ? `$b.${e.name}`
           : e.rec.kind === 'extern' ? (e.rec.fn.lib ? `$native(${JSON.stringify(e.name)}, ${JSON.stringify(e.rec.fn.lib)})` : `$host.${e.name}`) : e.rec.js;
         case 'Array': return `$new([${e.items.map(cpVal).join(', ')}])`;
         case 'StructLit': {
@@ -1769,13 +1854,16 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           return `((${e.fields.map(f => '$' + f.name).join(', ')}) => $new({ $s: ${JSON.stringify(e.name)}, ${e.order.filter(n => e.fields.some(f => f.name === n)).map(n => `${n}: $${n}`).join(', ')} }))(${e.fields.map(f => cpVal(f.value)).join(', ')})`;
         }
         case 'Ref': return expr(e.e);   // inout: the callee works on the caller's struct itself
-        case 'Unary': return `(${e.op}${expr(e.e)})`;
+        case 'Unary': return e.op === '-' && isInt(e.e) && isInt(e) ? `${specMode ? '$sneg' : '$ineg'}(${expr(e.e)})` : `(${e.op}${expr(e.e)})`;
         case 'Bin': {
           const a = expr(e.l), b = expr(e.r);
-          if (e.idiv) {
-            const safe = e.r.kind === 'Num' && e.r.value !== 0;
-            if (e.op === '/') return safe ? `Math.trunc(${a} / ${b})` : `$div(${a}, ${b})`;
-            return safe ? `(${a} % ${b})` : `$mod(${a}, ${b})`;
+          const P = specMode ? '$s' : '$i';
+          if (e.idiv) return e.op === '/' ? `${P}div(${a}, ${b})` : `$imod(${a}, ${b})`;
+          if (isInt(e.l) && isInt(e.r)) {
+            if (e.op === '+') return `${P}add(${a}, ${b})`;
+            if (e.op === '-') return `${P}sub(${a}, ${b})`;
+            if (e.op === '*') return `${P}mul(${a}, ${b})`;
+            if (['&', '|', '^', '<<', '>>'].includes(e.op)) return `($i32(${a}) ${e.op} $i32(${b}))`;
           }
           if (e.dyndiv) return `$ddiv(${a}, ${b})`;
           if (e.op === '==' || e.op === '!=') {
@@ -1785,7 +1873,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           }
           return `(${a} ${e.op} ${b})`;
         }
-        case 'Index': return `$idx(${expr(e.obj)}, ${expr(e.idx)})`;
+        case 'Index': return `${dense(e) ? '$ia' : '$idx'}(${expr(e.obj)}, ${expr(e.idx)})`;
         case 'Quant': {
           const v = declare(e.rec), lo = fresh('lo'), hi = fresh('hi');
           const body = expr(e.body);
@@ -1823,7 +1911,16 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         case 'Or': {
           const r = fresh('r');
           emit(`let ${r};`);
-          transaction(() => emit(`${r} = ${expr(e.l)};`), () => emit(`${r} = ${expr(e.r)};`));
+          // `xs[i] or d` on a typed array: a bounds test, no exception at all
+          const l = e.l;
+          if (l.kind === 'Index' && dense(l) && readOnly(l.obj) && readOnly(l.idx)) {
+            const o = fresh('o'), i = fresh('i');
+            emit(`const ${o} = ${expr(l.obj)}, ${i} = ${expr(l.idx)};`);
+            emit(`if (${i} >= 0 && ${i} < ${o}.length) ${r} = ${o}[${i}]; else {`); ind++;
+            emit(`${r} = ${expr(e.r)};`); ind--; emit('}');
+            return r;
+          }
+          transaction(() => emit(`${r} = ${expr(e.l)};`), () => emit(`${r} = ${expr(e.r)};`), e.l);
           return r;
         }
         case 'If': case 'Try': case 'Block': case 'Unsafe': case 'Arena': case 'Match': return exprOrValue(e);
@@ -2892,7 +2989,8 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         case 'Return': if (s.value) ex(s.value); return;
         case 'Fail': case 'Break': case 'Continue': return;
         case 'Assert': if (!s.clause.proven) throw new Skip('an assert that is checked at runtime', s); return;
-        case 'While': if ((s.invariants || []).some(c => !c.proven)) throw new Skip('a loop invariant that is checked at runtime', s); loops(() => { ex(s.cond); blk(s.body); }); return;
+        case 'While': if ((s.invariants || []).some(c => !c.proven)) throw new Skip('a loop invariant that is checked at runtime', s);
+          if ((s.decreases || []).some(c => !c.proven)) throw new Skip('a loop decreases that is checked at runtime', s); loops(() => { ex(s.cond); blk(s.body); }); return;
         case 'For':
           if ((s.invariants || []).some(c => !c.proven)) throw new Skip('a loop invariant that is checked at runtime', s);
           if (s.iter.kind === 'Range') { ex(s.iter.lo); ex(s.iter.hi); loops(() => blk(s.body)); return; }
@@ -3936,6 +4034,23 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       call('void', '@sprout_contract_fail', `ptr ${strConst(msg)}`); emit('unreachable');
       label(ok);
     }
+    // an unproven loop `decreases`: the measure must be >= 0 and below last round's
+    function decreasesCheck(c, head) {
+      if (/"kind":"(Index|Quant|Old)"/.test(JSON.stringify(c.expr, (k, v) => (['rec', 'ty', 'scope', 'sig', 'fn', 'module', 'modRec', 'refs', 'resultRec'].includes(k) ? undefined : v))))
+        no('this decreases reads an array, so it runs natively once `sprout verify` proves it; until then it\'s checked in JavaScript', c);
+      const prev = alloca('i64'), has = alloca('i1');
+      F.entry.push(`  store i1 0, ptr ${has}`);
+      const x = expr(c.expr); const m = conv(x.v, x.t, 'i64', c);
+      const p = t(), h = t(), neg = t(), notLess = t(), stuck = t(), bad1 = t();
+      emit(`${p} = load i64, ptr ${prev}`); emit(`${h} = load i1, ptr ${has}`);
+      emit(`${neg} = icmp slt i64 ${m}, 0`); emit(`${notLess} = icmp sge i64 ${m}, ${p}`);
+      emit(`${stuck} = and i1 ${h}, ${notLess}`); emit(`${bad1} = or i1 ${neg}, ${stuck}`);
+      const ok = L('d.ok'), bad = L('d.bad');
+      emit(`br i1 ${bad1}, label %${bad}, label %${ok}`);
+      label(bad);
+      call('void', '@sprout_contract_fail', `ptr ${strConst(`contract broken: decreases ${c.text} (line ${c.line})`)}`); emit('unreachable');
+      label(ok); emit(`store i64 ${m}, ptr ${prev}`); emit(`store i1 1, ptr ${has}`);
+    }
     function strConst(s) {
       if (!strings.has(s)) {
         const bytes = [...new TextEncoder().encode(s), 0];
@@ -3962,7 +4077,20 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       return false;
     })(prog.body, new Set());
     let arenaId = 0;
-    const emit = (s) => { if (F.term) label(L('dead')); F.body.push('  ' + s); F.term = /^(br|ret|unreachable)\b/.test(s); };
+    // Type-based alias tags. Only pointers made below are tagged; anything untagged is still
+    // assumed to alias everything, so a missed site costs speed, never correctness.
+    const hdrPtrs = new Set(), eltPtrs = new Set();
+    const tagged = (s) => {
+      if (s === undefined) return s;
+      let m = /^%\S+ = load [^,]+, ptr (\S+)$/.exec(s) || /^store [^,]+, ptr (\S+)$/.exec(s);
+      if (!m) return s;
+      if (m[1] === '@sprout_tx_depth' || m[1] === '@sprout_tx_inner') return s + ', !tbaa !903';
+      if (hdrPtrs.has(m[1])) return s + ', !tbaa !901';
+      if (eltPtrs.has(m[1])) return s + ', !tbaa !902';
+      return s;
+    };
+    const emit = (s) => { if (F.term) label(L('dead')); F.body.push('  ' + tagged(s)); F.term = /^(br|ret|unreachable)\b/.test(s); };
+    const hdr = (p) => (hdrPtrs.add(p), p), elt = (p) => (eltPtrs.add(p), p);
     const label = (l) => { F.body.push(`${l}:`); F.term = false; };
     const t = () => `%t${tmp++}`;
     const L = (p) => `${p}${lbl++}`;
@@ -3999,7 +4127,31 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
     // A failure context ("region"): locals it may overwrite are snapshotted on entry, heap and
     // global writes go to the runtime undo log, and a failure restores both before the handler.
     const regions = new Map();
+    // A region whose code can't write anything (no assignment, no call that might write) has
+    // nothing to undo: it fails straight to its handler with no runtime transaction.
+    const PURE_KINDS = new Set(['Ident', 'Num', 'Bool', 'Str', 'Null', 'Bin', 'Unary', 'Index', 'Field', 'Or', 'Range', 'Array', 'Fail']);
+    function readOnly(n) {
+      if (!n || typeof n !== 'object') return true;
+      if (Array.isArray(n)) return n.every(readOnly);
+      if (n.kind === 'Call') {
+        const c = n.callee; if (!c || c.kind !== 'Ident') return false;
+        let pure = false;
+        if (c.builtin) { const b = V.BUILTINS[c.name]; pure = !!(b && b[2] && b[2].includes('pure')); }
+        else if (c.rec && c.rec.kind === 'fn' && c.rec.type && c.rec.type.k === 'fn') {
+          const sg = c.rec.type; pure = (sg.effects || []).includes('pure') && !(sg.inout || []).some(Boolean);
+        }
+        return pure && n.args.every(readOnly);
+      }
+      if (!PURE_KINDS.has(n.kind)) return false;
+      for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee'].includes(k) && n[k] && typeof n[k] === 'object' && !readOnly(n[k])) return false;
+      return true;
+    }
     function region(failL, nodes, body) {
+      if (readOnly(nodes)) {
+        regions.set(failL, { light: true, saved: [] });
+        F.failTo.push(failL); F.failArenas.push(F.arenas.length);
+        try { return body(); } finally { F.failTo.pop(); F.failArenas.pop(); }
+      }
       const snaps = [];
       const seen = new Set();
       (function walk(n) {
@@ -4028,23 +4180,33 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
     // A region finished without failing: drop its snapshots and commit.
     function regionOk(failL) {
       const r = regions.get(failL);
+      if (r && r.light) return;
       for (const sv of (r ? r.saved : [])) if (sv.c) call('void', '@sprout_set', `ptr ${sv.sh}, ptr null, i8 ${sv.c}, i1 1`);
       txOk();
     }
     // Log a write for rollback. The depth test is inline, so code outside any failure context
     // pays one predictable branch instead of a call.
-    function txLog(kind, p, i, cflag = 0) {
+    function txLog(kind, p, i, cflag = 0, vb = null) {
       const args = `i32 ${kind}, ptr ${p}, i64 ${i}, i8 ${cflag}`;
       const d = t(), c = t(), lg = L('log'), go = L('st');
       emit(`${d} = load i64, ptr @sprout_tx_depth`); emit(`${c} = icmp ne i64 ${d}, 0`);
-      emit(`br i1 ${c}, label %${lg}, label %${go}`);
+      if ((kind >= 2 && kind <= 4 && (!cflag || kind === 4)) || (kind === 1 && vb)) {
+        // an array born inside the innermost open context needs no undo: test its clock inline
+        const chk = L('txc'), bp = hdr(t()), b = t(), inn = t(), old = t();
+        emit(`br i1 ${c}, label %${chk}, label %${go}`);
+        label(chk);
+        if (vb) emit(`${bp} = getelementptr %VBF, ptr ${vb}, i32 0, i32 4`);
+        else emit(`${bp} = getelementptr %VAF, ptr ${p}, i32 0, i32 5`); emit(`${b} = load i64, ptr ${bp}`);
+        emit(`${inn} = load i64, ptr @sprout_tx_inner`); emit(`${old} = icmp slt i64 ${b}, ${inn}`);
+        emit(`br i1 ${old}, label %${lg}, label %${go}`);
+      } else emit(`br i1 ${c}, label %${lg}, label %${go}`);
       label(lg); call('void', '@sprout_tx_log', args); emit(`br label %${go}`);
       label(go);
     }
     function handler(l) {
       label(l);
       const r = regions.get(l);
-      if (r) {
+      if (r && !r.light) {
         for (const { rec, type, sh, c } of r.saved) {
           const v = t(); emit(`${v} = load ${type}, ptr ${sh}`);
           if (c) { call('void', '@sprout_set', `ptr ${names.get(rec)}, ptr ${v}, i8 ${c}, i1 0`); call('void', '@sprout_set', `ptr ${sh}, ptr null, i8 ${c}, i1 1`); }
@@ -4061,7 +4223,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
     }
 
     // ---------------- bytes + arrays: %VB = {i64 len, ptr data}; %VA = {i64 len, i64 cap, ptr data}
-    const field = (p, ty2, idx, ft) => { const g = t(), r = t(); emit(`${g} = getelementptr ${ty2}, ptr ${p}, i32 0, i32 ${idx}`); emit(`${r} = load ${ft}, ptr ${g}`); return r; };
+    const field = (p, ty2, idx, ft) => { const g = hdr(t()), r = t(); emit(`${g} = getelementptr ${ty2}, ptr ${p}, i32 0, i32 ${idx}`); emit(`${r} = load ${ft}, ptr ${g}`); return r; };
     const blen = (b) => field(b, '%VB', 0, 'i64');
     const bdata = (b) => field(b, '%VB', 1, 'ptr');
     const alen = (a) => field(a, '%VA', 0, 'i64');
@@ -4071,8 +4233,8 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
 
     function elemPtr(objNode, idxNode) {
       const o = expr(objNode), i = expr(idxNode); const k = objNode.ty.k;
-      if (k === 'bytes') { checkBounds(i.v, blen(o.v), idxNode); const p = t(); emit(`${p} = getelementptr i8, ptr ${bdata(o.v)}, i64 ${i.v}`); return { p, kind: 'bytes' }; }
-      if (k === 'arr') { checkBounds(i.v, alen(o.v), idxNode); const p = t(); emit(`${p} = getelementptr i64, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'arr', elt: ty(objNode.ty.of, objNode), arr: o.v, i: i.v }; }
+      if (k === 'bytes') { checkBounds(i.v, blen(o.v), idxNode); const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${bdata(o.v)}, i64 ${i.v}`); return { p, kind: 'bytes', vb: o.v }; }
+      if (k === 'arr') { checkBounds(i.v, alen(o.v), idxNode); const p = elt(t()); emit(`${p} = getelementptr i64, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'arr', elt: ty(objNode.ty.of, objNode), arr: o.v, i: i.v }; }
       return no(`indexing ${V.showType(objNode.ty)} isn't native yet`, objNode);
     }
 
@@ -4531,7 +4693,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
             return { v: fromBits(b, et), t: et, own: true };
           }
           txLog(3, a.v, 0);
-          const n = t(), lp = t(), p = t(), x = t();
+          const n = t(), lp = hdr(t()), p = elt(t()), x = t();
           emit(`${n} = sub i64 ${len}, 1`); emit(`${lp} = getelementptr %VA, ptr ${a.v}, i32 0, i32 0`); emit(`store i64 ${n}, ptr ${lp}`);
           emit(`${p} = getelementptr i64, ptr ${adata(a.v)}, i64 ${n}`); emit(`${x} = load i64, ptr ${p}`);
           return { v: fromBits(x, et), t: et };
@@ -4720,7 +4882,10 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
           emit(`br label %${head}`); label(head);
           for (const iv of s.invariants || []) checkClause(iv, 'invariant');
           const c = expr(s.cond); emit(`br i1 ${c.v}, label %${body}, label %${end}`);
-          label(body); F.loops.push({ end, next: head, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
+          label(body);
+          const dec = (s.decreases || []).find(x => !x.proven);
+          if (dec) decreasesCheck(dec, head);
+          F.loops.push({ end, next: head, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
           if (!F.term) emit(`br label %${head}`); label(end); return;
         }
         case 'For': {
@@ -4742,9 +4907,9 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
           label(body);
           const et = ty(s.rec.type, s); const vs = slot(s.rec, et); s.rec.arenaLevel = F.arenas.length;
           if (range) emit(`store i64 ${a}, ptr ${vs}`);
-          else if (ik === 'bytes') { const p = t(), x = t(), z = t(); emit(`${p} = getelementptr i8, ptr ${bdata(iter.v)}, i64 ${a}`); emit(`${x} = load i8, ptr ${p}`); emit(`${z} = zext i8 ${x} to i64`); emit(`store i64 ${z}, ptr ${vs}`); }
+          else if (ik === 'bytes') { const p = elt(t()), x = t(), z = t(); emit(`${p} = getelementptr i8, ptr ${bdata(iter.v)}, i64 ${a}`); emit(`${x} = load i8, ptr ${p}`); emit(`${z} = zext i8 ${x} to i64`); emit(`store i64 ${z}, ptr ${vs}`); }
           else {
-            const p = t(), x = t(); emit(`${p} = getelementptr i64, ptr ${adata(iter.v)}, i64 ${a}`); emit(`${x} = load i64, ptr ${p}`);
+            const p = elt(t()), x = t(); emit(`${p} = getelementptr i64, ptr ${adata(iter.v)}, i64 ${a}`); emit(`${x} = load i64, ptr ${p}`);
             let ev = fromBits(x, et);
             let own = false;
             if (!s.byRef && s.rec.type.k === 'struct' && V.mayMutate(s.body)) { ev = clone(ev, s.rec.type); own = true; }   // the loop variable is a snapshot
@@ -4796,7 +4961,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       const i = t(), ka = t(), c = t(); emit(`${i} = load i64, ptr ${iv}`); emit(`${ka} = load ptr, ptr ${ks}`);
       emit(`${c} = icmp slt i64 ${i}, ${alen(ka)}`); emit(`br i1 ${c}, label %${body}, label %${end}`);
       label(body);
-      const kp = t(), kb = t(); emit(`${kp} = getelementptr i64, ptr ${adata(ka)}, i64 ${i}`); emit(`${kb} = load i64, ptr ${kp}`);
+      const kp = elt(t()), kb = t(); emit(`${kp} = getelementptr i64, ptr ${adata(ka)}, i64 ${i}`); emit(`${kb} = load i64, ptr ${kp}`);
       const k = fromBits(kb, 'ptr'), mv = t(); emit(`${mv} = load ptr, ptr ${ms}`);
       const h = call('i1', '@sprout_map_has', `ptr ${mv}, ptr ${k}`); emit(`br i1 ${h}, label %${live}, label %${next}`);
       label(live); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: k, own: false }, STR, false);
@@ -4903,7 +5068,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
         if (ep.kind === 'bytes') {
           let cur = null; if (s.op !== '=') { const x = t(); cur = t(); emit(`${x} = load i8, ptr ${ep.p}`); emit(`${cur} = zext i8 ${x} to i64`); }
           const v = rhs(cur, 'i64'); const tr = t(); emit(`${tr} = trunc i64 ${v} to i8`);
-          txLog(1, ep.p, 0); emit(`store i8 ${tr}, ptr ${ep.p}`); return;
+          txLog(1, ep.p, 0, 0, ep.vb); emit(`store i8 ${tr}, ptr ${ep.p}`); return;
         }
         let cur = null; if (s.op !== '=') { const x = t(); emit(`${x} = load i64, ptr ${ep.p}`); cur = fromBits(x, ep.elt); }
         const nv = toBits(rhs(cur, ep.elt), ep.elt);
@@ -4981,7 +5146,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
     fns.push(['define i32 @main() {', 'entry:', ...F.entry, ...F.body, '}'].join('\n'));
 
     const rt = [
-      '%VB = type { i64, ptr, i64, ptr }', '%VA = type { i64, i64, ptr }',
+      '%VB = type { i64, ptr, i64, ptr }', '%VA = type { i64, i64, ptr }', '%VAF = type { i64, i64, ptr, i64, ptr, i64 }', '%VBF = type { i64, ptr, i64, ptr, i64 }',
       '@sprout.failed = internal global i1 0',
       'declare void @sprout_contract_fail(ptr)', 'declare void @sprout_print_i(i64)', 'declare void @sprout_print_f(double)', 'declare void @sprout_print_b(i1)',
       'declare void @sprout_print_s(ptr)', 'declare void @sprout_print_bytes(ptr)', 'declare void @sprout_print_arr(ptr, ptr)', 'declare void @sprout_sp()', 'declare void @sprout_nl()',
@@ -4999,7 +5164,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       'declare i64 @sprout_arena_enter()', 'declare void @sprout_arena_exit(i64)', 'declare ptr @sprout_arena_keep(ptr, i8, i1)', 'declare void @sprout_field_init(ptr, i64, ptr, i8, i1)', 'declare void @sprout_set_out(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged_keep(ptr, ptr, i8, i1)',
       'declare void @sprout_retain(ptr, i8)', 'declare void @sprout_release(ptr, i8)', 'declare void @sprout_set(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged(ptr, ptr, i8, i1)',
       'declare void @sprout_set_elem(ptr, i64, ptr, i8, i1)', 'declare void @sprout_arr_set_desc(ptr, ptr)', 'declare ptr @sprout_arr_fill_c(i64, ptr, ptr)', 'declare i64 @sprout_arr_pop_c(ptr, i8)', 'declare ptr @sprout_arr_new(i64)', 'declare ptr @sprout_arr_fill(i64, i64)', 'declare void @sprout_arr_push(ptr, i64)',
-      '@sprout_tx_depth = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_tx_log(i32, ptr, i64, i8)',
+      '@sprout_tx_depth = external global i64', '@sprout_tx_inner = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_tx_log(i32, ptr, i64, i8) memory(read, inaccessiblemem: readwrite) nounwind',
       'declare i64 @sprout_to_int(ptr, ptr)', 'declare double @sprout_to_float(ptr, ptr)',
       // strings, maps, text of values (the text runtime)
       'declare i1 @sprout_val_eq(i64, i64, ptr)', 'declare i1 @sprout_str_eq(ptr, ptr)', 'declare ptr @sprout_str_append(ptr, ptr, ptr)', 'declare ptr @sprout_str_at(ptr, i64)', 'declare ptr @sprout_str_next(ptr, ptr)', 'declare i64 @sprout_str_bytes(ptr)',
@@ -5008,7 +5173,9 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       'declare ptr @sprout_map_new()', 'declare ptr @sprout_map_get(ptr, ptr)', 'declare i1 @sprout_map_has(ptr, ptr)', 'declare ptr @sprout_map_slot(ptr, ptr, ptr)', 'declare void @sprout_map_put(ptr, i64)', 'declare void @sprout_map_remove(ptr, ptr)',
       'declare i64 @sprout_map_len(ptr)', 'declare ptr @sprout_map_keys(ptr)', 'declare ptr @sprout_map_values(ptr)', 'declare ptr @sprout_arr_concat(ptr, ptr)', 'declare ptr @sprout_arr_slice(ptr, i64, i64)',
     ];
-    const ir = ['; generated by the Sprout compiler', ...rt, ...globals, '', ...decls, '', ...fns, ''].join('\n');
+    const tbaa = ['!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
+      '!901 = !{!904, !904, i64 0}', '!902 = !{!905, !905, i64 0}', '!903 = !{!906, !906, i64 0}'];
+    const ir = ['; generated by the Sprout compiler', ...rt, ...globals, '', ...decls, '', ...fns, '', ...tbaa, ''].join('\n');
     return { ir, libs: [...libs] };
   }
   const fmtF = (x) => { const s = x.toExponential(16); return s.replace(/e\+?/, 'e'); };
@@ -5030,9 +5197,9 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
-typedef struct VB { int64_t len; uint8_t *data; int64_t rc; struct VB *base; } VB;
+typedef struct VB { int64_t len; uint8_t *data; int64_t rc; struct VB *base; int64_t born; } VB;   /* born: tx clock at creation; a view inherits its source's */
 #define SPROUT_MAPPED ((struct VB *)1)   /* base marker: data is a memory-mapped file, unmapped on free */   /* base: the bytes whose buffer a slice views (held), or null */
-typedef struct { int64_t len, cap; int64_t *data; int64_t rc; const char *ed; } VA;   /* ed: element descriptor when elements are counted */
+typedef struct { int64_t len, cap; int64_t *data; int64_t rc; const char *ed; int64_t born; } VA;   /* ed: element descriptor when elements are counted; born: tx clock at creation */
 /* All output goes through sprout_emit (text runtime, at the end), so str(x) can capture it. */
 void sprout_emit(const char *p, int64_t n);
 static void print_quoted(const char *s);
@@ -5144,6 +5311,12 @@ void sprout_print_arr(VA *a, const char *d){ union { int64_t i; void *p; } u; u.
    the fields; arrays carry the count in their header. Every owner holds one reference. */
 static int64_t sprout_tx_depth_;
 #define TXD sprout_tx_depth_
+/* Every tx_enter ticks the clock and records it for its depth. An array made after the innermost
+   open failure context began didn't exist when any open context started, so no undo can need its
+   old contents: writes to it skip the log (as in the JS backend). */
+static int64_t sprout_tx_clk_, *sprout_tx_at_, sprout_tx_atcap_;
+int64_t sprout_tx_inner;   /* clock of the innermost open context; compiled code tests it inline */
+#define VA_FRESH(a) (TXD && ((VA *)(a))->born >= sprout_tx_at_[TXD])
 static void **sprout_dfr; static char *sprout_dfc; static int64_t sprout_dfn, sprout_dfcap;
 static void sprout_free_obj(void *p, char c);
 int64_t *sprout_map_rc(void *m);
@@ -5312,7 +5485,7 @@ void sprout_set_logged(void **slot, void *v, char c, _Bool own){
 void sprout_set_elem(VA *a, int64_t i, void *v, char c, _Bool own){
   if (sprout_in_arena(v, c)) { v = sprout_arena_keep(v, c, own); own = 1; }
   if (!own) sprout_retain(v, c);
-  if (TXD) sprout_tx_log(2, a, i, c); else sprout_release((void *)(intptr_t)a->data[i], c);
+  if (TXD && !VA_FRESH(a)) sprout_tx_log(2, a, i, c); else sprout_release((void *)(intptr_t)a->data[i], c);
   a->data[i] = (int64_t)(intptr_t)v;
 }
 void sprout_arr_set_desc(VA *a, const char *d){ if (!a->ed) a->ed = d; }
@@ -5360,12 +5533,12 @@ VA *sprout_arr_fill_c(int64_t n, void *v, const char *d){
    the array keeps it until commit, and the caller gets its own. */
 int64_t sprout_arr_pop_c(VA *a, char c){
   int64_t v = a->data[a->len - 1];
-  if (TXD) { sprout_tx_log(5, a, a->len, c); sprout_retain((void *)(intptr_t)v, c); }
+  if (TXD && !VA_FRESH(a)) { sprout_tx_log(5, a, a->len, c); sprout_retain((void *)(intptr_t)v, c); }
   a->len--;
   return v;
 }
 double sprout_now(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
-VB *sprout_bytes_new(int64_t n){ if (n < 0) n = 0; VB *b = malloc(sizeof *b); b->len = n; b->data = calloc(n ? n : 1, 1); b->rc = 1; b->base = 0; return b; }
+VB *sprout_bytes_new(int64_t n){ if (n < 0) n = 0; VB *b = malloc(sizeof *b); b->len = n; b->data = calloc(n ? n : 1, 1); b->rc = 1; b->base = 0; b->born = sprout_tx_clk_; return b; }
 VB *sprout_bytes_from_arr(VA *a){ VB *b = sprout_bytes_new(a->len); for (int64_t i = 0; i < a->len; i++) b->data[i] = (uint8_t)a->data[i]; return b; }   /* like Uint8Array.from: each number wraps to 0..255 */
 VB *sprout_bytes_from_ptr(const void *p, int64_t n){ VB *b = sprout_bytes_new(p ? n : 0); if (p && n > 0) memcpy(b->data, p, n); return b; }
 #include <ctype.h>
@@ -5373,7 +5546,7 @@ VB *sprout_ptr_cell(void *p){ VB *b = sprout_bytes_new(8); memcpy(b->data, &p, 8
 /* a slice views the same buffer (zero-copy) and holds the bytes that own it */
 VB *sprout_bytes_slice(VB *s, int64_t a, int64_t e){
   if (a < 0 || e < a || e > s->len) return 0;
-  VB *b = malloc(sizeof *b); b->len = e - a; b->data = s->data + a; b->rc = 1; b->base = s->base && s->base != SPROUT_MAPPED ? s->base : s; b->base->rc++; return b;
+  VB *b = malloc(sizeof *b); b->len = e - a; b->data = s->data + a; b->rc = 1; b->base = s->base && s->base != SPROUT_MAPPED ? s->base : s; b->base->rc++; b->born = s->born; return b;   /* a view writes into its source's memory: as old as the source */
 }
 VB *sprout_bytes_concat(VB *a, VB *c){ VB *b = sprout_bytes_new(a->len + c->len); memcpy(b->data, a->data, a->len); memcpy(b->data + a->len, c->data, c->len); return b; }
 _Bool sprout_bytes_eq(VB *a, VB *b){ return a->len == b->len && memcmp(a->data, b->data, a->len) == 0; }
@@ -5395,11 +5568,11 @@ VB *sprout_map_file(const char *path){
 #endif
   void *m = mmap(0, (size_t)st.st_size, PROT_READ | PROT_WRITE, flags, fd, 0); close(fd);
   if (m == MAP_FAILED) return sprout_read_file(path);
-  VB *b = malloc(sizeof *b); b->len = st.st_size; b->data = m; b->rc = 1; b->base = SPROUT_MAPPED; return b;
+  VB *b = malloc(sizeof *b); b->len = st.st_size; b->data = m; b->rc = 1; b->base = SPROUT_MAPPED; b->born = sprout_tx_clk_; return b;
 }
 void sprout_write_file(const char *path, VB *b){ FILE *f = fopen(path, "wb"); if (!f) { fprintf(stderr, "runtime error: can't write %s\n", path); exit(1); } fwrite(b->data, 1, b->len, f); fclose(f); }
 _Bool sprout_exists(const char *path){ FILE *f = fopen(path, "rb"); if (f) fclose(f); return f != 0; }
-VA *sprout_arr_new(int64_t n){ VA *a = malloc(sizeof *a); a->len = n; a->cap = n > 4 ? n : 4; a->data = calloc(a->cap, 8); a->rc = 1; a->ed = 0; return a; }
+VA *sprout_arr_new(int64_t n){ VA *a = malloc(sizeof *a); a->len = n; a->cap = n > 4 ? n : 4; a->data = calloc(a->cap, 8); a->rc = 1; a->ed = 0; a->born = sprout_tx_clk_; return a; }
 VA *sprout_arr_fill(int64_t n, int64_t v){ if (n < 0) n = 0; VA *a = sprout_arr_new(n); for (int64_t i = 0; i < n; i++) a->data[i] = v; return a; }
 void sprout_arr_push(VA *a, int64_t v){ if (a->len == a->cap) { a->cap *= 2; a->data = realloc(a->data, a->cap * 8); } a->data[a->len++] = v; }
 /* Undo log for failure contexts. Arrays are logged by (array, index), not address, so a later
@@ -5409,16 +5582,22 @@ void sprout_arr_push(VA *a, int64_t v){ if (a->len == a->cap) { a->cap *= 2; a->
    counted reference: the log owns the old reference until commit (released) or undo (restored). */
 typedef struct { int kind; char c; void *p; int64_t i, old; } UE;
 static UE *ulog; static int64_t ulen, ucap; int64_t sprout_tx_depth;
-int64_t sprout_tx_enter(void){ sprout_tx_depth++; TXD = sprout_tx_depth; return ulen; }
+int64_t sprout_tx_enter(void){
+  sprout_tx_depth++; TXD = sprout_tx_depth;
+  if (sprout_tx_depth >= sprout_tx_atcap_) { sprout_tx_atcap_ = sprout_tx_atcap_ ? sprout_tx_atcap_ * 2 : 64; sprout_tx_at_ = realloc(sprout_tx_at_, sprout_tx_atcap_ * sizeof *sprout_tx_at_); }
+  sprout_tx_inner = sprout_tx_at_[sprout_tx_depth] = ++sprout_tx_clk_;
+  return ulen;
+}
 static void sprout_commit_all(void){
   for (int64_t k = 0; k < ulen; k++) { UE *e = &ulog[k]; if (e->c && e->kind != 4) sprout_release((void *)(intptr_t)e->old, e->c); }
   ulen = 0;
 }
 void sprout_tx_ok(void){
-  if (--sprout_tx_depth == 0) { TXD = 0; sprout_commit_all(); sprout_flush_deferred(); } else TXD = sprout_tx_depth;
+  if (--sprout_tx_depth == 0) { TXD = 0; sprout_tx_inner = 0; sprout_commit_all(); sprout_flush_deferred(); } else { TXD = sprout_tx_depth; sprout_tx_inner = sprout_tx_at_[sprout_tx_depth]; }
 }
 void sprout_tx_log(int kind, void *p, int64_t i, char c){
   if (!sprout_tx_depth) return;
+  if (kind >= 2 && kind <= 5 && (!c || kind == 4) && VA_FRESH(p)) return;   /* born inside: nothing to undo */
   if (kind == 4) { VA *a = p; i = a->len; }   /* push: remember the length and the slot it reuses */
   int64_t old = kind == 0 ? *(int64_t *)p : kind == 1 ? *(uint8_t *)p : kind == 2 ? ((VA *)p)->data[i]
     : kind == 4 ? (i < ((VA *)p)->cap ? ((VA *)p)->data[i] : 0) : kind == 5 ? ((VA *)p)->data[i - 1] : ((VA *)p)->len;
@@ -5436,7 +5615,7 @@ void sprout_tx_undo(int64_t mark){
     else if (e.kind == 5) { VA *a = e.p; a->len = e.i; }   /* the element is back in the array, which still owns it */
     else ((VA *)e.p)->len = e.old;
   }
-  if (--sprout_tx_depth == 0) { TXD = 0; sprout_commit_all(); sprout_flush_deferred(); } else TXD = sprout_tx_depth;
+  if (--sprout_tx_depth == 0) { TXD = 0; sprout_tx_inner = 0; sprout_commit_all(); sprout_flush_deferred(); } else { TXD = sprout_tx_depth; sprout_tx_inner = sprout_tx_at_[sprout_tx_depth]; }
 }
 
 /*<runtime-text>*/
@@ -6021,7 +6200,9 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
   class Unsupported extends Error { constructor(msg, n) { super(msg); this.line = n && n.line; } }
   const MAX_PATHS = 4000;
 
-  function verifyGen(prog) {
+  // opts.all: check every function (overflow, division, bounds in specs, termination), not only
+  // the ones with contracts.
+  function verifyGen(prog, opts = {}) {
     const fns = [];
     let uid = 0;
     const sym = (base) => `|${base}.${uid++}|`;
@@ -6032,8 +6213,19 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
     const INT_MIN = bv(-(2n ** 63n)), INT_MAX = bv(2n ** 63n - 1n);
     const inRange = (t) => `(and (<= ${INT_MIN} ${t}) (<= ${t} ${INT_MAX}))`;
     // truncating division and remainder (what CPUs and JS's Math.trunc do), on exact integers
-    const tdiv = (a, b) => `(ite (>= ${a} 0) (ite (> ${b} 0) (div ${a} ${b}) (- (div ${a} (- ${b})))) (ite (> ${b} 0) (- (div (- ${a}) ${b})) (div (- ${a}) (- ${b}))))`;
-    const trem = (a, b) => `(- ${a} (* ${b} ${tdiv(a, b)}))`;
+    // truncating division and remainder (what CPUs and JS's Math.trunc do), on exact integers:
+    // a = b*q + r with r on a's side of zero and |r| < |b|. With a constant b this is linear.
+    const divDefs = []; const divMemo = new Map();
+    const divmod = (a, b) => {
+      const key = a + ' / ' + b;
+      if (divMemo.has(key)) return divMemo.get(key);
+      const q = `|q.${uid++}|`, r = `|r.${uid++}|`;
+      const abs = (t) => `(ite (< ${t} 0) (- ${t}) ${t})`;
+      divDefs.push({ q, r, fact: `(=> (distinct ${b} 0) (and (= ${a} (+ (* ${b} ${q}) ${r})) (=> (>= ${a} 0) (>= ${r} 0)) (=> (< ${a} 0) (<= ${r} 0)) (< ${abs(r)} ${abs(b)})))` });
+      const out = { q, r }; divMemo.set(key, out); return out;
+    };
+    const tdiv = (a, b) => divmod(a, b).q;
+    const trem = (a, b) => divmod(a, b).r;
 
     function analyze(f, isMain) {
       const report = { name: isMain ? '(top level)' : f.name, line: f.line || 1, fn: f, obligations: [], notes: [], status: 'verified', endless: [] };
@@ -6105,6 +6297,12 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
       function axioms(seed) {
         const out = [];
         let text = seed;
+        // definitions of division results this query mentions (their facts can mention more)
+        for (let round = 0, grew = true; grew && round < 6; round++) {
+          grew = false;
+          for (const d of divDefs) if (!d.used && (text.includes(d.q) || text.includes(d.r))) { d.used = true; out.push(d.fact); text += d.fact; grew = true; }
+        }
+        for (const d of divDefs) { d.used = false; if (text.includes(d.q) || text.includes(d.r)) { decls.set(d.q, 'Int'); decls.set(d.r, 'Int'); } }
         const has = (sym) => text.includes(sym);
         const done = new Set();
         const cands = () => {
@@ -6172,6 +6370,12 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
           }
         }
         if (result && f.sig && f.sig.ret && isIntLike(f.sig.ret)) w.push(['result', result, f.sig.ret.k === 'bool' ? 'bool' : 'int']);
+        // inside a loop the inputs alone don't pin down the failing round: show the locals too
+        if (st.round) {
+          const ps = new Set(params.map((p) => p.rec));
+          for (const [rec, term] of st.round) if (!ps.has(rec) && rec.name && isIntLike(rec.type) && typeof term === 'string' && !/^-?\d+$/.test(term))
+            w.push(['@' + rec.name, term, rec.type.k === 'bool' ? 'bool' : 'int']);
+        }
         return w;
       }
       // a clause as an SMT term; reads it makes must be in bounds (spec-index obligations)
@@ -6199,9 +6403,21 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
           }
           case 'Bin': {
             if (e.op === '&&' || e.op === '||') {
-              // the right side is only evaluated when the left allows it (matters for reads in specs)
+              // the right side is only evaluated when the left allows it: in specs that guards reads,
+              // in code it guards overflow checks and what failure points teach
               const a = ev(e.l, st);
-              const b = ev(e.r, guarded(st, e.op === '&&' ? a : `(not ${a})`));
+              const g = e.op === '&&' ? a : `(not ${a})`;
+              if (st.spec) return `(${e.op === '&&' ? 'and' : 'or'} ${a} ${ev(e.r, guarded(st, g))})`;
+              const right = clone(st); right.pc.push(g); right.inOr = st.inOr;
+              right.failConds = st.failConds ? [] : null; right.undetermined = false;
+              const base = right.pc.length;
+              const b = ev(e.r, right);
+              const learned = right.pc.slice(base);
+              if (learned.length) st.pc.push(`(=> ${g} (and ${learned.join(' ')}))`);
+              if (st.failConds && right.failConds.length) st.failConds.push(`(=> ${g} (and ${right.failConds.join(' ')}))`);
+              if (right.undetermined) st.undetermined = true;
+              if (right.heap.e !== st.heap.e || right.heap.w.length !== st.heap.w.length || right.heap.l.length !== st.heap.l.length)
+                st.heap = epoch({ kind: 'choice', cond: g, a: right.heap, b: snapHeap(st.heap) });
               return `(${e.op === '&&' ? 'and' : 'or'} ${a} ${b})`;
             }
             const lt = e.l.ty, rt = e.r.ty;
@@ -6444,7 +6660,7 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
       }
 
       // ---- statements, in continuation-passing style so every path is followed
-      const clone = (st) => ({ env: new Map(st.env), pc: st.pc.slice(), init: st.init, heap: snapHeap(st.heap), allocs: (st.allocs || []).slice(), old: st.old, tryFail: st.tryFail, tryBase: st.tryBase });
+      const clone = (st) => ({ env: new Map(st.env), pc: st.pc.slice(), init: st.init, heap: snapHeap(st.heap), allocs: (st.allocs || []).slice(), old: st.old, tryFail: st.tryFail, tryBase: st.tryBase, round: st.round });
       const fresh = (rec) => { const n = declare(sym(rec.name), rec.type.k === 'bool' ? 'Bool' : 'Int'); return n; };
 
       function block(stmts, i, st, k) {
@@ -6460,7 +6676,13 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
               if (mentions(s.value, ['Bin'], ['/', '%'])) no(`'${s.name}' is ${V.showType(s.rec.type)}; only int and bool are verifiable yet`, s);
               return rest(st);            // a non-numeric local the proof never needs
             }
-            st.env.set(s.rec, ev(s.value, st)); return rest(st);
+            // a named value gets a symbol of its own, so products of it stay products of one thing
+            let t = ev(s.value, st);
+            if (!/^\|[^|]+\|$/.test(t) && !/^(\(- )?\d+\)?$/.test(t) && t !== 'true' && t !== 'false') {
+              const v = declare(sym(s.name), s.rec.type.k === 'bool' ? 'Bool' : 'Int');
+              st.pc.push(`(= ${v} ${t})`); t = v;
+            }
+            st.env.set(s.rec, t); return rest(st);
           }
           case 'Assign': {
             if (s.target.kind === 'Index') {
@@ -6598,7 +6820,7 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
         for (const iv of invs) h.pc.push(spec(iv.expr, { ...h, silent: true }));
         const c = ev(s.cond, h);
         const exitSt = clone(h); exitSt.pc.push(`(not ${c})`);
-        const bodySt = clone(h); bodySt.pc.push(c);
+        const bodySt = clone(h); bodySt.pc.push(c); bodySt.round = new Map(h.env);   // the locals as a round starts
         const dec = (s.decreases || [])[0];
         let d0 = null;
         if (dec) { d0 = spec(dec.expr, bodySt); oblige('decreases-bound', dec, bodySt, `(>= ${d0} 0)`); }
@@ -6661,7 +6883,8 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
         for (const c of f.ensures || []) {
           const sub = clone(st); sub.spec = true; sub.heap = st.heap; if (f.resultRec) sub.env.set(f.resultRec, v);
           sub.old = { env: new Map([...init]), heap: heap0 };
-          oblige('ensures', c, st, clauseTerm(c, sub), { result: r });
+          const t = clauseTerm(c, sub);
+          oblige('ensures', c, sub, t, { result: r });
         }
       }
 
@@ -6752,7 +6975,7 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
     const callsContracted = (body) => { let h = false; (function w(x) { if (h || !x || typeof x !== 'object') return; if (Array.isArray(x)) { x.forEach(w); return; } if (x.kind === 'Call' && x.callee.rec && x.callee.rec.fn && ((x.callee.rec.fn.requires || []).length)) h = true; for (const k in x) if (!['rec', 'scope', 'ty', 'sig'].includes(k)) w(x[k]); })(body); return h; };
     const all = [];
     (function walk(stmts) { for (const s of stmts) if (s.kind === 'Fn') { all.push(s); walk(s.body.stmts); } })(prog.body);
-    for (const f of all) if (hasContracts(f) || callsContracted(f.body)) fns.push(analyze(f, false));
+    for (const f of all) if (opts.all || hasContracts(f) || callsContracted(f.body)) fns.push(analyze(f, false));
     if (callsContracted(prog.body) || mentions(prog.body.filter(s => s.kind !== 'Fn'), ['Assert']) || hasDecreases(prog.body.filter(s => s.kind !== 'Fn'))) fns.push(analyze({ body: prog.body.filter(s => s.kind !== 'Fn'), line: 1 }, true));
     return { fns, all };
   }
@@ -6818,7 +7041,7 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
         if (!x || typeof x !== 'object') return;
         if (Array.isArray(x)) { x.forEach(walk); return; }
         if (x.kind === 'Assert') { const s = status.get(x.clause); x.clause.proven = supported.has(f) && !!s && s[0] === s[1]; }
-        if ((x.kind === 'While' || x.kind === 'For')) for (const c of x.invariants || []) { const s = status.get(c); c.proven = supported.has(f) && !!s && s[0] === s[1]; }
+        if ((x.kind === 'While' || x.kind === 'For')) for (const c of [...(x.invariants || []), ...(x.decreases || [])]) { const s = status.get(c); c.proven = supported.has(f) && !!s && s[0] === s[1]; }
         for (const key in x) if (!['rec', 'scope', 'ty', 'sig', 'module', 'modRec', 'refs', 'fn', 'resultRec'].includes(key)) walk(x[key]);
       })(f.body);
     }
@@ -6828,7 +7051,7 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
       if (Array.isArray(x)) { x.forEach(walk); return; }
       if (x.kind === 'Fn') return;
       if (x.kind === 'Assert') { const s = status.get(x.clause); x.clause.proven = !!s && s[0] === s[1]; }
-      if (x.kind === 'While' || x.kind === 'For') for (const c of x.invariants || []) { const s = status.get(c); c.proven = !!s && s[0] === s[1]; }
+      if (x.kind === 'While' || x.kind === 'For') for (const c of [...(x.invariants || []), ...(x.decreases || [])]) { const s = status.get(c); c.proven = !!s && s[0] === s[1]; }
       for (const key in x) if (!['rec', 'scope', 'ty', 'sig', 'module', 'modRec', 'refs', 'fn', 'resultRec'].includes(key)) walk(x[key]);
     })(prog.body);
     return status;
@@ -7220,18 +7443,35 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
     function intSolve(bounds, extra = new Map(), depth = 0) {
       const m = lpSolve(bounds, extra);
       if (!m) return null;
-      for (const [v, val] of m) {
-        if (val[1] === 1n) continue;
+      // branch first on the fractional variable with the smallest known range (a remainder that
+      // is 0 or 1 settles far more than a coordinate that could be anything)
+      const range = (v) => {
+        let lo = null, hi = null;
+        const take = (l, h) => { if (l !== null && (lo === null || l > lo)) lo = l; if (h !== null && (hi === null || h < hi)) hi = h; };
+        for (const [f, b] of bounds) { const form = forms[f]; if (form.size === 1 && form.get(v) === 1n) take(b.lo, b.hi); }
+        const x = extra.get(v); if (x) take(x.lo, x.hi);
+        return lo === null || hi === null ? 1n << 70n : hi - lo;
+      };
+      const frac = [...m].filter(([, val]) => val[1] !== 1n).sort((a, b) => { const d = range(a[0]) - range(b[0]); return d < 0n ? -1 : d > 0n ? 1 : 0; });
+      for (const [v, val] of frac) {
         if (++bbNodes > 4000 || depth > 300) {
           if (globalThis.SMT_DEBUG) console.log('bb', [...bounds].map(([f, b]) => [...forms[f]].map(([v, c]) => c + '*' + ivName[v]).join(' + ') + ' in ' + b.lo + '..' + b.hi).join('\n'), '\nextra', [...extra].map(([v, b]) => ivName[v] + ' ' + b.lo + '..' + b.hi).join(', '));
           throw new Unknown('branch and bound budget');
         }
         const fl = floorDiv(val[0], val[1]);
         const cur = extra.get(v) || { lo: null, hi: null };
-        const down = new Map(extra); down.set(v, { lo: cur.lo, hi: cur.hi === null || fl < cur.hi ? fl : cur.hi });
-        const r1 = intSolve(bounds, down, depth + 1); if (r1) return r1;
-        const upm = new Map(extra); upm.set(v, { lo: cur.lo === null || fl + 1n > cur.lo ? fl + 1n : cur.lo, hi: cur.hi });
-        return intSolve(bounds, upm, depth + 1);
+        const clampLo = (x) => (cur.lo === null || x > cur.lo ? x : cur.lo), clampHi = (x) => (cur.hi === null || x < cur.hi ? x : cur.hi);
+        // three ways that cover every integer: v = the nearest one (finds a solution fast when
+        // there are many), v below it, v above it
+        const near = 2n * (val[0] - fl * val[1]) >= val[1] ? fl + 1n : fl;
+        const tries = [[near, near], [null, near - 1n], [near + 1n, null]];
+        for (const [l, h] of tries) {
+          const b = { lo: l === null ? cur.lo : clampLo(l), hi: h === null ? cur.hi : clampHi(h) };
+          if (b.lo !== null && b.hi !== null && b.lo > b.hi) continue;
+          const nx = new Map(extra); nx.set(v, b);
+          const r = intSolve(bounds, nx, depth + 1); if (r) return r;
+        }
+        return null;
       }
       return m;
     }
@@ -7673,17 +7913,19 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
       if (m) { if (!arrays.has(m[1])) { arrays.set(m[1], {}); out.push({ arr: m[1] }); } arrays.get(m[1])[m[2]] = v; }
       else out.push({ n, v });
     }
-    return out.map((x) => {
+    const at = out.filter((x) => x.n && x.n[0] === '@'), main = out.filter((x) => !(x.n && x.n[0] === '@'));
+    const shown = main.map((x) => {
       if (!x.arr) return `${x.n} = ${x.v}`;
       const a = arrays.get(x.arr), n = Number(a.len || 0), els = [];
       for (let k = 0; k < Math.min(n, 6); k++) els.push(a[k] !== undefined ? a[k] : '?');
       return `${x.arr} = [${els.join(', ')}${n > 6 ? `, … (${n} elements)` : ''}]`;
     }).join(', ');
+    return at.length ? `${shown || 'any input'}, in a round where ${at.map((x) => `${x.n.slice(1)} = ${x.v}`).join(', ')} (an invariant can rule that round out if it can't happen)` : shown;
   }
   // opts.solveAll(queries) -> results replaces the built-in solver (the CLI's --z3).
   // Returns { lines: [{ kind: 'ok' | 'skip' | 'error' | 'note' | 'summary', text }], proven, broken, unknown }.
   V.verifyAll = function (ast, src, file = 'main.sp', opts = {}) {
-    const gen = V.verifyGen(ast);
+    const gen = V.verifyGen(ast, { all: !!opts.all });
     const obs = gen.fns.flatMap((f) => f.obligations);
     // built-in solver: first the facts connected to the goal; if that doesn't prove it, everything
     const results = opts.solveAll ? opts.solveAll(obs.map((o) => V.toSMT(o)))
@@ -8134,7 +8376,8 @@ Sprout.OFFICIAL = {"detect":{"version":"0.4.0","deps":["zip"],"source":"# detect
 Sprout.SAMPLE_FILES = {"data/anim.gif":"R0lGODlhCQAGAIUAAAAAAA4oAA6gABwAAABQABx4AADIADgAADhQADh4ADjIAFQoAFRQAFSgAFTIAHAAAHAoAHB4AHCgAIwAAIxQAIx4AIzIAKgoAKhQAKigAKjIAMQAAMQoAMR4AMSgAOAAAOBQAOB4AODIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQJCgAAACwAAAAACQAGAAAIPwABDDgA4MEEABs+BAgAYAEEABc4ACAAAAEDABQwAAABoEACABEqAOgQQoAAAA0kAMjgAYABAAocALCgAYCIgAAh+QQJFAAAACwAAAAACQAGAIUAAAAOPFoOtFocBFoAZFocjFoA3Fo4BFo4ZFo4jFo43FpUPFpUZFpUtFpU3FpwBFpwPFpwjFpwtFqMBFqMZFqMjFqM3FqoPFqoZFqotFqo3FrEBFrEPFrEjFrEtFrgBFrgZFrgjFrg3FoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIPwADBACwAAKACxwAEACAgAEAChgAgABQIAGACBUAdAghQACABhIAZPAAwAAABQ4AWNAAQASAAQcAPJgAYMOHgAAh+QQJHgAAACwAAAAACQAGAIUAAAAOQLQOyLQcGLQAeLQcoLQA8LQ4GLQ4eLQ4oLQ48LRUQLRUeLRUyLRU8LRwGLRwQLRwoLRwyLSMGLSMeLSMoLSM8LSoQLSoeLSoyLSo8LTEGLTEQLTEoLTEyLTgGLTgeLTgoLTg8LQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIPwAJAEDAAAAFDABAACiQAECECgA6hBAgAEADCQAyeABgAIACBwAsaAAgAsCAAwAeTACw4UOAAAAWQABwgQOAgAA7","data/assets.zip":"UEsDBBQAAAAIAC9zil0RqUc6GQAAAKAAAAAKAAAAcmVhZG1lLnR4dHMsLk4tKVZIyy9SyEktS81RMNZTcBxEYgBQSwMEFAAAAAgAL3OKXVlaDZpoAAAAfQAAAAoAAABsZXZlbC5qc29uq1bKS8xNVbJSUHLOyU/OVgjJL08tUtJRUCpILFKyUrA01VFQKi5ILM9TslKINtFRMDSK1VFQSs1Lzc1MLQaJVStlZ+algAxIT00E68woULJSMDao1VFAyGXnZaZnlMBlDY0MamNruQBQSwECFAMUAAAACAAvc4pdEalHOhkAAACgAAAACgAAAAAAAAAAAAAAgAEAAAAAcmVhZG1lLnR4dFBLAQIUAxQAAAAIAC9zil1ZWg2aaAAAAH0AAAAKAAAAAAAAAAAAAACAAUEAAABsZXZlbC5qc29uUEsFBgAAAAACAAIAcAAAANEAAAAAAA==","data/banner.txt":"U1BST1VUIH4gZmFzdCB3aGVuIHR5cGVkLCBlYXN5IHdoZW4gbm90","data/blip.wav":"UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YSADAAAAACoXJSiELqooLxhzAXTqN9k80kjX+eYm/fMTaSX6LLcozhk2BKHt+tvb01nXeuV7+tEQoSJGK4goLhvIBrjwxt6i1abXOeQC+McN0h9sKR8oUBwmCbPzl+GN1yrYN+O+9doKAB1yJ4AnMx1PC5D2aOSV2eTYcuKx8w4IMRpcJa0m2h1CDUv5NOe4287Z6uHa8WYFahcvI6slRB78DuD79unu3efanOE88OUCrhTwIH0kdh5+EEz+qew14Cnch+HX7o4AAxKjHigjbx7GEYsAS++H4pHdqOGr7WX+bQ9OHK4hNB7WEp4C1fHe5Brf/eG37Gr88Az1GRYgxh2uE4EERfQ458Dgg+L865/6jwqdF2MeKB1NFDMGlvaO6X/iN+N36wf5TQhKFZocXxy3FLMHxvjc61LkFuQo66H3LwYBE78abRvrFP8I0voe7jTmG+UO62/2NwTHENcYVhrtFBcKtvxQ8CDoQ+Yl63H1ZwKfDucWHhm9FPsKcf5t8hPqieds66f0wgCNDPIUyRdgFKsLAABz9Ajs6+jg6xD0Sv+VCv8SWxbWEygMYgFc9vntZOp+7Kzz//26CBAR2RQkE3QMlQIn+OTv7utD7Xnz4/wABysPRxNNEo4MmQPR+cPxh+0r7nbz9/toBVMNqRFUEXoMbgRV+5PzKe8076LzO/v3A40LBBA9EDgMEQWz/E/10PBZ8Pnzr/qtAtwJXA4LD8wLhQXo/fT2ePKW8Xr0U/qOAUQItQzEDTcLyQXy/n74HPTn8iH1JvqaAMgGFAtqDH0K3wXQ/+v5ufVI9O31KPrT/2sFfgkCC6EJxgWAADf7Sfe29dn2Vvo4/zAE9QeRCaYIggUEAV/8yfgq9+L3sPrM/hsDfgYaCJAHFAVZAWL9Nvqj+AT5MvuN/iwCHQWiBmIGfgSBAT3+i/sa+j363Pt9/mYB1QMtBSAFwgN7Ae7+xfyL+4f7qfyZ/soAqQK/A88D4wJIAXT/4f3z/N/8mP3h/loAngFdAnIC5QHqAM7/2/5O/kD+pf5V/xYAtQALAQ0BygBiAPv/sv+X/6f/zf/y/w==","data/cube.obj":"IyBjdWJlCm8gQ3ViZQp2IC0xIC0xIC0xCnYgMSAtMSAtMQp2IDEgMSAtMQp2IC0xIDEgLTEKdiAtMSAtMSAxCnYgMSAtMSAxCnYgMSAxIDEKdiAtMSAxIDEKdnQgMCAwCnZ0IDEgMAp2dCAxIDEKdm4gMCAwIC0xCnVzZW10bCBTdG9uZQpmIDEvMS8xIDIvMi8xIDMvMy8xIDQvMS8xCmYgNSA2IDcgOApmIDEgMiA2IDUKZiAtMSAtMiAtMwo=","data/enemy.yaml":"bmFtZTogQ2xvY2t3b3JrIEtuaWdodApocDogMTIwCndlYWtfdG86IFtydXN0LCB3YXRlcl0KYXR0YWNrczoKICAtIG5hbWU6IFNsYXNoCiAgICBkYW1hZ2U6IDEyCiAgLSBuYW1lOiBHZWFyIFRvc3MKICAgIGRhbWFnZTogMjAKbG9yZTogfAogIEJ1aWx0IGluIHRoZSAxOTMwcy4KICBTdGlsbCB0aWNraW5nLgo=","data/gradient.png":"iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABKUlEQVR42hXMwYBFIQAAwIfwEUIIIYQQQgghhBBCCCGEEELIYHc6zHW+72t/PwKRRKZQaXQGk8XmcPm+n4BAJJEpVBqdwWSxOdzfC4KAQCSRKVQancFksTnc8IIoIBBJZAqVRmcwWWwON74gCQhEEplCpdEZTBabw00vyAICkUSmUGl0BpPF5nDzC4qAQCSRKVQancFksTnc8oIqIBBJZAqVRmcwWWwOt76gCQhEEplCpdEZTBabw20v6AICkUSmUGl0BpPF5nD7C4aAQCSRKVQancFksTnc8YIpIBBJZAqVRmcwWWwOd75gCQhEEplCpdEZTBabw10v2AICkUSmUGl0BpPF5nD3C46AQCSRKVQancFksTnc84IrIBBJZAqVRmcwWWwO97a/f05Lbx9qHP7OAAAAAElFTkSuQmCC","data/level.json":"eyJuYW1lIjogIkNsb2NrIFRvd2VyIiwgInBhciI6IDk1LCAic3Bhd24iOiBbNCwgMTJdLCAiZW5lbWllcyI6IFt7ImtpbmQiOiAiZ2VhciIsICJocCI6IDMwfSwgeyJraW5kIjogImtuaWdodCIsICJocCI6IDEyMH1dfQo=","data/logo.png":"iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGO44SAPRww4OQAlKA6Vqq4ungAAAABJRU5ErkJggg==","data/photo.jpg":"/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAlADUDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD6Z0LXLcBfnFddbeILYRj5xXyxovxBIC/vv1rp4viLhP8AXfrXTX4ReDWx7vDXBteVFaHu2peI7YI3ziuC8QeJrf5v3grzPVPiQdjfv/1rz/xB8SCd37/9a+bxeCqU/diebxZwRWdJ6Ho+r+Jbfc37wVhjxHbl/wDWCvE9V+IpLn99+tZcfxBJf/XfrXg1sjxGLdkfzpmHBVWOI2Ppmy1+3MX3xRXg9h4+Jh/1v60Vzf6iYiWtj6PD8H1fZR0MrSdauAo+c/nW+uu3Oz75/OqumeFZsD92fyrcTwrPs/1Z/Kv3vijiXCU24xaP714VxGDdBbHL6prlyVPzn864PXdauTu+Y/nXqWo+Epyp/dn8q4vWfB853fuj+VfmtPNqOLq2TOTi/FYKNJ7HlGo6tclz8zfnVS31O5Lj5j+ddjfeC5ix/dH8qhtvBc28fuj+VfpuQYDD1kpNH8xZrmGCWJexDp+pXPk9T+dFdVYeDJvJ/wBWfyor7yOW4NJKyPYw+Y4P2Udj6z0vw1YYHH6VvR+GdP2dP0oor+IeI8biHVd5s+s4Vxdf2C95lS+8L6cVOR+lcnq/hTTeeP0ooo4crVJVVdnkcZ4yv7J+8zk73wnpu48fpUEHhTTg44/Siiv6R4dqTVJan8r5tjK/1l++9zfsvC+nCL7v6UUUV9BLE1b/ABHu4bF1/ZR95n//2Q==","data/scores.csv":"cGxheWVyLHNjb3JlLGxldmVsCkF2YSwxMjAwLDcKIkthaSwgdGhlIFN3aWZ0Iiw5ODAsNgpNbywxNTMwLDkK","data/settings.toml":"IyBnYW1lIHNldHRpbmdzCnRpdGxlID0gIlNrdWxsIFRvc3MiCmZ1bGxzY3JlZW4gPSBmYWxzZQoKW2F1ZGlvXQp2b2x1bWUgPSAwLjgKCltbY29udHJvbHNdXQphY3Rpb24gPSAianVtcCIKa2V5ID0gInNwYWNlIgo=","data/tri.glb":"Z2xURgIAAAAgAgAA2AEAAEpTT057ImFzc2V0IjogeyJ2ZXJzaW9uIjogIjIuMCJ9LCAiYnVmZmVycyI6IFt7ImJ5dGVMZW5ndGgiOiA0NH1dLCAiYnVmZmVyVmlld3MiOiBbeyJidWZmZXIiOiAwLCAiYnl0ZU9mZnNldCI6IDAsICJieXRlTGVuZ3RoIjogMzZ9LCB7ImJ1ZmZlciI6IDAsICJieXRlT2Zmc2V0IjogMzYsICJieXRlTGVuZ3RoIjogNn1dLCAiYWNjZXNzb3JzIjogW3siYnVmZmVyVmlldyI6IDAsICJjb21wb25lbnRUeXBlIjogNTEyNiwgImNvdW50IjogMywgInR5cGUiOiAiVkVDMyIsICJtaW4iOiBbMCwgMCwgMF0sICJtYXgiOiBbMSwgMSwgMF19LCB7ImJ1ZmZlclZpZXciOiAxLCAiY29tcG9uZW50VHlwZSI6IDUxMjMsICJjb3VudCI6IDMsICJ0eXBlIjogIlNDQUxBUiJ9XSwgIm1lc2hlcyI6IFt7Im5hbWUiOiAiVHJpYW5nbGUiLCAicHJpbWl0aXZlcyI6IFt7ImF0dHJpYnV0ZXMiOiB7IlBPU0lUSU9OIjogMH0sICJpbmRpY2VzIjogMX1dfV19ICAgLAAAAEJJTgAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAEAAgAAAA=="};
 
 Sprout.STDLIB["arrays"] = "# arrays: everyday functions on [int], each one proven by `sprout verify`.\n#\n# Every ensures, invariant and assert here is proven for every input, so none of them costs\n# anything at runtime. The requires are your side of the deal: they are checked when you call,\n# unless your own code is verified, in which case the prover checks each call site instead.\n#\n#   import arrays\n#   let xs = [3, 1, 4, 1, 5]\n#   print(arrays.largest(xs), arrays.contains(xs, 4), arrays.count(xs, 1))\n\n# The largest element: it is in the array, and nothing is bigger.\nfn largest(xs: [int]) -> int <pure> requires len(xs) > 0\n    ensures forall i in 0..len(xs): xs[i] <= result\n    ensures exists i in 0..len(xs): xs[i] == result {\n  var best = xs[0] or 0\n  var i = 1\n  while i < len(xs)\n      invariant 1 <= i && i <= len(xs)\n      invariant forall j in 0..i: xs[j] <= best\n      invariant exists j in 0..i: xs[j] == best\n      decreases len(xs) - i {\n    let x = xs[i] or 0\n    if x > best { best = x }\n    i += 1\n  }\n  best\n}\n\n# The smallest element: it is in the array, and nothing is smaller.\nfn smallest(xs: [int]) -> int <pure> requires len(xs) > 0\n    ensures forall i in 0..len(xs): xs[i] >= result\n    ensures exists i in 0..len(xs): xs[i] == result {\n  var best = xs[0] or 0\n  var i = 1\n  while i < len(xs)\n      invariant 1 <= i && i <= len(xs)\n      invariant forall j in 0..i: xs[j] >= best\n      invariant exists j in 0..i: xs[j] == best\n      decreases len(xs) - i {\n    let x = xs[i] or 0\n    if x < best { best = x }\n    i += 1\n  }\n  best\n}\n\n# Where x first is, or -1 when it isn't there at all.\nfn index_of(xs: [int], x: int) -> int <pure>\n    ensures -1 <= result && result < len(xs)\n    ensures result >= 0 || (forall i in 0..len(xs): xs[i] != x)\n    ensures result < 0 || (xs[result] == x && (forall i in 0..result: xs[i] != x)) {\n  var i = 0\n  while i < len(xs)\n      invariant 0 <= i && i <= len(xs)\n      invariant forall j in 0..i: xs[j] != x\n      decreases len(xs) - i {\n    if (xs[i] or 0) == x && i < len(xs) { return i }\n    i += 1\n  }\n  -1\n}\n\n# Whether x is in the array.\nfn contains(xs: [int], x: int) -> bool <pure>\n    ensures result == (exists i in 0..len(xs): xs[i] == x) {\n  index_of(xs, x) >= 0\n}\n\n# How many elements equal x.\nfn count(xs: [int], x: int) -> int <pure>\n    ensures 0 <= result && result <= len(xs)\n    ensures result == 0 || (exists i in 0..len(xs): xs[i] == x) {\n  var n = 0\n  for i in 0..len(xs) invariant 0 <= n && n <= i && (n == 0 || (exists j in 0..i: xs[j] == x)) {\n    if (xs[i] or 0) == x && i < len(xs) { n += 1 }\n  }\n  n\n}\n\n# The sum. Each element must be within a billion either way, so no total can overflow.\nfn sum(xs: [int]) -> int <pure>\n    requires len(xs) <= 1000000000\n    requires forall i in 0..len(xs): -1000000000 <= xs[i] && xs[i] <= 1000000000\n    ensures -1000000000 * len(xs) <= result && result <= 1000000000 * len(xs) {\n  var s = 0\n  for i in 0..len(xs) invariant -1000000000 * i <= s && s <= 1000000000 * i {\n    s += xs[i] or 0\n  }\n  s\n}\n\n# Whether every element is at most the next one.\nfn is_sorted(xs: [int]) -> bool <pure>\n    ensures result == (forall i in 0..len(xs) - 1: xs[i] <= xs[i + 1]) {\n  var i = 0\n  while i + 1 < len(xs)\n      invariant 0 <= i && (i == 0 || i < len(xs))\n      invariant forall j in 0..i: xs[j] <= xs[j + 1]\n      decreases len(xs) - i {\n    if (xs[i] or 0) > (xs[i + 1] or 0) && i + 1 < len(xs) { return false }\n    i += 1\n  }\n  true\n}\n\n# Binary search in a sorted array: an index where x is, or -1.\nfn binary_search(xs: [int], x: int) -> int <pure>\n    requires forall i in 0..len(xs) - 1: xs[i] <= xs[i + 1]\n    ensures -1 <= result && result < len(xs)\n    ensures result < 0 || xs[result] == x {\n  var lo = 0\n  var hi = len(xs)\n  while lo < hi\n      invariant 0 <= lo && lo <= hi && hi <= len(xs)\n      decreases hi - lo {\n    let mid = lo + (hi - lo) / 2\n    let v = xs[mid] or 0\n    if v == x && mid < len(xs) { return mid }\n    if v < x { lo = mid + 1 } else { hi = mid }\n  }\n  -1\n}\n\n# A new array with the same elements.\nfn copy(xs: [int]) -> [int]\n    ensures len(result) == len(xs)\n    ensures forall i in 0..len(xs): result[i] == xs[i] {\n  var out: [int] = []\n  for i in 0..len(xs) invariant len(out) == i && (forall k in 0..i: out[k] == xs[k]) {\n    push(out, xs[i] or 0)\n  }\n  out\n}\n\n# A new array with the elements in the opposite order.\nfn reversed(xs: [int]) -> [int]\n    ensures len(result) == len(xs)\n    ensures forall i in 0..len(xs): result[i] == xs[len(xs) - 1 - i] {\n  var out: [int] = []\n  for i in 0..len(xs) invariant len(out) == i && (forall k in 0..i: out[k] == xs[len(xs) - 1 - k]) {\n    push(out, xs[len(xs) - 1 - i] or 0)\n  }\n  out\n}\n\n# Set every element to v, in place. The length stays the same.\nfn fill(xs: [int], v: int)\n    ensures len(xs) == len(old(xs))\n    ensures forall i in 0..len(xs): xs[i] == v {\n  for i in 0..len(xs) invariant forall j in 0..i: xs[j] == v {\n    try { xs[i] = v } else { }\n  }\n}\n\n# Swap two elements in place; everything else stays where it was.\nfn swap(xs: [int], i: int, j: int)\n    requires 0 <= i && i < len(xs) && 0 <= j && j < len(xs)\n    ensures len(xs) == len(old(xs))\n    ensures xs[i] == old(xs[j]) && xs[j] == old(xs[i])\n    ensures forall k in 0..len(xs): k == i || k == j || xs[k] == old(xs[k]) {\n  try {\n    let a = xs[i]\n    let b = xs[j]\n    xs[i] = b\n    xs[j] = a\n  } else { }\n}\n";
-Sprout.PROVEN_STD = new Set(["arrays"]);
+Sprout.STDLIB["math"] = "# math: integer functions, each one proven by `sprout verify` for every input it accepts.\n#\n# Plain `+`, `-` and `*` on ints must never overflow, and in verified code the prover makes you\n# show they can't. These help when you can't show it: checked_add and friends fail instead of\n# overflowing, and midpoint, isqrt and the floor functions are right at the 64-bit edges too.\n#\n#   import math\n#   print(math.midpoint(9223372036854775806, 9223372036854775807), math.isqrt(99))\n\nfn abs(x: int) -> int <pure> requires x > INT_MIN\n    ensures result >= 0 && (result == x || result == -x) {\n  if x < 0 { -x } else { x }\n}\n\nfn sign(x: int) -> int <pure>\n    ensures (x > 0 && result == 1) || (x == 0 && result == 0) || (x < 0 && result == -1) {\n  if x > 0 { 1 } else { if x < 0 { -1 } else { 0 } }\n}\n\nfn min(a: int, b: int) -> int <pure>\n    ensures result <= a && result <= b && (result == a || result == b) {\n  if a < b { a } else { b }\n}\n\nfn max(a: int, b: int) -> int <pure>\n    ensures result >= a && result >= b && (result == a || result == b) {\n  if a > b { a } else { b }\n}\n\nfn clamp(x: int, lo: int, hi: int) -> int <pure> requires lo <= hi\n    ensures lo <= result && result <= hi\n    ensures (x < lo && result == lo) || (x > hi && result == hi) || (lo <= x && x <= hi && result == x) {\n  if x < lo { return lo }\n  if x > hi { return hi }\n  x\n}\n\n# The point halfway between a and b, rounded down: exactly floor((a + b) / 2), proven. The\n# obvious (a + b) / 2 overflows, and so does the usual fix a + (b - a) / 2 when a and b have\n# opposite signs; this can't.\nfn midpoint(a: int, b: int) -> int <pure>\n    ensures 2 * result <= a + b && a + b <= 2 * result + 1 {\n  # floor halves of each, then the two leftover bits (each 0 or 1)\n  let ha = if a % 2 < 0 { a / 2 - 1 } else { a / 2 }\n  let hb = if b % 2 < 0 { b / 2 - 1 } else { b / 2 }\n  ha + hb + ((a - 2 * ha) + (b - 2 * hb)) / 2\n}\n\n# The largest r with r * r <= n, for every n >= 0 up to INT_MAX.\nfn isqrt(n: int) -> int <pure> requires n >= 0\n    ensures result >= 0 && result * result <= n && (result + 1) * (result + 1) > n {\n  var lo = 0\n  var hi = 3037000500           # 3037000500 squared is just past INT_MAX\n  if n < hi { hi = n + 1 }\n  while hi - lo > 1\n      invariant 0 <= lo && lo < hi && hi <= 3037000500 && lo * lo <= n && hi * hi > n\n      decreases hi - lo {\n    let mid = lo + (hi - lo) / 2\n    assert lo < mid && mid < hi       # so mid * mid can't overflow\n    if mid * mid <= n { lo = mid } else { hi = mid }\n  }\n  lo\n}\n\n# Division rounding toward minus infinity, and the remainder that goes with it (0 <= r < b).\nfn div_floor(a: int, b: int) -> int <pure> requires b > 0\n    ensures b * result <= a && a < b * result + b {\n  let q = a / b or 0       # b > 0, so this never fails\n  if (a % b or 0) < 0 { q - 1 } else { q }\n}\n\nfn mod_floor(a: int, b: int) -> int <pure> requires b > 0\n    ensures 0 <= result && result < b {\n  let r = a % b or 0\n  if r < 0 { r + b } else { r }\n}\n\n# Greatest common divisor, by Euclid. Only 0 when both are 0.\nfn gcd(a: int, b: int) -> int <pure> requires a >= 0 && b >= 0 decreases b\n    ensures result >= 0 && (result > 0 || (a == 0 && b == 0)) && result <= max(a, b) {\n  if b == 0 { return a }\n  gcd(b, a % b or 0)\n}\n\n# How many decimal digits n has (0 has one).\nfn digits(n: int) -> int <pure> requires n >= 0\n    ensures 1 <= result && result <= 19 {\n  var d = 1\n  var p = 10\n  while d < 19 && p <= n\n      invariant 1 <= d && d <= 19 && 10 <= p && p <= 1000000000000000000\n      decreases 19 - d {\n    d += 1\n    if p > 100000000000000000 { break }\n    p *= 10\n  }\n  d\n}\n\n# Arithmetic that fails instead of overflowing.\nfn checked_add(a: int, b: int) -> int <pure, fails> ensures result == a + b {\n  if (b > 0 && a > INT_MAX - b) || (b < 0 && a < INT_MIN - b) { fail }\n  a + b\n}\n\nfn checked_sub(a: int, b: int) -> int <pure, fails> ensures result == a - b {\n  if (b < 0 && a > INT_MAX + b) || (b > 0 && a < INT_MIN + b) { fail }\n  a - b\n}\n";
+Sprout.PROVEN_STD = new Set(["arrays", "math"]);
 </script>
 <script>
 {

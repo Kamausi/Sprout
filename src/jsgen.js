@@ -22,6 +22,10 @@ const $bad = (fn, i, p, want, v, line) => { $why = fn + "() wants " + want + " f
 const $idx = (a, i) => {
   if (a instanceof Map) { if (a.has(i)) return a.get(i); throw $FAIL; }
   if (a != null && Number.isInteger(i) && i >= 0 && i < a.length) return a[i]; throw $FAIL; };
+// Arrays and bytes the checker has typed, with an int index: one shape each, so V8 inlines them.
+// (An int past 2^53 is a BigInt and compares false with any length: still out of bounds.)
+const $ia = (a, i) => { if (i >= 0 && i < a.length) return a[i]; throw $FAIL; };
+const $lg = (a, i) => { const o = a[i]; $L.push(() => { a[i] = o; }); };   // cold: writes are inlined, logging isn't
 const $set = (a, i, v) => {
   if (a instanceof Map) {
     if ($logs(a)) { const had = a.has(i), o = a.get(i); $L.push(() => { if (had) a.set(i, o); else a.delete(i); }); }
@@ -142,7 +146,11 @@ const $b = {
   new_bytes: (n) => $new(new Uint8Array(Math.max(0, n))),
   bytes_from: (xs) => $new(Uint8Array.from(xs)),
   concat: (a, b) => { if (a instanceof Uint8Array) { const r = new Uint8Array(a.length + b.length); r.set(a); r.set(b, a.length); return $new(r); } return typeof a === 'string' ? a + b : $new(a.concat(b)); },
-  array: (n, v) => $new(Array.from({ length: Math.max(0, n) }, () => $cp(v))),
+  array: (n, v) => {
+    n = Math.max(0, Number(n));
+    if (v === null || typeof v !== 'object') return $new(new Array(n).fill(v));   // plain values need no copy
+    return $new(Array.from({ length: n }, () => $cp(v)));
+  },
   pop: (a) => { if (!a.length) throw $FAIL; const v = a.pop(); if ($logs(a)) $L.push(() => { a.push(v); }); return v; },
   read_f32: (b, i) => { if (!(Number.isInteger(i) && i >= 0 && i + 4 <= b.length)) throw $FAIL; return new DataView(b.buffer, b.byteOffset).getFloat32(i, true); },
   read_f64: (b, i) => { if (!(Number.isInteger(i) && i >= 0 && i + 8 <= b.length)) throw $FAIL; return new DataView(b.buffer, b.byteOffset).getFloat64(i, true); },
@@ -191,7 +199,34 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     const pushLines = (ls) => ls.forEach(l => lines.push('  '.repeat(ind) + l));
 
     // The transaction pattern used by if/try/or:  run `body`; on failure roll back, run `onFail`.
-    function transaction(body, onFail) {
+    // Code that can't write anything has nothing to roll back: a failure in it just jumps to
+    // the handler, with no transaction (the same rule as the native backend's light regions).
+    const PURE_KINDS = new Set(['Ident', 'Num', 'Bool', 'Str', 'Null', 'Bin', 'Unary', 'Index', 'Field', 'Or', 'Range', 'Fail']);
+    function readOnly(n) {
+      if (!n || typeof n !== 'object') return true;
+      if (Array.isArray(n)) return n.every(readOnly);
+      if (n.kind === 'Call') {
+        const c = n.callee; if (!c || c.kind !== 'Ident') return false;
+        let pure = false;
+        if (c.builtin) { const b = V.BUILTINS[c.name]; pure = !!(b && b[2] && b[2].includes('pure')); }
+        else if (c.rec && c.rec.kind === 'fn' && c.rec.type && c.rec.type.k === 'fn') {
+          const sg = c.rec.type; pure = (sg.effects || []).includes('pure') && !(sg.inout || []).some(Boolean);
+        }
+        return pure && n.args.every(readOnly);
+      }
+      if (!PURE_KINDS.has(n.kind)) return false;
+      for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee'].includes(k) && n[k] && typeof n[k] === 'object' && !readOnly(n[k])) return false;
+      return true;
+    }
+    function transaction(body, onFail, nodes) {
+      if (nodes !== undefined && readOnly(nodes)) {
+        const f = fresh('f');
+        emit(`let ${f} = false;`);
+        emit('try {'); ind++; body(); ind--;
+        emit(`} catch ($e) { if ($e !== $FAIL) throw $e; ${f} = true; }`);
+        if (onFail) { emit(`if (${f}) {`); ind++; onFail(); ind--; emit('}'); }
+        return f;
+      }
       const f = fresh('f'), m = fresh('m');
       emit(`let ${f} = false; const ${m} = $enter();`);
       emit('try {'); ind++; body(); ind--;
@@ -284,11 +319,23 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         case 'Continue': emit('continue;'); return;
         case 'While': {
           const invs = (s.invariants || []).filter(c => !c.proven);
+          // an unproven `decreases` is checked as the loop runs: the measure must stay >= 0 and
+          // go down every round, so a loop that would never end stops with a broken contract
+          const dec = (s.decreases || []).find(c => !c.proven);
           const [pre, c] = capture(() => expr(s.cond));
-          if (invs.length) {
+          if (invs.length || dec) {
+            const dv = dec ? fresh('d') : null;
+            if (dv) emit(`let ${dv} = null;`);
             emit('while (true) {'); ind++;
             for (const iv of invs) emit(`if (!${cond(iv)}) $contract('invariant', '', ${JSON.stringify(iv.text)}, ${iv.line});`);
             pushLines(pre); emit(`if (!(${c})) break;`);
+            if (dv) {
+              const m = fresh('m'), saved = specMode; specMode = true;
+              let me; try { me = expr(dec.expr); } finally { specMode = saved; }
+              emit(`const ${m} = $cok(() => (${me}));`);
+              emit(`if (typeof ${m} === 'boolean' || ${m} < 0 || (${dv} !== null && ${m} >= ${dv})) $contract('decreases', '', ${JSON.stringify(dec.text)}, ${dec.line}, { measure: ${m}, before: ${dv} });`);
+              emit(`${dv} = ${m};`);
+            }
           }
           else if (!pre.length) { emit(`while (${c}) {`); ind++; }
           else { emit('while (true) {'); ind++; pushLines(pre); emit(`if (!(${c})) break;`); }
@@ -336,7 +383,15 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
       } else if (t.kind === 'Index') {
         const a = fresh('a'), i = fresh('i');
         emit(`const ${a} = ${expr(t.obj)}, ${i} = ${expr(t.idx)};`);
-        emit(`$set(${a}, ${i}, ${rhs(`$idx(${a}, ${i})`)});`);
+        if (dense(t)) {
+          // same order as $set: a plain `=` evaluates its value first, `+=` reads the element first
+          const v = fresh('v');
+          if (s.op === '=') emit(`const ${v} = ${rhs(null)};`);
+          emit(`if (!(${i} >= 0 && ${i} < ${a}.length)) throw $FAIL;`);
+          if (s.op !== '=') emit(`const ${v} = ${rhs(`${a}[${i}]`)};`);
+          emit(`if ($D && ${a}.$tx !== $TX) $lg(${a}, ${i});`);
+          emit(`${a}[${i}] = ${v};`);
+        } else emit(`$set(${a}, ${i}, ${rhs(`$idx(${a}, ${i})`)});`);
       } else {
         const o = fresh('o');
         emit(`const ${o} = ${expr(t.obj)};`);
@@ -369,7 +424,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           }
           const v = fresh('v');
           emit(`let ${v};`);
-          const f = transaction(() => emit(`${v} = ${expr(e.cond)};`));
+          const f = transaction(() => emit(`${v} = ${expr(e.cond)};`), undefined, e.cond);
           const ok = e.bind ? `!${f}` : `!${f} && ${v}`;
           emit(`if (${ok}) {`); ind++;
           if (e.bind) emit(`const ${declare(e.rec)} = ${V.needsCopy(e.cond) ? `$cp(${v})` : v};`);
@@ -378,7 +433,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           return;
         }
         case 'Try': {
-          transaction(() => valueOf(e.body, target), () => valueOf(e.else, target));
+          transaction(() => valueOf(e.body, target), () => valueOf(e.else, target), e.body);
           return;
         }
         case 'Match': {
@@ -460,6 +515,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
       try { return indexes(c.expr) ? `$cok(() => (${expr(c.expr)}))` : `(${expr(c.expr)})`; } finally { specMode = saved; }
     };
     const isInt = (n) => !!(n && n.ty && n.ty.k === 'int');
+    const dense = (e) => !!(e.obj && e.obj.ty && (e.obj.ty.k === 'arr' || e.obj.ty.k === 'bytes') && isInt(e.idx));
     function expr(e) {
       switch (e.kind) {
         case 'Num':
@@ -497,7 +553,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           }
           return `(${a} ${e.op} ${b})`;
         }
-        case 'Index': return `$idx(${expr(e.obj)}, ${expr(e.idx)})`;
+        case 'Index': return `${dense(e) ? '$ia' : '$idx'}(${expr(e.obj)}, ${expr(e.idx)})`;
         case 'Quant': {
           const v = declare(e.rec), lo = fresh('lo'), hi = fresh('hi');
           const body = expr(e.body);
@@ -535,7 +591,16 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         case 'Or': {
           const r = fresh('r');
           emit(`let ${r};`);
-          transaction(() => emit(`${r} = ${expr(e.l)};`), () => emit(`${r} = ${expr(e.r)};`));
+          // `xs[i] or d` on a typed array: a bounds test, no exception at all
+          const l = e.l;
+          if (l.kind === 'Index' && dense(l) && readOnly(l.obj) && readOnly(l.idx)) {
+            const o = fresh('o'), i = fresh('i');
+            emit(`const ${o} = ${expr(l.obj)}, ${i} = ${expr(l.idx)};`);
+            emit(`if (${i} >= 0 && ${i} < ${o}.length) ${r} = ${o}[${i}]; else {`); ind++;
+            emit(`${r} = ${expr(e.r)};`); ind--; emit('}');
+            return r;
+          }
+          transaction(() => emit(`${r} = ${expr(e.l)};`), () => emit(`${r} = ${expr(e.r)};`), e.l);
           return r;
         }
         case 'If': case 'Try': case 'Block': case 'Unsafe': case 'Arena': case 'Match': return exprOrValue(e);

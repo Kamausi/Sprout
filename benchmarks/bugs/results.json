@@ -1,0 +1,188 @@
+{
+ "overflow": {
+  "Sprout": {
+   "checker": "OK",
+   "prover": [
+    "error: this addition can overflow: its result might not fit in a 64-bit int",
+    "= help: counterexample: a = -1, b = -9223372036854775808"
+   ],
+   "run_js": "-223372036854775808",
+   "run_native": "-223372036854775808 [exit 0]"
+  },
+  "C": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 0,
+   "run_says": "-223372036854775808"
+  },
+  "Rust": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 0,
+   "run_says": "-223372036854775808"
+  },
+  "Go": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 0,
+   "run_says": "-223372036854775808"
+  },
+  "Java": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 0,
+   "run_says": "-223372036854775808"
+  },
+  "JavaScript": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 0,
+   "run_says": "9000000000000000000"
+  },
+  "Python": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 0,
+   "run_says": "9000000000000000000"
+  }
+ },
+ "bounds": {
+  "Sprout": {
+   "checker": "ERROR indexing can fail, and nothing here handles the failure",
+   "prover": [
+    "error: indexing can fail, and nothing here handles the failure"
+   ]
+  },
+  "C": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 0,
+   "run_says": "140724014878168"
+  },
+  "Rust": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 101,
+   "run_says": "thread 'main' (8443) panicked at /home/claude/sprout/benchmarks/bugs/other/bounds.rs:1:30:\nindex out of bounds: the len is 3 but the index is 3"
+  },
+  "Go": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 2,
+   "run_says": "panic: runtime error: index out of range [3] with length 3\ngoroutine 1 [running]:"
+  },
+  "Java": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 1,
+   "run_says": "Exception in thread \"main\" java.lang.ArrayIndexOutOfBoundsException: Index 3 out of bounds for length 3\n\tat Bounds.last(Bounds.java:1)"
+  },
+  "JavaScript": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 0,
+   "run_says": "undefined"
+  },
+  "Python": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 1,
+   "run_says": "Traceback (most recent call last):\n  File \"/home/claude/sprout/benchmarks/bugs/other/bounds.py\", line 2, in <module>"
+  }
+ },
+ "divzero": {
+  "Sprout": {
+   "checker": "ERROR integer '/' (divisor might be zero) can fail, and nothing here handles the failure",
+   "prover": [
+    "error: integer '/' (divisor might be zero) can fail, and nothing here handles the failure"
+   ]
+  },
+  "C": {
+   "compile_exit": 0,
+   "compile_says": "/home/claude/sprout/benchmarks/bugs/other/divzero.c:3:27: warning: unused parameter 'argv' [-Wunused-parameter]\n    3 | int main(int argc, char **argv) { printf(\"%ld\\n\", mean(10, argc - 1)); }\n      |                           ^\n1 warning generated.",
+   "run_exit": -8,
+   "run_says": ""
+  },
+  "Rust": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 101,
+   "run_says": "thread 'main' (8604) panicked at /home/claude/sprout/benchmarks/bugs/other/divzero.rs:1:42:\nattempt to divide by zero"
+  },
+  "Go": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 2,
+   "run_says": "panic: runtime error: integer divide by zero\ngoroutine 1 [running]:"
+  },
+  "Java": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 1,
+   "run_says": "Exception in thread \"main\" java.lang.ArithmeticException: / by zero\n\tat Divzero.mean(Divzero.java:1)"
+  },
+  "JavaScript": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 0,
+   "run_says": "Infinity"
+  },
+  "Python": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": 1,
+   "run_says": "Traceback (most recent call last):\n  File \"/home/claude/sprout/benchmarks/bugs/other/divzero.py\", line 3, in <module>"
+  }
+ },
+ "loop": {
+  "Sprout": {
+   "checker": "OK",
+   "prover": [
+    "error: this addition can overflow: its result might not fit in a 64-bit int",
+    "= help: counterexample: n = 0, step = -9223372036854775808, in a round where i = -1, steps = 0 (an invariant can rule that round out if it can't happen)",
+    "error: this addition can overflow: its result might not fit in a 64-bit int",
+    "= help: counterexample: n = 1, step = 0, in a round where i = 0, steps = 9223372036854775807 (an invariant can rule that round out if it can't happen)",
+    "error: can't prove `decreases n - i` goes down on every iteration",
+    "= help: counterexample: n = 0, step = 0, in a round where i = -1, steps = 0 (an invariant can rule that round out if it can't happen)"
+   ],
+   "run_js": "contract broken: decreases n - i (line 5) with measure = 10, before = 10",
+   "run_native": "contract broken: decreases n - i (line 5) [exit 3]"
+  },
+  "C": {
+   "compile_exit": 0,
+   "compile_says": "/home/claude/sprout/benchmarks/bugs/other/loop.c:3:27: warning: unused parameter 'argv' [-Wunused-parameter]\n    3 | int main(int argc, char **argv) { printf(\"%ld\\n\", walk(10, argc - 1)); }\n      |                           ^\n1 warning generated.",
+   "run_exit": -8,
+   "run_says": ""
+  },
+  "Rust": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": null,
+   "run_says": "hung (killed after 3 s)"
+  },
+  "Go": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": null,
+   "run_says": "hung (killed after 3 s)"
+  },
+  "Java": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": null,
+   "run_says": "hung (killed after 3 s)"
+  },
+  "JavaScript": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": null,
+   "run_says": "hung (killed after 3 s)"
+  },
+  "Python": {
+   "compile_exit": 0,
+   "compile_says": "",
+   "run_exit": null,
+   "run_says": "hung (killed after 3 s)"
+  }
+ }
+}

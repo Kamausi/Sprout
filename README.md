@@ -43,8 +43,10 @@ print(spread([12, -3, 40, 7, 7]))   # 43, and `ensures result >= 0` is proven, n
 here?" Sprout ships its own solver, written in JavaScript ([src/smt.js](src/smt.js)), so proofs
 run in the browser, on a phone or in Node, with no install.
 
-- **Integers are exact.** Every `+ - * /` must be proven to stay within 64 bits, so nothing
-  overflows silently on any backend.
+- **Integers are exact.** In a verified function every `+ - * /` must be proven to stay within
+  64 bits, so it can't overflow silently on any backend. `sprout-verify --all` checks every
+  function this way, contracts or not. Code that isn't verified wraps at 64 bits, as C, Go and
+  Java do.
 - **Arrays are shared references, as in the language.** The prover tracks which arrays a call
   or a loop can change.
 - **A counterexample is checked before it is shown.** When a counterexample depends on
@@ -67,6 +69,21 @@ verified, in which case the prover checks each call site instead.
 
 The compiled standard library also includes `bin`, `csv`, `json` and `zlib`.
 
+## How it compares
+
+Six programs in Sprout, C, Rust, Go, Java, JavaScript and Python, plus the same four bugs in
+each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/`):
+
+- **Native Sprout runs in C's range** on fib, mandelbrot, quicksort and words, with bounds
+  checks on. Sieve is slower (438 ms vs C's 129) because `[bool]` takes 8 bytes per flag.
+- **The JS backend**, which needs no install, runs within 1–3× of hand-written JavaScript and
+  is 4–80× faster than Python.
+- **Mixed (WebAssembly) mode is held back by V8**, which keeps a long-running Wasm call in its
+  baseline compiler; the fix is planned.
+- **Bugs:** out-of-bounds indexing and division by zero don't compile until the code says what
+  happens; overflow and a never-ending loop get a counterexample from the prover. The other
+  languages crash, hang or print a wrong answer at run time.
+
 ## Try it
 
 - **Playground:** open `playground/index.html` in any browser. It works offline, and the
@@ -76,6 +93,7 @@ The compiled standard library also includes `bin`, `csv`, `json` and `zlib`.
 ```
 node -e "require('./src/load.js').run(require('fs').readFileSync('examples/06.sp', 'utf8'))"
 bin/sprout-verify examples/verify/arrays.sp
+bin/sprout-verify benchmarks/bugs/overflow.sp --all   # check every function, contracts or not
 ```
 
 - **Native builds** need clang. Without it, typed code still compiles to WebAssembly.
@@ -90,13 +108,14 @@ bin/sprout-verify examples/verify/arrays.sp
 | `bin/sprout-verify` | The prover on the command line |
 | `examples/` | Example programs; `examples/verify/` are the contract examples |
 | `playground/` | `build.py` makes `index.html` from `template.html` and the sources |
+| `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript and Python; `report.py` writes `docs/benchmarks.md` |
 | `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked |
 
 ## Tests
 
 ```
 node tests/run.js              # examples (JS, WebAssembly, native with clang), proofs, std
-node tests/std_property.js     # 400 random programs through std, every contract live
+node tests/std_property.js     # 700 random programs through std, every contract live
 python3 playground/build.py    # rebuild the playground (fails if a script doesn't parse)
 ```
 

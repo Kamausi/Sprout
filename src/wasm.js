@@ -399,7 +399,8 @@
         case 'Return': if (s.value) ex(s.value); return;
         case 'Fail': case 'Break': case 'Continue': return;
         case 'Assert': if (!s.clause.proven) throw new Skip('an assert that is checked at runtime', s); return;
-        case 'While': if ((s.invariants || []).some(c => !c.proven)) throw new Skip('a loop invariant that is checked at runtime', s); loops(() => { ex(s.cond); blk(s.body); }); return;
+        case 'While': if ((s.invariants || []).some(c => !c.proven)) throw new Skip('a loop invariant that is checked at runtime', s);
+          if ((s.decreases || []).some(c => !c.proven)) throw new Skip('a loop decreases that is checked at runtime', s); loops(() => { ex(s.cond); blk(s.body); }); return;
         case 'For':
           if ((s.invariants || []).some(c => !c.proven)) throw new Skip('a loop invariant that is checked at runtime', s);
           if (s.iter.kind === 'Range') { ex(s.iter.lo); ex(s.iter.hi); loops(() => blk(s.body)); return; }

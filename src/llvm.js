@@ -66,6 +66,23 @@
       call('void', '@sprout_contract_fail', `ptr ${strConst(msg)}`); emit('unreachable');
       label(ok);
     }
+    // an unproven loop `decreases`: the measure must be >= 0 and below last round's
+    function decreasesCheck(c, head) {
+      if (/"kind":"(Index|Quant|Old)"/.test(JSON.stringify(c.expr, (k, v) => (['rec', 'ty', 'scope', 'sig', 'fn', 'module', 'modRec', 'refs', 'resultRec'].includes(k) ? undefined : v))))
+        no('this decreases reads an array, so it runs natively once `sprout verify` proves it; until then it\'s checked in JavaScript', c);
+      const prev = alloca('i64'), has = alloca('i1');
+      F.entry.push(`  store i1 0, ptr ${has}`);
+      const x = expr(c.expr); const m = conv(x.v, x.t, 'i64', c);
+      const p = t(), h = t(), neg = t(), notLess = t(), stuck = t(), bad1 = t();
+      emit(`${p} = load i64, ptr ${prev}`); emit(`${h} = load i1, ptr ${has}`);
+      emit(`${neg} = icmp slt i64 ${m}, 0`); emit(`${notLess} = icmp sge i64 ${m}, ${p}`);
+      emit(`${stuck} = and i1 ${h}, ${notLess}`); emit(`${bad1} = or i1 ${neg}, ${stuck}`);
+      const ok = L('d.ok'), bad = L('d.bad');
+      emit(`br i1 ${bad1}, label %${bad}, label %${ok}`);
+      label(bad);
+      call('void', '@sprout_contract_fail', `ptr ${strConst(`contract broken: decreases ${c.text} (line ${c.line})`)}`); emit('unreachable');
+      label(ok); emit(`store i64 ${m}, ptr ${prev}`); emit(`store i1 1, ptr ${has}`);
+    }
     function strConst(s) {
       if (!strings.has(s)) {
         const bytes = [...new TextEncoder().encode(s), 0];
@@ -92,7 +109,20 @@
       return false;
     })(prog.body, new Set());
     let arenaId = 0;
-    const emit = (s) => { if (F.term) label(L('dead')); F.body.push('  ' + s); F.term = /^(br|ret|unreachable)\b/.test(s); };
+    // Type-based alias tags. Only pointers made below are tagged; anything untagged is still
+    // assumed to alias everything, so a missed site costs speed, never correctness.
+    const hdrPtrs = new Set(), eltPtrs = new Set();
+    const tagged = (s) => {
+      if (s === undefined) return s;
+      let m = /^%\S+ = load [^,]+, ptr (\S+)$/.exec(s) || /^store [^,]+, ptr (\S+)$/.exec(s);
+      if (!m) return s;
+      if (m[1] === '@sprout_tx_depth' || m[1] === '@sprout_tx_inner') return s + ', !tbaa !903';
+      if (hdrPtrs.has(m[1])) return s + ', !tbaa !901';
+      if (eltPtrs.has(m[1])) return s + ', !tbaa !902';
+      return s;
+    };
+    const emit = (s) => { if (F.term) label(L('dead')); F.body.push('  ' + tagged(s)); F.term = /^(br|ret|unreachable)\b/.test(s); };
+    const hdr = (p) => (hdrPtrs.add(p), p), elt = (p) => (eltPtrs.add(p), p);
     const label = (l) => { F.body.push(`${l}:`); F.term = false; };
     const t = () => `%t${tmp++}`;
     const L = (p) => `${p}${lbl++}`;
@@ -129,7 +159,31 @@
     // A failure context ("region"): locals it may overwrite are snapshotted on entry, heap and
     // global writes go to the runtime undo log, and a failure restores both before the handler.
     const regions = new Map();
+    // A region whose code can't write anything (no assignment, no call that might write) has
+    // nothing to undo: it fails straight to its handler with no runtime transaction.
+    const PURE_KINDS = new Set(['Ident', 'Num', 'Bool', 'Str', 'Null', 'Bin', 'Unary', 'Index', 'Field', 'Or', 'Range', 'Array', 'Fail']);
+    function readOnly(n) {
+      if (!n || typeof n !== 'object') return true;
+      if (Array.isArray(n)) return n.every(readOnly);
+      if (n.kind === 'Call') {
+        const c = n.callee; if (!c || c.kind !== 'Ident') return false;
+        let pure = false;
+        if (c.builtin) { const b = V.BUILTINS[c.name]; pure = !!(b && b[2] && b[2].includes('pure')); }
+        else if (c.rec && c.rec.kind === 'fn' && c.rec.type && c.rec.type.k === 'fn') {
+          const sg = c.rec.type; pure = (sg.effects || []).includes('pure') && !(sg.inout || []).some(Boolean);
+        }
+        return pure && n.args.every(readOnly);
+      }
+      if (!PURE_KINDS.has(n.kind)) return false;
+      for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee'].includes(k) && n[k] && typeof n[k] === 'object' && !readOnly(n[k])) return false;
+      return true;
+    }
     function region(failL, nodes, body) {
+      if (readOnly(nodes)) {
+        regions.set(failL, { light: true, saved: [] });
+        F.failTo.push(failL); F.failArenas.push(F.arenas.length);
+        try { return body(); } finally { F.failTo.pop(); F.failArenas.pop(); }
+      }
       const snaps = [];
       const seen = new Set();
       (function walk(n) {
@@ -158,23 +212,33 @@
     // A region finished without failing: drop its snapshots and commit.
     function regionOk(failL) {
       const r = regions.get(failL);
+      if (r && r.light) return;
       for (const sv of (r ? r.saved : [])) if (sv.c) call('void', '@sprout_set', `ptr ${sv.sh}, ptr null, i8 ${sv.c}, i1 1`);
       txOk();
     }
     // Log a write for rollback. The depth test is inline, so code outside any failure context
     // pays one predictable branch instead of a call.
-    function txLog(kind, p, i, cflag = 0) {
+    function txLog(kind, p, i, cflag = 0, vb = null) {
       const args = `i32 ${kind}, ptr ${p}, i64 ${i}, i8 ${cflag}`;
       const d = t(), c = t(), lg = L('log'), go = L('st');
       emit(`${d} = load i64, ptr @sprout_tx_depth`); emit(`${c} = icmp ne i64 ${d}, 0`);
-      emit(`br i1 ${c}, label %${lg}, label %${go}`);
+      if ((kind >= 2 && kind <= 4 && (!cflag || kind === 4)) || (kind === 1 && vb)) {
+        // an array born inside the innermost open context needs no undo: test its clock inline
+        const chk = L('txc'), bp = hdr(t()), b = t(), inn = t(), old = t();
+        emit(`br i1 ${c}, label %${chk}, label %${go}`);
+        label(chk);
+        if (vb) emit(`${bp} = getelementptr %VBF, ptr ${vb}, i32 0, i32 4`);
+        else emit(`${bp} = getelementptr %VAF, ptr ${p}, i32 0, i32 5`); emit(`${b} = load i64, ptr ${bp}`);
+        emit(`${inn} = load i64, ptr @sprout_tx_inner`); emit(`${old} = icmp slt i64 ${b}, ${inn}`);
+        emit(`br i1 ${old}, label %${lg}, label %${go}`);
+      } else emit(`br i1 ${c}, label %${lg}, label %${go}`);
       label(lg); call('void', '@sprout_tx_log', args); emit(`br label %${go}`);
       label(go);
     }
     function handler(l) {
       label(l);
       const r = regions.get(l);
-      if (r) {
+      if (r && !r.light) {
         for (const { rec, type, sh, c } of r.saved) {
           const v = t(); emit(`${v} = load ${type}, ptr ${sh}`);
           if (c) { call('void', '@sprout_set', `ptr ${names.get(rec)}, ptr ${v}, i8 ${c}, i1 0`); call('void', '@sprout_set', `ptr ${sh}, ptr null, i8 ${c}, i1 1`); }
@@ -191,7 +255,7 @@
     }
 
     // ---------------- bytes + arrays: %VB = {i64 len, ptr data}; %VA = {i64 len, i64 cap, ptr data}
-    const field = (p, ty2, idx, ft) => { const g = t(), r = t(); emit(`${g} = getelementptr ${ty2}, ptr ${p}, i32 0, i32 ${idx}`); emit(`${r} = load ${ft}, ptr ${g}`); return r; };
+    const field = (p, ty2, idx, ft) => { const g = hdr(t()), r = t(); emit(`${g} = getelementptr ${ty2}, ptr ${p}, i32 0, i32 ${idx}`); emit(`${r} = load ${ft}, ptr ${g}`); return r; };
     const blen = (b) => field(b, '%VB', 0, 'i64');
     const bdata = (b) => field(b, '%VB', 1, 'ptr');
     const alen = (a) => field(a, '%VA', 0, 'i64');
@@ -201,8 +265,8 @@
 
     function elemPtr(objNode, idxNode) {
       const o = expr(objNode), i = expr(idxNode); const k = objNode.ty.k;
-      if (k === 'bytes') { checkBounds(i.v, blen(o.v), idxNode); const p = t(); emit(`${p} = getelementptr i8, ptr ${bdata(o.v)}, i64 ${i.v}`); return { p, kind: 'bytes' }; }
-      if (k === 'arr') { checkBounds(i.v, alen(o.v), idxNode); const p = t(); emit(`${p} = getelementptr i64, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'arr', elt: ty(objNode.ty.of, objNode), arr: o.v, i: i.v }; }
+      if (k === 'bytes') { checkBounds(i.v, blen(o.v), idxNode); const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${bdata(o.v)}, i64 ${i.v}`); return { p, kind: 'bytes', vb: o.v }; }
+      if (k === 'arr') { checkBounds(i.v, alen(o.v), idxNode); const p = elt(t()); emit(`${p} = getelementptr i64, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'arr', elt: ty(objNode.ty.of, objNode), arr: o.v, i: i.v }; }
       return no(`indexing ${V.showType(objNode.ty)} isn't native yet`, objNode);
     }
 
@@ -661,7 +725,7 @@
             return { v: fromBits(b, et), t: et, own: true };
           }
           txLog(3, a.v, 0);
-          const n = t(), lp = t(), p = t(), x = t();
+          const n = t(), lp = hdr(t()), p = elt(t()), x = t();
           emit(`${n} = sub i64 ${len}, 1`); emit(`${lp} = getelementptr %VA, ptr ${a.v}, i32 0, i32 0`); emit(`store i64 ${n}, ptr ${lp}`);
           emit(`${p} = getelementptr i64, ptr ${adata(a.v)}, i64 ${n}`); emit(`${x} = load i64, ptr ${p}`);
           return { v: fromBits(x, et), t: et };
@@ -850,7 +914,10 @@
           emit(`br label %${head}`); label(head);
           for (const iv of s.invariants || []) checkClause(iv, 'invariant');
           const c = expr(s.cond); emit(`br i1 ${c.v}, label %${body}, label %${end}`);
-          label(body); F.loops.push({ end, next: head, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
+          label(body);
+          const dec = (s.decreases || []).find(x => !x.proven);
+          if (dec) decreasesCheck(dec, head);
+          F.loops.push({ end, next: head, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
           if (!F.term) emit(`br label %${head}`); label(end); return;
         }
         case 'For': {
@@ -872,9 +939,9 @@
           label(body);
           const et = ty(s.rec.type, s); const vs = slot(s.rec, et); s.rec.arenaLevel = F.arenas.length;
           if (range) emit(`store i64 ${a}, ptr ${vs}`);
-          else if (ik === 'bytes') { const p = t(), x = t(), z = t(); emit(`${p} = getelementptr i8, ptr ${bdata(iter.v)}, i64 ${a}`); emit(`${x} = load i8, ptr ${p}`); emit(`${z} = zext i8 ${x} to i64`); emit(`store i64 ${z}, ptr ${vs}`); }
+          else if (ik === 'bytes') { const p = elt(t()), x = t(), z = t(); emit(`${p} = getelementptr i8, ptr ${bdata(iter.v)}, i64 ${a}`); emit(`${x} = load i8, ptr ${p}`); emit(`${z} = zext i8 ${x} to i64`); emit(`store i64 ${z}, ptr ${vs}`); }
           else {
-            const p = t(), x = t(); emit(`${p} = getelementptr i64, ptr ${adata(iter.v)}, i64 ${a}`); emit(`${x} = load i64, ptr ${p}`);
+            const p = elt(t()), x = t(); emit(`${p} = getelementptr i64, ptr ${adata(iter.v)}, i64 ${a}`); emit(`${x} = load i64, ptr ${p}`);
             let ev = fromBits(x, et);
             let own = false;
             if (!s.byRef && s.rec.type.k === 'struct' && V.mayMutate(s.body)) { ev = clone(ev, s.rec.type); own = true; }   // the loop variable is a snapshot
@@ -926,7 +993,7 @@
       const i = t(), ka = t(), c = t(); emit(`${i} = load i64, ptr ${iv}`); emit(`${ka} = load ptr, ptr ${ks}`);
       emit(`${c} = icmp slt i64 ${i}, ${alen(ka)}`); emit(`br i1 ${c}, label %${body}, label %${end}`);
       label(body);
-      const kp = t(), kb = t(); emit(`${kp} = getelementptr i64, ptr ${adata(ka)}, i64 ${i}`); emit(`${kb} = load i64, ptr ${kp}`);
+      const kp = elt(t()), kb = t(); emit(`${kp} = getelementptr i64, ptr ${adata(ka)}, i64 ${i}`); emit(`${kb} = load i64, ptr ${kp}`);
       const k = fromBits(kb, 'ptr'), mv = t(); emit(`${mv} = load ptr, ptr ${ms}`);
       const h = call('i1', '@sprout_map_has', `ptr ${mv}, ptr ${k}`); emit(`br i1 ${h}, label %${live}, label %${next}`);
       label(live); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: k, own: false }, STR, false);
@@ -1033,7 +1100,7 @@
         if (ep.kind === 'bytes') {
           let cur = null; if (s.op !== '=') { const x = t(); cur = t(); emit(`${x} = load i8, ptr ${ep.p}`); emit(`${cur} = zext i8 ${x} to i64`); }
           const v = rhs(cur, 'i64'); const tr = t(); emit(`${tr} = trunc i64 ${v} to i8`);
-          txLog(1, ep.p, 0); emit(`store i8 ${tr}, ptr ${ep.p}`); return;
+          txLog(1, ep.p, 0, 0, ep.vb); emit(`store i8 ${tr}, ptr ${ep.p}`); return;
         }
         let cur = null; if (s.op !== '=') { const x = t(); emit(`${x} = load i64, ptr ${ep.p}`); cur = fromBits(x, ep.elt); }
         const nv = toBits(rhs(cur, ep.elt), ep.elt);
@@ -1111,7 +1178,7 @@
     fns.push(['define i32 @main() {', 'entry:', ...F.entry, ...F.body, '}'].join('\n'));
 
     const rt = [
-      '%VB = type { i64, ptr, i64, ptr }', '%VA = type { i64, i64, ptr }',
+      '%VB = type { i64, ptr, i64, ptr }', '%VA = type { i64, i64, ptr }', '%VAF = type { i64, i64, ptr, i64, ptr, i64 }', '%VBF = type { i64, ptr, i64, ptr, i64 }',
       '@sprout.failed = internal global i1 0',
       'declare void @sprout_contract_fail(ptr)', 'declare void @sprout_print_i(i64)', 'declare void @sprout_print_f(double)', 'declare void @sprout_print_b(i1)',
       'declare void @sprout_print_s(ptr)', 'declare void @sprout_print_bytes(ptr)', 'declare void @sprout_print_arr(ptr, ptr)', 'declare void @sprout_sp()', 'declare void @sprout_nl()',
@@ -1129,7 +1196,7 @@
       'declare i64 @sprout_arena_enter()', 'declare void @sprout_arena_exit(i64)', 'declare ptr @sprout_arena_keep(ptr, i8, i1)', 'declare void @sprout_field_init(ptr, i64, ptr, i8, i1)', 'declare void @sprout_set_out(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged_keep(ptr, ptr, i8, i1)',
       'declare void @sprout_retain(ptr, i8)', 'declare void @sprout_release(ptr, i8)', 'declare void @sprout_set(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged(ptr, ptr, i8, i1)',
       'declare void @sprout_set_elem(ptr, i64, ptr, i8, i1)', 'declare void @sprout_arr_set_desc(ptr, ptr)', 'declare ptr @sprout_arr_fill_c(i64, ptr, ptr)', 'declare i64 @sprout_arr_pop_c(ptr, i8)', 'declare ptr @sprout_arr_new(i64)', 'declare ptr @sprout_arr_fill(i64, i64)', 'declare void @sprout_arr_push(ptr, i64)',
-      '@sprout_tx_depth = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_tx_log(i32, ptr, i64, i8)',
+      '@sprout_tx_depth = external global i64', '@sprout_tx_inner = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_tx_log(i32, ptr, i64, i8) memory(read, inaccessiblemem: readwrite) nounwind',
       'declare i64 @sprout_to_int(ptr, ptr)', 'declare double @sprout_to_float(ptr, ptr)',
       // strings, maps, text of values (the text runtime)
       'declare i1 @sprout_val_eq(i64, i64, ptr)', 'declare i1 @sprout_str_eq(ptr, ptr)', 'declare ptr @sprout_str_append(ptr, ptr, ptr)', 'declare ptr @sprout_str_at(ptr, i64)', 'declare ptr @sprout_str_next(ptr, ptr)', 'declare i64 @sprout_str_bytes(ptr)',
@@ -1138,7 +1205,9 @@
       'declare ptr @sprout_map_new()', 'declare ptr @sprout_map_get(ptr, ptr)', 'declare i1 @sprout_map_has(ptr, ptr)', 'declare ptr @sprout_map_slot(ptr, ptr, ptr)', 'declare void @sprout_map_put(ptr, i64)', 'declare void @sprout_map_remove(ptr, ptr)',
       'declare i64 @sprout_map_len(ptr)', 'declare ptr @sprout_map_keys(ptr)', 'declare ptr @sprout_map_values(ptr)', 'declare ptr @sprout_arr_concat(ptr, ptr)', 'declare ptr @sprout_arr_slice(ptr, i64, i64)',
     ];
-    const ir = ['; generated by the Sprout compiler', ...rt, ...globals, '', ...decls, '', ...fns, ''].join('\n');
+    const tbaa = ['!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
+      '!901 = !{!904, !904, i64 0}', '!902 = !{!905, !905, i64 0}', '!903 = !{!906, !906, i64 0}'];
+    const ir = ['; generated by the Sprout compiler', ...rt, ...globals, '', ...decls, '', ...fns, '', ...tbaa, ''].join('\n');
     return { ir, libs: [...libs] };
   }
   const fmtF = (x) => { const s = x.toExponential(16); return s.replace(/e\+?/, 'e'); };
@@ -1160,9 +1229,9 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
-typedef struct VB { int64_t len; uint8_t *data; int64_t rc; struct VB *base; } VB;
+typedef struct VB { int64_t len; uint8_t *data; int64_t rc; struct VB *base; int64_t born; } VB;   /* born: tx clock at creation; a view inherits its source's */
 #define SPROUT_MAPPED ((struct VB *)1)   /* base marker: data is a memory-mapped file, unmapped on free */   /* base: the bytes whose buffer a slice views (held), or null */
-typedef struct { int64_t len, cap; int64_t *data; int64_t rc; const char *ed; } VA;   /* ed: element descriptor when elements are counted */
+typedef struct { int64_t len, cap; int64_t *data; int64_t rc; const char *ed; int64_t born; } VA;   /* ed: element descriptor when elements are counted; born: tx clock at creation */
 /* All output goes through sprout_emit (text runtime, at the end), so str(x) can capture it. */
 void sprout_emit(const char *p, int64_t n);
 static void print_quoted(const char *s);
@@ -1274,6 +1343,12 @@ void sprout_print_arr(VA *a, const char *d){ union { int64_t i; void *p; } u; u.
    the fields; arrays carry the count in their header. Every owner holds one reference. */
 static int64_t sprout_tx_depth_;
 #define TXD sprout_tx_depth_
+/* Every tx_enter ticks the clock and records it for its depth. An array made after the innermost
+   open failure context began didn't exist when any open context started, so no undo can need its
+   old contents: writes to it skip the log (as in the JS backend). */
+static int64_t sprout_tx_clk_, *sprout_tx_at_, sprout_tx_atcap_;
+int64_t sprout_tx_inner;   /* clock of the innermost open context; compiled code tests it inline */
+#define VA_FRESH(a) (TXD && ((VA *)(a))->born >= sprout_tx_at_[TXD])
 static void **sprout_dfr; static char *sprout_dfc; static int64_t sprout_dfn, sprout_dfcap;
 static void sprout_free_obj(void *p, char c);
 int64_t *sprout_map_rc(void *m);
@@ -1442,7 +1517,7 @@ void sprout_set_logged(void **slot, void *v, char c, _Bool own){
 void sprout_set_elem(VA *a, int64_t i, void *v, char c, _Bool own){
   if (sprout_in_arena(v, c)) { v = sprout_arena_keep(v, c, own); own = 1; }
   if (!own) sprout_retain(v, c);
-  if (TXD) sprout_tx_log(2, a, i, c); else sprout_release((void *)(intptr_t)a->data[i], c);
+  if (TXD && !VA_FRESH(a)) sprout_tx_log(2, a, i, c); else sprout_release((void *)(intptr_t)a->data[i], c);
   a->data[i] = (int64_t)(intptr_t)v;
 }
 void sprout_arr_set_desc(VA *a, const char *d){ if (!a->ed) a->ed = d; }
@@ -1490,12 +1565,12 @@ VA *sprout_arr_fill_c(int64_t n, void *v, const char *d){
    the array keeps it until commit, and the caller gets its own. */
 int64_t sprout_arr_pop_c(VA *a, char c){
   int64_t v = a->data[a->len - 1];
-  if (TXD) { sprout_tx_log(5, a, a->len, c); sprout_retain((void *)(intptr_t)v, c); }
+  if (TXD && !VA_FRESH(a)) { sprout_tx_log(5, a, a->len, c); sprout_retain((void *)(intptr_t)v, c); }
   a->len--;
   return v;
 }
 double sprout_now(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
-VB *sprout_bytes_new(int64_t n){ if (n < 0) n = 0; VB *b = malloc(sizeof *b); b->len = n; b->data = calloc(n ? n : 1, 1); b->rc = 1; b->base = 0; return b; }
+VB *sprout_bytes_new(int64_t n){ if (n < 0) n = 0; VB *b = malloc(sizeof *b); b->len = n; b->data = calloc(n ? n : 1, 1); b->rc = 1; b->base = 0; b->born = sprout_tx_clk_; return b; }
 VB *sprout_bytes_from_arr(VA *a){ VB *b = sprout_bytes_new(a->len); for (int64_t i = 0; i < a->len; i++) b->data[i] = (uint8_t)a->data[i]; return b; }   /* like Uint8Array.from: each number wraps to 0..255 */
 VB *sprout_bytes_from_ptr(const void *p, int64_t n){ VB *b = sprout_bytes_new(p ? n : 0); if (p && n > 0) memcpy(b->data, p, n); return b; }
 #include <ctype.h>
@@ -1503,7 +1578,7 @@ VB *sprout_ptr_cell(void *p){ VB *b = sprout_bytes_new(8); memcpy(b->data, &p, 8
 /* a slice views the same buffer (zero-copy) and holds the bytes that own it */
 VB *sprout_bytes_slice(VB *s, int64_t a, int64_t e){
   if (a < 0 || e < a || e > s->len) return 0;
-  VB *b = malloc(sizeof *b); b->len = e - a; b->data = s->data + a; b->rc = 1; b->base = s->base && s->base != SPROUT_MAPPED ? s->base : s; b->base->rc++; return b;
+  VB *b = malloc(sizeof *b); b->len = e - a; b->data = s->data + a; b->rc = 1; b->base = s->base && s->base != SPROUT_MAPPED ? s->base : s; b->base->rc++; b->born = s->born; return b;   /* a view writes into its source's memory: as old as the source */
 }
 VB *sprout_bytes_concat(VB *a, VB *c){ VB *b = sprout_bytes_new(a->len + c->len); memcpy(b->data, a->data, a->len); memcpy(b->data + a->len, c->data, c->len); return b; }
 _Bool sprout_bytes_eq(VB *a, VB *b){ return a->len == b->len && memcmp(a->data, b->data, a->len) == 0; }
@@ -1525,11 +1600,11 @@ VB *sprout_map_file(const char *path){
 #endif
   void *m = mmap(0, (size_t)st.st_size, PROT_READ | PROT_WRITE, flags, fd, 0); close(fd);
   if (m == MAP_FAILED) return sprout_read_file(path);
-  VB *b = malloc(sizeof *b); b->len = st.st_size; b->data = m; b->rc = 1; b->base = SPROUT_MAPPED; return b;
+  VB *b = malloc(sizeof *b); b->len = st.st_size; b->data = m; b->rc = 1; b->base = SPROUT_MAPPED; b->born = sprout_tx_clk_; return b;
 }
 void sprout_write_file(const char *path, VB *b){ FILE *f = fopen(path, "wb"); if (!f) { fprintf(stderr, "runtime error: can't write %s\n", path); exit(1); } fwrite(b->data, 1, b->len, f); fclose(f); }
 _Bool sprout_exists(const char *path){ FILE *f = fopen(path, "rb"); if (f) fclose(f); return f != 0; }
-VA *sprout_arr_new(int64_t n){ VA *a = malloc(sizeof *a); a->len = n; a->cap = n > 4 ? n : 4; a->data = calloc(a->cap, 8); a->rc = 1; a->ed = 0; return a; }
+VA *sprout_arr_new(int64_t n){ VA *a = malloc(sizeof *a); a->len = n; a->cap = n > 4 ? n : 4; a->data = calloc(a->cap, 8); a->rc = 1; a->ed = 0; a->born = sprout_tx_clk_; return a; }
 VA *sprout_arr_fill(int64_t n, int64_t v){ if (n < 0) n = 0; VA *a = sprout_arr_new(n); for (int64_t i = 0; i < n; i++) a->data[i] = v; return a; }
 void sprout_arr_push(VA *a, int64_t v){ if (a->len == a->cap) { a->cap *= 2; a->data = realloc(a->data, a->cap * 8); } a->data[a->len++] = v; }
 /* Undo log for failure contexts. Arrays are logged by (array, index), not address, so a later
@@ -1539,16 +1614,22 @@ void sprout_arr_push(VA *a, int64_t v){ if (a->len == a->cap) { a->cap *= 2; a->
    counted reference: the log owns the old reference until commit (released) or undo (restored). */
 typedef struct { int kind; char c; void *p; int64_t i, old; } UE;
 static UE *ulog; static int64_t ulen, ucap; int64_t sprout_tx_depth;
-int64_t sprout_tx_enter(void){ sprout_tx_depth++; TXD = sprout_tx_depth; return ulen; }
+int64_t sprout_tx_enter(void){
+  sprout_tx_depth++; TXD = sprout_tx_depth;
+  if (sprout_tx_depth >= sprout_tx_atcap_) { sprout_tx_atcap_ = sprout_tx_atcap_ ? sprout_tx_atcap_ * 2 : 64; sprout_tx_at_ = realloc(sprout_tx_at_, sprout_tx_atcap_ * sizeof *sprout_tx_at_); }
+  sprout_tx_inner = sprout_tx_at_[sprout_tx_depth] = ++sprout_tx_clk_;
+  return ulen;
+}
 static void sprout_commit_all(void){
   for (int64_t k = 0; k < ulen; k++) { UE *e = &ulog[k]; if (e->c && e->kind != 4) sprout_release((void *)(intptr_t)e->old, e->c); }
   ulen = 0;
 }
 void sprout_tx_ok(void){
-  if (--sprout_tx_depth == 0) { TXD = 0; sprout_commit_all(); sprout_flush_deferred(); } else TXD = sprout_tx_depth;
+  if (--sprout_tx_depth == 0) { TXD = 0; sprout_tx_inner = 0; sprout_commit_all(); sprout_flush_deferred(); } else { TXD = sprout_tx_depth; sprout_tx_inner = sprout_tx_at_[sprout_tx_depth]; }
 }
 void sprout_tx_log(int kind, void *p, int64_t i, char c){
   if (!sprout_tx_depth) return;
+  if (kind >= 2 && kind <= 5 && (!c || kind == 4) && VA_FRESH(p)) return;   /* born inside: nothing to undo */
   if (kind == 4) { VA *a = p; i = a->len; }   /* push: remember the length and the slot it reuses */
   int64_t old = kind == 0 ? *(int64_t *)p : kind == 1 ? *(uint8_t *)p : kind == 2 ? ((VA *)p)->data[i]
     : kind == 4 ? (i < ((VA *)p)->cap ? ((VA *)p)->data[i] : 0) : kind == 5 ? ((VA *)p)->data[i - 1] : ((VA *)p)->len;
@@ -1566,7 +1647,7 @@ void sprout_tx_undo(int64_t mark){
     else if (e.kind == 5) { VA *a = e.p; a->len = e.i; }   /* the element is back in the array, which still owns it */
     else ((VA *)e.p)->len = e.old;
   }
-  if (--sprout_tx_depth == 0) { TXD = 0; sprout_commit_all(); sprout_flush_deferred(); } else TXD = sprout_tx_depth;
+  if (--sprout_tx_depth == 0) { TXD = 0; sprout_tx_inner = 0; sprout_commit_all(); sprout_flush_deferred(); } else { TXD = sprout_tx_depth; sprout_tx_inner = sprout_tx_at_[sprout_tx_depth]; }
 }
 
 /*<runtime-text>*/

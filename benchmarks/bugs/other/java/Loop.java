@@ -1,0 +1,1 @@
+public class Loop { static long walk(long n, long step) { long i = 0, steps = 0; while (i < n) { i += step; steps++; } return steps; } public static void main(String[] x) { System.out.println(walk(10, x.length)); } }

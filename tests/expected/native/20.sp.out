@@ -1,0 +1,3 @@
+4
+contract broken: decreases n - i (line 7)
+[exit 3]

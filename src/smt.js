@@ -852,17 +852,19 @@
       if (m) { if (!arrays.has(m[1])) { arrays.set(m[1], {}); out.push({ arr: m[1] }); } arrays.get(m[1])[m[2]] = v; }
       else out.push({ n, v });
     }
-    return out.map((x) => {
+    const at = out.filter((x) => x.n && x.n[0] === '@'), main = out.filter((x) => !(x.n && x.n[0] === '@'));
+    const shown = main.map((x) => {
       if (!x.arr) return `${x.n} = ${x.v}`;
       const a = arrays.get(x.arr), n = Number(a.len || 0), els = [];
       for (let k = 0; k < Math.min(n, 6); k++) els.push(a[k] !== undefined ? a[k] : '?');
       return `${x.arr} = [${els.join(', ')}${n > 6 ? `, … (${n} elements)` : ''}]`;
     }).join(', ');
+    return at.length ? `${shown || 'any input'}, in a round where ${at.map((x) => `${x.n.slice(1)} = ${x.v}`).join(', ')} (an invariant can rule that round out if it can't happen)` : shown;
   }
   // opts.solveAll(queries) -> results replaces the built-in solver (the CLI's --z3).
   // Returns { lines: [{ kind: 'ok' | 'skip' | 'error' | 'note' | 'summary', text }], proven, broken, unknown }.
   V.verifyAll = function (ast, src, file = 'main.sp', opts = {}) {
-    const gen = V.verifyGen(ast);
+    const gen = V.verifyGen(ast, { all: !!opts.all });
     const obs = gen.fns.flatMap((f) => f.obligations);
     // built-in solver: first the facts connected to the goal; if that doesn't prove it, everything
     const results = opts.solveAll ? opts.solveAll(obs.map((o) => V.toSMT(o)))

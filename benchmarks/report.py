@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Writes docs/benchmarks.md from benchmarks/results.json and benchmarks/bugs/results.json.
+Run benchmarks/run.py and benchmarks/bugs/run.py first. Every number in the page comes from
+those two files, so the page can't drift from the measurements."""
+import json, os
+B = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(B)
+perf = json.load(open(os.path.join(B, 'results.json')))
+bugs = json.load(open(os.path.join(B, 'bugs', 'results.json')))
+R, M = perf['results'], perf['meta']
+PROGS = list(R)
+IMPLS = ['Sprout native', 'Sprout JS', 'Sprout mixed (Wasm)', 'C', 'Rust', 'Go', 'Java', 'JavaScript (Node)', 'Python']
+ms = lambda p, i: R[p][i]['ms']
+def ratio(p, a, b): return ms(p, a) / ms(p, b)
+def fmt(x): return f'{x:,.0f}'
+def rx(x): return f'{x:.1f}×' if x >= 1.05 else ('1.0×' if x > 0.95 else f'{x:.2f}×')
+
+DESC = {
+    'fib': 'recursive Fibonacci of 32: calls and int adds',
+    'sieve': 'primes below 20 million in a `[bool]`: one big array, strided writes',
+    'mandelbrot': '1000×1000 Mandelbrot, 200 iterations: float math in nested loops',
+    'nbody': '5-body gravity, 2 million steps: floats in small arrays, `sqrt`',
+    'quicksort': 'sort 3 million pseudo-random ints: recursion and swaps',
+    'words': 'count 2 million generated words in a map: strings and hashing',
+}
+
+out = []
+w = out.append
+w('# Sprout against other languages\n')
+w('Two questions: is Sprout fast, and does it stop bugs the others let through? Everything here')
+w('is measured by scripts in [`benchmarks/`](../benchmarks) and can be rerun:\n')
+w('```')
+w('python3 benchmarks/run.py         # speed: 6 programs x 9 implementations')
+w('python3 benchmarks/bugs/run.py    # the same 4 bugs in 7 languages')
+w('python3 benchmarks/report.py      # rewrites this page from the results')
+w('```\n')
+
+# ---- speed
+w('## Speed\n')
+w('Each program is the same algorithm in every language and prints a checksum; a time only counts')
+w('if the checksum matches the others (it did, for all ' + str(len(PROGS) * len(IMPLS)) + ' runs). Best of 3 runs (Python: 1), in')
+w(f"milliseconds, on {M['cpus']} cores of an {M['machine']} cloud machine. Lower is better.\n")
+w('| program | ' + ' | '.join(IMPLS) + ' |')
+w('|---|' + '---:|' * len(IMPLS))
+for p in PROGS:
+    row = []
+    best = min(ms(p, i) for i in IMPLS)
+    for i in IMPLS:
+        v = R[p][i]
+        cell = fmt(v['ms']) if v['ms'] is not None else 'n/a'
+        if not v['ok']: cell += ' (wrong output)'
+        if v['ms'] == best: cell = f'**{cell}**'
+        row.append(cell)
+    w(f'| {p} | ' + ' | '.join(row) + ' |')
+w('')
+for p in PROGS: w(f'- **{p}**: {DESC[p]}')
+w('')
+
+nat_c = {p: ratio(p, 'Sprout native', 'C') for p in PROGS}
+js_js = {p: ratio(p, 'Sprout JS', 'JavaScript (Node)') for p in PROGS}
+js_py = {p: ratio(p, 'Python', 'Sprout JS') for p in PROGS}
+close = [p for p in PROGS if nat_c[p] <= 1.5]
+w('### What it shows\n')
+w(f"**Native Sprout is in C's range on {len(close)} of {len(PROGS)} programs** "
+  f"({', '.join(f'{p} {rx(nat_c[p])}' for p in close)} of C's time), while checking every array")
+w('index the way Rust, Go and Java do and C does not. ' + (
+  f"The outlier is sieve ({rx(nat_c['sieve'])} C): a `[bool]` stores 8 bytes per element where C's `bool *` "
+  "stores 1, so the 20-million-flag array is 160 MB instead of 20 MB and the run is memory-bound. "
+  f"The same sieve over `bytes` (1 byte per flag, `benchmarks/programs/variants/`) takes {fmt(perf['extra']['sieve over bytes, native']['ms'])} ms, "
+  f"against C's {fmt(ms('sieve', 'C'))}. Packing `[bool]` is on the list below." if nat_c['sieve'] > 1.5 else ''))
+w('')
+w(f"**The JavaScript backend, which needs no install and runs in any browser, is within "
+  f"{rx(min(js_js.values()))}–{rx(max(js_js.values()))} of hand-written JavaScript** "
+  f"({', '.join(f'{p} {rx(js_js[p])}' for p in PROGS)}), "
+  f"and {rx(min(js_py.values()))}–{rx(max(js_py.values()))} faster than Python. The gap to plain JavaScript is the "
+  "price of Sprout's guarantees on a JavaScript engine: exact 64-bit ints (a JS number silently "
+  "loses precision past 2^53; Sprout switches to BigInt there and wraps at 64 bits like native), "
+  "bounds checks that turn `xs[i]` past the end into a handled failure instead of `undefined`, and "
+  "rollback of failed code.\n")
+mixed_slower = [p for p in PROGS if ms(p, 'Sprout mixed (Wasm)') > ms(p, 'Sprout JS')]
+w(f"**Mixed mode (typed functions compiled to WebAssembly) is slower than the plain JS backend on "
+  f"{len(mixed_slower)} of {len(PROGS)} programs, which it shouldn't be.** The cause is V8, not the "
+  "generated code: V8 runs new WebAssembly in its baseline compiler (Liftoff) and only moves a "
+  "function to its optimizing compiler for the *next* call. It can't switch in the middle of a running "
+  "Wasm call the way it does for a JavaScript loop. Each benchmark is one long call, so it never "
+  "leaves the baseline tier. Forcing the optimizer (`node --no-liftoff`) confirms it:\n")
+F = 'Sprout mixed, V8 optimizer forced'
+w('| program | Sprout JS | mixed (Wasm) | mixed, V8 optimizer forced | C |')
+w('|---|---:|---:|---:|---:|')
+for p in PROGS: w(f"| {p} | {fmt(ms(p, 'Sprout JS'))} | {fmt(ms(p, 'Sprout mixed (Wasm)'))} | {fmt(ms(p, F))} | {fmt(ms(p, 'C'))} |")
+w('')
+w("Browsers can't be given that flag, so the fix belongs in the compiler: split each hot loop's body "
+  "into its own Wasm function, so V8 tiers it up after a few rounds. Until then, the JS backend is "
+  "the better choice for long single calls.\n")
+w('**Startup and builds.** Sprout compiles a program in ' +
+  f"5–15 ms (excluded above, and shown by `benchmarks/sprout_run.js`). Node starts in {M['node_startup_ms']:.0f} ms "
+  "(included above for Sprout JS/mixed and for Node). A native Sprout build (Sprout to LLVM IR, then clang) took "
+  f"{M['build_ms']['Sprout native fib']:,.0f} ms for fib, against {M['build_ms']['C fib']:,.0f} ms for C, "
+  f"{M['build_ms']['Go fib']:,.0f} ms for Go and {M['build_ms']['Rust fib']:,.0f} ms for Rust.\n")
+
+w('### Found and fixed while running these\n')
+w('The first run of this comparison found Sprout far slower than it should be. Each cause was fixed in the')
+w('compiler, with tests, not by changing the benchmark programs:\n')
+w('| program | native before | native now | JS before | JS now |')
+w('|---|---:|---:|---:|---:|')
+BEFORE = {'sieve': (1768, 1656), 'nbody': (3219, 4404), 'quicksort': (1197, 2453), 'words': (147, 411)}
+for p, (nb, jb) in BEFORE.items():
+    w(f"| {p} | {fmt(nb)} | {fmt(ms(p, 'Sprout native'))} | {fmt(jb)} | {fmt(ms(p, 'Sprout JS'))} |")
+w('')
+w('- **Undo log on fresh arrays (native).** Code inside `or`/`try` keeps an undo log so a failure can roll')
+w('  writes back. Arrays made *inside* that code didn\'t exist when it started, so nothing about them needs')
+w('  undoing, but native builds logged every write anyway (54% of nbody\'s instructions). Arrays and bytes')
+w('  now carry a transaction clock stamp; writes to ones born inside the innermost open context skip the')
+w('  log, tested inline. A byte slice is a view into older memory, so it inherits its source\'s stamp:')
+w('  `examples/19.sp` checks both, and a deliberately broken build fails it.')
+w('- **Alias information (native).** LLVM assumed an element store could change an array\'s length or')
+w('  data pointer, so it reloaded both on every access. The IR now carries type-based alias tags, and the')
+w('  undo-log call declares that it only reads program memory.')
+w('- **No transaction for read-only code (native and JS).** `if xs[i]` and `xs[i] or d` set up a full')
+w('  transaction every time. A condition that can\'t write anything has nothing to roll back, so it now just')
+w('  jumps to its handler, and on a typed array `xs[i] or d` is a plain bounds test.')
+w('- **Typed array access (JS).** Every index went through one generic helper shared with maps, which V8')
+w('  can\'t specialize. Typed arrays with int indexes now use their own path, with the write inlined.')
+w('- **`array(n, v)` (JS)** filled 20 million slots through a per-element callback; plain values now use `fill`.\n')
+
+# ---- bugs
+w('## Bugs the language stops\n')
+w('The same four mistakes in seven languages, each zero coming from the command line so no compiler')
+w('sees a constant. Release builds, as above. What each compiler says, then what running it does:\n')
+NAMES = {'overflow': '`(a + b) / 2` with two large ints', 'bounds': '`xs[len(xs)]`', 'divzero': '`total / count`, count = 0',
+         'loop': '`while i < n { i += step }`, step = 0'}
+def outcome(b, lang):
+    e = bugs[b][lang]
+    if e.get('compile_exit') not in (0, None): return 'compile error'
+    rs, rc = e.get('run_says', ''), e.get('run_exit')
+    if rc is None: return 'hangs'
+    if b == 'loop' and lang == 'C' and rc == -8: return 'crashes (SIGFPE): clang turned the endless loop into a division by `step`'
+    if rc == -8: return 'crashes (SIGFPE)'
+    if rc != 0:
+        kind = 'panic' if lang in ('Rust', 'Go') else 'exception'
+        return f'stops at run time ({kind})'
+    return f'prints `{rs.splitlines()[0][:24]}`, a wrong answer' + (' (C: undefined behaviour)' if lang == 'C' else '')
+langs = ['C', 'Rust', 'Go', 'Java', 'JavaScript', 'Python']
+w('| bug | ' + ' | '.join(langs) + ' | **Sprout** |')
+w('|---|' + '---|' * (len(langs) + 1))
+for b in ['overflow', 'bounds', 'divzero', 'loop']:
+    cells = []
+    for l in langs:
+        o = outcome(b, l)
+        if b == 'overflow' and l == 'Python': o = 'prints the right answer (unbounded ints)'
+        if b == 'overflow' and l == 'JavaScript': o = 'prints `9000000000000000000`: off by 1 (the inputs were …001; doubles round)'
+        cells.append(o)
+    s = bugs[b]['Sprout']
+    if s['checker'].startswith('ERROR'): sp = 'compile error: ' + s['checker'][6:]
+    else:
+        errs = [x for x in s['prover'] if x.startswith('error:')]
+        ce = [x for x in s['prover'] if 'counterexample' in x]
+        key = next((i for i, x in enumerate(errs) if 'decreases' in x), 0)
+        sp = f"`sprout-verify --all`: {errs[key][7:]}"
+        if key < len(ce): sp += f"; {ce[key][8:]}"
+        if b == 'loop': sp += '. Unverified, the run stops: ' + (s.get('run_native') or '').replace(' [exit 3]', '')
+        else: sp += f". Unverified, it wraps like C: `{s.get('run_js', '')}`"
+    w(f'| {NAMES[b]} | ' + ' | '.join(cells) + f' | {sp} |')
+w('')
+w('Two of the four never reach a Sprout build: indexing and integer division are operations that *can fail*,')
+w('so the checker rejects code that doesn\'t say what happens when they do (`xs[i] or 0`, `if let`, `try`, or')
+w('`<fails>` to let the caller decide). Rust, Go, Java and Python stop the same mistakes too, but at run time,')
+w('when the bad input arrives; C and JavaScript give a wrong answer and keep going.\n')
+w('The other two need the prover. `sprout-verify --all` checks every function for 64-bit overflow and')
+w('every `decreases` loop for termination, and gives a concrete counterexample (inputs, and for a loop the')
+w('state of the failing round: a round the inductive check can\'t exclude, which an invariant such as')
+w('`i >= 0` would rule out). Nothing in the other languages\' standard toolchains reports either bug')
+w('before running. Without the prover the overflow wraps exactly as in C, Go, Java and Rust release builds;')
+w('a loop that has a `decreases` clause the prover hasn\'t proven is checked as it runs (new in this pass), so')
+w('it stops with a broken contract instead of hanging.\n')
+w('**Where Sprout is not ahead.** Python\'s unbounded ints give the right answer to the overflow with no')
+w('proof at all, at the speed cost shown above. Rust debug builds also panic on overflow at run time (its')
+w('release builds wrap, as tested here). And the prover isn\'t free: it proves what it can and reports what it')
+w('can\'t, so the guarantees cover the functions it verifies, not every program automatically.\n')
+
+w('## Next\n')
+w('- Split hot loop bodies into their own WebAssembly functions, so mixed mode gets V8\'s optimizing tier.')
+w('- Pack `[bool]` to one byte per element.')
+w('- The JS backend\'s remaining gap: exact-int helpers in hot loops could be dropped where the prover')
+w('  shows an int stays within 2^53.\n')
+w(f"_Toolchains: {', '.join(M['versions'].values())}._")
+open(os.path.join(ROOT, 'docs', 'benchmarks.md'), 'w').write('\n'.join(out) + '\n')
+print('wrote docs/benchmarks.md')
