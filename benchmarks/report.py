@@ -37,7 +37,7 @@ w('```\n')
 # ---- speed
 w('## Speed\n')
 w('Each program is the same algorithm in every language and prints a checksum; a time only counts')
-w('if the checksum matches the others (it did, for all ' + str(len(PROGS) * len(IMPLS)) + ' runs). Best of 3 runs (Python: 1), in')
+w('if the checksum matches the others (it did, for all ' + str(len(PROGS) * len(IMPLS)) + ' runs). Best of 10 runs, the languages taking turns (Python: 1 run), in')
 w(f"milliseconds, on {M['cpus']} cores of an {M['machine']} cloud machine. Lower is better.\n")
 w('| program | ' + ' | '.join(IMPLS) + ' |')
 w('|---|' + '---:|' * len(IMPLS))
@@ -62,11 +62,8 @@ close = [p for p in PROGS if nat_c[p] <= 1.5]
 w('### What it shows\n')
 w(f"**Native Sprout is in C's range on {len(close)} of {len(PROGS)} programs** "
   f"({', '.join(f'{p} {rx(nat_c[p])}' for p in close)} of C's time), while checking every array")
-w('index the way Rust, Go and Java do and C does not. ' + (
-  f"The outlier is sieve ({rx(nat_c['sieve'])} C): a `[bool]` stores 8 bytes per element where C's `bool *` "
-  "stores 1, so the 20-million-flag array is 160 MB instead of 20 MB and the run is memory-bound. "
-  f"The same sieve over `bytes` (1 byte per flag, `benchmarks/programs/variants/`) takes {fmt(perf['extra']['sieve over bytes, native']['ms'])} ms, "
-  f"against C's {fmt(ms('sieve', 'C'))}. Packing `[bool]` is on the list below." if nat_c['sieve'] > 1.5 else ''))
+far = [p for p in PROGS if nat_c[p] > 1.5]
+w('index the way Rust, Go and Java do and C does not.' + (f" The rest: {', '.join(f'{p} {rx(nat_c[p])}' for p in far)}." if far else ''))
 w('')
 w(f"**The JavaScript backend, which needs no install and runs in any browser, is within "
   f"{rx(min(js_js.values()))}–{rx(max(js_js.values()))} of hand-written JavaScript** "
@@ -76,21 +73,19 @@ w(f"**The JavaScript backend, which needs no install and runs in any browser, is
   "loses precision past 2^53; Sprout switches to BigInt there and wraps at 64 bits like native), "
   "bounds checks that turn `xs[i]` past the end into a handled failure instead of `undefined`, and "
   "rollback of failed code.\n")
-mixed_slower = [p for p in PROGS if ms(p, 'Sprout mixed (Wasm)') > ms(p, 'Sprout JS')]
-w(f"**Mixed mode (typed functions compiled to WebAssembly) is slower than the plain JS backend on "
-  f"{len(mixed_slower)} of {len(PROGS)} programs, which it shouldn't be.** The cause is V8, not the "
-  "generated code: V8 runs new WebAssembly in its baseline compiler (Liftoff) and only moves a "
-  "function to its optimizing compiler for the *next* call. It can't switch in the middle of a running "
-  "Wasm call the way it does for a JavaScript loop. Each benchmark is one long call, so it never "
-  "leaves the baseline tier. Forcing the optimizer (`node --no-liftoff`) confirms it:\n")
 F = 'Sprout mixed, V8 optimizer forced'
+mixed_slower = [p for p in PROGS if ms(p, 'Sprout mixed (Wasm)') > 1.05 * ms(p, 'Sprout JS')]
+w(f"**Mixed mode compiles typed functions to WebAssembly.** It is "
+  + (f"slower than the JS backend on {', '.join(mixed_slower)} and as fast or faster on the rest.\n" if mixed_slower else "within 5% of the JS backend or faster on every program.\n"))
 w('| program | Sprout JS | mixed (Wasm) | mixed, V8 optimizer forced | C |')
 w('|---|---:|---:|---:|---:|')
 for p in PROGS: w(f"| {p} | {fmt(ms(p, 'Sprout JS'))} | {fmt(ms(p, 'Sprout mixed (Wasm)'))} | {fmt(ms(p, F))} | {fmt(ms(p, 'C'))} |")
 w('')
-w("Browsers can't be given that flag, so the fix belongs in the compiler: split each hot loop's body "
-  "into its own Wasm function, so V8 tiers it up after a few rounds. Until then, the JS backend is "
-  "the better choice for long single calls.\n")
+w("V8 runs new WebAssembly in its baseline compiler and moves a function to the optimizing one only for "
+  "its next call, so one long call never sped up. (JavaScript loops can switch in the middle.) Sprout now "
+  "works around it: a loop still going after 16,384 rounds moves to a copy of itself in its own function, "
+  "called once per 65,536 rounds, so V8 optimizes it within a few calls. The forced column "
+  "(`node --no-liftoff`, which a browser can't be given) is about the same now, so little is left to gain this way.\n")
 w('**Startup and builds.** Sprout compiles a program in ' +
   f"5–15 ms (excluded above, and shown by `benchmarks/sprout_run.js`). Node starts in {M['node_startup_ms']:.0f} ms "
   "(included above for Sprout JS/mixed and for Node). A native Sprout build (Sprout to LLVM IR, then clang) took "
@@ -102,6 +97,7 @@ w('The first run of this comparison found Sprout far slower than it should be. E
 w('compiler, with tests, not by changing the benchmark programs:\n')
 w('| program | native before | native now | JS before | JS now |')
 w('|---|---:|---:|---:|---:|')
+# timed before the fixes, best of 3 runs
 BEFORE = {'sieve': (1768, 1656), 'nbody': (3219, 4404), 'quicksort': (1197, 2453), 'words': (147, 411)}
 for p, (nb, jb) in BEFORE.items():
     w(f"| {p} | {fmt(nb)} | {fmt(ms(p, 'Sprout native'))} | {fmt(jb)} | {fmt(ms(p, 'Sprout JS'))} |")
@@ -120,6 +116,9 @@ w('  transaction every time. A condition that can\'t write anything has nothing 
 w('  jumps to its handler, and on a typed array `xs[i] or d` is a plain bounds test.')
 w('- **Typed array access (JS).** Every index went through one generic helper shared with maps, which V8')
 w('  can\'t specialize. Typed arrays with int indexes now use their own path, with the write inlined.')
+w('- **One byte per flag (native).** A `[bool]` took 8 bytes per element, so sieve\'s 20 million flags were')
+w('  160 MB and the run was limited by memory. They now take 20 MB, as in C.')
+w('- **Long WebAssembly loops (mixed).** See above; nbody took 1,018 ms before and mandelbrot 308.')
 w('- **`array(n, v)` (JS)** filled 20 million slots through a per-element callback; plain values now use `fill`.\n')
 
 # ---- bugs
@@ -178,8 +177,8 @@ w('release builds wrap, as tested here). And the prover isn\'t free: it proves w
 w('can\'t, so the guarantees cover the functions it verifies, not every program automatically.\n')
 
 w('## Next\n')
-w('- Split hot loop bodies into their own WebAssembly functions, so mixed mode gets V8\'s optimizing tier.')
-w('- Pack `[bool]` to one byte per element.')
+w('- Sieve on the JS and WebAssembly backends, the largest gap to plain JavaScript. `[bool]` still takes')
+w('  more than a byte per flag there; packing it is the first thing to try.')
 w('- The JS backend\'s remaining gap: exact-int helpers in hot loops could be dropped where the prover')
 w('  shows an int stays within 2^53.\n')
 w(f"_Toolchains: {', '.join(M['versions'].values())}._")

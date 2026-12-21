@@ -1,0 +1,12 @@
+9592
+[false, false, false, true, false, false, false, false, false, false] 10
+[true, false, true, false, true] false [true, false, true, false, true]
+[true, false, true] true-false-true
+[true, false, true] [true, false, true, true, false, true, false, true] [false, true]
+1
+[true, false] ["a", "b"]
+undone
+undone again
+[true, true, true]
+[[true, false], [true, false, true]] [true, true, false, true]
+[exit 0]

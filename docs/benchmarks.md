@@ -12,17 +12,17 @@ python3 benchmarks/report.py      # rewrites this page from the results
 ## Speed
 
 Each program is the same algorithm in every language and prints a checksum; a time only counts
-if the checksum matches the others (it did, for all 54 runs). Best of 3 runs (Python: 1), in
+if the checksum matches the others (it did, for all 54 runs). Best of 10 runs, the languages taking turns (Python: 1 run), in
 milliseconds, on 2 cores of an x86_64 cloud machine. Lower is better.
 
 | program | Sprout native | Sprout JS | Sprout mixed (Wasm) | C | Rust | Go | Java | JavaScript (Node) | Python |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| fib | **7** | 39 | 27 | 8 | 8 | 12 | 47 | 41 | 246 |
-| sieve | 438 | 599 | 799 | 129 | 114 | **110** | 171 | 212 | 2,962 |
-| mandelbrot | 156 | 147 | 308 | **116** | 126 | 162 | 170 | 152 | 11,655 |
-| nbody | 201 | 352 | 1,018 | 122 | **110** | 146 | 200 | 226 | 8,077 |
-| quicksort | 371 | 835 | 675 | **249** | 315 | 351 | 371 | 516 | 7,336 |
-| words | **96** | 240 | 264 | 110 | 133 | 129 | 244 | 219 | 855 |
+| fib | **5** | 45 | 31 | 7 | 8 | 11 | 44 | 42 | 330 |
+| sieve | 116 | 749 | 784 | 118 | 116 | **113** | 157 | 174 | 3,433 |
+| mandelbrot | 142 | 163 | 147 | 124 | **124** | 130 | 171 | 156 | 12,976 |
+| nbody | 204 | 336 | 340 | **110** | 113 | 128 | 157 | 178 | 10,643 |
+| quicksort | 344 | 875 | 580 | **262** | 271 | 312 | 379 | 565 | 7,594 |
+| words | **101** | 223 | 226 | 122 | 108 | 106 | 243 | 181 | 837 |
 
 - **fib**: recursive Fibonacci of 32: calls and int adds
 - **sieve**: primes below 20 million in a `[bool]`: one big array, strided writes
@@ -33,25 +33,25 @@ milliseconds, on 2 cores of an x86_64 cloud machine. Lower is better.
 
 ### What it shows
 
-**Native Sprout is in C's range on 4 of 6 programs** (fib 0.90×, mandelbrot 1.3×, quicksort 1.5×, words 0.87× of C's time), while checking every array
-index the way Rust, Go and Java do and C does not. The outlier is sieve (3.4× C): a `[bool]` stores 8 bytes per element where C's `bool *` stores 1, so the 20-million-flag array is 160 MB instead of 20 MB and the run is memory-bound. The same sieve over `bytes` (1 byte per flag, `benchmarks/programs/variants/`) takes 141 ms, against C's 129. Packing `[bool]` is on the list below.
+**Native Sprout is in C's range on 5 of 6 programs** (fib 0.77×, sieve 1.0×, mandelbrot 1.1×, quicksort 1.3×, words 0.83× of C's time), while checking every array
+index the way Rust, Go and Java do and C does not. The rest: nbody 1.8×.
 
-**The JavaScript backend, which needs no install and runs in any browser, is within 0.95×–2.8× of hand-written JavaScript** (fib 0.95×, sieve 2.8×, mandelbrot 1.0×, nbody 1.6×, quicksort 1.6×, words 1.1×), and 3.6×–79.2× faster than Python. The gap to plain JavaScript is the price of Sprout's guarantees on a JavaScript engine: exact 64-bit ints (a JS number silently loses precision past 2^53; Sprout switches to BigInt there and wraps at 64 bits like native), bounds checks that turn `xs[i]` past the end into a handled failure instead of `undefined`, and rollback of failed code.
+**The JavaScript backend, which needs no install and runs in any browser, is within 1.0×–4.3× of hand-written JavaScript** (fib 1.1×, sieve 4.3×, mandelbrot 1.0×, nbody 1.9×, quicksort 1.5×, words 1.2×), and 3.8×–79.5× faster than Python. The gap to plain JavaScript is the price of Sprout's guarantees on a JavaScript engine: exact 64-bit ints (a JS number silently loses precision past 2^53; Sprout switches to BigInt there and wraps at 64 bits like native), bounds checks that turn `xs[i]` past the end into a handled failure instead of `undefined`, and rollback of failed code.
 
-**Mixed mode (typed functions compiled to WebAssembly) is slower than the plain JS backend on 4 of 6 programs, which it shouldn't be.** The cause is V8, not the generated code: V8 runs new WebAssembly in its baseline compiler (Liftoff) and only moves a function to its optimizing compiler for the *next* call. It can't switch in the middle of a running Wasm call the way it does for a JavaScript loop. Each benchmark is one long call, so it never leaves the baseline tier. Forcing the optimizer (`node --no-liftoff`) confirms it:
+**Mixed mode compiles typed functions to WebAssembly.** It is within 5% of the JS backend or faster on every program.
 
 | program | Sprout JS | mixed (Wasm) | mixed, V8 optimizer forced | C |
 |---|---:|---:|---:|---:|
-| fib | 39 | 27 | 24 | 8 |
-| sieve | 599 | 799 | 673 | 129 |
-| mandelbrot | 147 | 308 | 169 | 116 |
-| nbody | 352 | 1,018 | 348 | 122 |
-| quicksort | 835 | 675 | 553 | 249 |
-| words | 240 | 264 | 259 | 110 |
+| fib | 45 | 31 | 30 | 7 |
+| sieve | 749 | 784 | 726 | 118 |
+| mandelbrot | 163 | 147 | 171 | 124 |
+| nbody | 336 | 340 | 419 | 110 |
+| quicksort | 875 | 580 | 550 | 262 |
+| words | 223 | 226 | 228 | 122 |
 
-Browsers can't be given that flag, so the fix belongs in the compiler: split each hot loop's body into its own Wasm function, so V8 tiers it up after a few rounds. Until then, the JS backend is the better choice for long single calls.
+V8 runs new WebAssembly in its baseline compiler and moves a function to the optimizing one only for its next call, so one long call never sped up. (JavaScript loops can switch in the middle.) Sprout now works around it: a loop still going after 16,384 rounds moves to a copy of itself in its own function, called once per 65,536 rounds, so V8 optimizes it within a few calls. The forced column (`node --no-liftoff`, which a browser can't be given) is about the same now, so little is left to gain this way.
 
-**Startup and builds.** Sprout compiles a program in 5–15 ms (excluded above, and shown by `benchmarks/sprout_run.js`). Node starts in 16 ms (included above for Sprout JS/mixed and for Node). A native Sprout build (Sprout to LLVM IR, then clang) took 871 ms for fib, against 264 ms for C, 161 ms for Go and 398 ms for Rust.
+**Startup and builds.** Sprout compiles a program in 5–15 ms (excluded above, and shown by `benchmarks/sprout_run.js`). Node starts in 23 ms (included above for Sprout JS/mixed and for Node). A native Sprout build (Sprout to LLVM IR, then clang) took 1,051 ms for fib, against 78 ms for C, 154 ms for Go and 353 ms for Rust.
 
 ### Found and fixed while running these
 
@@ -60,10 +60,10 @@ compiler, with tests, not by changing the benchmark programs:
 
 | program | native before | native now | JS before | JS now |
 |---|---:|---:|---:|---:|
-| sieve | 1,768 | 438 | 1,656 | 599 |
-| nbody | 3,219 | 201 | 4,404 | 352 |
-| quicksort | 1,197 | 371 | 2,453 | 835 |
-| words | 147 | 96 | 411 | 240 |
+| sieve | 1,768 | 116 | 1,656 | 749 |
+| nbody | 3,219 | 204 | 4,404 | 336 |
+| quicksort | 1,197 | 344 | 2,453 | 875 |
+| words | 147 | 101 | 411 | 223 |
 
 - **Undo log on fresh arrays (native).** Code inside `or`/`try` keeps an undo log so a failure can roll
   writes back. Arrays made *inside* that code didn't exist when it started, so nothing about them needs
@@ -79,6 +79,9 @@ compiler, with tests, not by changing the benchmark programs:
   jumps to its handler, and on a typed array `xs[i] or d` is a plain bounds test.
 - **Typed array access (JS).** Every index went through one generic helper shared with maps, which V8
   can't specialize. Typed arrays with int indexes now use their own path, with the write inlined.
+- **One byte per flag (native).** A `[bool]` took 8 bytes per element, so sieve's 20 million flags were
+  160 MB and the run was limited by memory. They now take 20 MB, as in C.
+- **Long WebAssembly loops (mixed).** See above; nbody took 1,018 ms before and mandelbrot 308.
 - **`array(n, v)` (JS)** filled 20 million slots through a per-element callback; plain values now use `fill`.
 
 ## Bugs the language stops
@@ -113,8 +116,8 @@ can't, so the guarantees cover the functions it verifies, not every program auto
 
 ## Next
 
-- Split hot loop bodies into their own WebAssembly functions, so mixed mode gets V8's optimizing tier.
-- Pack `[bool]` to one byte per element.
+- Sieve on the JS and WebAssembly backends, the largest gap to plain JavaScript. `[bool]` still takes
+  more than a byte per flag there; packing it is the first thing to try.
 - The JS backend's remaining gap: exact-int helpers in hot loops could be dropped where the prover
   shows an int stays within 2^53.
 

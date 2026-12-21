@@ -24,7 +24,7 @@ const code = fs.readFileSync(file, 'utf8');
   const compileMs = Number(process.hrtime.bigint() - c0) / 1e6;
   const t0 = process.hrtime.bigint();
   let r;
-  try { r = await S.run(code, { official: true, wasm: mode !== 'js' }); }
+  try { r = await S.run(code, { official: true, wasm: mode !== 'js', wasmNoChunk: !!process.env.SPROUT_NOCHUNK }); }
   catch (e) { console.log(String(e.message || e)); process.exit(3); }   // a broken contract, like native's exit 3
   const ms = Number(process.hrtime.bigint() - t0) / 1e6;
   if (r.errors.length) { console.error(r.errors.map((e) => e.message).join('\n')); process.exit(1); }

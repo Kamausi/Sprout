@@ -2,7 +2,7 @@
 """Run the same six programs in Sprout (3 backends) and in C, Rust, Go, Java, JavaScript and Python.
 
 Every program prints a checksum; a run only counts if its output matches the expected one.
-Times are the fastest of 3 runs (Python: 1 run, capped at 180 s) and include process startup,
+Times are the fastest of 10 interleaved runs (Python: 1 run, capped at 180 s) and include process startup,
 except Sprout's JS and mixed modes, which are timed inside Node (excluding the Sprout compiler)
 plus Node's own startup, so they compare like-for-like with `node file.js`.
 Writes benchmarks/results.json and docs/benchmarks.md."""
@@ -14,6 +14,7 @@ PROGRAMS = ['fib', 'sieve', 'mandelbrot', 'nbody', 'quicksort', 'words']
 JAVA = {'fib': 'Fib', 'sieve': 'Sieve', 'mandelbrot': 'Mandelbrot', 'nbody': 'Nbody', 'quicksort': 'Quicksort', 'words': 'Words'}
 EXPECT = {'fib': '2178309', 'sieve': '1270607', 'mandelbrot': '254537', 'nbody': '[-169075164, -169026286]', 'quicksort': '278624831', 'words': '242500917'}
 ENV = dict(os.environ); ENV.pop('JAVA_TOOL_OPTIONS', None); ENV.pop('_JAVA_OPTIONS', None)
+ROUNDS = 10
 def sh(cmd, **kw): return subprocess.run(cmd, capture_output=True, text=True, env=ENV, **kw)
 def timed(cmd, timeout):
     t0 = time.perf_counter()
@@ -61,19 +62,27 @@ def main():
         ('Python', lambda p: (['python3', f'{O}/py/{p}.py'], 1, 180, None)),
     ]
     res = {}
+    # Shared machines have slow spells that last longer than a few runs. So the implementations take
+    # turns, ROUNDS times each, and the best time counts: a slow spell then hits all of them, not one.
     for p in PROGRAMS:
-        for name, mk in impls:
-            cmd, runs, to, inproc = mk(p)
-            ms, out = best(cmd, runs, to, inproc)
-            ok = out == EXPECT[p]
-            res.setdefault(p, {})[name] = {'ms': ms, 'ok': ok, 'out': out if not ok else None}
-            print(f'{p:11} {name:20} {("%.0f ms" % ms) if ms is not None else out:>12} {"" if ok else "WRONG: " + str(out)[:80]}', flush=True)
+        best_of = {}
+        for k in range(ROUNDS):
+            for name, mk in impls:
+                cmd, _, to, inproc = mk(p)
+                if name == 'Python' and k: continue   # slow enough that one run is representative
+                ms, out = best(cmd, 1, to, inproc)
+                b = best_of.setdefault(name, {'ms': None, 'ok': True, 'out': None})
+                if out != EXPECT[p]: b.update(ok=False, out=out)
+                if ms is not None and (b['ms'] is None or ms < b['ms']): b['ms'] = ms
+        res[p] = best_of
+        for name, b in best_of.items():
+            print(f'{p:11} {name:34} {("%.0f ms" % b["ms"]) if b["ms"] is not None else "-":>12} {"" if b["ok"] else "WRONG: " + str(b["out"])[:80]}', flush=True)
     # variants: the same task written another way in Sprout
     extra = {}
     r = sh(['node', f'{B}/sprout_run.js', f'{B}/programs/variants/sieve_bytes.sp', 'native'])
     if r.returncode == 0:
         os.replace(r.stdout.strip(), f'{BIN}/sp_sieve_bytes')
-        t, out = best([f'{BIN}/sp_sieve_bytes'], 3, 120)
+        t, out = best([f'{BIN}/sp_sieve_bytes'], ROUNDS, 120)
         extra['sieve over bytes, native'] = {'ms': t, 'ok': out == EXPECT['sieve']}
         print('sieve_bytes native', t, out == EXPECT['sieve'])
     meta = {'machine': platform.machine(), 'cpus': os.cpu_count(), 'node_startup_ms': node0,

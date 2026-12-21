@@ -260,12 +260,16 @@
     const bdata = (b) => field(b, '%VB', 1, 'ptr');
     const alen = (a) => field(a, '%VA', 0, 'i64');
     const adata = (a) => field(a, '%VA', 2, 'ptr');
+    // [bool] keeps one byte per element (the runtime's VA.w == 1); every other array, 8
+    const boolArr = (tp) => !!(tp && tp.k === 'arr' && tp.of && tp.of.k === 'bool');
+    const loadBool = (p) => { const x = t(), b = t(); emit(`${x} = load i8, ptr ${p}`); emit(`${b} = icmp ne i8 ${x}, 0`); return b; };
     const toBits = (v, tt) => { if (tt === 'i64') return v; const r = t(); emit(tt === 'double' ? `${r} = bitcast double ${v} to i64` : tt === 'ptr' ? `${r} = ptrtoint ptr ${v} to i64` : `${r} = zext i1 ${v} to i64`); return r; };
     const fromBits = (v, tt) => { if (tt === 'i64') return v; const r = t(); emit(tt === 'double' ? `${r} = bitcast i64 ${v} to double` : tt === 'ptr' ? `${r} = inttoptr i64 ${v} to ptr` : `${r} = trunc i64 ${v} to i1`); return r; };
 
     function elemPtr(objNode, idxNode) {
       const o = expr(objNode), i = expr(idxNode); const k = objNode.ty.k;
       if (k === 'bytes') { checkBounds(i.v, blen(o.v), idxNode); const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${bdata(o.v)}, i64 ${i.v}`); return { p, kind: 'bytes', vb: o.v }; }
+      if (k === 'arr' && boolArr(objNode.ty)) { checkBounds(i.v, alen(o.v), idxNode); const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'bools', arr: o.v, i: i.v }; }
       if (k === 'arr') { checkBounds(i.v, alen(o.v), idxNode); const p = elt(t()); emit(`${p} = getelementptr i64, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'arr', elt: ty(objNode.ty.of, objNode), arr: o.v, i: i.v }; }
       return no(`indexing ${V.showType(objNode.ty)} isn't native yet`, objNode);
     }
@@ -378,11 +382,13 @@
           }
           const ep = elemPtr(e.obj, e.idx); const r = t();
           if (ep.kind === 'bytes') { const x = t(); emit(`${x} = load i8, ptr ${ep.p}`); emit(`${r} = zext i8 ${x} to i64`); return { v: r, t: 'i64' }; }
+          if (ep.kind === 'bools') return { v: loadBool(ep.p), t: 'i1' };
           emit(`${r} = load i64, ptr ${ep.p}`); return { v: fromBits(r, ep.elt), t: ep.elt };
         }
         case 'Array': {
-          const a = call('ptr', '@sprout_arr_new', 'i64 0');
-          if (!e.items.length) return { v: a, t: 'ptr', own: true };   // [] fits any element type
+          // [] fits any element type: it may start 8 bytes wide and become a [bool] at its first push
+          const a = e.items.length && boolArr(e.ty) ? call('ptr', '@sprout_arr_new_w', 'i64 0, i64 1') : call('ptr', '@sprout_arr_new', 'i64 0');
+          if (!e.items.length) return { v: a, t: 'ptr', own: true };
           const et = ty(e.ty.of, e); fresh(a, e.ty);   // parked first, so a failing item can't leak it
           if (cnt(e.ty.of)) call('void', '@sprout_arr_set_desc', `ptr ${a}, ptr ${strConst(desc(e.ty.of))}`);
           for (const it of e.items) {
@@ -490,9 +496,16 @@
         const a = expr(e.l), b = expr(e.r); const c = call('i1', '@sprout_val_eq', `i64 ${toBits(a.v, 'ptr')}, i64 ${toBits(b.v, 'ptr')}, ptr ${strConst(desc(e.l.ty, e))}`);
         if (e.op === '==') return { v: c, t: 'i1' }; const r = t(); emit(`${r} = xor i1 ${c}, 1`); return { v: r, t: 'i1' };
       }
-      if ((lk === 'struct' || lk === 'map') && (e.op === '==' || e.op === '!=')) no(`comparing ${lk === 'map' ? 'maps' : 'structs'} isn't native yet`, e);
-      if ((lk === 'bytes' || lk === 'arr') && (e.op === '==' || e.op === '!=')) {
-        if (lk !== 'bytes') no('comparing arrays isn\'t native yet', e);
+      if ((lk === 'struct' || lk === 'arr' || lk === 'map') && rk === lk && (e.op === '==' || e.op === '!=')) {   // by value, all the way down
+        // [] has no element type of its own: describe the pair by whichever side knows it
+        const untyped = (tp) => !tp || tp.k === 'any' || ((tp.k === 'arr' || tp.k === 'map') && untyped(tp.of));
+        const pt = untyped(e.l.ty) ? e.r.ty : e.l.ty, dt = desc(pt, e);
+        const a = expr(e.l);
+        if (V.mayMutate(e.r)) { retainV(a.v, e.l.ty); fresh(a.v, e.l.ty); }
+        const b = expr(e.r); const c = call('i1', '@sprout_val_eq', `i64 ${toBits(a.v, 'ptr')}, i64 ${toBits(b.v, 'ptr')}, ptr ${strConst(dt)}`);
+        if (e.op === '==') return { v: c, t: 'i1' }; const r = t(); emit(`${r} = xor i1 ${c}, 1`); return { v: r, t: 'i1' };
+      }
+      if (lk === 'bytes' && (e.op === '==' || e.op === '!=')) {
         const a = expr(e.l), b = expr(e.r); const c = call('i1', '@sprout_bytes_eq', `ptr ${a.v}, ptr ${b.v}`);
         if (e.op === '==') return { v: c, t: 'i1' }; const r = t(); emit(`${r} = xor i1 ${c}, 1`); return { v: r, t: 'i1' };
       }
@@ -626,16 +639,29 @@
     }
 
     function builtin(e, name) {
+      const r = builtinRaw(e, name);
+      // a [bool] the runtime made (a map's values, a concat that started from an empty []) may be
+      // 8 bytes per element: repack it, in place (a no-op when it's already packed)
+      if (r && r.v && r.t === 'ptr' && boolArr(e.ty)) call('ptr', '@sprout_arr_as_bools', `ptr ${r.v}`);
+      return r;
+    }
+    function builtinRaw(e, name) {
       const A = (i) => expr(e.args[i]);
       const K = (i) => e.args[i].ty && e.args[i].ty.k;
       const r = t();
       switch (name) {
         case 'print': {
+          // every argument is evaluated before anything is written, as in the other backends: one
+          // that fails prints nothing, and one that changes another's array shows in both
+          const vals = e.args.map((a, i) => {
+            const x = expr(a);
+            if (cnt(a.ty) && e.args.slice(i + 1).some(b => V.mayMutate(b))) { retainV(x.v, a.ty); fresh(x.v, a.ty); }
+            return x;
+          });
           e.args.forEach((a, i) => {
             if (i) call('void', '@sprout_sp', '');
-            const k = a.ty && a.ty.k;
-            if (k === 'str') { call('void', '@sprout_print_s', `ptr ${expr(a).v}`); return; }
-            const x = expr(a);
+            const k = a.ty && a.ty.k, x = vals[i];
+            if (k === 'str') { call('void', '@sprout_print_s', `ptr ${x.v}`); return; }
             if (x.t === 'double') call('void', '@sprout_print_f', `double ${x.v}`);
             else if (x.t === 'i1') call('void', '@sprout_print_b', `i1 ${x.v}`);
             else if (x.t === 'i64') call('void', '@sprout_print_i', `i64 ${x.v}`);
@@ -712,7 +738,7 @@
           else if (ec && !x.own) retainV(x.v, e.args[0].ty.of);
           txLog(4, a.v, 0, ec ? cc(e.args[0].ty.of) : 0);   // length + the slot a pop may have left
           if (ec) call('void', '@sprout_arr_set_desc', `ptr ${a.v}, ptr ${strConst(desc(e.args[0].ty.of))}`);
-          call('void', '@sprout_arr_push', `ptr ${a.v}, i64 ${toBits(conv(x.v, x.t, et, e), et)}`); return { v: null, t: 'void' };
+          call('void', boolArr(e.args[0].ty) ? '@sprout_arr_push_b' : '@sprout_arr_push', `ptr ${a.v}, i64 ${toBits(conv(x.v, x.t, et, e), et)}`); return { v: null, t: 'void' };
         }
         case 'pop': {
           if (K(0) !== 'arr') no('pop from non-arrays isn\'t native', e);
@@ -727,6 +753,7 @@
           txLog(3, a.v, 0);
           const n = t(), lp = hdr(t()), p = elt(t()), x = t();
           emit(`${n} = sub i64 ${len}, 1`); emit(`${lp} = getelementptr %VA, ptr ${a.v}, i32 0, i32 0`); emit(`store i64 ${n}, ptr ${lp}`);
+          if (boolArr(e.args[0].ty)) { emit(`${p} = getelementptr i8, ptr ${adata(a.v)}, i64 ${n}`); return { v: loadBool(p), t: 'i1' }; }
           emit(`${p} = getelementptr i64, ptr ${adata(a.v)}, i64 ${n}`); emit(`${x} = load i64, ptr ${p}`);
           return { v: fromBits(x, et), t: et };
         }
@@ -734,6 +761,7 @@
           const n = A(0), x = A(1), et = ty(e.ty.of, e);
           if (e.ty.of.k === 'struct') return { v: call('ptr', '@sprout_arr_fill_structs', `i64 ${n.v}, ptr ${x.v}, ptr ${strConst(desc(e.ty.of))}`), t: 'ptr', own: true };
           if (cnt(e.ty.of)) return { v: call('ptr', '@sprout_arr_fill_c', `i64 ${n.v}, ptr ${x.v}, ptr ${strConst(desc(e.ty.of))}`), t: 'ptr', own: true };
+          if (boolArr(e.ty)) return { v: call('ptr', '@sprout_arr_fill_w', `i64 ${n.v}, i64 ${toBits(conv(x.v, x.t, et, e), et)}, i64 1`), t: 'ptr', own: true };
           return { v: call('ptr', '@sprout_arr_fill', `i64 ${n.v}, i64 ${toBits(conv(x.v, x.t, et, e), et)}`), t: 'ptr', own: true };
         }
         case 'to_int': { const ok = alloca('i1'); const v = call('i64', '@sprout_to_int', `ptr ${A(0).v}, ptr ${ok}`); okFails(ok, e); return { v, t: 'i64' }; }
@@ -940,6 +968,7 @@
           const et = ty(s.rec.type, s); const vs = slot(s.rec, et); s.rec.arenaLevel = F.arenas.length;
           if (range) emit(`store i64 ${a}, ptr ${vs}`);
           else if (ik === 'bytes') { const p = elt(t()), x = t(), z = t(); emit(`${p} = getelementptr i8, ptr ${bdata(iter.v)}, i64 ${a}`); emit(`${x} = load i8, ptr ${p}`); emit(`${z} = zext i8 ${x} to i64`); emit(`store i64 ${z}, ptr ${vs}`); }
+          else if (boolArr(s.iter.ty)) { const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${adata(iter.v)}, i64 ${a}`); emit(`store i1 ${loadBool(p)}, ptr ${vs}`); }
           else {
             const p = elt(t()), x = t(); emit(`${p} = getelementptr i64, ptr ${adata(iter.v)}, i64 ${a}`); emit(`${x} = load i64, ptr ${p}`);
             let ev = fromBits(x, et);
@@ -1102,6 +1131,11 @@
           const v = rhs(cur, 'i64'); const tr = t(); emit(`${tr} = trunc i64 ${v} to i8`);
           txLog(1, ep.p, 0, 0, ep.vb); emit(`store i8 ${tr}, ptr ${ep.p}`); return;
         }
+        if (ep.kind === 'bools') {
+          const cur = s.op !== '=' ? loadBool(ep.p) : null;
+          const v = rhs(cur, 'i1'), z = t(); emit(`${z} = zext i1 ${v} to i8`);
+          txLog(2, ep.arr, ep.i); emit(`store i8 ${z}, ptr ${ep.p}`); return;
+        }
         let cur = null; if (s.op !== '=') { const x = t(); emit(`${x} = load i64, ptr ${ep.p}`); cur = fromBits(x, ep.elt); }
         const nv = toBits(rhs(cur, ep.elt), ep.elt);
         txLog(2, ep.arr, ep.i); emit(`store i64 ${nv}, ptr ${ep.p}`); return;
@@ -1178,7 +1212,7 @@
     fns.push(['define i32 @main() {', 'entry:', ...F.entry, ...F.body, '}'].join('\n'));
 
     const rt = [
-      '%VB = type { i64, ptr, i64, ptr }', '%VA = type { i64, i64, ptr }', '%VAF = type { i64, i64, ptr, i64, ptr, i64 }', '%VBF = type { i64, ptr, i64, ptr, i64 }',
+      '%VB = type { i64, ptr, i64, ptr }', '%VA = type { i64, i64, ptr }', '%VAF = type { i64, i64, ptr, i64, ptr, i64, i64 }', '%VBF = type { i64, ptr, i64, ptr, i64 }',
       '@sprout.failed = internal global i1 0',
       'declare void @sprout_contract_fail(ptr)', 'declare void @sprout_print_i(i64)', 'declare void @sprout_print_f(double)', 'declare void @sprout_print_b(i1)',
       'declare void @sprout_print_s(ptr)', 'declare void @sprout_print_bytes(ptr)', 'declare void @sprout_print_arr(ptr, ptr)', 'declare void @sprout_sp()', 'declare void @sprout_nl()',
@@ -1196,6 +1230,7 @@
       'declare i64 @sprout_arena_enter()', 'declare void @sprout_arena_exit(i64)', 'declare ptr @sprout_arena_keep(ptr, i8, i1)', 'declare void @sprout_field_init(ptr, i64, ptr, i8, i1)', 'declare void @sprout_set_out(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged_keep(ptr, ptr, i8, i1)',
       'declare void @sprout_retain(ptr, i8)', 'declare void @sprout_release(ptr, i8)', 'declare void @sprout_set(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged(ptr, ptr, i8, i1)',
       'declare void @sprout_set_elem(ptr, i64, ptr, i8, i1)', 'declare void @sprout_arr_set_desc(ptr, ptr)', 'declare ptr @sprout_arr_fill_c(i64, ptr, ptr)', 'declare i64 @sprout_arr_pop_c(ptr, i8)', 'declare ptr @sprout_arr_new(i64)', 'declare ptr @sprout_arr_fill(i64, i64)', 'declare void @sprout_arr_push(ptr, i64)',
+      'declare ptr @sprout_arr_new_w(i64, i64)', 'declare ptr @sprout_arr_fill_w(i64, i64, i64)', 'declare void @sprout_arr_push_b(ptr, i64)', 'declare ptr @sprout_arr_as_bools(ptr)',
       '@sprout_tx_depth = external global i64', '@sprout_tx_inner = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_tx_log(i32, ptr, i64, i8) memory(read, inaccessiblemem: readwrite) nounwind',
       'declare i64 @sprout_to_int(ptr, ptr)', 'declare double @sprout_to_float(ptr, ptr)',
       // strings, maps, text of values (the text runtime)
@@ -1231,7 +1266,9 @@
 #include <unistd.h>
 typedef struct VB { int64_t len; uint8_t *data; int64_t rc; struct VB *base; int64_t born; } VB;   /* born: tx clock at creation; a view inherits its source's */
 #define SPROUT_MAPPED ((struct VB *)1)   /* base marker: data is a memory-mapped file, unmapped on free */   /* base: the bytes whose buffer a slice views (held), or null */
-typedef struct { int64_t len, cap; int64_t *data; int64_t rc; const char *ed; int64_t born; } VA;   /* ed: element descriptor when elements are counted; born: tx clock at creation */
+typedef struct { int64_t len, cap; int64_t *data; int64_t rc; const char *ed; int64_t born; int64_t w; } VA;   /* ed: element descriptor when elements are counted; born: tx clock at creation; w: bytes per element (8, or 1 for [bool]) */
+static inline int64_t va_at(const VA *a, int64_t i){ return a->w == 1 ? ((const uint8_t *)a->data)[i] : a->data[i]; }
+static inline void va_put(VA *a, int64_t i, int64_t v){ if (a->w == 1) ((uint8_t *)a->data)[i] = (uint8_t)(v != 0); else a->data[i] = v; }
 /* All output goes through sprout_emit (text runtime, at the end), so str(x) can capture it. */
 void sprout_emit(const char *p, int64_t n);
 static void print_quoted(const char *s);
@@ -1287,7 +1324,7 @@ static void print_val(int64_t bits, const char *d){
   else if (*d == 'f') { char b[64]; fmt_js(b, sizeof b, u.f); sprout_emit(b, (int64_t)strlen(b)); }   /* nested: like JS String(x) */
   else if (*d == 'b') sprout_print_b(u.i != 0);
   else if (*d == 's') print_quoted(u.p); else if (*d == 'y') sprout_print_bytes(u.p);
-  else if (*d == 'a') { VA *a = u.p; sprout_emit("[", 1); for (int64_t k = 0; k < a->len; k++) { if (k) sprout_emit(", ", 2); print_val(a->data[k], d + 1); } sprout_emit("]", 1); }
+  else if (*d == 'a') { VA *a = u.p; sprout_emit("[", 1); for (int64_t k = 0; k < a->len; k++) { if (k) sprout_emit(", ", 2); print_val(va_at(a, k), d + 1); } sprout_emit("]", 1); }
   else if (*d == 'm') print_map(u.p, d + 1);
   else if (*d == 'E') {   /* an enum value: its case's own descriptor, Name.Case(field: value, ...) */
     int64_t *box = u.p; const char *q = (const char *)(intptr_t)box[-1] + 1;
@@ -1319,6 +1356,7 @@ static void print_val(int64_t bits, const char *d){
 /* == on values with a descriptor (enums, and what they hold) */
 _Bool sprout_str_eq(const char *ap, const char *bp);
 _Bool sprout_bytes_eq(VB *a, VB *b);
+static _Bool sprout_map_eq(void *a, void *b, const char *d);
 _Bool sprout_val_eq(int64_t a, int64_t b, const char *d){
   union { int64_t i; double f; void *p; } x, y; x.i = a; y.i = b;
   switch (*d) {
@@ -1326,7 +1364,8 @@ _Bool sprout_val_eq(int64_t a, int64_t b, const char *d){
     case 'f': return x.f == y.f;
     case 's': return sprout_str_eq(x.p, y.p);
     case 'y': return sprout_bytes_eq(x.p, y.p);
-    case 'a': { VA *p = x.p, *q = y.p; if (p == q) return 1; if (p->len != q->len) return 0; for (int64_t k = 0; k < p->len; k++) if (!sprout_val_eq(p->data[k], q->data[k], d + 1)) return 0; return 1; }
+    case 'a': { VA *p = x.p, *q = y.p; if (p == q) return 1; if (p->len != q->len) return 0; for (int64_t k = 0; k < p->len; k++) if (!sprout_val_eq(va_at(p, k), va_at(q, k), d + 1)) return 0; return 1; }
+    case 'm': return x.p == y.p || sprout_map_eq(x.p, y.p, d + 1);
     case 'S': case 'E': {
       int64_t *p = x.p, *q = y.p; if (p == q) return 1;
       const char *r = *d == 'E' ? (const char *)(intptr_t)p[-1] : d;
@@ -1564,14 +1603,14 @@ VA *sprout_arr_fill_c(int64_t n, void *v, const char *d){
 /* pop a counted element: the array's reference moves to the caller. Inside a failure context
    the array keeps it until commit, and the caller gets its own. */
 int64_t sprout_arr_pop_c(VA *a, char c){
-  int64_t v = a->data[a->len - 1];
+  int64_t v = va_at(a, a->len - 1);
   if (TXD && !VA_FRESH(a)) { sprout_tx_log(5, a, a->len, c); sprout_retain((void *)(intptr_t)v, c); }
   a->len--;
   return v;
 }
 double sprout_now(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 VB *sprout_bytes_new(int64_t n){ if (n < 0) n = 0; VB *b = malloc(sizeof *b); b->len = n; b->data = calloc(n ? n : 1, 1); b->rc = 1; b->base = 0; b->born = sprout_tx_clk_; return b; }
-VB *sprout_bytes_from_arr(VA *a){ VB *b = sprout_bytes_new(a->len); for (int64_t i = 0; i < a->len; i++) b->data[i] = (uint8_t)a->data[i]; return b; }   /* like Uint8Array.from: each number wraps to 0..255 */
+VB *sprout_bytes_from_arr(VA *a){ VB *b = sprout_bytes_new(a->len); for (int64_t i = 0; i < a->len; i++) b->data[i] = (uint8_t)va_at(a, i); return b; }   /* like Uint8Array.from: each number wraps to 0..255 */
 VB *sprout_bytes_from_ptr(const void *p, int64_t n){ VB *b = sprout_bytes_new(p ? n : 0); if (p && n > 0) memcpy(b->data, p, n); return b; }
 #include <ctype.h>
 VB *sprout_ptr_cell(void *p){ VB *b = sprout_bytes_new(8); memcpy(b->data, &p, 8); return b; }
@@ -1604,9 +1643,25 @@ VB *sprout_map_file(const char *path){
 }
 void sprout_write_file(const char *path, VB *b){ FILE *f = fopen(path, "wb"); if (!f) { fprintf(stderr, "runtime error: can't write %s\n", path); exit(1); } fwrite(b->data, 1, b->len, f); fclose(f); }
 _Bool sprout_exists(const char *path){ FILE *f = fopen(path, "rb"); if (f) fclose(f); return f != 0; }
-VA *sprout_arr_new(int64_t n){ VA *a = malloc(sizeof *a); a->len = n; a->cap = n > 4 ? n : 4; a->data = calloc(a->cap, 8); a->rc = 1; a->ed = 0; a->born = sprout_tx_clk_; return a; }
-VA *sprout_arr_fill(int64_t n, int64_t v){ if (n < 0) n = 0; VA *a = sprout_arr_new(n); for (int64_t i = 0; i < n; i++) a->data[i] = v; return a; }
-void sprout_arr_push(VA *a, int64_t v){ if (a->len == a->cap) { a->cap *= 2; a->data = realloc(a->data, a->cap * 8); } a->data[a->len++] = v; }
+VA *sprout_arr_new_w(int64_t n, int64_t w){ VA *a = malloc(sizeof *a); a->len = n; a->cap = n > 4 ? n : 4; a->w = w; a->data = calloc(a->cap, w); a->rc = 1; a->ed = 0; a->born = sprout_tx_clk_; return a; }
+VA *sprout_arr_new(int64_t n){ return sprout_arr_new_w(n, 8); }
+VA *sprout_arr_fill_w(int64_t n, int64_t v, int64_t w){
+  if (n < 0) n = 0; VA *a = sprout_arr_new_w(n, w);
+  if (w == 1) memset(a->data, v != 0, (size_t)n); else for (int64_t i = 0; i < n; i++) a->data[i] = v;
+  return a;
+}
+VA *sprout_arr_fill(int64_t n, int64_t v){ return sprout_arr_fill_w(n, v, 8); }
+void sprout_arr_push(VA *a, int64_t v){ if (a->len == a->cap) { a->cap *= 2; a->data = realloc(a->data, a->cap * a->w); } va_put(a, a->len++, v); }
+void sprout_arr_push_b(VA *a, int64_t v);
+/* A [bool] made by the runtime (a map's values, say) arrives 8 bytes per element; compiled code reads
+   [bool] one byte per element, so it repacks first. Already packed: nothing to do. */
+VA *sprout_arr_as_bools(VA *a){
+  if (!a || a->w == 1) return a;
+  uint8_t *d = calloc(a->cap ? a->cap : 1, 1);
+  for (int64_t i = 0; i < a->len; i++) d[i] = a->data[i] != 0;
+  free(a->data); a->data = (int64_t *)d; a->w = 1; return a;
+}
+void sprout_arr_push_b(VA *a, int64_t v){ sprout_arr_as_bools(a); sprout_arr_push(a, v); }   /* push onto a [bool] */
 /* Undo log for failure contexts. Arrays are logged by (array, index), not address, so a later
    reallocation can't make an undo write to stale memory. */
 /* kinds: 0 int64 at p, 1 byte at p, 2 array element (p = array, i = index), 3 array length,
@@ -1631,8 +1686,8 @@ void sprout_tx_log(int kind, void *p, int64_t i, char c){
   if (!sprout_tx_depth) return;
   if (kind >= 2 && kind <= 5 && (!c || kind == 4) && VA_FRESH(p)) return;   /* born inside: nothing to undo */
   if (kind == 4) { VA *a = p; i = a->len; }   /* push: remember the length and the slot it reuses */
-  int64_t old = kind == 0 ? *(int64_t *)p : kind == 1 ? *(uint8_t *)p : kind == 2 ? ((VA *)p)->data[i]
-    : kind == 4 ? (i < ((VA *)p)->cap ? ((VA *)p)->data[i] : 0) : kind == 5 ? ((VA *)p)->data[i - 1] : ((VA *)p)->len;
+  int64_t old = kind == 0 ? *(int64_t *)p : kind == 1 ? *(uint8_t *)p : kind == 2 ? va_at(p, i)
+    : kind == 4 ? (i < ((VA *)p)->cap ? va_at(p, i) : 0) : kind == 5 ? va_at(p, i - 1) : ((VA *)p)->len;
   if (kind == 4 && c && i >= ((VA *)p)->len) {}   /* slot past the end holds no reference */
   if (ulen == ucap) { ucap = ucap ? ucap * 2 : 64; ulog = realloc(ulog, ucap * sizeof *ulog); }
   ulog[ulen++] = (UE){ kind, c, p, i, old };
@@ -1642,8 +1697,8 @@ void sprout_tx_undo(int64_t mark){
     UE e = ulog[--ulen];
     if (e.kind == 0) { if (e.c) sprout_release(*(void **)e.p, e.c); *(int64_t *)e.p = e.old; }
     else if (e.kind == 1) *(uint8_t *)e.p = (uint8_t)e.old;
-    else if (e.kind == 2) { VA *a = e.p; if (e.c) sprout_release((void *)(intptr_t)a->data[e.i], e.c); a->data[e.i] = e.old; }
-    else if (e.kind == 4) { VA *a = e.p; if (e.c) sprout_release((void *)(intptr_t)a->data[e.i], e.c); a->data[e.i] = e.old; a->len = e.i; }
+    else if (e.kind == 2) { VA *a = e.p; if (e.c) sprout_release((void *)(intptr_t)a->data[e.i], e.c); va_put(a, e.i, e.old); }
+    else if (e.kind == 4) { VA *a = e.p; if (e.c) sprout_release((void *)(intptr_t)a->data[e.i], e.c); if (e.i < a->cap) va_put(a, e.i, e.old); a->len = e.i; }
     else if (e.kind == 5) { VA *a = e.p; a->len = e.i; }   /* the element is back in the array, which still owns it */
     else ((VA *)e.p)->len = e.old;
   }
@@ -1997,7 +2052,7 @@ static void print_val(int64_t bits, const char *d);
 char *sprout_str_of_val(int64_t bits, const char *d){ sprout_cap_begin(); print_val(bits, d); return sprout_cap_end(); }
 char *sprout_join_vals(VA *xs, const char *sep, const char *d){   /* join for arrays of non-strings */
   sprout_cap_begin();
-  for (int64_t i = 0; i < xs->len; i++) { if (i) sprout_emit(sep, VS(sep)->len); print_val(xs->data[i], d); }
+  for (int64_t i = 0; i < xs->len; i++) { if (i) sprout_emit(sep, VS(sep)->len); print_val(va_at(xs, i), d); }
   return sprout_cap_end();
 }
 
@@ -2128,6 +2183,12 @@ VA *sprout_map_keys(sprout_map *m){
   for (int64_t i = 0; i < m->n; i++) if (m->e[i].live) sprout_push_str(a, sprout_keep(m->e[i].k));
   return a;
 }
+/* same keys with equal values; order doesn't matter */
+static _Bool sprout_map_eq(void *a, void *b, const char *d){
+  sprout_map *p = a, *q = b; if (sprout_map_len(p) != sprout_map_len(q)) return 0;
+  for (int64_t i = 0; i < p->n; i++) if (p->e[i].live) { int64_t *v = sprout_map_get(q, p->e[i].k); if (!v || !sprout_val_eq(p->e[i].v, *v, d)) return 0; }
+  return 1;
+}
 VA *sprout_map_values(sprout_map *m){                          /* a new array sharing the values (counted ones retained) */
   VA *a = sprout_arr_new(0);
   char c = m->ed && counted_desc(m->ed) ? *m->ed : 0;
@@ -2149,8 +2210,13 @@ static VA *sprout_arr_share(VA *r, VA *from){
   if (from->ed && counted_desc(from->ed)) { r->ed = from->ed; for (int64_t i = 0; i < r->len; i++) sprout_retain((void *)(intptr_t)r->data[i], *from->ed); }
   return r;
 }
-VA *sprout_arr_concat(VA *a, VA *b){ VA *r = sprout_arr_new(a->len + b->len); memcpy(r->data, a->data, (size_t)a->len * 8); memcpy(r->data + a->len, b->data, (size_t)b->len * 8); return sprout_arr_share(r, a->ed ? a : b); }
-VA *sprout_arr_slice(VA *a, int64_t i, int64_t j){ if (i < 0 || i > j || j > a->len) return 0; VA *r = sprout_arr_new(j - i); memcpy(r->data, a->data + i, (size_t)(j - i) * 8); return sprout_arr_share(r, a); }
+VA *sprout_arr_concat(VA *a, VA *b){
+  VA *r = sprout_arr_new_w(a->len + b->len, a->w);
+  if (a->w == b->w) { memcpy(r->data, a->data, (size_t)(a->len * a->w)); memcpy((char *)r->data + a->len * a->w, b->data, (size_t)(b->len * b->w)); }
+  else for (int64_t i = 0; i < r->len; i++) va_put(r, i, i < a->len ? va_at(a, i) : va_at(b, i - a->len));
+  return sprout_arr_share(r, a->ed ? a : b);
+}
+VA *sprout_arr_slice(VA *a, int64_t i, int64_t j){ if (i < 0 || i > j || j > a->len) return 0; VA *r = sprout_arr_new_w(j - i, a->w); memcpy(r->data, (char *)a->data + i * a->w, (size_t)((j - i) * a->w)); return sprout_arr_share(r, a); }
 /* ---- Python bridge (std/py), linked only when a program uses it: sprout build adds -DSPROUT_PYTHON
    and python3-config's flags. One interpreter per program; code and values cross as text. ---- */
 #ifdef SPROUT_PYTHON

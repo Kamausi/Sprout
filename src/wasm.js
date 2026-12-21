@@ -224,23 +224,24 @@
     const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk'];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
-    const env = { T, index, H, typeOf, sigOf, strs };
+    const env = { T, index, H, typeOf, sigOf, strs, outlined: [], outlinedBase: base + 2 * n + HELPERS.length };
     const imports = IMPORTS.map(([nm, ps, r]) => [...str('m'), ...str(nm), 0x00, ...uleb(typeOf(ps, r ? [r] : []))]);
     const helperTypes = {
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
       unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]],
     };
+    const fbodies = [...list.map(f => body(f, env, { noChunk: !!opts.noChunk })), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
     const funcs = [
       ...list.map(f => { const s = sigOf(f); return uleb(typeOf(s.params, s.results)); }),
       ...list.map(f => { const s = sigOf(f); return uleb(typeOf(s.params.map(abi), s.results.map(abi))); }),
       ...HELPERS.map(h => uleb(typeOf(...helperTypes[h]))),
+      ...env.outlined.map(o => uleb(o.type)),
     ];
     const exports = [
       ...list.map((f, i) => [...str(f.wasmName), 0x00, ...uleb(base + n + i)]),
       [...str('mem'), 0x02, 0], [...str('enter'), 0x00, ...uleb(H.enter)], [...str('chk'), 0x00, ...uleb(H.chk)],
     ];
-    const bodies = [...list.map(f => body(f, env)), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))]
-      .map(b => [...uleb(b.length), ...b]);
+    const bodies = [...fbodies, ...env.outlined.map(o => o.bytes)].map(b => [...uleb(b.length), ...b]);
     const globals = [[I32, 1, 0x41, ...sleb(HEAP0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, ...sleb(LOG0), 0x0b]];
     const pages = Math.ceil((HEAP0 + 65536) / 65536);
     const bytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
@@ -492,9 +493,26 @@
   }
 
   // ---- 2. code generation for one function ----
-  function body(f, env) {
+  // V8 runs new WebAssembly in its baseline compiler and moves a function to the optimizing one only
+  // for its next call: a call that's already running never speeds up. So a long loop that's still
+  // going after INLINE_ROUNDS back-edges continues in a function of its own (an "outlined" copy of
+  // the loop), called once per CHUNK_ROUNDS back-edges; from its second or third call on, V8 runs it
+  // optimized. The copy takes and returns every local of the function, so it is the same code.
+  const INLINE_ROUNDS = 1 << 14, CHUNK_ROUNDS = 1 << 16, MAX_SHARED_LOCALS = 900;
+  const ST_DONE = 0, ST_YIELD = 1, ST_BAIL = 2, ST_RET = 3, ST_FAIL = 4;   // outlined loop exits; ST_FAIL + k: fail label k
+  function body(f, env, bopts = {}) {
+    const outlinedAt = env.outlined.length;
+    try { return bodyOnce(f, env, bopts); }
+    catch (e) {
+      if (!(e instanceof TooManyLocals)) throw e;
+      env.outlined.length = outlinedAt;   // too many locals to pass around: compile without outlining
+      return bodyOnce(f, env, { noChunk: true });
+    }
+  }
+  class TooManyLocals extends Error {}
+  function bodyOnce(f, env, bopts) {
     const { T, index, H, typeOf, sigOf } = env;
-    const code = [], locals = [];
+    let code = []; const locals = [];
     let nlocal = 0;
     const newLocal = (t) => { locals.push(t); return nlocal++; };
     // rec -> {locals: [i, ...]} for values in locals, or {addr: i} for a 'for &x' element in memory
@@ -506,12 +524,12 @@
     const get = (i) => op(0x20, ...uleb(i)), set = (i) => op(0x21, ...uleb(i)), tee = (i) => op(0x22, ...uleb(i));
     const gget = (g) => op(0x23, ...uleb(g)), gset = (g) => op(0x24, ...uleb(g));
     const call = (fi) => op(0x10, ...uleb(fi));
-    const labels = [];
+    let labels = [];
     const depthTo = (kind) => { for (let i = labels.length - 1, d = 0; i >= 0; i--, d++) if (labels[i] === kind) return d; throw new Error('wasm: no label'); };
     const end = () => { op(0x0b); labels.pop(); };
     const bt = (ts) => ts.length === 0 ? [EMPTY] : ts.length === 1 ? [ts[0]] : sleb(typeOf([], ts));
     const block = (ts, label) => { op(0x02, ...bt(ts)); labels.push(label); };
-    const fails = [];
+    let fails = [];
     const failNow = () => { if (fails.length) op(0x0c, ...uleb(depthTo(fails[fails.length - 1]))); else call(IMP.fail); };
     const bailIf = () => op(0x0d, ...uleb(depthTo('bail')));   // i32 on the stack: nonzero -> rerun on JavaScript
     const checkSafe = (c) => {
@@ -985,6 +1003,11 @@
           popTo(vals); writePlace(p, vals); return;
         }
         case 'Return': {
+          if (outl) {   // leave the outlined loop; the function returns from the call site
+            if (s.value) { as(s.value, T.tys(f.sig.ret)); popTo(outl.ret); }
+            for (let i = outl.jsAt; i < jsDepth; i++) call(IMP.tx_ok);
+            op(0x41, ST_RET); set(outl.S); op(0x0c, ...uleb(depthTo(outl.exit))); return;
+          }
           if (s.value) as(s.value, T.tys(f.sig.ret));
           for (let i = 0; i < jsDepth; i++) call(IMP.tx_ok);
           inoutOut(); op(0x0f); return;
@@ -993,33 +1016,11 @@
         case 'Assert': return;   // only proven asserts reach WebAssembly
         case 'Break': for (let i = loopJs[loopJs.length - 1]; i < jsDepth; i++) call(IMP.tx_ok); op(0x0c, ...uleb(depthTo('brk'))); return;
         case 'Continue': for (let i = loopJs[loopJs.length - 1]; i < jsDepth; i++) call(IMP.tx_ok); op(0x0c, ...uleb(depthTo('cont'))); return;
-        case 'While':
-          block([], 'brk'); op(0x03, EMPTY); labels.push('cont');
-          condFalse(s.cond, 'brk');
-          loopJs.push(jsDepth); stmts(s.body); loopJs.pop(); op(0x0c, 0); end(); end(); return;
-        case 'For': {
-          if (s.iter.kind === 'Range') {
-            const v = recSlot(s.rec).locals[0], h = newLocal(I64);
-            as(s.iter.lo, I64); set(v); as(s.iter.hi, I64); set(h);
-            block([], 'brk'); op(0x03, EMPTY); labels.push(null);
-            get(v); get(h); op(0x59, 0x0d, 1);
-            block([], 'cont'); loopJs.push(jsDepth); stmts(s.body); loopJs.pop(); end();
-            get(v); op(0x42, 1, 0x7c); set(v); op(0x0c, 0);
-            end(); end(); return;
-          }
-          // over an array: the length and data are read again each round, as JavaScript's for-of does
-          const at = s.iter.ty, stride = arrStride(at), leaves = T.flat(at.of);
-          const a = newLocal(I32), i = newLocal(I32), addr = newLocal(I32);
-          expr(s.iter); set(a); op(0x41, 0); set(i);
-          if (s.byRef) slot.set(s.rec, { ref: { arr: a, idx: i, stride } });
-          const sl = s.byRef ? null : recSlot(s.rec);
-          block([], 'brk'); op(0x03, EMPTY); labels.push(null);
-          get(i); get(a); op(0x28, 2, 0, 0x4f, 0x0d, 1);
-          if (sl) { get(a); op(0x28, 2, 8); get(i); op(0x41, ...sleb(stride), 0x6c, 0x6a); set(addr); }
-          if (sl) { readPlace(memPlace(addr, leaves)); popTo(sl.locals); }
-          block([], 'cont'); loopJs.push(jsDepth); stmts(s.body); loopJs.pop(); end();
-          get(i); op(0x41, 1, 0x6a); set(i); op(0x0c, 0);
-          end(); end(); return;
+        case 'While': case 'For': {
+          const ctx = loopInit(s);
+          if (loopNest === 0 && !bopts.noChunk && !outl) chunkedLoop(s, ctx);
+          else loopPart(s, ctx);
+          return;
         }
         case 'ExprStmt': {
           const e = s.expr;
@@ -1031,6 +1032,121 @@
       }
       throw new Error('wasm: ' + s.kind);
     }
+    // ---- loops: the part before the first round (run once), and the rounds (re-enterable: all
+    // state between rounds lives in locals, so an outlined copy can pick up where the inline one left)
+    function loopInit(s) {
+      if (s.kind === 'While') return {};
+      if (s.iter.kind === 'Range') {
+        const v = recSlot(s.rec).locals[0], h = newLocal(I64);
+        as(s.iter.lo, I64); set(v); as(s.iter.hi, I64); set(h);
+        return { v, h };
+      }
+      // over an array: the length and data are read again each round, as JavaScript's for-of does
+      const at = s.iter.ty, stride = arrStride(at), leaves = T.flat(at.of);
+      const a = newLocal(I32), i = newLocal(I32), addr = newLocal(I32);
+      expr(s.iter); set(a); op(0x41, 0); set(i);
+      if (s.byRef) slot.set(s.rec, { ref: { arr: a, idx: i, stride } });
+      return { a, i, addr, stride, leaves, sl: s.byRef ? null : recSlot(s.rec) };
+    }
+    function loopPart(s, ctx) {
+      const outer = budget && loopNest === 0;
+      loopNest++;
+      try {
+        if (s.kind === 'While') {
+          block([], 'brk'); op(0x03, EMPTY); labels.push('cont');
+          condFalse(s.cond, 'brk');
+          loopJs.push(jsDepth); stmts(s.body); loopJs.pop(); backEdge(outer); op(0x0c, 0); end(); end(); return;
+        }
+        if (s.iter.kind === 'Range') {
+          const { v, h } = ctx;
+          block([], 'brk'); op(0x03, EMPTY); labels.push(null);
+          get(v); get(h); op(0x59, 0x0d, 1);
+          block([], 'cont'); loopJs.push(jsDepth); stmts(s.body); loopJs.pop(); end();
+          get(v); op(0x42, 1, 0x7c); set(v); backEdge(outer); op(0x0c, 0);
+          end(); end(); return;
+        }
+        const { a, i, addr, stride, leaves, sl } = ctx;
+        block([], 'brk'); op(0x03, EMPTY); labels.push(null);
+        get(i); get(a); op(0x28, 2, 0, 0x4f, 0x0d, 1);
+        if (sl) { get(a); op(0x28, 2, 8); get(i); op(0x41, ...sleb(stride), 0x6c, 0x6a); set(addr); }
+        if (sl) { readPlace(memPlace(addr, leaves)); popTo(sl.locals); }
+        block([], 'cont'); loopJs.push(jsDepth); stmts(s.body); loopJs.pop(); end();
+        get(i); op(0x41, 1, 0x6a); set(i); backEdge(outer); op(0x0c, 0);
+        end(); end();
+      } finally { loopNest--; }
+    }
+    // Every back-edge inside a chunked loop spends one round of the budget; the outermost loop's
+    // back-edge is where a chunk ends (between rounds, so everything is in locals).
+    function backEdge(outer) {
+      if (!budget) return;
+      get(budget.B); op(0x41, 1, 0x6b);
+      if (!outer) { set(budget.B); return; }
+      tee(budget.B); op(0x41, 0, 0x48, 0x0d, ...uleb(depthTo(budget.out)));
+    }
+    let loopNest = 0, budget = null, outl = null, retLocals = null;
+    function chunkedLoop(s, ctx) {
+      const B = newLocal(I32), S = newLocal(I32);
+      const rt = T.tys(f.sig.ret);
+      if (!retLocals) retLocals = temps(rt);
+      const jsAt = jsDepth, outerFails = fails.slice();
+      // What survives a round: variables that exist before the loop, the loop's own counters and the
+      // return value. Everything else is a temporary, written before it's read within a round, so the
+      // outlined copy doesn't hand it back (returning it would keep it alive across the whole loop).
+      const keep = new Set([...retLocals, ...Object.values(ctx).filter(x => typeof x === 'number')]);
+      for (const v of slot.values()) { (v.locals || []).forEach(l => keep.add(l)); if (v.ref) { keep.add(v.ref.arr); keep.add(v.ref.idx); } }
+      keep.delete(B); keep.delete(S);
+      const state = [...keep].sort((x, y) => x - y);
+      block([], 'chunk.done');
+      // 1. inline, for the first INLINE_ROUNDS back-edges: most loops end here
+      const more = {};
+      block([], more);
+      op(0x41, ...sleb(INLINE_ROUNDS)); set(B);
+      budget = { B, out: more };
+      try { loopPart(s, ctx); } finally { budget = null; }
+      op(0x0c, ...uleb(depthTo('chunk.done')));
+      end();
+      // 2. still going: the outlined copy, a chunk per call
+      const oi = outline(s, ctx, { B, S, jsAt, ret: retLocals, outerFails, state });
+      op(0x03, EMPTY); labels.push(null);
+      op(0x41, ...sleb(CHUNK_ROUNDS)); set(B);
+      code.push({ pushAll: true }); call(oi); code.push({ popAll: S, state });
+      get(S); op(0x41, ST_YIELD, 0x46, 0x0d, 0);
+      get(S); op(0x45, 0x0d, ...uleb(depthTo('chunk.done')));
+      get(S); op(0x41, ST_BAIL, 0x46, 0x0d, ...uleb(depthTo('bail')));
+      outerFails.forEach((fl, k) => { get(S); op(0x41, ...sleb(ST_FAIL + k), 0x46, 0x0d, ...uleb(depthTo(fl))); });
+      // what's left is a return from inside the loop
+      pushFrom(retLocals); for (let i = 0; i < jsAt; i++) call(IMP.tx_ok); inoutOut(); op(0x0f);
+      end();
+      end();
+    }
+    // Emit the loop again as a function of its own, sharing this function's locals layout.
+    function outline(s, ctx, o) {
+      const saved = { code, labels, fails };
+      const out = { code: [], fn: f };
+      code = out.code; labels = [];
+      const exit = {}, yieldL = {}, proxies = o.outerFails.map(() => ({}));
+      block([], exit);
+      for (let k = proxies.length - 1; k >= 0; k--) block([], proxies[k]);
+      block([], 'bail'); block([], yieldL);
+      fails = proxies.slice();
+      outl = { S: o.S, exit, jsAt: o.jsAt, ret: o.ret };
+      budget = { B: o.B, out: yieldL };
+      try { loopPart(s, ctx); } finally { budget = null; outl = null; }
+      op(0x41, ST_DONE); set(o.S); op(0x0c, ...uleb(depthTo(exit)));
+      end();   // yield
+      op(0x41, ST_YIELD); set(o.S); op(0x0c, ...uleb(depthTo(exit)));
+      end();   // bail
+      op(0x41, ST_BAIL); set(o.S); op(0x0c, ...uleb(depthTo(exit)));
+      for (let k = 0; k < proxies.length; k++) { end(); op(0x41, ...sleb(ST_FAIL + k)); set(o.S); op(0x0c, ...uleb(depthTo(exit))); }
+      end();   // exit
+      o.state.forEach(get); get(o.S);
+      ({ code, labels, fails } = saved);
+      out.state = o.state;
+      out.index = env.outlinedBase + env.outlined.length;
+      env.outlined.push(out); mine.push(out);
+      return out.index;
+    }
+    const mine = [];
     // inout parameters go back to the caller as extra results, after the return value
     const inoutOut = () => f.params.forEach(p => { if (p.inout) pushFrom(slot.get(p.rec).locals); });
 
@@ -1039,10 +1155,17 @@
     if (rt.length) { valueBlockBody(f.body, rt); inoutOut(); op(0x0f); }
     else { stmts(f.body); inoutOut(); op(0x0f); }
     end(); call(IMP.bail); op(0x00);
+    // outlined loops take and return every local: now that the count is final, spell that out
+    const all = [...ptypes, ...locals], L = all.length;
+    if (mine.length && L > MAX_SHARED_LOCALS) throw new TooManyLocals();
+    const expand = (cs) => cs.flatMap(x => typeof x === 'number' ? [x]
+      : x.pushAll ? all.flatMap((_, i) => [0x20, ...uleb(i)])
+      : [0x21, ...uleb(x.popAll), ...x.state.slice().reverse().flatMap(l => [0x21, ...uleb(l)])]);
+    for (const o of mine) { o.type = typeOf(all, [...o.state.map(localType), I32]); o.bytes = [0, ...expand(o.code), 0x0b]; }
     // locals list: group consecutive equal types
     const groups = [];
     locals.forEach(t => { const g = groups[groups.length - 1]; if (g && g[1] === t) g[0]++; else groups.push([1, t]); });
-    return [...vec(groups.map(([c, t]) => [...uleb(c), t])), ...code, 0x0b];
+    return [...vec(groups.map(([c, t]) => [...uleb(c), t])), ...expand(code), 0x0b];
   }
 
   // The exported shim speaks JavaScript's language: ints arrive and leave as doubles.

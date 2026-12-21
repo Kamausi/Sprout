@@ -74,12 +74,11 @@ The compiled standard library also includes `bin`, `csv`, `json` and `zlib`.
 Six programs in Sprout, C, Rust, Go, Java, JavaScript and Python, plus the same four bugs in
 each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/`):
 
-- **Native Sprout runs in C's range** on fib, mandelbrot, quicksort and words, with bounds
-  checks on. Sieve is slower (438 ms vs C's 129) because `[bool]` takes 8 bytes per flag.
-- **The JS backend**, which needs no install, runs within 1–3× of hand-written JavaScript and
-  is 4–80× faster than Python.
-- **Mixed (WebAssembly) mode is held back by V8**, which keeps a long-running Wasm call in its
-  baseline compiler; the fix is planned.
+- **Native Sprout runs in C's range** (up to 1.3× its time) on fib, sieve, mandelbrot, quicksort
+  and words, with bounds checks on. nbody takes 1.8× C's time.
+- **The JS backend**, which needs no install, runs within 1–2× of hand-written JavaScript, except
+  sieve (4.3×), and is 4–80× faster than Python.
+- **Mixed (WebAssembly) mode** is within 5% of the JS backend or faster on all six.
 - **Bugs:** out-of-bounds indexing and division by zero don't compile until the code says what
   happens; overflow and a never-ending loop get a counterexample from the prover. The other
   languages crash, hang or print a wrong answer at run time.

@@ -33,12 +33,24 @@ function native(code) {
 (async () => {
   const dir = path.join(root, 'examples');
   for (const f of fs.readdirSync(dir).filter((f) => f.endsWith('.sp')).sort()) {
-    const code = fs.readFileSync(path.join(dir, f), 'utf8'), lines = [];
-    try {
-      const r = await S.run(code, { fs: S.memoryFS(sample()), official: true, out: (s) => lines.push(s) });
-      if (r.errors && r.errors.length) lines.push('ERRORS: ' + r.errors.map((e) => e.message).join(' | '));
-    } catch (e) { lines.push('RUNTIME: ' + (e.message || e)); }
-    check(`run/${f}.out`, norm(lines.join('\n')) + '\n');
+    const code = fs.readFileSync(path.join(dir, f), 'utf8');
+    const runWith = async (o) => {
+      const lines = [];
+      try {
+        const r = await S.run(code, { fs: S.memoryFS(sample()), official: true, out: (s) => lines.push(s), ...o });
+        if (r.errors && r.errors.length) lines.push('ERRORS: ' + r.errors.map((e) => e.message).join(' | '));
+      } catch (e) { lines.push('RUNTIME: ' + (e.message || e)); }
+      return norm(lines.join('\n')) + '\n';
+    };
+    const got = await runWith({});
+    check(`run/${f}.out`, got);
+    // the same program on JavaScript alone, and with every function that can go to WebAssembly sent
+    // there, must print exactly the same (examples that report which backend ran are exempt)
+    if (!/^# (backend-report|native-only)/.test(code)) for (const [label, o] of [['JS only', { wasm: false }], ['all WebAssembly', { wasm: 'always' }]]) {
+      const other = await runWith(o);
+      if (other === got) pass++;
+      else { fail++; console.log(`FAIL ${f} (${label}) differs from the default run\n--- default\n${got}--- ${label}\n${other}`); }
+    }
     if (hasClang && !code.startsWith('# native-only')) { const n = native(code); if (n !== null) check(`native/${f}.out`, n); }
   }
   const vdir = path.join(dir, 'verify');
