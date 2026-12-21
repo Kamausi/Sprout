@@ -75,10 +75,10 @@ The compiled standard library also includes `bin`, `csv`, `json` and `zlib`.
 Six programs in Sprout, C, Rust, Go, Java, JavaScript and Python, plus the same four bugs in
 each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/`):
 
-- **Native Sprout takes 0.9–1.3× C's time** on fib, sieve, mandelbrot and words, with bounds and
-  overflow checks on. nbody takes 1.8× and quicksort takes 1.7×.
+- **Native Sprout runs within 15% of C** on sieve, mandelbrot and words, with bounds and overflow
+  checks on. The rest: quicksort 1.3×, fib 1.4×, nbody 1.5× C's time.
 - **In the browser or Node**, with nothing to install, typed code runs as WebAssembly:
-  0.7–2.0× the time of hand-written JavaScript, and 5–77× faster than Python.
+  0.7–1.9× the time of hand-written JavaScript, and 4–86× faster than Python.
 - **Bugs:** out-of-bounds indexing and division by zero don't compile until the code says what
   happens. Overflow and a never-ending loop get a counterexample from the prover, and without
   it they stop the program with a line number. The others crash, hang, print a wrong answer or
@@ -97,6 +97,7 @@ each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/
 node -e "require('./src/load.js').run(require('fs').readFileSync('examples/06.sp', 'utf8'))"
 bin/sprout run examples/00.sp
 bin/sprout build examples/00.sp -o hello                   # a native executable (needs clang)
+bin/sprout build examples/00.sp -o hello --portable        # one that runs on other computers too
 bin/sprout verify examples/verify/arrays.sp
 bin/sprout verify benchmarks/bugs/overflow.sp --all   # check every function, contracts or not
 ```

@@ -2,15 +2,17 @@
 // program and takes most of a build, so its object file is compiled once and kept in a cache.
 'use strict';
 const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process'), crypto = require('crypto');
-const FLAGS = ['-O2', '-w', '-march=native', '-Wno-override-module'];
+// tuned for this machine's CPU, or (portable) for any CPU of the same family
+const flags = (portable) => ['-O2', '-w', '-Wno-override-module', ...(portable ? [] : ['-march=native'])];
 const fail = (what, r) => { throw new Error(r.error && r.error.code === 'ENOENT' ? 'native builds need clang, which isn\'t installed (sprout run works without it)' : `${what}: ${(r.stderr || String(r.error || '')).trim()}`); };
 const cacheDir = () => process.env.SPROUT_CACHE || path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'sprout');
 
-function runtimeObject(runtime) {
+function runtimeObject(runtime, portable) {
+  const FLAGS = flags(portable);
   const v = cp.spawnSync('clang', ['--version'], { encoding: 'utf8' });
   if (v.status !== 0) fail('clang', v);
   // -march=native means the object only suits this kind of CPU: the CPU is part of the key
-  const key = crypto.createHash('sha256').update([runtime, v.stdout, FLAGS.join(' '), os.arch(), (os.cpus()[0] || {}).model || ''].join('\0')).digest('hex').slice(0, 24);
+  const key = crypto.createHash('sha256').update([runtime, v.stdout, FLAGS.join(' '), os.arch(), portable ? '' : (os.cpus()[0] || {}).model || ''].join('\0')).digest('hex').slice(0, 24);
   let dir = cacheDir();
   try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); fs.accessSync(dir, fs.constants.W_OK); } catch { dir = null; }
   const obj = dir && path.join(dir, `runtime-${key}.o`);
@@ -27,8 +29,8 @@ function runtimeObject(runtime) {
 }
 
 // Build a compiled program's native report ({ir, libs}) into the executable `out`.
-function buildNative(S, report, out) {
-  const rt = runtimeObject(S.C_RUNTIME), tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sprout-'));
+function buildNative(S, report, out, { portable = false } = {}) {
+  const FLAGS = flags(portable), rt = runtimeObject(S.C_RUNTIME, portable), tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sprout-'));
   try {
     fs.writeFileSync(path.join(tmp, 'p.ll'), report.ir);
     const r = cp.spawnSync('clang', [...FLAGS, '-o', out, path.join(tmp, 'p.ll'), rt.obj, '-lm', ...(report.libs || []).map((l) => '-l' + l)], { encoding: 'utf8' });

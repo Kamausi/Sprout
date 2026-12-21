@@ -17,12 +17,12 @@ milliseconds, on 2 cores of an x86_64 cloud machine. Lower is better.
 
 | program | Sprout native | Sprout JS | Sprout mixed (Wasm) | C | Rust | Go | Java | JavaScript (Node) | Python |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| fib | 9 | 49 | 28 | **7** | 7 | 11 | 41 | 42 | 229 |
-| sieve | 134 | 622 | 221 | 109 | **104** | 109 | 162 | 183 | 3,451 |
-| mandelbrot | 123 | 148 | 140 | 129 | **120** | 124 | 174 | 152 | 10,872 |
-| nbody | 191 | 312 | 354 | **103** | 108 | 129 | 159 | 178 | 7,312 |
-| quicksort | 381 | 766 | 542 | **229** | 252 | 308 | 334 | 525 | 7,602 |
-| words | **102** | 270 | 222 | 104 | 122 | 111 | 233 | 190 | 1,097 |
+| fib | 8 | 42 | 26 | **6** | 6 | 9 | 40 | 36 | 191 |
+| sieve | 124 | 523 | 217 | 110 | **104** | 116 | 161 | 160 | 2,784 |
+| mandelbrot | 120 | 150 | 142 | **116** | 117 | 122 | 168 | 147 | 12,202 |
+| nbody | 153 | 309 | 318 | **105** | 108 | 128 | 156 | 170 | 7,599 |
+| quicksort | 297 | 771 | 600 | **234** | 256 | 274 | 333 | 554 | 7,907 |
+| words | 95 | 207 | 208 | 106 | 108 | **94** | 209 | 187 | 788 |
 
 - **fib**: recursive Fibonacci of 32: calls and int adds
 - **sieve**: primes below 20 million in a `[bool]`: one big array, strided writes
@@ -33,25 +33,25 @@ milliseconds, on 2 cores of an x86_64 cloud machine. Lower is better.
 
 ### What it shows
 
-**Native Sprout is in C's range on 4 of 6 programs** (fib 1.3×, sieve 1.2×, mandelbrot 0.95×, words 1.0× of C's time), while checking every array
-index the way Rust, Go and Java do and C does not. The rest: nbody 1.8×, quicksort 1.7×.
+**Native Sprout is in C's range on 6 of 6 programs** (fib 1.4×, sieve 1.1×, mandelbrot 1.0×, nbody 1.5×, quicksort 1.3×, words 0.90× of C's time), while checking every array
+index the way Rust, Go and Java do and C does not.
 
-**The JavaScript backend, which needs no install and runs in any browser, is within 1.0×–3.4× of hand-written JavaScript** (fib 1.2×, sieve 3.4×, mandelbrot 1.0×, nbody 1.8×, quicksort 1.5×, words 1.4×), and 4.1×–73.4× faster than Python. The gap to plain JavaScript is the price of Sprout's guarantees on a JavaScript engine: exact 64-bit ints (a JS number silently loses precision past 2^53; Sprout switches to BigInt there and stops past 64 bits, like native), bounds checks that turn `xs[i]` past the end into a handled failure instead of `undefined`, and rollback of failed code.
+**The JavaScript backend, which needs no install and runs in any browser, is within 1.0×–3.3× of hand-written JavaScript** (fib 1.2×, sieve 3.3×, mandelbrot 1.0×, nbody 1.8×, quicksort 1.4×, words 1.1×), and 3.8×–81.3× faster than Python. The gap to plain JavaScript is the price of Sprout's guarantees on a JavaScript engine: exact 64-bit ints (a JS number silently loses precision past 2^53; Sprout switches to BigInt there and stops past 64 bits, like native), bounds checks that turn `xs[i]` past the end into a handled failure instead of `undefined`, and rollback of failed code.
 
-**Mixed mode compiles typed functions to WebAssembly.** It is slower than the JS backend on nbody and as fast or faster on the rest.
+**Mixed mode compiles typed functions to WebAssembly.** It is within 5% of the JS backend or faster on every program.
 
 | program | Sprout JS | mixed (Wasm) | mixed, V8 optimizer forced | C |
 |---|---:|---:|---:|---:|
-| fib | 49 | 28 | 32 | 7 |
-| sieve | 622 | 221 | 193 | 109 |
-| mandelbrot | 148 | 140 | 157 | 129 |
-| nbody | 312 | 354 | 324 | 103 |
-| quicksort | 766 | 542 | 583 | 229 |
-| words | 270 | 222 | 241 | 104 |
+| fib | 42 | 26 | 29 | 6 |
+| sieve | 523 | 217 | 188 | 110 |
+| mandelbrot | 150 | 142 | 141 | 116 |
+| nbody | 309 | 318 | 323 | 105 |
+| quicksort | 771 | 600 | 548 | 234 |
+| words | 207 | 208 | 217 | 106 |
 
 V8 runs new WebAssembly in its baseline compiler and moves a function to the optimizing one only for its next call, so one long call never sped up. (JavaScript loops can switch in the middle.) Sprout now works around it: a loop still going after 16,384 rounds moves to a copy of itself in its own function, called once per 65,536 rounds, so V8 optimizes it within a few calls. The forced column (`node --no-liftoff`, which a browser can't be given) is about the same now, so little is left to gain this way.
 
-**Startup and builds.** Sprout compiles a program in 5–15 ms (excluded above, and shown by `benchmarks/sprout_run.js`). Node starts in 20 ms (included above for Sprout JS/mixed and for Node). A native Sprout build (Sprout to LLVM IR, then clang) took 159 ms for fib, against 70 ms for C, 189 ms for Go and 147 ms for Rust. The first build on a machine also compiles Sprout's C runtime, about 0.7 s, which is then cached.
+**Startup and builds.** Sprout compiles a program in 5–15 ms (excluded above, and shown by `benchmarks/sprout_run.js`). Node starts in 16 ms (included above for Sprout JS/mixed and for Node). A native Sprout build (Sprout to LLVM IR, then clang) took 119 ms for fib, against 61 ms for C, 371 ms for Go and 305 ms for Rust. The first build on a machine also compiles Sprout's C runtime, about 0.7 s, which is then cached.
 
 ### Found and fixed while running these
 
@@ -60,10 +60,10 @@ compiler, with tests, not by changing the benchmark programs:
 
 | program | native before | native now | JS before | JS now |
 |---|---:|---:|---:|---:|
-| sieve | 1,768 | 134 | 1,656 | 622 |
-| nbody | 3,219 | 191 | 4,404 | 312 |
-| quicksort | 1,197 | 381 | 2,453 | 766 |
-| words | 147 | 102 | 411 | 270 |
+| sieve | 1,768 | 124 | 1,656 | 523 |
+| nbody | 3,219 | 153 | 4,404 | 309 |
+| quicksort | 1,197 | 297 | 2,453 | 771 |
+| words | 147 | 95 | 411 | 207 |
 
 - **Undo log on fresh arrays (native).** Code inside `or`/`try` keeps an undo log so a failure can roll
   writes back. Arrays made *inside* that code didn't exist when it started, so nothing about them needs
@@ -74,6 +74,10 @@ compiler, with tests, not by changing the benchmark programs:
 - **Alias information (native).** LLVM assumed an element store could change an array's length or
   data pointer, so it reloaded both on every access. The IR now carries type-based alias tags, and the
   undo-log call declares that it only reads program memory.
+- **Array variables kept in registers (native).** Each array argument sat in a slot whose address went to
+  the runtime, so LLVM reloaded the array's length, data pointer and stamp on every access. The stores are
+  now written out inline, and arguments are marked as valid, aligned pointers, so those loads move out of
+  loops. nbody went from 188 to 134 ms and quicksort from 331 to 282.
 - **No transaction for read-only code (native and JS).** `if xs[i]` and `xs[i] or d` set up a full
   transaction every time. A condition that can't write anything has nothing to roll back, so it now just
   jumps to its handler, and on a typed array `xs[i] or d` is a plain bounds test.

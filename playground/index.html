@@ -4393,7 +4393,19 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
     const t = () => `%t${tmp++}`;
     const L = (p) => `${p}${lbl++}`;
     const alloca = (type) => { const s = `%s${tmp++}`; F.entry.push(`  ${s} = alloca ${type}`); return s; };
-    const call = (rt, fn, args) => { if (rt === 'void') { emit(`call void ${fn}(${args})`); return null; } const r = t(); emit(`${r} = call ${rt} ${fn}(${args})`); return r; };
+    // Storing into a local's slot is written out (what sprout_set does: retain, store, release the old
+    // value) rather than called: the slot's address then never leaves the function, so LLVM keeps the
+    // variable in a register and can lift loads of the array it names out of loops.
+    const call = (rt, fn, args) => {
+      const m = fn === '@sprout_set' && /^ptr (%\S+), ptr (\S+), i8 (\d+), i1 ([01])$/.exec(args);
+      if (!m) return rawCall(rt, fn, args);
+      const [, sl, v, c, own] = m, old = t();
+      if (own === '0') rawCall('void', '@sprout_retain', `ptr ${v}, i8 ${c}`);
+      emit(`${old} = load ptr, ptr ${sl}`); emit(`store ptr ${v}, ptr ${sl}`);
+      rawCall('void', '@sprout_release', `ptr ${old}, i8 ${c}`);
+      return null;
+    };
+    const rawCall = (rt, fn, args) => { if (rt === 'void') { emit(`call void ${fn}(${args})`); return null; } const r = t(); emit(`${r} = call ${rt} ${fn}(${args})`); return r; };
 
     const slot = (rec, type) => {
       if (rec.global) {
@@ -4490,13 +4502,12 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       emit(`${d} = load i64, ptr @sprout_tx_depth`); emit(`${c} = icmp ne i64 ${d}, 0`);
       if ((kind >= 2 && kind <= 4 && (!cflag || kind === 4)) || (kind === 1 && vb)) {
         // an array born inside the innermost open context needs no undo: test its clock inline
-        const chk = L('txc'), bp = hdr(t()), b = t(), inn = t(), old = t();
-        emit(`br i1 ${c}, label %${chk}, label %${go}`);
-        label(chk);
+        // (all loads and one branch: nothing here depends on the index, so in a loop it's worked out once)
+        const bp = hdr(t()), b = t(), inn = t(), old = t(), need = t();
         if (vb) emit(`${bp} = getelementptr %VBF, ptr ${vb}, i32 0, i32 4`);
         else emit(`${bp} = getelementptr %VAF, ptr ${p}, i32 0, i32 5`); emit(`${b} = load i64, ptr ${bp}`);
         emit(`${inn} = load i64, ptr @sprout_tx_inner`); emit(`${old} = icmp slt i64 ${b}, ${inn}`);
-        emit(`br i1 ${old}, label %${lg}, label %${go}`);
+        emit(`${need} = and i1 ${c}, ${old}`); emit(`br i1 ${need}, label %${lg}, label %${go}, !prof !910`);
       } else emit(`br i1 ${c}, label %${lg}, label %${go}`);
       label(lg); call('void', '@sprout_tx_log', args); emit(`br label %${go}`);
       label(go);
@@ -4526,6 +4537,9 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
     const bdata = (b) => field(b, '%VB', 1, 'ptr');
     const alen = (a) => field(a, '%VA', 0, 'i64');
     const adata = (a) => field(a, '%VA', 2, 'ptr');
+    // An array or bytes argument always points at a live header (the caller holds it), so LLVM may read
+    // its length, data pointer and birth stamp once, before a loop, instead of on every access.
+    const headAttr = (tp) => tp && tp.k === 'arr' ? ' nonnull align 8 dereferenceable(56)' : tp && tp.k === 'bytes' ? ' nonnull align 8 dereferenceable(40)' : '';
     // [bool] keeps one byte per element (the runtime's VA.w == 1); every other array, 8
     const boolArr = (tp) => !!(tp && tp.k === 'arr' && tp.of && tp.of.k === 'bool');
     const loadBool = (p) => { const x = t(), b = t(); emit(`${x} = load i8, ptr ${p}`); emit(`${b} = icmp ne i8 ${x}, 0`); return b; };
@@ -5450,7 +5464,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       // Parameters hold their own reference for the call (inout ones too: the box stays alive).
       ps.forEach(({ p, pt }) => {
         const sl = slot(p.rec, pt);
-        if (cnt(p.type)) F.body.push(`  call void @sprout_set(ptr ${sl}, ptr %arg.${p.name}, i8 ${cc(p.type)}, i1 0)`);
+        if (cnt(p.type)) F.body.push(`  call void @sprout_retain(ptr %arg.${p.name}, i8 ${cc(p.type)})`, `  store ptr %arg.${p.name}, ptr ${sl}`);   // the slot is still null
         else F.body.push(`  store ${pt} %arg.${p.name}, ptr ${sl}`);
       });
       for (const c of f.requires || []) checkClause(c, 'requires', f.name);
@@ -5482,7 +5496,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       }
       for (const { s: sl, c } of F.counted) { const v = t(); emit(`${v} = load ptr, ptr ${sl}`); call('void', '@sprout_release', `ptr ${v}, i8 ${c}`); }
       if (ret === 'void') emit('ret void'); else { const r = t(); emit(`${r} = load ${ret}, ptr %ret.slot`); emit(`ret ${ret} ${r}`); }
-      const head = `define ${ret} @${nameOf(f.rec, 'sprout.')}(${ps.map(({ p, pt }) => `${pt} %arg.${p.name}`).join(', ')}) {`;
+      const head = `define ${ret} @${nameOf(f.rec, 'sprout.')}(${ps.map(({ p, pt }) => `${pt}${headAttr(p.type)} %arg.${p.name}`).join(', ')}) {`;
       fns.push([head, 'entry:', ...F.entry, ...F.body, '}'].join('\n'));
     }
 
@@ -5974,11 +5988,17 @@ int64_t sprout_tx_enter(void){
   return ulen;
 }
 static void sprout_commit_all(void){
-  for (int64_t k = 0; k < ulen; k++) { UE *e = &ulog[k]; if (e->c && e->kind != 4) sprout_release((void *)(intptr_t)e->old, e->c); }
+  for (int64_t k = 0; k < ulen; k++) { UE *e = &ulog[k]; if (e->kind == 6) free(e->p); else if (e->c && e->kind != 4) sprout_release((void *)(intptr_t)e->old, e->c); }
   ulen = 0;
 }
 void sprout_tx_ok(void){
   if (--sprout_tx_depth == 0) { TXD = 0; sprout_tx_inner = 0; sprout_commit_all(); sprout_flush_deferred(); } else { TXD = sprout_tx_depth; sprout_tx_inner = sprout_tx_at_[sprout_tx_depth]; }
+}
+/* Memory swapped out inside a failure context: 6 = the old block, freed on success (a failure puts it
+   back); 7 = the new block, freed on failure; 8 = a counted value dropped for good, released on success. */
+static void sprout_tx_note(int kind, void *p, int64_t old, char c){
+  if (ulen == ucap) { ucap = ucap ? ucap * 2 : 64; ulog = realloc(ulog, ucap * sizeof *ulog); }
+  ulog[ulen++] = (UE){ kind, c, p, 0, old };
 }
 void sprout_tx_log(int kind, void *p, int64_t i, char c){
   if (!sprout_tx_depth) return;
@@ -5997,6 +6017,8 @@ void sprout_tx_undo(int64_t mark){
     else if (e.kind == 1) *(uint8_t *)e.p = (uint8_t)e.old;
     else if (e.kind == 2) { VA *a = e.p; if (e.c) sprout_release((void *)(intptr_t)a->data[e.i], e.c); va_put(a, e.i, e.old); }
     else if (e.kind == 4) { VA *a = e.p; if (e.c) sprout_release((void *)(intptr_t)a->data[e.i], e.c); if (e.i < a->cap) va_put(a, e.i, e.old); a->len = e.i; }
+    else if (e.kind == 7) free(e.p);
+    else if (e.kind == 6 || e.kind == 8) {}
     else if (e.kind == 5) { VA *a = e.p; a->len = e.i; }   /* the element is back in the array, which still owns it */
     else ((VA *)e.p)->len = e.old;
   }
@@ -6440,13 +6462,14 @@ static void sprout_map_grow(sprout_map *m){
   sprout_ent *e = calloc((size_t)cap, sizeof *e); int64_t *ix = malloc((size_t)icap * 8); if (!e || !ix) sprout_die("out of memory");
   memset(ix, 0xFF, (size_t)icap * 8);
   int64_t n = 0;
-  if (!sprout_tx_depth) for (int64_t i = 0; i < m->n; i++) if (!m->e[i].live) sprout_release(m->e[i].k, 's');   /* dropped entries */
+  for (int64_t i = 0; i < m->n; i++) if (!m->e[i].live) { if (sprout_tx_depth) sprout_tx_note(8, 0, (int64_t)(intptr_t)m->e[i].k, 's'); else sprout_release(m->e[i].k, 's'); }   /* dropped entries */
   for (int64_t i = 0; i < m->n; i++) if (m->e[i].live) {
     e[n] = m->e[i];
     int64_t j = (int64_t)(e[n].h & (uint64_t)(icap - 1)); while (ix[j] >= 0) j = (j + 1) & (icap - 1);
     ix[j] = n++;
   }
-  if (!sprout_tx_depth) { free(m->e); free(m->ix); }   /* (a few bytes leak if a grow is rolled back) */
+  if (!sprout_tx_depth) { free(m->e); free(m->ix); }
+  else { sprout_tx_note(6, m->e, 0, 0); sprout_tx_note(6, m->ix, 0, 0); sprout_tx_note(7, e, 0, 0); sprout_tx_note(7, ix, 0, 0); }
   m->e = e; m->ix = ix; m->icap = icap; m->cap = cap; m->n = n;
 }
 int64_t *sprout_map_get(sprout_map *m, const char *k){        /* the value slot; null = missing (fails) */

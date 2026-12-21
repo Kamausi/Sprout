@@ -86,8 +86,8 @@ function native(code) {
     r = cli('verify', 'over.sp', '--all'); expect('verify finds overflow', r.code === 1 && /overflow/.test(r.out), r);
     r = cli('run', 'gone.sp'); expect('missing file', r.code === 1 && /can't read/.test(r.err), r);
     r = cli('nonsense'); expect('unknown command', r.code === 1, r);
-    if (cp.spawnSync('clang', ['--version']).status === 0) for (const k of ['first build', 'cached build']) {
-      r = cli('build', 'main.sp', '-o', 'prog'); const x = cp.spawnSync(path.join(d, 'prog'), { encoding: 'utf8', cwd: d });
+    if (cp.spawnSync('clang', ['--version']).status === 0) for (const k of ['first build', 'cached build', 'portable build']) {
+      r = cli('build', 'main.sp', '-o', 'prog', ...(k === 'portable build' ? ['--portable'] : [])); const x = cp.spawnSync(path.join(d, 'prog'), { encoding: 'utf8', cwd: d });
       expect(k, r.code === 0 && x.stdout === '42\nhi false\n', { r, out: x.stdout });
     }
     fs.rmSync(d, { recursive: true, force: true });
