@@ -40,7 +40,8 @@ cloud machine, in milliseconds (first run, then the average of 200 more):
 - **Overflow without a proof.** Verse never silently gives a wrong integer. Unverified Sprout does.
 - **Runaway loops are always caught**, with nothing to write. Sprout needs a `decreases` clause.
 - **Exact fractions.** Integer division gives a `rational`; Sprout's truncates.
-- **Live variables and Unreal.** Reactive `upon`/`when`, and an engine with a large game API.
+- **Unreal.** An engine with a large game API. Live variables (reactive `upon`/`when`) are planned
+  but not released.
 
 ## Where Sprout is ahead
 
