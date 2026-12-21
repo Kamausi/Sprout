@@ -1041,7 +1041,12 @@
     // ---- loops: the part before the first round (run once), and the rounds (re-enterable: all
     // state between rounds lives in locals, so an outlined copy can pick up where the inline one left)
     function loopInit(s) {
-      if (s.kind === 'While') return {};
+      if (s.kind === 'While') {   // room to remember the variables that decide whether the loop ends
+        const vars = V.stuckVars(s), ctx = {}; if (!vars) return ctx;
+        ctx.st = newLocal(I32); op(0x41, 0); set(ctx.st);
+        vars.forEach((r, k) => { ctx['p' + k] = newLocal(T.tys(r.type)[0]); });
+        return ctx;
+      }
       if (s.iter.kind === 'Range') {
         const v = recSlot(s.rec).locals[0], h = newLocal(I64);
         as(s.iter.lo, I64); set(v); as(s.iter.hi, I64); set(h);
@@ -1054,6 +1059,17 @@
       if (s.byRef) slot.set(s.rec, { ref: { arr: a, idx: i, stride } });
       return { a, i, addr, stride, leaves, sl: s.byRef ? null : recSlot(s.rec) };
     }
+    // a whole round moved none of them: the loop can't end. Rerun on JavaScript, which stops with the message.
+    function stuckCheck(s, ctx) {
+      const vars = V.stuckVars(s);
+      get(ctx.st);
+      vars.forEach((r, k) => {
+        const l = recSlot(r).locals[0], ty = T.tys(r.type)[0]; get(l); get(ctx['p' + k]);
+        if (ty === F64) op(0xbd); if (ty === F64) { const x = newLocal(I64); set(x); op(0xbd); get(x); }
+        op(ty === I32 ? 0x46 : 0x51, 0x71); get(l); set(ctx['p' + k]);
+      });
+      bailIf(); op(0x41, 1); set(ctx.st);
+    }
     function loopPart(s, ctx) {
       const outer = budget && loopNest === 0;
       loopNest++;
@@ -1061,6 +1077,7 @@
         if (s.kind === 'While') {
           block([], 'brk'); op(0x03, EMPTY); labels.push('cont');
           condFalse(s.cond, 'brk');
+          if (ctx.st !== undefined) stuckCheck(s, ctx);
           loopJs.push(jsDepth); stmts(s.body); loopJs.pop(); backEdge(outer); op(0x0c, 0); end(); end(); return;
         }
         if (s.iter.kind === 'Range') {

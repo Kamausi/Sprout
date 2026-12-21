@@ -5,9 +5,8 @@
 // Unsatisfiable means proven; satisfiable comes back with a counterexample.
 //
 // Integers are reasoned about exactly (mathematical integers), and every +, -, * and / the
-// program executes must also be proven to stay within 64 bits. Overflow behaves differently
-// on the native backend (wraps) and the JS backend (loses precision), so instead of modelling
-// either, the verifier proves it never happens. Contract clauses themselves are read with
+// program executes must also be proven to stay within 64 bits. At run time an overflow stops the
+// program, so rather than model it, the verifier proves it never happens. Contract clauses themselves are read with
 // mathematical integers, as in Dafny.
 //
 // Calls use contracts, not bodies: the caller must prove the callee's `requires`, and may

@@ -70,7 +70,7 @@ w(f"**The JavaScript backend, which needs no install and runs in any browser, is
   f"({', '.join(f'{p} {rx(js_js[p])}' for p in PROGS)}), "
   f"and {rx(min(js_py.values()))}–{rx(max(js_py.values()))} faster than Python. The gap to plain JavaScript is the "
   "price of Sprout's guarantees on a JavaScript engine: exact 64-bit ints (a JS number silently "
-  "loses precision past 2^53; Sprout switches to BigInt there and wraps at 64 bits like native), "
+  "loses precision past 2^53; Sprout switches to BigInt there and stops past 64 bits, like native), "
   "bounds checks that turn `xs[i]` past the end into a handled failure instead of `undefined`, and "
   "rollback of failed code.\n")
 F = 'Sprout mixed, V8 optimizer forced'
@@ -159,7 +159,7 @@ for b in ['overflow', 'bounds', 'divzero', 'loop']:
         sp = f"`sprout-verify --all`: {errs[key][7:]}"
         if key < len(ce): sp += f"; {ce[key][8:]}"
         if b == 'loop': sp += '. Unverified, the run stops: ' + (s.get('run_native') or '').replace(' [exit 3]', '')
-        else: sp += f". Unverified, it wraps like C: `{s.get('run_js', '')}`"
+        else: sp += f". Unverified, the run stops: " + (s.get('run_native') or '').replace(' [exit 3]', '')
     w(f'| {NAMES[b]} | ' + ' | '.join(cells) + f' | {sp} |')
 w('')
 w('Two of the four never reach a Sprout build: indexing and integer division are operations that *can fail*,')
@@ -170,9 +170,12 @@ w('The other two need the prover. `sprout-verify --all` checks every function fo
 w('every `decreases` loop for termination, and gives a concrete counterexample (inputs, and for a loop the')
 w('state of the failing round: a round the inductive check can\'t exclude, which an invariant such as')
 w('`i >= 0` would rule out). Nothing in the other languages\' standard toolchains reports either bug')
-w('before running. Without the prover the overflow wraps exactly as in C, Go, Java and Rust release builds;')
-w('a loop that has a `decreases` clause the prover hasn\'t proven is checked as it runs (new in this pass), so')
-w('it stops with a broken contract instead of hanging.\n')
+w('before running. Without the prover, both stop the program instead. A result that doesn\'t fit in 64 bits')
+w('is an error with its line number (`wrap_add` and friends wrap on purpose). An unproven `decreases` is')
+w('checked as the loop runs. A loop with no `decreases` is stopped if a whole round changes nothing that')
+w('could end it, which catches `step = 0` but not every endless loop: one that counts the wrong way runs on.')
+w('`tests/loops_fuzz.js` checks that a loop that would have ended is never stopped. These checks are always')
+w('on. When added, they cost 0–11% natively, except on fib, which is only calls and adds: 5 ms to 8.\n')
 w('**Where Sprout is not ahead.** Python\'s unbounded ints give the right answer to the overflow with no')
 w('proof at all, at the speed cost shown above. Rust debug builds also panic on overflow at run time (its')
 w('release builds wrap, as tested here). And the prover isn\'t free: it proves what it can and reports what it')

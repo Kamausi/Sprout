@@ -42,16 +42,18 @@ const $setf = (o, k, v) => { if ($logs(o)) { const p = o[k]; $L.push(() => { o[k
 // Untyped division: two whole numbers divide like ints (as typed code would); otherwise float.
 const $ddiv = (a, b) => Number.isInteger(a) && Number.isInteger(b) ? $div(a, b) : a / b;
 // int is 64-bit on every backend. Here an int is a plain number while JavaScript holds it exactly
-// (|x| <= 2^53 - 1) and a BigInt beyond that, always in that one form, so === stays right. Past
-// 64 bits it wraps, exactly as native code does.
+// (|x| <= 2^53 - 1) and a BigInt beyond that, always in that one form, so === stays right. A result
+// that doesn't fit in 64 bits stops the program, as in native code ($Iw: the wrap_ functions).
 const $MS = 9007199254740991;
 const $In = (x) => (x >= -9007199254740991n && x <= 9007199254740991n ? Number(x) : x);
 const $Iw = (x) => $In(BigInt.asIntN(64, x));
-const $iadd = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a + b; if (r <= $MS && r >= -$MS) return r; } return $Iw(BigInt(a) + BigInt(b)); };
-const $isub = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a - b; if (r <= $MS && r >= -$MS) return r; } return $Iw(BigInt(a) - BigInt(b)); };
-const $imul = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a * b; if (r <= $MS && r >= -$MS) return r; } return $Iw(BigInt(a) * BigInt(b)); };
-const $ineg = (a) => (typeof a === 'number' ? -a : $Iw(-a));
-const $idiv = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { if (b === 0) throw $FAIL; return Math.trunc(a / b); } const B = BigInt(b); if (B === 0n) throw $FAIL; return $Iw(BigInt(a) / B); };
+const $I64 = (x, op, a, b, line) => { if (x > 9223372036854775807n || x < -9223372036854775808n) throw new Error('integer overflow: ' + (op === 'neg' ? '-(' + a + ')' : a + ' ' + op + ' ' + b) + " doesn't fit in 64 bits (line " + line + ')'); return $In(x); };
+const $stuck = (m) => { throw new Error(m); };
+const $iadd = (a, b, l) => { if (typeof a === 'number' && typeof b === 'number') { const r = a + b; if (r <= $MS && r >= -$MS) return r; } return $I64(BigInt(a) + BigInt(b), '+', a, b, l); };
+const $isub = (a, b, l) => { if (typeof a === 'number' && typeof b === 'number') { const r = a - b; if (r <= $MS && r >= -$MS) return r; } return $I64(BigInt(a) - BigInt(b), '-', a, b, l); };
+const $imul = (a, b, l) => { if (typeof a === 'number' && typeof b === 'number') { const r = a * b; if (r <= $MS && r >= -$MS) return r; } return $I64(BigInt(a) * BigInt(b), '*', a, b, l); };
+const $ineg = (a, l) => (typeof a === 'number' ? -a : $I64(-a, 'neg', a, 0, l));
+const $idiv = (a, b, l) => { if (typeof a === 'number' && typeof b === 'number') { if (b === 0) throw $FAIL; return Math.trunc(a / b); } const B = BigInt(b); if (B === 0n) throw $FAIL; return $I64(BigInt(a) / B, '/', a, b, l); };
 const $imod = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { if (b === 0) throw $FAIL; return a % b; } const B = BigInt(b); if (B === 0n) throw $FAIL; return $In(BigInt(a) % B); };
 // contracts use mathematical integers, as the prover does: no wrapping, any size
 const $sadd = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a + b; if (r <= $MS && r >= -$MS) return r; } return $In(BigInt(a) + BigInt(b)); };
@@ -96,6 +98,7 @@ const $b64 = (s) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const $cancelled = (t) => { for (; t; t = t.p) if (t.c) return true; return false; };
 const $b = {
   print: (...a) => { $out(a.join(' ')); },
+  wrap_add: (a, b) => $Iw(BigInt(a) + BigInt(b)), wrap_sub: (a, b) => $Iw(BigInt(a) - BigInt(b)), wrap_mul: (a, b) => $Iw(BigInt(a) * BigInt(b)),
   len: (x) => x instanceof Map ? x.size : x.length,
   str: (x) => typeof x === 'string' ? x : $show(x),
   int: (x) => typeof x === 'string' ? (Number.isNaN(parseInt(x)) ? 0 : parseInt(x)) : typeof x === 'bigint' ? x : Math.trunc(x),
@@ -319,6 +322,8 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         case 'Continue': emit('continue;'); return;
         case 'While': {
           const invs = (s.invariants || []).filter(c => !c.proven);
+          const stuck = V.stuckVars(s), st = stuck && fresh('st'), olds = stuck ? stuck.map(() => fresh('p')) : [];
+          if (stuck) emit(`let ${[st + ' = false', ...olds].join(', ')};`);
           // an unproven `decreases` is checked as the loop runs: the measure must stay >= 0 and
           // go down every round, so a loop that would never end stops with a broken contract
           const dec = (s.decreases || []).find(c => !c.proven);
@@ -339,7 +344,12 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           }
           else if (!pre.length) { emit(`while (${c}) {`); ind++; }
           else { emit('while (true) {'); ind++; pushLines(pre); emit(`if (!(${c})) break;`); }
-          tick(); blockStmts(s.body); ind--; emit('}'); return;
+          tick();
+          if (stuck) {
+            emit(`if (${[st, ...stuck.map((r, k) => r.type.k === 'float' ? `Object.is(${r.js}, ${olds[k]})` : `${r.js} === ${olds[k]}`)].join(' && ')}) $stuck(${JSON.stringify(V.stuckText(s))});`);
+            emit(`${st} = true;${stuck.map((r, k) => ` ${olds[k]} = ${r.js};`).join('')}`);
+          }
+          blockStmts(s.body); ind--; emit('}'); return;
         }
         case 'For': {
           if (s.iter.kind === 'Range') {
@@ -374,7 +384,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     function assign(s) {
       const t = s.target;
       const intOp = { '+': '$iadd', '-': '$isub', '*': '$imul' }[s.op[0]];
-      const rhs = (cur) => s.op === '=' ? cpVal(s.value) : (intOp && isInt(s.value) && (isInt(s.target) || (s.target.rec && s.target.rec.type && s.target.rec.type.k === 'int')) ? `${intOp}(${cur}, ${expr(s.value)})` : `(${cur} ${s.op[0]} ${expr(s.value)})`);
+      const rhs = (cur) => s.op === '=' ? cpVal(s.value) : (intOp && isInt(s.value) && (isInt(s.target) || (s.target.rec && s.target.rec.type && s.target.rec.type.k === 'int')) ? `${intOp}(${cur}, ${expr(s.value)}, ${s.line})` : `(${cur} ${s.op[0]} ${expr(s.value)})`);
       if (t.kind === 'Ident' && s.op === '=' && (t.rec.inout || t.rec.byRef)) { emit(`$setall(${t.rec.js}, ${cpVal(s.value)});`); return; }
       if (t.kind === 'Ident') {
         const n = t.rec.js;
@@ -539,15 +549,15 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           return `((${e.fields.map(f => '$' + f.name).join(', ')}) => $new({ $s: ${JSON.stringify(e.name)}, ${e.order.filter(n => e.fields.some(f => f.name === n)).map(n => `${n}: $${n}`).join(', ')} }))(${e.fields.map(f => cpVal(f.value)).join(', ')})`;
         }
         case 'Ref': return expr(e.e);   // inout: the callee works on the caller's struct itself
-        case 'Unary': return e.op === '-' && isInt(e.e) && isInt(e) ? `${specMode ? '$sneg' : '$ineg'}(${expr(e.e)})` : `(${e.op}${expr(e.e)})`;
+        case 'Unary': return e.op === '-' && isInt(e.e) && isInt(e) ? `${specMode ? '$sneg' : '$ineg'}(${expr(e.e)}${specMode ? '' : `, ${e.line}`})` : `(${e.op}${expr(e.e)})`;
         case 'Bin': {
           const a = expr(e.l), b = expr(e.r);
-          const P = specMode ? '$s' : '$i';
-          if (e.idiv) return e.op === '/' ? `${P}div(${a}, ${b})` : `$imod(${a}, ${b})`;
+          const P = specMode ? '$s' : '$i', at = specMode ? '' : `, ${e.line}`;
+          if (e.idiv) return e.op === '/' ? `${P}div(${a}, ${b}${at})` : `$imod(${a}, ${b})`;
           if (isInt(e.l) && isInt(e.r)) {
-            if (e.op === '+') return `${P}add(${a}, ${b})`;
-            if (e.op === '-') return `${P}sub(${a}, ${b})`;
-            if (e.op === '*') return `${P}mul(${a}, ${b})`;
+            if (e.op === '+') return `${P}add(${a}, ${b}${at})`;
+            if (e.op === '-') return `${P}sub(${a}, ${b}${at})`;
+            if (e.op === '*') return `${P}mul(${a}, ${b}${at})`;
             if (['&', '|', '^', '<<', '>>'].includes(e.op)) return `($i32(${a}) ${e.op} $i32(${b}))`;
           }
           if (e.dyndiv) return `$ddiv(${a}, ${b})`;

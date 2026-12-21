@@ -45,8 +45,9 @@ run in the browser, on a phone or in Node, with no install.
 
 - **Integers are exact.** In a verified function every `+ - * /` must be proven to stay within
   64 bits, so it can't overflow silently on any backend. `sprout-verify --all` checks every
-  function this way, contracts or not. Code that isn't verified wraps at 64 bits, as C, Go and
-  Java do.
+  function this way, contracts or not. In code that isn't verified, a
+  result that doesn't fit stops the program with the line number. `wrap_add`, `wrap_sub` and
+  `wrap_mul` wrap, for hashes and the like.
 - **Arrays are shared references, as in the language.** The prover tracks which arrays a call
   or a loop can change.
 - **A counterexample is checked before it is shown.** When a counterexample depends on
@@ -74,13 +75,14 @@ The compiled standard library also includes `bin`, `csv`, `json` and `zlib`.
 Six programs in Sprout, C, Rust, Go, Java, JavaScript and Python, plus the same four bugs in
 each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/`):
 
-- **Native Sprout runs at C's speed** (within 10%) on fib, sieve, mandelbrot and words, with bounds
-  checks on. quicksort takes 1.5× C's time and nbody 1.9×.
+- **Native Sprout takes 0.9–1.3× C's time** on fib, sieve, mandelbrot and words, with bounds and
+  overflow checks on. nbody takes 1.8× and quicksort takes 1.7×.
 - **In the browser or Node**, with nothing to install, typed code runs as WebAssembly:
-  0.7–1.8× the time of hand-written JavaScript, and 3–71× faster than Python.
+  0.7–2.0× the time of hand-written JavaScript, and 5–77× faster than Python.
 - **Bugs:** out-of-bounds indexing and division by zero don't compile until the code says what
-  happens; overflow and a never-ending loop get a counterexample from the prover. The other
-  languages crash, hang or print a wrong answer at run time.
+  happens. Overflow and a never-ending loop get a counterexample from the prover, and without
+  it they stop the program with a line number. The others crash, hang, print a wrong answer or
+  (Python's overflow) get it right.
 
 - **Verse** (Epic's language, and the source of Sprout's failure model) can't be run outside
   Fortnite's editor, so it's compared from its documentation: [docs/verse.md](docs/verse.md).
@@ -113,7 +115,7 @@ bin/sprout verify benchmarks/bugs/overflow.sp --all   # check every function, co
 | `examples/` | Example programs; `examples/verify/` are the contract examples |
 | `playground/` | `build.py` makes `index.html` from `template.html` and the sources |
 | `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript and Python; `report.py` writes `docs/benchmarks.md` |
-| `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked |
+| `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked; `loops_fuzz.js` checks that no loop that would end is ever stopped |
 
 ## Tests
 

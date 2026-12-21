@@ -526,6 +526,7 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
     sleep: [[FLOAT], VOID, ['suspends', 'io']],
     now: [[], FLOAT, ['io']],
     random: [[], FLOAT, ['io']],
+    wrap_add: [[INT, INT], INT, ['pure']], wrap_sub: [[INT, INT], INT, ['pure']], wrap_mul: [[INT, INT], INT, ['pure']],   // 64-bit, wrapping: for hashes and the like
     sqrt: [[FLOAT], FLOAT, ['pure']],
     abs: [[FLOAT], FLOAT, ['pure']],
     floor: [[FLOAT], INT, ['pure']],
@@ -1316,6 +1317,110 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
     })(node);
     return hit;
   };
+  // ---- loops that can never end ----
+  // For a `while` loop: the outer variables that decide what a round does and whether another one
+  // follows. If a whole round leaves every one of them as it was, the next round must be identical,
+  // and so on forever; the backends compare them each round and stop the program then. Returns a
+  // list of variable records, or null when no check is needed (the loop has a decreases clause, is
+  // endless on purpose, or visibly steps every round) or when we can't be sure. Being sure matters
+  // more than catching everything: a loop that would have ended must never be stopped.
+  const SCALAR_KINDS = new Set(['int', 'float', 'bool']);
+  function stuckVars(s) {
+    if (s.stuck !== undefined) return s.stuck;
+    return (s.stuck = findStuck(s));
+  }
+  function findStuck(s) {
+    if ((s.decreases || []).length) return null;
+    const deps = new Map(), inner = new Set(), slice = new Set(), GIVE_UP = {};
+    let readsContents = false, readsLength = false, writesContents = false, writesLength = false, exits = false, continues = false;
+    const assigned = (rec, reads) => { if (!deps.has(rec)) deps.set(rec, []); deps.get(rec).push(reads); };
+    // Walk an expression. reads: collects the variables its value depends on. Whatever can change the
+    // path taken (conditions, anything that can fail) also goes straight into the slice.
+    const steer = (e) => { const r = new Set(); ex(e, r); r.forEach((x) => slice.add(x)); };
+    function ex(e, reads) {
+      if (!e) return;
+      switch (e.kind) {
+        case 'Num': case 'Bool': case 'Str': case 'Null': return;
+        case 'Ident': if (!e.rec) throw GIVE_UP; reads.add(e.rec); return;
+        case 'Unary': ex(e.e, reads); return;
+        case 'Bin':
+          if (e.op === '&&' || e.op === '||') steer(e.l);
+          if (e.op === '/' || e.op === '%') steer(e.r);      // can fail
+          ex(e.l, reads); ex(e.r, reads); return;
+        case 'Index': steer(e.obj); steer(e.idx); readsLength = true; reads.add(CONTENTS); return;
+        case 'Field': ex(e.obj, reads); reads.add(CONTENTS); return;
+        case 'Array': e.items.forEach((x) => ex(x, reads)); return;
+        case 'Or': steer(e.l); ex(e.l, reads); ex(e.r, reads); return;
+        case 'If': steer(e.cond); if (e.bind || e.rec || e.name) throw GIVE_UP; blk(e.then, reads); blk(e.else, reads); return;
+        case 'Try': blk(e.body, reads); blk(e.else, reads); return;
+        case 'Block': blk(e, reads); return;
+        case 'Call': {
+          const c = e.callee, b = c && c.kind === 'Ident' && c.builtin && Object.hasOwn(BUILTINS, c.name) ? BUILTINS[c.name] : null;
+          if (!b) throw GIVE_UP;
+          const fx = b[2] || [];
+          if (c.name === 'print') { e.args.forEach((x) => ex(x, new Set())); return; }
+          if (c.name === 'len') { ex(e.args[0], reads); readsLength = true; return; }
+          if (c.name === 'push' || c.name === 'pop') { writesLength = writesContents = true; e.args.forEach((x) => { steer(x); ex(x, reads); }); readsLength = true; reads.add(CONTENTS); return; }
+          if (!fx.includes('pure')) throw GIVE_UP;
+          e.args.forEach((x) => { if (fx.includes('fails')) steer(x); ex(x, reads); });
+          if (e.args.some((x) => !x.ty || !SCALAR_KINDS.has(x.ty.k))) { reads.add(CONTENTS); readsLength = true; }
+          return;
+        }
+        default: throw GIVE_UP;
+      }
+    }
+    function blk(b, reads) {
+      if (!b) return;
+      if (b.kind !== 'Block' || !b.stmts) { ex(b, reads); return; }
+      b.stmts.forEach((x) => st(x, reads));
+    }
+    function st(x, reads) {
+      switch (x.kind) {
+        case 'Let': { if (!x.rec) throw GIVE_UP; const r = new Set(); ex(x.value, r); inner.add(x.rec); assigned(x.rec, r); return; }
+        case 'Assign': {
+          const r = new Set(); ex(x.value, r);
+          const g = x.target;
+          if (g.kind === 'Ident' && g.rec) { if (x.op !== '=') r.add(g.rec); assigned(g.rec, r); return; }
+          if (g.kind === 'Index') { steer(g.obj); steer(g.idx); readsLength = writesContents = true; if (!g.obj.ty || g.obj.ty.k === 'map' || g.obj.ty.k === 'any') writesLength = true; return; }
+          if (g.kind === 'Field') { steer(g.obj); writesContents = true; return; }
+          throw GIVE_UP;
+        }
+        case 'Return': ex(x.value, new Set()); exits = true; return;
+        case 'Fail': exits = true; return;
+        case 'Break': exits = true; return;
+        case 'Continue': continues = true; return;
+        case 'Assert': steer(x.clause.expr); exits = true; return;
+        case 'While': steer(x.cond); (x.invariants || []).concat(x.decreases || []).forEach((c) => steer(c.expr)); blk(x.body, new Set()); return;
+        case 'For':
+          inner.add(x.rec);
+          if (x.iter.kind === 'Range') { steer(x.iter.lo); steer(x.iter.hi); const r = new Set(); ex(x.iter.lo, r); assigned(x.rec, r); }
+          else { if (x.byRef) throw GIVE_UP; steer(x.iter); readsLength = true; assigned(x.rec, new Set([CONTENTS])); }
+          (x.invariants || []).forEach((c) => steer(c.expr));
+          blk(x.body, new Set()); return;
+        case 'ExprStmt': ex(x.expr, reads); return;
+        default: throw GIVE_UP;
+      }
+    }
+    try {
+      steer(s.cond); (s.invariants || []).forEach((c) => steer(c.expr));
+      blk(s.body, new Set());
+      if (s.cond.kind === 'Bool' && s.cond.value && !exits) return null;   // endless on purpose
+      const todo = [...slice];
+      while (todo.length) for (const r of deps.get(todo.pop()) || []) for (const v of r) if (!slice.has(v)) { slice.add(v); todo.push(v); }
+      readsContents = slice.has(CONTENTS); slice.delete(CONTENTS);
+      if ((readsContents && writesContents) || (readsLength && writesLength)) return null;
+      const out = [];
+      for (const r of slice) if (deps.has(r) && !inner.has(r)) { if (!r.type || !SCALAR_KINDS.has(r.type.k) || r.inout || r.byRef) return null; out.push(r); }
+      // a slice variable stepped by a constant every round: it can't be standing still
+      if (!continues) for (const x of s.body.stmts) if (x.kind === 'Assign' && x.target.kind === 'Ident' && (x.op === '+=' || x.op === '-=') && x.value.kind === 'Num' && x.value.value !== 0
+        && x.target.rec && x.target.rec.type && x.target.rec.type.k === 'int' && deps.get(x.target.rec).length === 1 && slice.has(x.target.rec)) return null;
+      return out;
+    } catch (e) { if (e === GIVE_UP) return null; throw e; }
+  }
+  const CONTENTS = { contents: true };   // stands for "what's inside arrays, structs, maps and strings"
+  V.stuckVars = stuckVars;
+  V.stuckText = (s) => `this loop never ends: a whole round changed nothing that could stop it (line ${s.line})`;
+
   V.check = check; V.showType = show; V.BUILTINS = BUILTINS;
 })(globalThis.Sprout = globalThis.Sprout || {});
 
@@ -1362,16 +1467,18 @@ const $setf = (o, k, v) => { if ($logs(o)) { const p = o[k]; $L.push(() => { o[k
 // Untyped division: two whole numbers divide like ints (as typed code would); otherwise float.
 const $ddiv = (a, b) => Number.isInteger(a) && Number.isInteger(b) ? $div(a, b) : a / b;
 // int is 64-bit on every backend. Here an int is a plain number while JavaScript holds it exactly
-// (|x| <= 2^53 - 1) and a BigInt beyond that, always in that one form, so === stays right. Past
-// 64 bits it wraps, exactly as native code does.
+// (|x| <= 2^53 - 1) and a BigInt beyond that, always in that one form, so === stays right. A result
+// that doesn't fit in 64 bits stops the program, as in native code ($Iw: the wrap_ functions).
 const $MS = 9007199254740991;
 const $In = (x) => (x >= -9007199254740991n && x <= 9007199254740991n ? Number(x) : x);
 const $Iw = (x) => $In(BigInt.asIntN(64, x));
-const $iadd = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a + b; if (r <= $MS && r >= -$MS) return r; } return $Iw(BigInt(a) + BigInt(b)); };
-const $isub = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a - b; if (r <= $MS && r >= -$MS) return r; } return $Iw(BigInt(a) - BigInt(b)); };
-const $imul = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a * b; if (r <= $MS && r >= -$MS) return r; } return $Iw(BigInt(a) * BigInt(b)); };
-const $ineg = (a) => (typeof a === 'number' ? -a : $Iw(-a));
-const $idiv = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { if (b === 0) throw $FAIL; return Math.trunc(a / b); } const B = BigInt(b); if (B === 0n) throw $FAIL; return $Iw(BigInt(a) / B); };
+const $I64 = (x, op, a, b, line) => { if (x > 9223372036854775807n || x < -9223372036854775808n) throw new Error('integer overflow: ' + (op === 'neg' ? '-(' + a + ')' : a + ' ' + op + ' ' + b) + " doesn't fit in 64 bits (line " + line + ')'); return $In(x); };
+const $stuck = (m) => { throw new Error(m); };
+const $iadd = (a, b, l) => { if (typeof a === 'number' && typeof b === 'number') { const r = a + b; if (r <= $MS && r >= -$MS) return r; } return $I64(BigInt(a) + BigInt(b), '+', a, b, l); };
+const $isub = (a, b, l) => { if (typeof a === 'number' && typeof b === 'number') { const r = a - b; if (r <= $MS && r >= -$MS) return r; } return $I64(BigInt(a) - BigInt(b), '-', a, b, l); };
+const $imul = (a, b, l) => { if (typeof a === 'number' && typeof b === 'number') { const r = a * b; if (r <= $MS && r >= -$MS) return r; } return $I64(BigInt(a) * BigInt(b), '*', a, b, l); };
+const $ineg = (a, l) => (typeof a === 'number' ? -a : $I64(-a, 'neg', a, 0, l));
+const $idiv = (a, b, l) => { if (typeof a === 'number' && typeof b === 'number') { if (b === 0) throw $FAIL; return Math.trunc(a / b); } const B = BigInt(b); if (B === 0n) throw $FAIL; return $I64(BigInt(a) / B, '/', a, b, l); };
 const $imod = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { if (b === 0) throw $FAIL; return a % b; } const B = BigInt(b); if (B === 0n) throw $FAIL; return $In(BigInt(a) % B); };
 // contracts use mathematical integers, as the prover does: no wrapping, any size
 const $sadd = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a + b; if (r <= $MS && r >= -$MS) return r; } return $In(BigInt(a) + BigInt(b)); };
@@ -1416,6 +1523,7 @@ const $b64 = (s) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const $cancelled = (t) => { for (; t; t = t.p) if (t.c) return true; return false; };
 const $b = {
   print: (...a) => { $out(a.join(' ')); },
+  wrap_add: (a, b) => $Iw(BigInt(a) + BigInt(b)), wrap_sub: (a, b) => $Iw(BigInt(a) - BigInt(b)), wrap_mul: (a, b) => $Iw(BigInt(a) * BigInt(b)),
   len: (x) => x instanceof Map ? x.size : x.length,
   str: (x) => typeof x === 'string' ? x : $show(x),
   int: (x) => typeof x === 'string' ? (Number.isNaN(parseInt(x)) ? 0 : parseInt(x)) : typeof x === 'bigint' ? x : Math.trunc(x),
@@ -1639,6 +1747,8 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         case 'Continue': emit('continue;'); return;
         case 'While': {
           const invs = (s.invariants || []).filter(c => !c.proven);
+          const stuck = V.stuckVars(s), st = stuck && fresh('st'), olds = stuck ? stuck.map(() => fresh('p')) : [];
+          if (stuck) emit(`let ${[st + ' = false', ...olds].join(', ')};`);
           // an unproven `decreases` is checked as the loop runs: the measure must stay >= 0 and
           // go down every round, so a loop that would never end stops with a broken contract
           const dec = (s.decreases || []).find(c => !c.proven);
@@ -1659,7 +1769,12 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           }
           else if (!pre.length) { emit(`while (${c}) {`); ind++; }
           else { emit('while (true) {'); ind++; pushLines(pre); emit(`if (!(${c})) break;`); }
-          tick(); blockStmts(s.body); ind--; emit('}'); return;
+          tick();
+          if (stuck) {
+            emit(`if (${[st, ...stuck.map((r, k) => r.type.k === 'float' ? `Object.is(${r.js}, ${olds[k]})` : `${r.js} === ${olds[k]}`)].join(' && ')}) $stuck(${JSON.stringify(V.stuckText(s))});`);
+            emit(`${st} = true;${stuck.map((r, k) => ` ${olds[k]} = ${r.js};`).join('')}`);
+          }
+          blockStmts(s.body); ind--; emit('}'); return;
         }
         case 'For': {
           if (s.iter.kind === 'Range') {
@@ -1694,7 +1809,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     function assign(s) {
       const t = s.target;
       const intOp = { '+': '$iadd', '-': '$isub', '*': '$imul' }[s.op[0]];
-      const rhs = (cur) => s.op === '=' ? cpVal(s.value) : (intOp && isInt(s.value) && (isInt(s.target) || (s.target.rec && s.target.rec.type && s.target.rec.type.k === 'int')) ? `${intOp}(${cur}, ${expr(s.value)})` : `(${cur} ${s.op[0]} ${expr(s.value)})`);
+      const rhs = (cur) => s.op === '=' ? cpVal(s.value) : (intOp && isInt(s.value) && (isInt(s.target) || (s.target.rec && s.target.rec.type && s.target.rec.type.k === 'int')) ? `${intOp}(${cur}, ${expr(s.value)}, ${s.line})` : `(${cur} ${s.op[0]} ${expr(s.value)})`);
       if (t.kind === 'Ident' && s.op === '=' && (t.rec.inout || t.rec.byRef)) { emit(`$setall(${t.rec.js}, ${cpVal(s.value)});`); return; }
       if (t.kind === 'Ident') {
         const n = t.rec.js;
@@ -1859,15 +1974,15 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           return `((${e.fields.map(f => '$' + f.name).join(', ')}) => $new({ $s: ${JSON.stringify(e.name)}, ${e.order.filter(n => e.fields.some(f => f.name === n)).map(n => `${n}: $${n}`).join(', ')} }))(${e.fields.map(f => cpVal(f.value)).join(', ')})`;
         }
         case 'Ref': return expr(e.e);   // inout: the callee works on the caller's struct itself
-        case 'Unary': return e.op === '-' && isInt(e.e) && isInt(e) ? `${specMode ? '$sneg' : '$ineg'}(${expr(e.e)})` : `(${e.op}${expr(e.e)})`;
+        case 'Unary': return e.op === '-' && isInt(e.e) && isInt(e) ? `${specMode ? '$sneg' : '$ineg'}(${expr(e.e)}${specMode ? '' : `, ${e.line}`})` : `(${e.op}${expr(e.e)})`;
         case 'Bin': {
           const a = expr(e.l), b = expr(e.r);
-          const P = specMode ? '$s' : '$i';
-          if (e.idiv) return e.op === '/' ? `${P}div(${a}, ${b})` : `$imod(${a}, ${b})`;
+          const P = specMode ? '$s' : '$i', at = specMode ? '' : `, ${e.line}`;
+          if (e.idiv) return e.op === '/' ? `${P}div(${a}, ${b}${at})` : `$imod(${a}, ${b})`;
           if (isInt(e.l) && isInt(e.r)) {
-            if (e.op === '+') return `${P}add(${a}, ${b})`;
-            if (e.op === '-') return `${P}sub(${a}, ${b})`;
-            if (e.op === '*') return `${P}mul(${a}, ${b})`;
+            if (e.op === '+') return `${P}add(${a}, ${b}${at})`;
+            if (e.op === '-') return `${P}sub(${a}, ${b}${at})`;
+            if (e.op === '*') return `${P}mul(${a}, ${b}${at})`;
             if (['&', '|', '^', '<<', '>>'].includes(e.op)) return `($i32(${a}) ${e.op} $i32(${b}))`;
           }
           if (e.dyndiv) return `$ddiv(${a}, ${b})`;
@@ -3636,7 +3751,12 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     // ---- loops: the part before the first round (run once), and the rounds (re-enterable: all
     // state between rounds lives in locals, so an outlined copy can pick up where the inline one left)
     function loopInit(s) {
-      if (s.kind === 'While') return {};
+      if (s.kind === 'While') {   // room to remember the variables that decide whether the loop ends
+        const vars = V.stuckVars(s), ctx = {}; if (!vars) return ctx;
+        ctx.st = newLocal(I32); op(0x41, 0); set(ctx.st);
+        vars.forEach((r, k) => { ctx['p' + k] = newLocal(T.tys(r.type)[0]); });
+        return ctx;
+      }
       if (s.iter.kind === 'Range') {
         const v = recSlot(s.rec).locals[0], h = newLocal(I64);
         as(s.iter.lo, I64); set(v); as(s.iter.hi, I64); set(h);
@@ -3649,6 +3769,17 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       if (s.byRef) slot.set(s.rec, { ref: { arr: a, idx: i, stride } });
       return { a, i, addr, stride, leaves, sl: s.byRef ? null : recSlot(s.rec) };
     }
+    // a whole round moved none of them: the loop can't end. Rerun on JavaScript, which stops with the message.
+    function stuckCheck(s, ctx) {
+      const vars = V.stuckVars(s);
+      get(ctx.st);
+      vars.forEach((r, k) => {
+        const l = recSlot(r).locals[0], ty = T.tys(r.type)[0]; get(l); get(ctx['p' + k]);
+        if (ty === F64) op(0xbd); if (ty === F64) { const x = newLocal(I64); set(x); op(0xbd); get(x); }
+        op(ty === I32 ? 0x46 : 0x51, 0x71); get(l); set(ctx['p' + k]);
+      });
+      bailIf(); op(0x41, 1); set(ctx.st);
+    }
     function loopPart(s, ctx) {
       const outer = budget && loopNest === 0;
       loopNest++;
@@ -3656,6 +3787,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         if (s.kind === 'While') {
           block([], 'brk'); op(0x03, EMPTY); labels.push('cont');
           condFalse(s.cond, 'brk');
+          if (ctx.st !== undefined) stuckCheck(s, ctx);
           loopJs.push(jsDepth); stmts(s.body); loopJs.pop(); backEdge(outer); op(0x0c, 0); end(); end(); return;
         }
         if (s.iter.kind === 'Range') {
@@ -4172,12 +4304,40 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       call('void', '@sprout_contract_fail', `ptr ${strConst(msg)}`); emit('unreachable');
       label(ok);
     }
+    // int arithmetic that stops the program when the result doesn't fit in 64 bits
+    function intOp(op, a, b, line) {
+      const name = { '+': 'sadd', '-': 'ssub', '*': 'smul' }[op], p = t(), r = t(), o = t(), bad = L('ovf'), ok = L('ok');
+      emit(`${p} = call { i64, i1 } @llvm.${name}.with.overflow.i64(i64 ${a}, i64 ${b})`);
+      emit(`${r} = extractvalue { i64, i1 } ${p}, 0`); emit(`${o} = extractvalue { i64, i1 } ${p}, 1`);
+      emit(`br i1 ${o}, label %${bad}, label %${ok}, !prof !910`);
+      label(bad); overflowed(op, a, b, line); label(ok);
+      return r;
+    }
+    function overflowed(op, a, b, line) { call('void', '@sprout_overflow', `i32 ${op.charCodeAt(0)}, i64 ${a}, i64 ${b}, i64 ${line || 0}`); emit('unreachable'); }
+    // A loop none of whose deciding variables moved in a whole round will never end (see V.stuckVars).
+    // resetL runs before the loop is entered, check at the top of each round.
+    function stuckCheck(s) {
+      const vars = V.stuckVars(s); if (!vars) return null;
+      const st = alloca('i1'), cells = vars.map((r) => ({ sl: slot(r, ty(r.type, s)), t: ty(r.type, s) })).map((c) => ({ ...c, old: alloca(c.t) }));
+      emit(`store i1 0, ptr ${st}`);
+      return () => {
+        let all = t(); emit(`${all} = load i1, ptr ${st}`);
+        for (const c of cells) {
+          const v = t(), o = t(), q = t(), n = t(); emit(`${v} = load ${c.t}, ptr ${c.sl}`); emit(`${o} = load ${c.t}, ptr ${c.old}`);
+          if (c.t === 'double') { const vb = t(), ob = t(); emit(`${vb} = bitcast double ${v} to i64`); emit(`${ob} = bitcast double ${o} to i64`); emit(`${q} = icmp eq i64 ${vb}, ${ob}`); }
+          else emit(`${q} = icmp eq ${c.t} ${v}, ${o}`);
+          emit(`${n} = and i1 ${all}, ${q}`); all = n; emit(`store ${c.t} ${v}, ptr ${c.old}`);
+        }
+        const bad = L('stuck'), ok = L('moving');
+        emit(`br i1 ${all}, label %${bad}, label %${ok}, !prof !910`);
+        label(bad); call('void', '@sprout_contract_fail', `ptr ${strConst(V.stuckText(s))}`); emit('unreachable');
+        label(ok); emit(`store i1 1, ptr ${st}`);
+      };
+    }
     // an unproven loop `decreases`: the measure must be >= 0 and below last round's
-    function decreasesCheck(c, head) {
+    function decreasesCheck(c, prev, has) {
       if (/"kind":"(Index|Quant|Old)"/.test(JSON.stringify(c.expr, (k, v) => (['rec', 'ty', 'scope', 'sig', 'fn', 'module', 'modRec', 'refs', 'resultRec'].includes(k) ? undefined : v))))
         no('this decreases reads an array, so it runs natively once `sprout verify` proves it; until then it\'s checked in JavaScript', c);
-      const prev = alloca('i64'), has = alloca('i1');
-      F.entry.push(`  store i1 0, ptr ${has}`);
       const x = expr(c.expr); const m = conv(x.v, x.t, 'i64', c);
       const p = t(), h = t(), neg = t(), notLess = t(), stuck = t(), bad1 = t();
       emit(`${p} = load i64, ptr ${prev}`); emit(`${h} = load i1, ptr ${has}`);
@@ -4471,7 +4631,12 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
           return { v: r, t: type };
         }
         case 'Unary': {
-          const a = expr(e.e); const r = t();
+          const a = expr(e.e);
+          if (e.op === '-' && a.t === 'i64' && e.e.kind !== 'Num') {
+            const z = t(), bad = L('ovf'), ok = L('ok'), n = t(); emit(`${z} = icmp eq i64 ${a.v}, -9223372036854775808`); emit(`br i1 ${z}, label %${bad}, label %${ok}, !prof !910`);
+            label(bad); overflowed('n', a.v, 0, e.line); label(ok); emit(`${n} = sub nsw i64 0, ${a.v}`); return { v: n, t: 'i64' };
+          }
+          const r = t();
           if (e.op === '!') emit(`${r} = xor i1 ${a.v}, 1`);
           else emit(a.t === 'double' ? `${r} = fneg double ${a.v}` : `${r} = sub i64 0, ${a.v}`);
           return { v: r, t: a.t };
@@ -4627,12 +4792,27 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
           emit(`${z} = icmp eq i64 ${b.v}, 0`); emit(`br i1 ${z}, label %${bad}, label %${ok}`);
           label(bad); failHere(e); label(ok);
         }
-        emit(`${r} = ${e.op === '/' ? 'sdiv' : 'srem'} i64 ${a.v}, ${b.v}`); return { v: r, t: 'i64' };
+        // the smallest int divided by -1 doesn't fit (and would crash the CPU's divide)
+        let by = b.v;
+        if (e.r.kind !== 'Num') {
+          const m1 = t(); emit(`${m1} = icmp eq i64 ${b.v}, -1`);
+          if (e.op === '%') { by = t(); emit(`${by} = select i1 ${m1}, i64 1, i64 ${b.v}`); }   // x % -1 is 0, as x % 1 is
+          else {
+            const mn = t(), z = t(), bad = L('ovf'), ok = L('ok'); emit(`${mn} = icmp eq i64 ${a.v}, -9223372036854775808`); emit(`${z} = and i1 ${m1}, ${mn}`);
+            emit(`br i1 ${z}, label %${bad}, label %${ok}, !prof !910`); label(bad); overflowed('/', a.v, b.v, e.line); label(ok);
+          }
+        }
+        emit(`${r} = ${e.op === '/' ? 'sdiv' : 'srem'} i64 ${a.v}, ${by}`); return { v: r, t: 'i64' };
       }
       const bits = { '&': 'and', '|': 'or', '^': 'xor', '<<': 'shl', '>>': 'ashr' }[e.op];
-      if (bits) { emit(`${r} = ${bits} i64 ${a.v}, ${b.v}`); return { v: r, t: 'i64' }; }
+      if (bits) {   // 32-bit, with the shift distance taken mod 32: the same as the JS and WebAssembly backends
+        const x = t(), y = t(), z = t(); let by = y; emit(`${x} = trunc i64 ${a.v} to i32`); emit(`${y} = trunc i64 ${b.v} to i32`);
+        if (e.op === '<<' || e.op === '>>') { by = t(); emit(`${by} = and i32 ${y}, 31`); }
+        emit(`${z} = ${bits} i32 ${x}, ${by}`); emit(`${r} = sext i32 ${z} to i64`); return { v: r, t: 'i64' };
+      }
       const op = { '+': ['add', 'fadd'], '-': ['sub', 'fsub'], '*': ['mul', 'fmul'], '/': [null, 'fdiv'], '%': [null, 'frem'] }[e.op];
       if (!op) no(`operator '${e.op}' isn't native yet`, e);
+      if (!isF && a.t === 'i64' && op[0]) return { v: intOp(e.op, a.v, b.v, e.line), t: 'i64' };
       emit(`${r} = ${isF ? op[1] : op[0]} ${a.t} ${a.v}, ${b.v}`);
       return { v: r, t: a.t };
     }
@@ -4777,6 +4957,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
           });
           call('void', '@sprout_nl', ''); return { v: null, t: 'void' };
         }
+        case 'wrap_add': case 'wrap_sub': case 'wrap_mul': { const x = A(0), y = A(1); emit(`${r} = ${name.slice(5)} i64 ${x.v}, ${y.v}`); return { v: r, t: 'i64' }; }
         case 'len': {
           const x = A(0);
           if (K(0) === 'str') return { v: call('i64', '@sprout_str_len', `ptr ${x.v}`), t: 'i64' };
@@ -5045,12 +5226,15 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
         }
         case 'While': {
           const head = L('while.head'), body = L('while.body'), end = L('while.end');
+          const dec = (s.decreases || []).find(x => !x.proven), prev = dec && alloca('i64'), has = dec && alloca('i1');
+          if (dec) emit(`store i1 0, ptr ${has}`);   // each time the loop is entered, not once per call
+          const stuck = stuckCheck(s);
           emit(`br label %${head}`); label(head);
           for (const iv of s.invariants || []) checkClause(iv, 'invariant');
           const c = expr(s.cond); emit(`br i1 ${c.v}, label %${body}, label %${end}`);
           label(body);
-          const dec = (s.decreases || []).find(x => !x.proven);
-          if (dec) decreasesCheck(dec, head);
+          if (dec) decreasesCheck(dec, prev, has);
+          if (stuck) stuck();
           F.loops.push({ end, next: head, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
           if (!F.term) emit(`br label %${head}`); label(end); return;
         }
@@ -5177,6 +5361,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
         if (s.op === '=') return v;
         const r = t(); const op = { '+=': ['add', 'fadd'], '-=': ['sub', 'fsub'], '*=': ['mul', 'fmul'] }[s.op];
         if (type === 'ptr') { if (s.op !== '+=') no('only += works on text', s); return call('ptr', '@sprout_str_concat', `ptr ${cur}, ptr ${v}`); }
+        if (type === 'i64') return intOp(s.op[0], cur, v, s.line);
         emit(`${r} = ${type === 'double' ? op[1] : op[0]} ${type} ${cur}, ${v}`); return r;
       };
       // s += x on a string that isn't a plain append: the new string replaces the old reference
@@ -5320,7 +5505,8 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
     const rt = [
       '%VB = type { i64, ptr, i64, ptr }', '%VA = type { i64, i64, ptr }', '%VAF = type { i64, i64, ptr, i64, ptr, i64, i64 }', '%VBF = type { i64, ptr, i64, ptr, i64 }',
       '@sprout.failed = internal global i1 0',
-      'declare void @sprout_contract_fail(ptr)', 'declare void @sprout_print_i(i64)', 'declare void @sprout_print_f(double)', 'declare void @sprout_print_b(i1)',
+      'declare void @sprout_contract_fail(ptr) noreturn cold', 'declare void @sprout_overflow(i32, i64, i64, i64) noreturn cold',
+      'declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)', 'declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)', 'declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)', 'declare void @sprout_print_i(i64)', 'declare void @sprout_print_f(double)', 'declare void @sprout_print_b(i1)',
       'declare void @sprout_print_s(ptr)', 'declare void @sprout_print_bytes(ptr)', 'declare void @sprout_print_arr(ptr, ptr)', 'declare void @sprout_sp()', 'declare void @sprout_nl()',
       'declare ptr @sprout_str_concat(ptr, ptr)', 'declare i32 @sprout_str_cmp(ptr, ptr)', 'declare i64 @sprout_str_len(ptr)',
       'declare ptr @sprout_str_of_int(i64)', 'declare ptr @sprout_str_of_float(double)', 'declare ptr @sprout_str_of_bool(i1)',
@@ -5346,7 +5532,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       'declare ptr @sprout_map_new()', 'declare ptr @sprout_map_get(ptr, ptr)', 'declare i1 @sprout_map_has(ptr, ptr)', 'declare ptr @sprout_map_slot(ptr, ptr, ptr)', 'declare void @sprout_map_put(ptr, i64)', 'declare void @sprout_map_remove(ptr, ptr)',
       'declare i64 @sprout_map_len(ptr)', 'declare ptr @sprout_map_keys(ptr)', 'declare ptr @sprout_map_values(ptr)', 'declare ptr @sprout_arr_concat(ptr, ptr)', 'declare ptr @sprout_arr_slice(ptr, i64, i64)',
     ];
-    const tbaa = ['!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
+    const tbaa = ['!910 = !{!"branch_weights", i32 1, i32 1000000}', '!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
       '!901 = !{!904, !904, i64 0}', '!902 = !{!905, !905, i64 0}', '!903 = !{!906, !906, i64 0}'];
     const ir = ['; generated by the Sprout compiler', ...rt, ...globals, '', ...decls, '', ...fns, '', ...tbaa, ''].join('\n');
     return { ir, libs: [...libs] };
@@ -5502,6 +5688,12 @@ int64_t *sprout_str_rc(void *s);
 void sprout_str_free(void *s);
 static int64_t *sprout_rc_of(void *p, char c){ return c == 'S' || c == 'E' ? &((int64_t *)p)[-2] : c == 'm' ? sprout_map_rc(p) : c == 's' ? sprout_str_rc(p) : c == 'y' ? &((VB *)p)->rc : &((VA *)p)->rc; }
 void sprout_retain(void *p, char c){ if (!p) return; int64_t *rc = sprout_rc_of(p, c); if (*rc >= 0) ++*rc; }   /* rc < 0: a string that is never freed */
+void sprout_overflow(int op, int64_t a, int64_t b, int64_t line){
+  fflush(stdout);
+  if (op == 'n') fprintf(stderr, "integer overflow: -(%lld) doesn't fit in 64 bits (line %lld)\n", (long long)a, (long long)line);
+  else fprintf(stderr, "integer overflow: %lld %c %lld doesn't fit in 64 bits (line %lld)\n", (long long)a, op, (long long)b, (long long)line);
+  exit(3);
+}
 void sprout_contract_fail(const char *msg){ fflush(stdout); fprintf(stderr, "%s\n", msg); exit(3); }
 void sprout_release(void *p, char c){
   if (!p) return;
@@ -6375,9 +6567,8 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
 // Unsatisfiable means proven; satisfiable comes back with a counterexample.
 //
 // Integers are reasoned about exactly (mathematical integers), and every +, -, * and / the
-// program executes must also be proven to stay within 64 bits. Overflow behaves differently
-// on the native backend (wraps) and the JS backend (loses precision), so instead of modelling
-// either, the verifier proves it never happens. Contract clauses themselves are read with
+// program executes must also be proven to stay within 64 bits. At run time an overflow stops the
+// program, so rather than model it, the verifier proves it never happens. Contract clauses themselves are read with
 // mathematical integers, as in Dafny.
 //
 // Calls use contracts, not bodies: the caller must prove the callee's `requires`, and may

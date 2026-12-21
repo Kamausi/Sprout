@@ -66,12 +66,40 @@
       call('void', '@sprout_contract_fail', `ptr ${strConst(msg)}`); emit('unreachable');
       label(ok);
     }
+    // int arithmetic that stops the program when the result doesn't fit in 64 bits
+    function intOp(op, a, b, line) {
+      const name = { '+': 'sadd', '-': 'ssub', '*': 'smul' }[op], p = t(), r = t(), o = t(), bad = L('ovf'), ok = L('ok');
+      emit(`${p} = call { i64, i1 } @llvm.${name}.with.overflow.i64(i64 ${a}, i64 ${b})`);
+      emit(`${r} = extractvalue { i64, i1 } ${p}, 0`); emit(`${o} = extractvalue { i64, i1 } ${p}, 1`);
+      emit(`br i1 ${o}, label %${bad}, label %${ok}, !prof !910`);
+      label(bad); overflowed(op, a, b, line); label(ok);
+      return r;
+    }
+    function overflowed(op, a, b, line) { call('void', '@sprout_overflow', `i32 ${op.charCodeAt(0)}, i64 ${a}, i64 ${b}, i64 ${line || 0}`); emit('unreachable'); }
+    // A loop none of whose deciding variables moved in a whole round will never end (see V.stuckVars).
+    // resetL runs before the loop is entered, check at the top of each round.
+    function stuckCheck(s) {
+      const vars = V.stuckVars(s); if (!vars) return null;
+      const st = alloca('i1'), cells = vars.map((r) => ({ sl: slot(r, ty(r.type, s)), t: ty(r.type, s) })).map((c) => ({ ...c, old: alloca(c.t) }));
+      emit(`store i1 0, ptr ${st}`);
+      return () => {
+        let all = t(); emit(`${all} = load i1, ptr ${st}`);
+        for (const c of cells) {
+          const v = t(), o = t(), q = t(), n = t(); emit(`${v} = load ${c.t}, ptr ${c.sl}`); emit(`${o} = load ${c.t}, ptr ${c.old}`);
+          if (c.t === 'double') { const vb = t(), ob = t(); emit(`${vb} = bitcast double ${v} to i64`); emit(`${ob} = bitcast double ${o} to i64`); emit(`${q} = icmp eq i64 ${vb}, ${ob}`); }
+          else emit(`${q} = icmp eq ${c.t} ${v}, ${o}`);
+          emit(`${n} = and i1 ${all}, ${q}`); all = n; emit(`store ${c.t} ${v}, ptr ${c.old}`);
+        }
+        const bad = L('stuck'), ok = L('moving');
+        emit(`br i1 ${all}, label %${bad}, label %${ok}, !prof !910`);
+        label(bad); call('void', '@sprout_contract_fail', `ptr ${strConst(V.stuckText(s))}`); emit('unreachable');
+        label(ok); emit(`store i1 1, ptr ${st}`);
+      };
+    }
     // an unproven loop `decreases`: the measure must be >= 0 and below last round's
-    function decreasesCheck(c, head) {
+    function decreasesCheck(c, prev, has) {
       if (/"kind":"(Index|Quant|Old)"/.test(JSON.stringify(c.expr, (k, v) => (['rec', 'ty', 'scope', 'sig', 'fn', 'module', 'modRec', 'refs', 'resultRec'].includes(k) ? undefined : v))))
         no('this decreases reads an array, so it runs natively once `sprout verify` proves it; until then it\'s checked in JavaScript', c);
-      const prev = alloca('i64'), has = alloca('i1');
-      F.entry.push(`  store i1 0, ptr ${has}`);
       const x = expr(c.expr); const m = conv(x.v, x.t, 'i64', c);
       const p = t(), h = t(), neg = t(), notLess = t(), stuck = t(), bad1 = t();
       emit(`${p} = load i64, ptr ${prev}`); emit(`${h} = load i1, ptr ${has}`);
@@ -365,7 +393,12 @@
           return { v: r, t: type };
         }
         case 'Unary': {
-          const a = expr(e.e); const r = t();
+          const a = expr(e.e);
+          if (e.op === '-' && a.t === 'i64' && e.e.kind !== 'Num') {
+            const z = t(), bad = L('ovf'), ok = L('ok'), n = t(); emit(`${z} = icmp eq i64 ${a.v}, -9223372036854775808`); emit(`br i1 ${z}, label %${bad}, label %${ok}, !prof !910`);
+            label(bad); overflowed('n', a.v, 0, e.line); label(ok); emit(`${n} = sub nsw i64 0, ${a.v}`); return { v: n, t: 'i64' };
+          }
+          const r = t();
           if (e.op === '!') emit(`${r} = xor i1 ${a.v}, 1`);
           else emit(a.t === 'double' ? `${r} = fneg double ${a.v}` : `${r} = sub i64 0, ${a.v}`);
           return { v: r, t: a.t };
@@ -521,12 +554,27 @@
           emit(`${z} = icmp eq i64 ${b.v}, 0`); emit(`br i1 ${z}, label %${bad}, label %${ok}`);
           label(bad); failHere(e); label(ok);
         }
-        emit(`${r} = ${e.op === '/' ? 'sdiv' : 'srem'} i64 ${a.v}, ${b.v}`); return { v: r, t: 'i64' };
+        // the smallest int divided by -1 doesn't fit (and would crash the CPU's divide)
+        let by = b.v;
+        if (e.r.kind !== 'Num') {
+          const m1 = t(); emit(`${m1} = icmp eq i64 ${b.v}, -1`);
+          if (e.op === '%') { by = t(); emit(`${by} = select i1 ${m1}, i64 1, i64 ${b.v}`); }   // x % -1 is 0, as x % 1 is
+          else {
+            const mn = t(), z = t(), bad = L('ovf'), ok = L('ok'); emit(`${mn} = icmp eq i64 ${a.v}, -9223372036854775808`); emit(`${z} = and i1 ${m1}, ${mn}`);
+            emit(`br i1 ${z}, label %${bad}, label %${ok}, !prof !910`); label(bad); overflowed('/', a.v, b.v, e.line); label(ok);
+          }
+        }
+        emit(`${r} = ${e.op === '/' ? 'sdiv' : 'srem'} i64 ${a.v}, ${by}`); return { v: r, t: 'i64' };
       }
       const bits = { '&': 'and', '|': 'or', '^': 'xor', '<<': 'shl', '>>': 'ashr' }[e.op];
-      if (bits) { emit(`${r} = ${bits} i64 ${a.v}, ${b.v}`); return { v: r, t: 'i64' }; }
+      if (bits) {   // 32-bit, with the shift distance taken mod 32: the same as the JS and WebAssembly backends
+        const x = t(), y = t(), z = t(); let by = y; emit(`${x} = trunc i64 ${a.v} to i32`); emit(`${y} = trunc i64 ${b.v} to i32`);
+        if (e.op === '<<' || e.op === '>>') { by = t(); emit(`${by} = and i32 ${y}, 31`); }
+        emit(`${z} = ${bits} i32 ${x}, ${by}`); emit(`${r} = sext i32 ${z} to i64`); return { v: r, t: 'i64' };
+      }
       const op = { '+': ['add', 'fadd'], '-': ['sub', 'fsub'], '*': ['mul', 'fmul'], '/': [null, 'fdiv'], '%': [null, 'frem'] }[e.op];
       if (!op) no(`operator '${e.op}' isn't native yet`, e);
+      if (!isF && a.t === 'i64' && op[0]) return { v: intOp(e.op, a.v, b.v, e.line), t: 'i64' };
       emit(`${r} = ${isF ? op[1] : op[0]} ${a.t} ${a.v}, ${b.v}`);
       return { v: r, t: a.t };
     }
@@ -671,6 +719,7 @@
           });
           call('void', '@sprout_nl', ''); return { v: null, t: 'void' };
         }
+        case 'wrap_add': case 'wrap_sub': case 'wrap_mul': { const x = A(0), y = A(1); emit(`${r} = ${name.slice(5)} i64 ${x.v}, ${y.v}`); return { v: r, t: 'i64' }; }
         case 'len': {
           const x = A(0);
           if (K(0) === 'str') return { v: call('i64', '@sprout_str_len', `ptr ${x.v}`), t: 'i64' };
@@ -939,12 +988,15 @@
         }
         case 'While': {
           const head = L('while.head'), body = L('while.body'), end = L('while.end');
+          const dec = (s.decreases || []).find(x => !x.proven), prev = dec && alloca('i64'), has = dec && alloca('i1');
+          if (dec) emit(`store i1 0, ptr ${has}`);   // each time the loop is entered, not once per call
+          const stuck = stuckCheck(s);
           emit(`br label %${head}`); label(head);
           for (const iv of s.invariants || []) checkClause(iv, 'invariant');
           const c = expr(s.cond); emit(`br i1 ${c.v}, label %${body}, label %${end}`);
           label(body);
-          const dec = (s.decreases || []).find(x => !x.proven);
-          if (dec) decreasesCheck(dec, head);
+          if (dec) decreasesCheck(dec, prev, has);
+          if (stuck) stuck();
           F.loops.push({ end, next: head, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
           if (!F.term) emit(`br label %${head}`); label(end); return;
         }
@@ -1071,6 +1123,7 @@
         if (s.op === '=') return v;
         const r = t(); const op = { '+=': ['add', 'fadd'], '-=': ['sub', 'fsub'], '*=': ['mul', 'fmul'] }[s.op];
         if (type === 'ptr') { if (s.op !== '+=') no('only += works on text', s); return call('ptr', '@sprout_str_concat', `ptr ${cur}, ptr ${v}`); }
+        if (type === 'i64') return intOp(s.op[0], cur, v, s.line);
         emit(`${r} = ${type === 'double' ? op[1] : op[0]} ${type} ${cur}, ${v}`); return r;
       };
       // s += x on a string that isn't a plain append: the new string replaces the old reference
@@ -1214,7 +1267,8 @@
     const rt = [
       '%VB = type { i64, ptr, i64, ptr }', '%VA = type { i64, i64, ptr }', '%VAF = type { i64, i64, ptr, i64, ptr, i64, i64 }', '%VBF = type { i64, ptr, i64, ptr, i64 }',
       '@sprout.failed = internal global i1 0',
-      'declare void @sprout_contract_fail(ptr)', 'declare void @sprout_print_i(i64)', 'declare void @sprout_print_f(double)', 'declare void @sprout_print_b(i1)',
+      'declare void @sprout_contract_fail(ptr) noreturn cold', 'declare void @sprout_overflow(i32, i64, i64, i64) noreturn cold',
+      'declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)', 'declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)', 'declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)', 'declare void @sprout_print_i(i64)', 'declare void @sprout_print_f(double)', 'declare void @sprout_print_b(i1)',
       'declare void @sprout_print_s(ptr)', 'declare void @sprout_print_bytes(ptr)', 'declare void @sprout_print_arr(ptr, ptr)', 'declare void @sprout_sp()', 'declare void @sprout_nl()',
       'declare ptr @sprout_str_concat(ptr, ptr)', 'declare i32 @sprout_str_cmp(ptr, ptr)', 'declare i64 @sprout_str_len(ptr)',
       'declare ptr @sprout_str_of_int(i64)', 'declare ptr @sprout_str_of_float(double)', 'declare ptr @sprout_str_of_bool(i1)',
@@ -1240,7 +1294,7 @@
       'declare ptr @sprout_map_new()', 'declare ptr @sprout_map_get(ptr, ptr)', 'declare i1 @sprout_map_has(ptr, ptr)', 'declare ptr @sprout_map_slot(ptr, ptr, ptr)', 'declare void @sprout_map_put(ptr, i64)', 'declare void @sprout_map_remove(ptr, ptr)',
       'declare i64 @sprout_map_len(ptr)', 'declare ptr @sprout_map_keys(ptr)', 'declare ptr @sprout_map_values(ptr)', 'declare ptr @sprout_arr_concat(ptr, ptr)', 'declare ptr @sprout_arr_slice(ptr, i64, i64)',
     ];
-    const tbaa = ['!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
+    const tbaa = ['!910 = !{!"branch_weights", i32 1, i32 1000000}', '!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
       '!901 = !{!904, !904, i64 0}', '!902 = !{!905, !905, i64 0}', '!903 = !{!906, !906, i64 0}'];
     const ir = ['; generated by the Sprout compiler', ...rt, ...globals, '', ...decls, '', ...fns, '', ...tbaa, ''].join('\n');
     return { ir, libs: [...libs] };
@@ -1396,6 +1450,12 @@ int64_t *sprout_str_rc(void *s);
 void sprout_str_free(void *s);
 static int64_t *sprout_rc_of(void *p, char c){ return c == 'S' || c == 'E' ? &((int64_t *)p)[-2] : c == 'm' ? sprout_map_rc(p) : c == 's' ? sprout_str_rc(p) : c == 'y' ? &((VB *)p)->rc : &((VA *)p)->rc; }
 void sprout_retain(void *p, char c){ if (!p) return; int64_t *rc = sprout_rc_of(p, c); if (*rc >= 0) ++*rc; }   /* rc < 0: a string that is never freed */
+void sprout_overflow(int op, int64_t a, int64_t b, int64_t line){
+  fflush(stdout);
+  if (op == 'n') fprintf(stderr, "integer overflow: -(%lld) doesn't fit in 64 bits (line %lld)\n", (long long)a, (long long)line);
+  else fprintf(stderr, "integer overflow: %lld %c %lld doesn't fit in 64 bits (line %lld)\n", (long long)a, op, (long long)b, (long long)line);
+  exit(3);
+}
 void sprout_contract_fail(const char *msg){ fflush(stdout); fprintf(stderr, "%s\n", msg); exit(3); }
 void sprout_release(void *p, char c){
   if (!p) return;

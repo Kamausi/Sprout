@@ -6,8 +6,8 @@
     "error: this addition can overflow: its result might not fit in a 64-bit int",
     "= help: counterexample: a = -1, b = -9223372036854775808"
    ],
-   "run_js": "-223372036854775808",
-   "run_native": "-223372036854775808 [exit 0]"
+   "run_js": "integer overflow: 9000000000000000000 + 9000000000000000000 doesn't fit in 64 bits (line 2)",
+   "run_native": "integer overflow: 9000000000000000000 + 9000000000000000000 doesn't fit in 64 bits (line 2) [exit 3]"
   },
   "C": {
    "compile_exit": 0,
@@ -57,13 +57,13 @@
    "compile_exit": 0,
    "compile_says": "",
    "run_exit": 0,
-   "run_says": "140724014878168"
+   "run_says": "140728666266792"
   },
   "Rust": {
    "compile_exit": 0,
    "compile_says": "",
    "run_exit": 101,
-   "run_says": "thread 'main' (8443) panicked at /home/claude/sprout/benchmarks/bugs/other/bounds.rs:1:30:\nindex out of bounds: the len is 3 but the index is 3"
+   "run_says": "thread 'main' (4187) panicked at /home/claude/sprout/benchmarks/bugs/other/bounds.rs:1:30:\nindex out of bounds: the len is 3 but the index is 3"
   },
   "Go": {
    "compile_exit": 0,
@@ -107,7 +107,7 @@
    "compile_exit": 0,
    "compile_says": "",
    "run_exit": 101,
-   "run_says": "thread 'main' (8604) panicked at /home/claude/sprout/benchmarks/bugs/other/divzero.rs:1:42:\nattempt to divide by zero"
+   "run_says": "thread 'main' (4350) panicked at /home/claude/sprout/benchmarks/bugs/other/divzero.rs:1:42:\nattempt to divide by zero"
   },
   "Go": {
    "compile_exit": 0,

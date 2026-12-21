@@ -32,6 +32,7 @@
     sleep: [[FLOAT], VOID, ['suspends', 'io']],
     now: [[], FLOAT, ['io']],
     random: [[], FLOAT, ['io']],
+    wrap_add: [[INT, INT], INT, ['pure']], wrap_sub: [[INT, INT], INT, ['pure']], wrap_mul: [[INT, INT], INT, ['pure']],   // 64-bit, wrapping: for hashes and the like
     sqrt: [[FLOAT], FLOAT, ['pure']],
     abs: [[FLOAT], FLOAT, ['pure']],
     floor: [[FLOAT], INT, ['pure']],
@@ -822,5 +823,109 @@
     })(node);
     return hit;
   };
+  // ---- loops that can never end ----
+  // For a `while` loop: the outer variables that decide what a round does and whether another one
+  // follows. If a whole round leaves every one of them as it was, the next round must be identical,
+  // and so on forever; the backends compare them each round and stop the program then. Returns a
+  // list of variable records, or null when no check is needed (the loop has a decreases clause, is
+  // endless on purpose, or visibly steps every round) or when we can't be sure. Being sure matters
+  // more than catching everything: a loop that would have ended must never be stopped.
+  const SCALAR_KINDS = new Set(['int', 'float', 'bool']);
+  function stuckVars(s) {
+    if (s.stuck !== undefined) return s.stuck;
+    return (s.stuck = findStuck(s));
+  }
+  function findStuck(s) {
+    if ((s.decreases || []).length) return null;
+    const deps = new Map(), inner = new Set(), slice = new Set(), GIVE_UP = {};
+    let readsContents = false, readsLength = false, writesContents = false, writesLength = false, exits = false, continues = false;
+    const assigned = (rec, reads) => { if (!deps.has(rec)) deps.set(rec, []); deps.get(rec).push(reads); };
+    // Walk an expression. reads: collects the variables its value depends on. Whatever can change the
+    // path taken (conditions, anything that can fail) also goes straight into the slice.
+    const steer = (e) => { const r = new Set(); ex(e, r); r.forEach((x) => slice.add(x)); };
+    function ex(e, reads) {
+      if (!e) return;
+      switch (e.kind) {
+        case 'Num': case 'Bool': case 'Str': case 'Null': return;
+        case 'Ident': if (!e.rec) throw GIVE_UP; reads.add(e.rec); return;
+        case 'Unary': ex(e.e, reads); return;
+        case 'Bin':
+          if (e.op === '&&' || e.op === '||') steer(e.l);
+          if (e.op === '/' || e.op === '%') steer(e.r);      // can fail
+          ex(e.l, reads); ex(e.r, reads); return;
+        case 'Index': steer(e.obj); steer(e.idx); readsLength = true; reads.add(CONTENTS); return;
+        case 'Field': ex(e.obj, reads); reads.add(CONTENTS); return;
+        case 'Array': e.items.forEach((x) => ex(x, reads)); return;
+        case 'Or': steer(e.l); ex(e.l, reads); ex(e.r, reads); return;
+        case 'If': steer(e.cond); if (e.bind || e.rec || e.name) throw GIVE_UP; blk(e.then, reads); blk(e.else, reads); return;
+        case 'Try': blk(e.body, reads); blk(e.else, reads); return;
+        case 'Block': blk(e, reads); return;
+        case 'Call': {
+          const c = e.callee, b = c && c.kind === 'Ident' && c.builtin && Object.hasOwn(BUILTINS, c.name) ? BUILTINS[c.name] : null;
+          if (!b) throw GIVE_UP;
+          const fx = b[2] || [];
+          if (c.name === 'print') { e.args.forEach((x) => ex(x, new Set())); return; }
+          if (c.name === 'len') { ex(e.args[0], reads); readsLength = true; return; }
+          if (c.name === 'push' || c.name === 'pop') { writesLength = writesContents = true; e.args.forEach((x) => { steer(x); ex(x, reads); }); readsLength = true; reads.add(CONTENTS); return; }
+          if (!fx.includes('pure')) throw GIVE_UP;
+          e.args.forEach((x) => { if (fx.includes('fails')) steer(x); ex(x, reads); });
+          if (e.args.some((x) => !x.ty || !SCALAR_KINDS.has(x.ty.k))) { reads.add(CONTENTS); readsLength = true; }
+          return;
+        }
+        default: throw GIVE_UP;
+      }
+    }
+    function blk(b, reads) {
+      if (!b) return;
+      if (b.kind !== 'Block' || !b.stmts) { ex(b, reads); return; }
+      b.stmts.forEach((x) => st(x, reads));
+    }
+    function st(x, reads) {
+      switch (x.kind) {
+        case 'Let': { if (!x.rec) throw GIVE_UP; const r = new Set(); ex(x.value, r); inner.add(x.rec); assigned(x.rec, r); return; }
+        case 'Assign': {
+          const r = new Set(); ex(x.value, r);
+          const g = x.target;
+          if (g.kind === 'Ident' && g.rec) { if (x.op !== '=') r.add(g.rec); assigned(g.rec, r); return; }
+          if (g.kind === 'Index') { steer(g.obj); steer(g.idx); readsLength = writesContents = true; if (!g.obj.ty || g.obj.ty.k === 'map' || g.obj.ty.k === 'any') writesLength = true; return; }
+          if (g.kind === 'Field') { steer(g.obj); writesContents = true; return; }
+          throw GIVE_UP;
+        }
+        case 'Return': ex(x.value, new Set()); exits = true; return;
+        case 'Fail': exits = true; return;
+        case 'Break': exits = true; return;
+        case 'Continue': continues = true; return;
+        case 'Assert': steer(x.clause.expr); exits = true; return;
+        case 'While': steer(x.cond); (x.invariants || []).concat(x.decreases || []).forEach((c) => steer(c.expr)); blk(x.body, new Set()); return;
+        case 'For':
+          inner.add(x.rec);
+          if (x.iter.kind === 'Range') { steer(x.iter.lo); steer(x.iter.hi); const r = new Set(); ex(x.iter.lo, r); assigned(x.rec, r); }
+          else { if (x.byRef) throw GIVE_UP; steer(x.iter); readsLength = true; assigned(x.rec, new Set([CONTENTS])); }
+          (x.invariants || []).forEach((c) => steer(c.expr));
+          blk(x.body, new Set()); return;
+        case 'ExprStmt': ex(x.expr, reads); return;
+        default: throw GIVE_UP;
+      }
+    }
+    try {
+      steer(s.cond); (s.invariants || []).forEach((c) => steer(c.expr));
+      blk(s.body, new Set());
+      if (s.cond.kind === 'Bool' && s.cond.value && !exits) return null;   // endless on purpose
+      const todo = [...slice];
+      while (todo.length) for (const r of deps.get(todo.pop()) || []) for (const v of r) if (!slice.has(v)) { slice.add(v); todo.push(v); }
+      readsContents = slice.has(CONTENTS); slice.delete(CONTENTS);
+      if ((readsContents && writesContents) || (readsLength && writesLength)) return null;
+      const out = [];
+      for (const r of slice) if (deps.has(r) && !inner.has(r)) { if (!r.type || !SCALAR_KINDS.has(r.type.k) || r.inout || r.byRef) return null; out.push(r); }
+      // a slice variable stepped by a constant every round: it can't be standing still
+      if (!continues) for (const x of s.body.stmts) if (x.kind === 'Assign' && x.target.kind === 'Ident' && (x.op === '+=' || x.op === '-=') && x.value.kind === 'Num' && x.value.value !== 0
+        && x.target.rec && x.target.rec.type && x.target.rec.type.k === 'int' && deps.get(x.target.rec).length === 1 && slice.has(x.target.rec)) return null;
+      return out;
+    } catch (e) { if (e === GIVE_UP) return null; throw e; }
+  }
+  const CONTENTS = { contents: true };   // stands for "what's inside arrays, structs, maps and strings"
+  V.stuckVars = stuckVars;
+  V.stuckText = (s) => `this loop never ends: a whole round changed nothing that could stop it (line ${s.line})`;
+
   V.check = check; V.showType = show; V.BUILTINS = BUILTINS;
 })(globalThis.Sprout = globalThis.Sprout || {});

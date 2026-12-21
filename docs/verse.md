@@ -32,13 +32,15 @@ cloud machine, in milliseconds (first run, then the average of 200 more):
 |---|---|---|
 | index out of bounds | indexing can fail, so it only compiles where failure is handled | the same |
 | division by zero | integer `/` can fail, so it only compiles where failure is handled | the same |
-| overflow | depends on the VM: the newer VerseVM has unbounded ints; the older BPVM stops with a runtime error | wraps at 64 bits unless verified; `sprout verify --all` finds it before running, with a counterexample |
-| loop that never ends | the runtime stops it with an error (`ErrRuntime_InfiniteLoop`) | with a `decreases` clause, found before running, or stopped as it runs if unproven; without one, it hangs |
+| overflow | depends on the VM: the newer VerseVM has unbounded ints; the older BPVM stops with a runtime error | `sprout verify --all` finds it before running, with a counterexample; otherwise the program stops with an error |
+| loop that never ends | the runtime stops it with an error (`ErrRuntime_InfiniteLoop`) | with a `decreases` clause, found before running; without one, stopped when a round changes nothing that could end the loop. Other endless loops hang |
 
 ## Where Verse is ahead
 
-- **Overflow without a proof.** Verse never silently gives a wrong integer. Unverified Sprout does.
-- **Runaway loops are always caught**, with nothing to write. Sprout needs a `decreases` clause.
+- **Integers of any size**, on the newer VM. Sprout's stop at 64 bits.
+- **Runaway loops are always stopped**, by a time limit. Sprout catches only those it can be sure of
+  unless you write a `decreases` clause. (The other side of a time limit: Epic's forums have reports
+  of it stopping code that wasn't looping forever.)
 - **Exact fractions.** Integer division gives a `rational`; Sprout's truncates.
 - **Unreal.** An engine with a large game API. Live variables (reactive `upon`/`when`) are planned
   but not released.

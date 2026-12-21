@@ -17,12 +17,12 @@ milliseconds, on 2 cores of an x86_64 cloud machine. Lower is better.
 
 | program | Sprout native | Sprout JS | Sprout mixed (Wasm) | C | Rust | Go | Java | JavaScript (Node) | Python |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| fib | **5** | 45 | 27 | 6 | 7 | 10 | 39 | 37 | 185 |
-| sieve | 118 | 665 | 231 | 113 | **105** | 114 | 163 | 177 | 2,719 |
-| mandelbrot | 119 | 157 | 140 | **119** | 120 | 124 | 170 | 156 | 10,022 |
-| nbody | 199 | 321 | 326 | **103** | 108 | 134 | 194 | 179 | 8,199 |
-| quicksort | 359 | 769 | 601 | **237** | 264 | 326 | 355 | 587 | 7,313 |
-| words | **95** | 220 | 211 | 100 | 108 | 104 | 207 | 183 | 736 |
+| fib | 9 | 49 | 28 | **7** | 7 | 11 | 41 | 42 | 229 |
+| sieve | 134 | 622 | 221 | 109 | **104** | 109 | 162 | 183 | 3,451 |
+| mandelbrot | 123 | 148 | 140 | 129 | **120** | 124 | 174 | 152 | 10,872 |
+| nbody | 191 | 312 | 354 | **103** | 108 | 129 | 159 | 178 | 7,312 |
+| quicksort | 381 | 766 | 542 | **229** | 252 | 308 | 334 | 525 | 7,602 |
+| words | **102** | 270 | 222 | 104 | 122 | 111 | 233 | 190 | 1,097 |
 
 - **fib**: recursive Fibonacci of 32: calls and int adds
 - **sieve**: primes below 20 million in a `[bool]`: one big array, strided writes
@@ -33,25 +33,25 @@ milliseconds, on 2 cores of an x86_64 cloud machine. Lower is better.
 
 ### What it shows
 
-**Native Sprout is in C's range on 4 of 6 programs** (fib 0.87×, sieve 1.1×, mandelbrot 1.0×, words 1.0× of C's time), while checking every array
-index the way Rust, Go and Java do and C does not. The rest: nbody 1.9×, quicksort 1.5×.
+**Native Sprout is in C's range on 4 of 6 programs** (fib 1.3×, sieve 1.2×, mandelbrot 0.95×, words 1.0× of C's time), while checking every array
+index the way Rust, Go and Java do and C does not. The rest: nbody 1.8×, quicksort 1.7×.
 
-**The JavaScript backend, which needs no install and runs in any browser, is within 1.0×–3.8× of hand-written JavaScript** (fib 1.2×, sieve 3.8×, mandelbrot 1.0×, nbody 1.8×, quicksort 1.3×, words 1.2×), and 3.3×–64.0× faster than Python. The gap to plain JavaScript is the price of Sprout's guarantees on a JavaScript engine: exact 64-bit ints (a JS number silently loses precision past 2^53; Sprout switches to BigInt there and wraps at 64 bits like native), bounds checks that turn `xs[i]` past the end into a handled failure instead of `undefined`, and rollback of failed code.
+**The JavaScript backend, which needs no install and runs in any browser, is within 1.0×–3.4× of hand-written JavaScript** (fib 1.2×, sieve 3.4×, mandelbrot 1.0×, nbody 1.8×, quicksort 1.5×, words 1.4×), and 4.1×–73.4× faster than Python. The gap to plain JavaScript is the price of Sprout's guarantees on a JavaScript engine: exact 64-bit ints (a JS number silently loses precision past 2^53; Sprout switches to BigInt there and stops past 64 bits, like native), bounds checks that turn `xs[i]` past the end into a handled failure instead of `undefined`, and rollback of failed code.
 
-**Mixed mode compiles typed functions to WebAssembly.** It is within 5% of the JS backend or faster on every program.
+**Mixed mode compiles typed functions to WebAssembly.** It is slower than the JS backend on nbody and as fast or faster on the rest.
 
 | program | Sprout JS | mixed (Wasm) | mixed, V8 optimizer forced | C |
 |---|---:|---:|---:|---:|
-| fib | 45 | 27 | 32 | 6 |
-| sieve | 665 | 231 | 201 | 113 |
-| mandelbrot | 157 | 140 | 150 | 119 |
-| nbody | 321 | 326 | 388 | 103 |
-| quicksort | 769 | 601 | 618 | 237 |
-| words | 220 | 211 | 214 | 100 |
+| fib | 49 | 28 | 32 | 7 |
+| sieve | 622 | 221 | 193 | 109 |
+| mandelbrot | 148 | 140 | 157 | 129 |
+| nbody | 312 | 354 | 324 | 103 |
+| quicksort | 766 | 542 | 583 | 229 |
+| words | 270 | 222 | 241 | 104 |
 
 V8 runs new WebAssembly in its baseline compiler and moves a function to the optimizing one only for its next call, so one long call never sped up. (JavaScript loops can switch in the middle.) Sprout now works around it: a loop still going after 16,384 rounds moves to a copy of itself in its own function, called once per 65,536 rounds, so V8 optimizes it within a few calls. The forced column (`node --no-liftoff`, which a browser can't be given) is about the same now, so little is left to gain this way.
 
-**Startup and builds.** Sprout compiles a program in 5–15 ms (excluded above, and shown by `benchmarks/sprout_run.js`). Node starts in 18 ms (included above for Sprout JS/mixed and for Node). A native Sprout build (Sprout to LLVM IR, then clang) took 150 ms for fib, against 58 ms for C, 347 ms for Go and 327 ms for Rust. The first build on a machine also compiles Sprout's C runtime, about 0.7 s, which is then cached.
+**Startup and builds.** Sprout compiles a program in 5–15 ms (excluded above, and shown by `benchmarks/sprout_run.js`). Node starts in 20 ms (included above for Sprout JS/mixed and for Node). A native Sprout build (Sprout to LLVM IR, then clang) took 159 ms for fib, against 70 ms for C, 189 ms for Go and 147 ms for Rust. The first build on a machine also compiles Sprout's C runtime, about 0.7 s, which is then cached.
 
 ### Found and fixed while running these
 
@@ -60,10 +60,10 @@ compiler, with tests, not by changing the benchmark programs:
 
 | program | native before | native now | JS before | JS now |
 |---|---:|---:|---:|---:|
-| sieve | 1,768 | 118 | 1,656 | 665 |
-| nbody | 3,219 | 199 | 4,404 | 321 |
-| quicksort | 1,197 | 359 | 2,453 | 769 |
-| words | 147 | 95 | 411 | 220 |
+| sieve | 1,768 | 134 | 1,656 | 622 |
+| nbody | 3,219 | 191 | 4,404 | 312 |
+| quicksort | 1,197 | 381 | 2,453 | 766 |
+| words | 147 | 102 | 411 | 270 |
 
 - **Undo log on fresh arrays (native).** Code inside `or`/`try` keeps an undo log so a failure can roll
   writes back. Arrays made *inside* that code didn't exist when it started, so nothing about them needs
@@ -92,8 +92,8 @@ sees a constant. Release builds, as above. What each compiler says, then what ru
 
 | bug | C | Rust | Go | Java | JavaScript | Python | **Sprout** |
 |---|---|---|---|---|---|---|---|
-| `(a + b) / 2` with two large ints | prints `-223372036854775808`, a wrong answer (C: undefined behaviour) | prints `-223372036854775808`, a wrong answer | prints `-223372036854775808`, a wrong answer | prints `-223372036854775808`, a wrong answer | prints `9000000000000000000`: off by 1 (the inputs were …001; doubles round) | prints the right answer (unbounded ints) | `sprout-verify --all`: this addition can overflow: its result might not fit in a 64-bit int; counterexample: a = -1, b = -9223372036854775808. Unverified, it wraps like C: `-223372036854775808` |
-| `xs[len(xs)]` | prints `140724014878168`, a wrong answer (C: undefined behaviour) | stops at run time (panic) | stops at run time (panic) | stops at run time (exception) | prints `undefined`, a wrong answer | stops at run time (exception) | compile error: indexing can fail, and nothing here handles the failure |
+| `(a + b) / 2` with two large ints | prints `-223372036854775808`, a wrong answer (C: undefined behaviour) | prints `-223372036854775808`, a wrong answer | prints `-223372036854775808`, a wrong answer | prints `-223372036854775808`, a wrong answer | prints `9000000000000000000`: off by 1 (the inputs were …001; doubles round) | prints the right answer (unbounded ints) | `sprout-verify --all`: this addition can overflow: its result might not fit in a 64-bit int; counterexample: a = -1, b = -9223372036854775808. Unverified, the run stops: integer overflow: 9000000000000000000 + 9000000000000000000 doesn't fit in 64 bits (line 2) |
+| `xs[len(xs)]` | prints `140728666266792`, a wrong answer (C: undefined behaviour) | stops at run time (panic) | stops at run time (panic) | stops at run time (exception) | prints `undefined`, a wrong answer | stops at run time (exception) | compile error: indexing can fail, and nothing here handles the failure |
 | `total / count`, count = 0 | crashes (SIGFPE) | stops at run time (panic) | stops at run time (panic) | stops at run time (exception) | prints `Infinity`, a wrong answer | stops at run time (exception) | compile error: integer '/' (divisor might be zero) can fail, and nothing here handles the failure |
 | `while i < n { i += step }`, step = 0 | crashes (SIGFPE): clang turned the endless loop into a division by `step` | hangs | hangs | hangs | hangs | hangs | `sprout-verify --all`: can't prove `decreases n - i` goes down on every iteration; counterexample: n = 0, step = 0, in a round where i = -1, steps = 0 (an invariant can rule that round out if it can't happen). Unverified, the run stops: contract broken: decreases n - i (line 5) |
 
@@ -106,9 +106,12 @@ The other two need the prover. `sprout-verify --all` checks every function for 6
 every `decreases` loop for termination, and gives a concrete counterexample (inputs, and for a loop the
 state of the failing round: a round the inductive check can't exclude, which an invariant such as
 `i >= 0` would rule out). Nothing in the other languages' standard toolchains reports either bug
-before running. Without the prover the overflow wraps exactly as in C, Go, Java and Rust release builds;
-a loop that has a `decreases` clause the prover hasn't proven is checked as it runs (new in this pass), so
-it stops with a broken contract instead of hanging.
+before running. Without the prover, both stop the program instead. A result that doesn't fit in 64 bits
+is an error with its line number (`wrap_add` and friends wrap on purpose). An unproven `decreases` is
+checked as the loop runs. A loop with no `decreases` is stopped if a whole round changes nothing that
+could end it, which catches `step = 0` but not every endless loop: one that counts the wrong way runs on.
+`tests/loops_fuzz.js` checks that a loop that would have ended is never stopped. These checks are always
+on. When added, they cost 0–11% natively, except on fib, which is only calls and adds: 5 ms to 8.
 
 **Where Sprout is not ahead.** Python's unbounded ints give the right answer to the overflow with no
 proof at all, at the speed cost shown above. Rust debug builds also panic on overflow at run time (its
