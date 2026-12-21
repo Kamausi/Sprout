@@ -7,11 +7,7 @@
 //   sprout-verify file.sp --z3     use the Z3 solver (pip install z3-solver) instead of the built-in one
 const fs = require('fs'), path = require('path'), cp = require('child_process');
 const red = (s) => process.stdout.isTTY ? `\x1b[31m${s}\x1b[0m` : s;
-delete globalThis.Sprout;
-const SRC = path.join(__dirname, '..', 'src');
-for (const m of ['lexer', 'parser', 'checker', 'jsgen', 'comptime', 'wasm', 'llvm', 'verify', 'smt', 'fmt', 'lint', 'index']) (0, eval)(fs.readFileSync(path.join(SRC, m + '.js'), 'utf8'));
-(0, eval)(fs.readFileSync(path.join(SRC, 'stdlib_bundle.js'), 'utf8'));
-const V = globalThis.Sprout;
+const V = require(path.join(__dirname, '..', 'src', 'load.js'));   // compiler, solver and std/*.sp
 // Z3, only with --z3. The built-in solver (src/smt.js) needs nothing installed.
 const Z3_HELPER = `
 import sys, json

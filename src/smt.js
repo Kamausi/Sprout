@@ -382,18 +382,35 @@
     function intSolve(bounds, extra = new Map(), depth = 0) {
       const m = lpSolve(bounds, extra);
       if (!m) return null;
-      for (const [v, val] of m) {
-        if (val[1] === 1n) continue;
+      // branch first on the fractional variable with the smallest known range (a remainder that
+      // is 0 or 1 settles far more than a coordinate that could be anything)
+      const range = (v) => {
+        let lo = null, hi = null;
+        const take = (l, h) => { if (l !== null && (lo === null || l > lo)) lo = l; if (h !== null && (hi === null || h < hi)) hi = h; };
+        for (const [f, b] of bounds) { const form = forms[f]; if (form.size === 1 && form.get(v) === 1n) take(b.lo, b.hi); }
+        const x = extra.get(v); if (x) take(x.lo, x.hi);
+        return lo === null || hi === null ? 1n << 70n : hi - lo;
+      };
+      const frac = [...m].filter(([, val]) => val[1] !== 1n).sort((a, b) => { const d = range(a[0]) - range(b[0]); return d < 0n ? -1 : d > 0n ? 1 : 0; });
+      for (const [v, val] of frac) {
         if (++bbNodes > 4000 || depth > 300) {
           if (globalThis.SMT_DEBUG) console.log('bb', [...bounds].map(([f, b]) => [...forms[f]].map(([v, c]) => c + '*' + ivName[v]).join(' + ') + ' in ' + b.lo + '..' + b.hi).join('\n'), '\nextra', [...extra].map(([v, b]) => ivName[v] + ' ' + b.lo + '..' + b.hi).join(', '));
           throw new Unknown('branch and bound budget');
         }
         const fl = floorDiv(val[0], val[1]);
         const cur = extra.get(v) || { lo: null, hi: null };
-        const down = new Map(extra); down.set(v, { lo: cur.lo, hi: cur.hi === null || fl < cur.hi ? fl : cur.hi });
-        const r1 = intSolve(bounds, down, depth + 1); if (r1) return r1;
-        const upm = new Map(extra); upm.set(v, { lo: cur.lo === null || fl + 1n > cur.lo ? fl + 1n : cur.lo, hi: cur.hi });
-        return intSolve(bounds, upm, depth + 1);
+        const clampLo = (x) => (cur.lo === null || x > cur.lo ? x : cur.lo), clampHi = (x) => (cur.hi === null || x < cur.hi ? x : cur.hi);
+        // three ways that cover every integer: v = the nearest one (finds a solution fast when
+        // there are many), v below it, v above it
+        const near = 2n * (val[0] - fl * val[1]) >= val[1] ? fl + 1n : fl;
+        const tries = [[near, near], [null, near - 1n], [near + 1n, null]];
+        for (const [l, h] of tries) {
+          const b = { lo: l === null ? cur.lo : clampLo(l), hi: h === null ? cur.hi : clampHi(h) };
+          if (b.lo !== null && b.hi !== null && b.lo > b.hi) continue;
+          const nx = new Map(extra); nx.set(v, b);
+          const r = intSolve(bounds, nx, depth + 1); if (r) return r;
+        }
+        return null;
       }
       return m;
     }

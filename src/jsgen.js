@@ -37,6 +37,25 @@ const $setall = (o, v) => { for (const k in v) if (k[0] !== '$') $setf(o, k, v[k
 const $setf = (o, k, v) => { if ($logs(o)) { const p = o[k]; $L.push(() => { o[k] = p; }); } o[k] = v; };
 // Untyped division: two whole numbers divide like ints (as typed code would); otherwise float.
 const $ddiv = (a, b) => Number.isInteger(a) && Number.isInteger(b) ? $div(a, b) : a / b;
+// int is 64-bit on every backend. Here an int is a plain number while JavaScript holds it exactly
+// (|x| <= 2^53 - 1) and a BigInt beyond that, always in that one form, so === stays right. Past
+// 64 bits it wraps, exactly as native code does.
+const $MS = 9007199254740991;
+const $In = (x) => (x >= -9007199254740991n && x <= 9007199254740991n ? Number(x) : x);
+const $Iw = (x) => $In(BigInt.asIntN(64, x));
+const $iadd = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a + b; if (r <= $MS && r >= -$MS) return r; } return $Iw(BigInt(a) + BigInt(b)); };
+const $isub = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a - b; if (r <= $MS && r >= -$MS) return r; } return $Iw(BigInt(a) - BigInt(b)); };
+const $imul = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a * b; if (r <= $MS && r >= -$MS) return r; } return $Iw(BigInt(a) * BigInt(b)); };
+const $ineg = (a) => (typeof a === 'number' ? -a : $Iw(-a));
+const $idiv = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { if (b === 0) throw $FAIL; return Math.trunc(a / b); } const B = BigInt(b); if (B === 0n) throw $FAIL; return $Iw(BigInt(a) / B); };
+const $imod = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { if (b === 0) throw $FAIL; return a % b; } const B = BigInt(b); if (B === 0n) throw $FAIL; return $In(BigInt(a) % B); };
+// contracts use mathematical integers, as the prover does: no wrapping, any size
+const $sadd = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a + b; if (r <= $MS && r >= -$MS) return r; } return $In(BigInt(a) + BigInt(b)); };
+const $ssub = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a - b; if (r <= $MS && r >= -$MS) return r; } return $In(BigInt(a) - BigInt(b)); };
+const $smul = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a * b; if (r <= $MS && r >= -$MS) return r; } return $In(BigInt(a) * BigInt(b)); };
+const $sneg = (a) => (typeof a === 'number' ? -a : $In(-a));
+const $sdiv = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { if (b === 0) throw $FAIL; return Math.trunc(a / b); } const B = BigInt(b); if (B === 0n) throw $FAIL; return $In(BigInt(a) / B); };
+const $i32 = (x) => (typeof x === 'bigint' ? Number(BigInt.asIntN(32, x)) : x);   // bit operations work on 32 bits
 const $div = (a, b) => { if (b === 0) throw $FAIL; return Math.trunc(a / b); };
 const $mod = (a, b) => { if (b === 0) throw $FAIL; return a % b; };
 const $eq = (a, b) => {
@@ -75,7 +94,7 @@ const $b = {
   print: (...a) => { $out(a.join(' ')); },
   len: (x) => x instanceof Map ? x.size : x.length,
   str: (x) => typeof x === 'string' ? x : $show(x),
-  int: (x) => typeof x === 'string' ? (Number.isNaN(parseInt(x)) ? 0 : parseInt(x)) : Math.trunc(x),
+  int: (x) => typeof x === 'string' ? (Number.isNaN(parseInt(x)) ? 0 : parseInt(x)) : typeof x === 'bigint' ? x : Math.trunc(x),
   float: (x) => Number(x),
   push: (a, v) => { if ($logs(a)) $L.push(() => { a.pop(); }); a.push(v); },
   now: () => (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000,
@@ -115,7 +134,9 @@ const $b = {
   code: (s) => { if (!s.length) throw $FAIL; return s.codePointAt(0); },
   repeat: (s, n) => s.repeat(Math.max(0, n)),
   to_int: (s) => { const t = s.trim().replace(/_/g, ''); if (!/^[-+]?(0x[0-9a-fA-F]+|0b[01]+|0o[0-7]+|[0-9]+)$/.test(t)) throw $FAIL;
-    const neg = t[0] === '-', u = t.replace(/^[-+]/, ''); const n = /^0[box]/.test(u) ? parseInt(u.slice(2), { b: 2, o: 8, x: 16 }[u[1]]) : parseInt(u, 10); return neg ? -n : n; },
+    const neg = t[0] === '-', u = t.replace(/^[-+]/, '');
+    if (u.length > 15) { const v = BigInt(u); return $Iw(neg ? -v : v); }   // exact past 2^53
+    const n = /^0[box]/.test(u) ? parseInt(u.slice(2), { b: 2, o: 8, x: 16 }[u[1]]) : parseInt(u, 10); return neg ? -n : n; },
   to_float: (s) => { const t = s.trim(); if (!/^[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$|^[-+]?(inf|nan)$/.test(t)) throw $FAIL;
     return /inf/.test(t) ? (t[0] === '-' ? -Infinity : Infinity) : /nan/.test(t) ? NaN : Number(t); },
   new_bytes: (n) => $new(new Uint8Array(Math.max(0, n))),
@@ -305,7 +326,8 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     const cpRet = (e) => V.needsCopyOnReturn(e) ? `$cp(${expr(e)})` : expr(e);
     function assign(s) {
       const t = s.target;
-      const rhs = (cur) => s.op === '=' ? cpVal(s.value) : `(${cur} ${s.op[0]} ${expr(s.value)})`;
+      const intOp = { '+': '$iadd', '-': '$isub', '*': '$imul' }[s.op[0]];
+      const rhs = (cur) => s.op === '=' ? cpVal(s.value) : (intOp && isInt(s.value) && (isInt(s.target) || (s.target.rec && s.target.rec.type && s.target.rec.type.k === 'int')) ? `${intOp}(${cur}, ${expr(s.value)})` : `(${cur} ${s.op[0]} ${expr(s.value)})`);
       if (t.kind === 'Ident' && s.op === '=' && (t.rec.inout || t.rec.byRef)) { emit(`$setall(${t.rec.js}, ${cpVal(s.value)});`); return; }
       if (t.kind === 'Ident') {
         const n = t.rec.js;
@@ -432,14 +454,21 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     let oldSnaps = new Map();
     const hasOld = (e) => JSON.stringify(e, (k, v) => (['rec', 'ty', 'scope', 'sig', 'fn', 'module', 'modRec', 'refs', 'resultRec'].includes(k) ? undefined : v)).includes('"kind":"Old"');
     const indexes = (e) => JSON.stringify(e, (k, v) => (['rec', 'ty', 'scope', 'sig', 'fn', 'module', 'modRec', 'refs', 'resultRec'].includes(k) ? undefined : v)).includes('"kind":"Index"');
-    const cond = (c) => (indexes(c.expr) ? `$cok(() => (${expr(c.expr)}))` : `(${expr(c.expr)})`);
+    let specMode = false;
+    const cond = (c) => {
+      const saved = specMode; specMode = true;
+      try { return indexes(c.expr) ? `$cok(() => (${expr(c.expr)}))` : `(${expr(c.expr)})`; } finally { specMode = saved; }
+    };
+    const isInt = (n) => !!(n && n.ty && n.ty.k === 'int');
     function expr(e) {
       switch (e.kind) {
-        case 'Num': return e.isFloat && Number.isInteger(e.value) ? e.value.toFixed(1) : String(e.value);
+        case 'Num':
+          if (!e.isFloat && e.raw && !Number.isSafeInteger(Number(e.raw.replace(/_/g, '')))) return `${BigInt(e.raw.replace(/_/g, ''))}n`;
+          return e.isFloat && Number.isInteger(e.value) ? e.value.toFixed(1) : String(e.value);
         case 'Str': return JSON.stringify(e.value);
         case 'Bool': return String(e.value);
         case 'Null': return 'null';
-        case 'Ident': return e.constInt ? (e.constInt[0] === '-' ? '(-9223372036854775808)' : '9223372036854775807') : e.constPI ? 'Math.PI' : e.builtin ? `$b.${e.name}`
+        case 'Ident': return e.constInt ? (e.constInt[0] === '-' ? '(-9223372036854775808n)' : '9223372036854775807n') : e.constPI ? 'Math.PI' : e.builtin ? `$b.${e.name}`
           : e.rec.kind === 'extern' ? (e.rec.fn.lib ? `$native(${JSON.stringify(e.name)}, ${JSON.stringify(e.rec.fn.lib)})` : `$host.${e.name}`) : e.rec.js;
         case 'Array': return `$new([${e.items.map(cpVal).join(', ')}])`;
         case 'StructLit': {
@@ -449,13 +478,16 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           return `((${e.fields.map(f => '$' + f.name).join(', ')}) => $new({ $s: ${JSON.stringify(e.name)}, ${e.order.filter(n => e.fields.some(f => f.name === n)).map(n => `${n}: $${n}`).join(', ')} }))(${e.fields.map(f => cpVal(f.value)).join(', ')})`;
         }
         case 'Ref': return expr(e.e);   // inout: the callee works on the caller's struct itself
-        case 'Unary': return `(${e.op}${expr(e.e)})`;
+        case 'Unary': return e.op === '-' && isInt(e.e) && isInt(e) ? `${specMode ? '$sneg' : '$ineg'}(${expr(e.e)})` : `(${e.op}${expr(e.e)})`;
         case 'Bin': {
           const a = expr(e.l), b = expr(e.r);
-          if (e.idiv) {
-            const safe = e.r.kind === 'Num' && e.r.value !== 0;
-            if (e.op === '/') return safe ? `Math.trunc(${a} / ${b})` : `$div(${a}, ${b})`;
-            return safe ? `(${a} % ${b})` : `$mod(${a}, ${b})`;
+          const P = specMode ? '$s' : '$i';
+          if (e.idiv) return e.op === '/' ? `${P}div(${a}, ${b})` : `$imod(${a}, ${b})`;
+          if (isInt(e.l) && isInt(e.r)) {
+            if (e.op === '+') return `${P}add(${a}, ${b})`;
+            if (e.op === '-') return `${P}sub(${a}, ${b})`;
+            if (e.op === '*') return `${P}mul(${a}, ${b})`;
+            if (['&', '|', '^', '<<', '>>'].includes(e.op)) return `($i32(${a}) ${e.op} $i32(${b}))`;
           }
           if (e.dyndiv) return `$ddiv(${a}, ${b})`;
           if (e.op === '==' || e.op === '!=') {

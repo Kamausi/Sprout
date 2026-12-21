@@ -45,8 +45,19 @@
     const INT_MIN = bv(-(2n ** 63n)), INT_MAX = bv(2n ** 63n - 1n);
     const inRange = (t) => `(and (<= ${INT_MIN} ${t}) (<= ${t} ${INT_MAX}))`;
     // truncating division and remainder (what CPUs and JS's Math.trunc do), on exact integers
-    const tdiv = (a, b) => `(ite (>= ${a} 0) (ite (> ${b} 0) (div ${a} ${b}) (- (div ${a} (- ${b})))) (ite (> ${b} 0) (- (div (- ${a}) ${b})) (div (- ${a}) (- ${b}))))`;
-    const trem = (a, b) => `(- ${a} (* ${b} ${tdiv(a, b)}))`;
+    // truncating division and remainder (what CPUs and JS's Math.trunc do), on exact integers:
+    // a = b*q + r with r on a's side of zero and |r| < |b|. With a constant b this is linear.
+    const divDefs = []; const divMemo = new Map();
+    const divmod = (a, b) => {
+      const key = a + ' / ' + b;
+      if (divMemo.has(key)) return divMemo.get(key);
+      const q = `|q.${uid++}|`, r = `|r.${uid++}|`;
+      const abs = (t) => `(ite (< ${t} 0) (- ${t}) ${t})`;
+      divDefs.push({ q, r, fact: `(=> (distinct ${b} 0) (and (= ${a} (+ (* ${b} ${q}) ${r})) (=> (>= ${a} 0) (>= ${r} 0)) (=> (< ${a} 0) (<= ${r} 0)) (< ${abs(r)} ${abs(b)})))` });
+      const out = { q, r }; divMemo.set(key, out); return out;
+    };
+    const tdiv = (a, b) => divmod(a, b).q;
+    const trem = (a, b) => divmod(a, b).r;
 
     function analyze(f, isMain) {
       const report = { name: isMain ? '(top level)' : f.name, line: f.line || 1, fn: f, obligations: [], notes: [], status: 'verified', endless: [] };
@@ -118,6 +129,12 @@
       function axioms(seed) {
         const out = [];
         let text = seed;
+        // definitions of division results this query mentions (their facts can mention more)
+        for (let round = 0, grew = true; grew && round < 6; round++) {
+          grew = false;
+          for (const d of divDefs) if (!d.used && (text.includes(d.q) || text.includes(d.r))) { d.used = true; out.push(d.fact); text += d.fact; grew = true; }
+        }
+        for (const d of divDefs) { d.used = false; if (text.includes(d.q) || text.includes(d.r)) { decls.set(d.q, 'Int'); decls.set(d.r, 'Int'); } }
         const has = (sym) => text.includes(sym);
         const done = new Set();
         const cands = () => {
@@ -212,9 +229,21 @@
           }
           case 'Bin': {
             if (e.op === '&&' || e.op === '||') {
-              // the right side is only evaluated when the left allows it (matters for reads in specs)
+              // the right side is only evaluated when the left allows it: in specs that guards reads,
+              // in code it guards overflow checks and what failure points teach
               const a = ev(e.l, st);
-              const b = ev(e.r, guarded(st, e.op === '&&' ? a : `(not ${a})`));
+              const g = e.op === '&&' ? a : `(not ${a})`;
+              if (st.spec) return `(${e.op === '&&' ? 'and' : 'or'} ${a} ${ev(e.r, guarded(st, g))})`;
+              const right = clone(st); right.pc.push(g); right.inOr = st.inOr;
+              right.failConds = st.failConds ? [] : null; right.undetermined = false;
+              const base = right.pc.length;
+              const b = ev(e.r, right);
+              const learned = right.pc.slice(base);
+              if (learned.length) st.pc.push(`(=> ${g} (and ${learned.join(' ')}))`);
+              if (st.failConds && right.failConds.length) st.failConds.push(`(=> ${g} (and ${right.failConds.join(' ')}))`);
+              if (right.undetermined) st.undetermined = true;
+              if (right.heap.e !== st.heap.e || right.heap.w.length !== st.heap.w.length || right.heap.l.length !== st.heap.l.length)
+                st.heap = epoch({ kind: 'choice', cond: g, a: right.heap, b: snapHeap(st.heap) });
               return `(${e.op === '&&' ? 'and' : 'or'} ${a} ${b})`;
             }
             const lt = e.l.ty, rt = e.r.ty;
@@ -473,7 +502,13 @@
               if (mentions(s.value, ['Bin'], ['/', '%'])) no(`'${s.name}' is ${V.showType(s.rec.type)}; only int and bool are verifiable yet`, s);
               return rest(st);            // a non-numeric local the proof never needs
             }
-            st.env.set(s.rec, ev(s.value, st)); return rest(st);
+            // a named value gets a symbol of its own, so products of it stay products of one thing
+            let t = ev(s.value, st);
+            if (!/^\|[^|]+\|$/.test(t) && !/^(\(- )?\d+\)?$/.test(t) && t !== 'true' && t !== 'false') {
+              const v = declare(sym(s.name), s.rec.type.k === 'bool' ? 'Bool' : 'Int');
+              st.pc.push(`(= ${v} ${t})`); t = v;
+            }
+            st.env.set(s.rec, t); return rest(st);
           }
           case 'Assign': {
             if (s.target.kind === 'Index') {
@@ -674,7 +709,8 @@
         for (const c of f.ensures || []) {
           const sub = clone(st); sub.spec = true; sub.heap = st.heap; if (f.resultRec) sub.env.set(f.resultRec, v);
           sub.old = { env: new Map([...init]), heap: heap0 };
-          oblige('ensures', c, st, clauseTerm(c, sub), { result: r });
+          const t = clauseTerm(c, sub);
+          oblige('ensures', c, sub, t, { result: r });
         }
       }
 
