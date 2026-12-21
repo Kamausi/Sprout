@@ -221,14 +221,14 @@
     const n = list.length, base = IMPORTS.length;
     const index = new Map(list.map((f, i) => [f, base + i]));
     const H = {}; // helper functions, after the shims
-    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk'];
+    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8'];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
     const env = { T, index, H, typeOf, sigOf, strs, outlined: [], outlinedBase: base + 2 * n + HELPERS.length };
     const imports = IMPORTS.map(([nm, ps, r]) => [...str('m'), ...str(nm), 0x00, ...uleb(typeOf(ps, r ? [r] : []))]);
     const helperTypes = {
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
-      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]],
+      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []],
     };
     const fbodies = [...list.map(f => body(f, env, { noChunk: !!opts.noChunk })), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
     const funcs = [
@@ -547,18 +547,23 @@
     // A call's type comes from the callee (a recursive call can be typed 'any' before the checker
     // has seen the function's end).
     const tyOf = (e) => e.wasmTy || (e.kind === 'Call' && !e.callee.builtin && crec(e.callee) && crec(e.callee).fn ? crec(e.callee).fn.sig.ret : e.ty);
-    // ---- memory: leaves are 8 bytes; int and float as f64, bool as 0.0 / 1.0 ----
+    // ---- memory: leaves are 8 bytes; int and float as f64, bool as 0.0 / 1.0. The elements of a
+    // [bool] are the exception: one byte each (leaf kind 'bit') ----
+    const BIT = [{ k: 'bit', path: [] }];
+    const elemLeaves = (at) => at.of.k === 'bool' ? BIT : T.flat(at.of);
     const MA = (off) => [3, ...uleb(off)];
     const loadLeaf = (addr, off, k) => {
+      if (k === 'bit') { get(addr); op(0x2d, 0, ...uleb(off)); return; }
       get(addr); op(0x2b, ...MA(off));
       if (k === 'int') op(0xb0); else if (k === 'bool') op(0x44, ...f64(0), 0x62);
     };
     const toMem = (k) => { if (k === 'int') op(0xb9); else if (k === 'bool') op(0xb8); };
     const storeLeaf = (addr, off, k, val, log) => {      // val: a local holding the value
-      if (log) { gget(G_D); op(0x04, EMPTY); labels.push(null); get(addr); if (off) op(0x41, ...sleb(off), 0x6a); call(H.log64); end(); }
+      if (log) { gget(G_D); op(0x04, EMPTY); labels.push(null); get(addr); if (off) op(0x41, ...sleb(off), 0x6a); call(k === 'bit' ? H.log8 : H.log64); end(); }
+      if (k === 'bit') { get(addr); get(val); op(0x3a, 0, ...uleb(off)); return; }
       get(addr); get(val); toMem(k); op(0x39, ...MA(off));
     };
-    const arrStride = (t) => T.flat(t.of).length * 8;
+    const arrStride = (t) => t.of.k === 'bool' ? 1 : T.flat(t.of).length * 8;
     // element address of a[i]: fails when i is out of range
     const elemAddr = (arrLocal, idxLocal, stride, a) => {
       get(idxLocal); get(arrLocal); op(0x28, 2, 0, 0xad, 0x54);   // i <u len
@@ -585,7 +590,7 @@
       if (e.kind === 'Index') {
         const al = newLocal(I32), il = newLocal(I64), addr = newLocal(I32), stride = arrStride(e.obj.ty);
         expr(e.obj); set(al); expr(e.idx); set(il);
-        return { base: { addr, resolve() { elemAddr(al, il, stride, addr); } }, off: 0, leaves: T.flat(e.obj.ty.of) };
+        return { base: { addr, resolve() { elemAddr(al, il, stride, addr); } }, off: 0, leaves: elemLeaves(e.obj.ty) };
       }
       throw new Error('wasm: place ' + e.kind);
     }
@@ -649,7 +654,7 @@
           return;
         }
         case 'Array': {
-          const et = ty.of, stride = arrStride(ty), ets = T.tys(et), leaves = T.flat(et);
+          const et = ty.of, stride = arrStride(ty), ets = T.tys(et), leaves = elemLeaves(ty);
           const a = newLocal(I32), vals = temps(ets);
           op(0x41, ...sleb(e.items.length), 0x41, ...sleb(stride)); call(H.newarr); set(a);
           const d = newLocal(I32); get(a); op(0x28, 2, 8); set(d);
@@ -862,7 +867,7 @@
         if (refCall(e, ts)) return;
         if (n === 'len') { expr(args[0]); op(0x28, 2, 0, 0xad); return; }
         if (n === 'push') {
-          const at = args[0].ty, stride = arrStride(at), leaves = T.flat(at.of);
+          const at = args[0].ty, stride = arrStride(at), leaves = elemLeaves(at);
           const a = newLocal(I32), vals = temps(T.tys(at.of));
           expr(args[0]); set(a); as(args[1], T.tys(at.of)); popTo(vals);
           const p = newLocal(I32);
@@ -878,10 +883,10 @@
           gget(G_D); op(0x04, EMPTY); labels.push(null); get(a); call(H.log32); end();
           get(a); get(len); op(0x41, 1, 0x6b); tee(len); op(0x36, 2, 0);
           get(a); op(0x28, 2, 8); get(len); op(0x41, ...sleb(stride), 0x6c, 0x6a); set(p);
-          readPlace(memPlace(p, T.flat(at.of))); return;
+          readPlace(memPlace(p, elemLeaves(at))); return;
         }
         if (n === 'array') {
-          const at = e.ty, stride = arrStride(at), leaves = T.flat(at.of), ets = T.tys(at.of);
+          const at = e.ty, stride = arrStride(at), leaves = elemLeaves(at), ets = T.tys(at.of);
           const nl = newLocal(I64), a = newLocal(I32), vals = temps(ets), p = newLocal(I32), stop = newLocal(I32);
           as(args[0], I64); set(nl); as(args[1], ets); popTo(vals);
           // n < 0 makes an empty array; more than memory can hold reruns on JavaScript
@@ -889,6 +894,7 @@
           get(nl); op(0x42, ...sleb64(2 ** 28), 0x55); bailIf();
           get(nl); op(0xa7, 0x41, ...sleb(stride)); call(H.newarr); set(a);
           get(a); op(0x28, 2, 8); tee(p); get(nl); op(0xa7, 0x41, ...sleb(stride), 0x6c, 0x6a); set(stop);
+          if (stride === 1) { get(p); get(vals[0]); get(nl); op(0xa7, 0xfc, 11, 0); get(a); return; }   // memory.fill
           block([], 'fill'); op(0x03, EMPTY); labels.push(null);
           get(p); get(stop); op(0x4f, 0x0d, ...uleb(depthTo('fill')));
           leaves.forEach((l, k) => storeLeaf(p, 8 * k, l.k, vals[k], false));
@@ -1042,7 +1048,7 @@
         return { v, h };
       }
       // over an array: the length and data are read again each round, as JavaScript's for-of does
-      const at = s.iter.ty, stride = arrStride(at), leaves = T.flat(at.of);
+      const at = s.iter.ty, stride = arrStride(at), leaves = elemLeaves(at);
       const a = newLocal(I32), i = newLocal(I32), addr = newLocal(I32);
       expr(s.iter); set(a); op(0x41, 0); set(i);
       if (s.byRef) slot.set(s.rec, { ref: { arr: a, idx: i, stride } });
@@ -1233,12 +1239,12 @@
         get(0); op(0x28, 2, 8); get(2); get(1); op(0x6c); op(0x6a);
         break;
       }
-      case 'log64': case 'log32': {   // (address): remember what's there before it changes
+      case 'log64': case 'log32': case 'log8': {   // (address): remember what's there before it changes
         gget(G_LOG); i32(LOG_END); op(0x4f); op(0x04, EMPTY); call(IMP.bail); op(0x00, 0x0b);   // log full: rerun on JS
         gget(G_LOG); get(0); op(0x36, 2, 0);
-        gget(G_LOG); i32(name === 'log64' ? 0 : 1); op(0x36, 2, 4);
+        gget(G_LOG); i32({ log64: 0, log32: 1, log8: 2 }[name]); op(0x36, 2, 4);
         gget(G_LOG); get(0);
-        if (name === 'log64') op(0x2b, 3, 0); else op(0x28, 2, 0, 0xb8);
+        if (name === 'log64') op(0x2b, 3, 0); else if (name === 'log8') op(0x2d, 0, 0, 0xb8); else op(0x28, 2, 0, 0xb8);
         op(0x39, 3, 8);
         gget(G_LOG); i32(16); op(0x6a); gset(G_LOG);
         break;
@@ -1250,7 +1256,11 @@
         gget(G_LOG); i32(16); op(0x6b); tee(1); gset(G_LOG);
         get(1); op(0x28, 2, 4);
         op(0x04, EMPTY);
+        get(1); op(0x28, 2, 4); i32(2); op(0x46, 0x04, EMPTY);
+        get(1); op(0x28, 2, 0); get(1); op(0x2b, 3, 8, 0xab); op(0x3a, 0, 0);
+        op(0x05);
         get(1); op(0x28, 2, 0); get(1); op(0x2b, 3, 8, 0xab); op(0x36, 2, 0);
+        op(0x0b);
         op(0x05);
         get(1); op(0x28, 2, 0); get(1); op(0x2b, 3, 8); op(0x39, 3, 0);
         op(0x0b);
@@ -1457,13 +1467,13 @@ const $wasmInit = async (b64, strs) => {
     tx_enter: () => $enter(), tx_ok: () => $ok(), tx_undo: (mk) => $undo(mk) };
   try { const x = (await WebAssembly.instantiate($b64(b64), { m })).instance.exports; $wa.x = x; $wa.mem = x.mem; $wa.view(); return x; } catch (e) { return null; }
 };
-// Arrays cross into WebAssembly memory as {len, cap, data} + 8 bytes per number (bools as 0 / 1).
-const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { calls: 0, bails: 0 }, buf: null, F: null, I: null, strs: [], bad: 0,
+// Arrays cross into WebAssembly memory as {len, cap, data} + 8 bytes per number, or 1 per bool.
+const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { calls: 0, bails: 0 }, buf: null, F: null, I: null, U: null, strs: [], bad: 0,
   commit(d0) { while ($D > d0) $ok(); },   // the call's own transaction, and any a return left open
   rollback(d0, m0) { while ($L.length > m0) $L.pop()(); while ($D > d0) { $TX = $S.pop(); $D--; } if ($D === 0) $L.length = 0; $why = null; this.bad = 0; },
-  view() { const b = this.mem.buffer; if (b !== this.buf) { this.buf = b; this.F = new Float64Array(b); this.I = new Int32Array(b); } },
+  view() { const b = this.mem.buffer; if (b !== this.buf) { this.buf = b; this.F = new Float64Array(b); this.I = new Int32Array(b); this.U = new Uint8Array(b); } },
   room(end) { const have = this.mem.buffer.byteLength; if (end > have) this.mem.grow(Math.ceil((end - have) / 65536)); this.view(); },
-  L: { float: { n: 1 }, int: { n: 1, int: true }, bool: { n: 1, bool: true } },
+  L: { float: { n: 1 }, int: { n: 1, int: true }, bool: { n: 1 / 8, bool: true } },
   copyIn(a, h, L) {
     const n = a.length, data = h + 16, end = data + n * L.n * 8;
     if (end > 2 ** 31) return -1;
@@ -1471,7 +1481,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
     const I = this.I, F = this.F, o = data / 8;
     I[h / 4] = n; I[h / 4 + 1] = n; I[h / 4 + 2] = data;
     if (L.put) { for (let i = 0; i < n; i++) if (!L.put(F, o + i * L.n, a[i])) return -1; }
-    else if (L.bool) { for (let i = 0; i < n; i++) { const v = a[i]; if (v === true) F[o + i] = 1; else if (v === false) F[o + i] = 0; else return -1; } }
+    else if (L.bool) { const U = this.U; for (let i = 0; i < n; i++) { const v = a[i]; if (v === true) U[data + i] = 1; else if (v === false) U[data + i] = 0; else return -1; } }
     else { for (let i = 0; i < n; i++) { const v = a[i]; if (typeof v !== 'number') return -1; F[o + i] = v; } if (L.int && !this.x.chk(data, n)) return -1; }
     return (end + 15) & ~15;
   },
@@ -1481,7 +1491,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
     const keep = Math.min(n, a.length);
     if (L.set) { for (let i = 0; i < keep; i++) L.set(a[i], F, o + i * L.n); for (let i = keep; i < n; i++) a[i] = L.get(F, o + i * L.n); }
     else if (L.get) for (let i = 0; i < n; i++) a[i] = L.get(F, o + i * L.n);
-    else if (L.bool) for (let i = 0; i < n; i++) a[i] = F[o + i] !== 0;
+    else if (L.bool) { const U = this.U, d = I[p / 4 + 2]; for (let i = 0; i < n; i++) a[i] = U[d + i] !== 0; }
     else for (let i = 0; i < n; i++) a[i] = F[o + i];
     a.length = n;
   },
@@ -1489,7 +1499,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
     for (const [q, a] of args) if (q === p) return a;
     const I = this.I, F = this.F, n = I[p / 4], o = I[p / 4 + 2] / 8, a = new Array(n);
     if (L.get) for (let i = 0; i < n; i++) a[i] = L.get(F, o + i * L.n);
-    else if (L.bool) for (let i = 0; i < n; i++) a[i] = F[o + i] !== 0;
+    else if (L.bool) { const U = this.U, d = I[p / 4 + 2]; for (let i = 0; i < n; i++) a[i] = U[d + i] !== 0; }
     else for (let i = 0; i < n; i++) a[i] = F[o + i];
     return $new(a);
   } };`;

@@ -90,7 +90,8 @@ w('**Startup and builds.** Sprout compiles a program in ' +
   f"5–15 ms (excluded above, and shown by `benchmarks/sprout_run.js`). Node starts in {M['node_startup_ms']:.0f} ms "
   "(included above for Sprout JS/mixed and for Node). A native Sprout build (Sprout to LLVM IR, then clang) took "
   f"{M['build_ms']['Sprout native fib']:,.0f} ms for fib, against {M['build_ms']['C fib']:,.0f} ms for C, "
-  f"{M['build_ms']['Go fib']:,.0f} ms for Go and {M['build_ms']['Rust fib']:,.0f} ms for Rust.\n")
+  f"{M['build_ms']['Go fib']:,.0f} ms for Go and {M['build_ms']['Rust fib']:,.0f} ms for Rust. The first build on a machine also "
+  "compiles Sprout's C runtime, about 0.7 s, which is then cached.\n")
 
 w('### Found and fixed while running these\n')
 w('The first run of this comparison found Sprout far slower than it should be. Each cause was fixed in the')
@@ -118,6 +119,7 @@ w('- **Typed array access (JS).** Every index went through one generic helper sh
 w('  can\'t specialize. Typed arrays with int indexes now use their own path, with the write inlined.')
 w('- **One byte per flag (native).** A `[bool]` took 8 bytes per element, so sieve\'s 20 million flags were')
 w('  160 MB and the run was limited by memory. They now take 20 MB, as in C.')
+w('- **One byte per flag (WebAssembly).** The same change there took mixed-mode sieve from 784 ms.')
 w('- **Long WebAssembly loops (mixed).** See above; nbody took 1,018 ms before and mandelbrot 308.')
 w('- **`array(n, v)` (JS)** filled 20 million slots through a per-element callback; plain values now use `fill`.\n')
 
@@ -176,9 +178,10 @@ w('proof at all, at the speed cost shown above. Rust debug builds also panic on 
 w('release builds wrap, as tested here). And the prover isn\'t free: it proves what it can and reports what it')
 w('can\'t, so the guarantees cover the functions it verifies, not every program automatically.\n')
 
+w('Verse is compared separately, from its documentation: [verse.md](verse.md).\n')
 w('## Next\n')
-w('- Sieve on the JS and WebAssembly backends, the largest gap to plain JavaScript. `[bool]` still takes')
-w('  more than a byte per flag there; packing it is the first thing to try.')
+w('- nbody, the only program well behind C natively.')
+w('- `[bool]` in the plain JS backend is an ordinary array, the largest gap to hand-written JavaScript.')
 w('- The JS backend\'s remaining gap: exact-int helpers in hot loops could be dropped where the prover')
 w('  shows an int stays within 2^53.\n')
 w(f"_Toolchains: {', '.join(M['versions'].values())}._")

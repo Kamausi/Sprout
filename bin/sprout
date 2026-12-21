@@ -1,0 +1,67 @@
+#!/usr/bin/env node
+// The Sprout command line. Everything but `build` needs only Node; `build` also needs clang.
+'use strict';
+const fs = require('fs'), path = require('path'), cp = require('child_process');
+const S = require(path.join(__dirname, '..', 'src', 'load.js'));
+const USAGE = `sprout ${S.version}
+
+  sprout run file.sp [--js]            run it (typed code as WebAssembly; --js: JavaScript only)
+  sprout build file.sp [-o name]       make a native executable (needs clang)
+  sprout check file.sp                 report errors without running
+  sprout verify file.sp [--all]        prove contracts, overflow safety and termination
+  sprout fmt file.sp [--check]         format in place (--check: only say if it would change)
+  sprout version`;
+const die = (msg, code = 1) => { console.error(msg); process.exit(code); };
+const [cmd, ...rest] = process.argv.slice(2);
+if (cmd === 'version' || cmd === '--version') { console.log(S.version); process.exit(0); }
+if (!cmd || cmd === 'help' || cmd === '--help') { console.log(USAGE); process.exit(0); }
+if (!['run', 'build', 'check', 'verify', 'fmt'].includes(cmd)) die(`unknown command: ${cmd}\n\n${USAGE}`);
+
+const has = (f) => rest.includes(f);
+let out = null;
+const oi = rest.indexOf('-o');
+if (oi >= 0) { out = rest[oi + 1]; if (!out) die('-o needs a name'); rest.splice(oi, 2); }
+const known = { run: ['--js'], build: [], check: [], verify: ['--all', '--js', '--z3'], fmt: ['--check'] }[cmd];
+const bad = rest.find((a) => a.startsWith('-') && !known.includes(a));
+if (bad) die(`sprout ${cmd} has no option ${bad}`);
+const files = rest.filter((a) => !a.startsWith('-'));
+if (files.length !== 1) die(`sprout ${cmd} takes one file\n\n${USAGE}`);
+const file = files[0];
+if (cmd === 'verify') process.exit(cp.spawnSync(process.execPath, [path.join(__dirname, 'sprout-verify'), file, ...rest.filter((a) => a !== file)], { stdio: 'inherit' }).status ?? 1);
+let src;
+try { src = fs.readFileSync(file, 'utf8'); } catch (e) { die(`can't read ${file}: ${e.code || e.message}`); }
+
+if (cmd === 'fmt') {
+  const f = S.format(src);
+  if (has('--check')) { if (f !== src) die(`${file} isn't formatted`); } else if (f !== src) fs.writeFileSync(file, f);
+  process.exit(0);
+}
+
+// `import name` finds name.sp beside the program; paths in the program are relative to where it runs
+const dir = path.dirname(path.resolve(file)), modules = {};
+for (const n of fs.readdirSync(dir)) if (n.endsWith('.sp') && n !== path.basename(file)) { try { modules[n.slice(0, -3)] = fs.readFileSync(path.join(dir, n), 'utf8'); } catch {} }
+const read = (p) => { try { return new Uint8Array(fs.readFileSync(p)); } catch { return null; } };
+const disk = {
+  read, exists: (p) => fs.existsSync(p), write: (p, d) => fs.writeFileSync(p, d),
+  open(p) {
+    let fd; try { fd = fs.openSync(p, 'r'); } catch { return null; }
+    return { read: (n) => new Promise((ok, no) => { const b = new Uint8Array(n); fs.read(fd, b, 0, n, null, (e, k) => e ? no(e) : ok(b.subarray(0, k))); }), close() { if (fd !== null) { fs.closeSync(fd); fd = null; } } };
+  },
+};
+const showErrors = (errs) => { for (const e of errs) console.error(S.report(src, e, path.basename(file), modules) + '\n'); process.exit(1); };
+const opts = { official: true, modules, readFile: read };
+
+if (cmd === 'run') {
+  S.run(src, { ...opts, fs: disk, wasm: has('--js') ? false : undefined })
+    .then((r) => { if (r.errors.length) showErrors(r.errors); }, (e) => die(String((e && e.message) || e), 3));
+} else {
+  const c = S.compile(src, opts);
+  if (c.errors.length) showErrors(c.errors);
+  if (cmd === 'build') {
+    const rep = S.nativeReport(c.ast);
+    if (!rep.ok) die(`${file} can't be built natively yet: ${rep.reason}\n(sprout run ${file} still works)`, 2);
+    const exe = out || path.basename(file, '.sp');
+    try { require('../src/native.js').buildNative(S, rep, exe); } catch (e) { die(e.message); }
+    console.log(`built ${exe}`);
+  }
+}

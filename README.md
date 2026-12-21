@@ -74,14 +74,16 @@ The compiled standard library also includes `bin`, `csv`, `json` and `zlib`.
 Six programs in Sprout, C, Rust, Go, Java, JavaScript and Python, plus the same four bugs in
 each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/`):
 
-- **Native Sprout runs in C's range** (up to 1.3× its time) on fib, sieve, mandelbrot, quicksort
-  and words, with bounds checks on. nbody takes 1.8× C's time.
-- **The JS backend**, which needs no install, runs within 1–2× of hand-written JavaScript, except
-  sieve (4.3×), and is 4–80× faster than Python.
-- **Mixed (WebAssembly) mode** is within 5% of the JS backend or faster on all six.
+- **Native Sprout runs at C's speed** (within 10%) on fib, sieve, mandelbrot and words, with bounds
+  checks on. quicksort takes 1.5× C's time and nbody 1.9×.
+- **In the browser or Node**, with nothing to install, typed code runs as WebAssembly:
+  0.7–1.8× the time of hand-written JavaScript, and 3–71× faster than Python.
 - **Bugs:** out-of-bounds indexing and division by zero don't compile until the code says what
   happens; overflow and a never-ending loop get a counterexample from the prover. The other
   languages crash, hang or print a wrong answer at run time.
+
+- **Verse** (Epic's language, and the source of Sprout's failure model) can't be run outside
+  Fortnite's editor, so it's compared from its documentation: [docs/verse.md](docs/verse.md).
 
 ## Try it
 
@@ -91,8 +93,10 @@ each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/
 
 ```
 node -e "require('./src/load.js').run(require('fs').readFileSync('examples/06.sp', 'utf8'))"
-bin/sprout-verify examples/verify/arrays.sp
-bin/sprout-verify benchmarks/bugs/overflow.sp --all   # check every function, contracts or not
+bin/sprout run examples/00.sp
+bin/sprout build examples/00.sp -o hello                   # a native executable (needs clang)
+bin/sprout verify examples/verify/arrays.sp
+bin/sprout verify benchmarks/bugs/overflow.sp --all   # check every function, contracts or not
 ```
 
 - **Native builds** need clang. Without it, typed code still compiles to WebAssembly.
@@ -104,7 +108,8 @@ bin/sprout-verify benchmarks/bugs/overflow.sp --all   # check every function, co
 | `src/` | The compiler: lexer, parser, checker, JS / WebAssembly / LLVM backends, comptime, formatter, linter, verifier (`verify.js`) and solver (`smt.js`) |
 | `src/stdlib_bundle.js` | The compiled standard library and official packages, with sample files |
 | `std/` | Standard modules written as Sprout files, all proven |
-| `bin/sprout-verify` | The prover on the command line |
+| `bin/sprout` | The command line: `run`, `build`, `check`, `verify`, `fmt` |
+| `bin/sprout-verify` | The prover on its own (`sprout verify` calls it) |
 | `examples/` | Example programs; `examples/verify/` are the contract examples |
 | `playground/` | `build.py` makes `index.html` from `template.html` and the sources |
 | `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript and Python; `report.py` writes `docs/benchmarks.md` |

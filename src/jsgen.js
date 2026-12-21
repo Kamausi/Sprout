@@ -424,7 +424,12 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           }
           const v = fresh('v');
           emit(`let ${v};`);
-          const f = transaction(() => emit(`${v} = ${expr(e.cond)};`), undefined, e.cond);
+          let f; const q = e.cond;
+          if (q.kind === 'Index' && dense(q) && readOnly(q.obj) && readOnly(q.idx)) {   // `if xs[i]`: a bounds test, no exception
+            f = fresh('f'); const o = fresh('o'), i = fresh('i');
+            emit(`let ${f} = false; const ${o} = ${expr(q.obj)}, ${i} = ${expr(q.idx)};`);
+            emit(`if (${i} >= 0 && ${i} < ${o}.length) ${v} = ${o}[${i}]; else ${f} = true;`);
+          } else f = transaction(() => emit(`${v} = ${expr(e.cond)};`), undefined, e.cond);
           const ok = e.bind ? `!${f}` : `!${f} && ${v}`;
           emit(`if (${ok}) {`); ind++;
           if (e.bind) emit(`const ${declare(e.rec)} = ${V.needsCopy(e.cond) ? `$cp(${v})` : v};`);

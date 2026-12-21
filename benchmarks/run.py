@@ -34,6 +34,7 @@ def best(cmd, runs, timeout, inproc=None):
     return min(times), out
 def build():
     log = {}
+    sh(['node', f'{B}/sprout_run.js', f'{B}/programs/fib.sp', 'native'])   # fill the runtime cache: every build after the first ever
     for p in PROGRAMS:
         t0 = time.perf_counter(); r = sh(['clang', '-O2', '-march=native', '-ffp-contract=off', '-o', f'{BIN}/c_{p}', f'{O}/{p}.c', '-lm']); log[('C', p)] = (time.perf_counter() - t0) * 1000
         t0 = time.perf_counter(); sh(['rustc', '-C', 'opt-level=3', '-C', 'target-cpu=native', '-o', f'{BIN}/rs_{p}', f'{O}/{p}.rs']); log[('Rust', p)] = (time.perf_counter() - t0) * 1000

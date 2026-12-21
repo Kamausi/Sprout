@@ -71,6 +71,27 @@ function native(code) {
     if (!unproven && !skipped && ends) pass++;
     else { fail++; console.log(`FAIL std/${f}: ${unproven} unproven, ${skipped} not verifiable, ${v.gen.fns.length - v.ending} not proven to terminate\n` + v.lines.map((l) => l.text).join('\n')); }
   }
+  // ---- the command line: the same program run and built must print the same; bad input exits non-zero
+  {
+    const cp = require('child_process'), os = require('os'), d = fs.mkdtempSync(path.join(os.tmpdir(), 'sprout-cli-'));
+    const bin = path.join(__dirname, '..', 'bin', 'sprout');
+    const cli = (...a) => { const r = cp.spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8', cwd: d, env: { ...process.env, SPROUT_CACHE: path.join(d, 'cache') } }); return { code: r.status, out: r.stdout, err: r.stderr }; };
+    const expect = (name, ok, r) => { if (ok) pass++; else { fail++; console.log(`FAIL cli: ${name}\n${JSON.stringify(r)}`); } };
+    fs.writeFileSync(path.join(d, 'shapes.sp'), 'fn area(w: int, h: int) -> int { w * h }\n');
+    fs.writeFileSync(path.join(d, 'main.sp'), 'import shapes\nprint(shapes.area(6, 7))\nwrite_file("note.txt", "hi")\nprint(text(read_file("note.txt")) or "none", exists("nope.txt"))\n');
+    fs.writeFileSync(path.join(d, 'bad.sp'), 'print(1 +)\n');
+    fs.writeFileSync(path.join(d, 'over.sp'), 'fn avg(a: int, b: int) -> int <pure> { (a + b) / 2 }\nprint(avg(1, 3))\n');
+    let r = cli('run', 'main.sp'); expect('run', r.code === 0 && r.out === '42\nhi false\n', r);
+    r = cli('check', 'bad.sp'); expect('check reports errors', r.code === 1 && /unexpected/.test(r.err), r);
+    r = cli('verify', 'over.sp', '--all'); expect('verify finds overflow', r.code === 1 && /overflow/.test(r.out), r);
+    r = cli('run', 'gone.sp'); expect('missing file', r.code === 1 && /can't read/.test(r.err), r);
+    r = cli('nonsense'); expect('unknown command', r.code === 1, r);
+    if (cp.spawnSync('clang', ['--version']).status === 0) for (const k of ['first build', 'cached build']) {
+      r = cli('build', 'main.sp', '-o', 'prog'); const x = cp.spawnSync(path.join(d, 'prog'), { encoding: 'utf8', cwd: d });
+      expect(k, r.code === 0 && x.stdout === '42\nhi false\n', { r, out: x.stdout });
+    }
+    fs.rmSync(d, { recursive: true, force: true });
+  }
   console.log(`${pass} passed, ${fail} failed${hasClang ? '' : ' (no clang: native builds skipped)'}`);
   process.exit(fail ? 1 : 0);
 })();
