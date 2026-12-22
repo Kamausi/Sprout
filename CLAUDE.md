@@ -57,6 +57,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/fastloops_fuzz.js` | `fastloops.js`, or loops over arrays in either backend (`NATIVE=0` runs only WebAssembly, and is quick) |
 | `tests/contracts_fuzz.js` | contracts, `old(...)`, or how `return`, `break` and `continue` leave a `try` |
 | `tests/nested_fuzz.js` | how arrays go in and out of WebAssembly, arrays inside structs, enums or arrays, `sort` there |
+| `tests/fails_fuzz.js` | failing calls that are caught, the undo log, `inout` and `for &` |
 | `tests/loops_fuzz.js` | the never-ending-loop check |
 | `tests/floats.js` | how floats print |
 | `tests/library.js`, `tests/std_property.js` | the library |

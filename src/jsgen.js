@@ -299,6 +299,9 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
       } else stmt(last);
     }
 
+    // Can compiled code put a new struct of this type where one was? (see `swaps` in wasm.js)
+    const replaced = (t) => !!(t && t.k === 'struct' && prog.wasm && prog.wasm.bytes && prog.wasm.swaps.has(t.name));
+
     function stmt(s) {
       switch (s.kind) {
         case 'Fn': {
@@ -307,6 +310,11 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             // Mixed mode: call the WebAssembly version; untyped callers passing other values get the JS one.
             pushLines(V.wasmWrapper(s, name, prog.wasm.types).split('\n'));
             name += '$js';
+          }
+          if (s.params.some(p => p.inout && replaced(p.type))) {
+            const isAsync = suspends(s.sig), ps = [...(isAsync ? ['$t'] : []), ...s.params.map((p, i) => `a${i}`)].join(', ');
+            emit(`${isAsync ? 'async ' : ''}function ${name}(${ps}) { $wa.held++; try { return ${isAsync ? 'await ' : ''}${name}$held(${ps}); } finally { $wa.held--; } }`);
+            name += '$held';
           }
           const live = (cs) => (cs || []).filter(c => !c.proven);
           if (!live(s.requires).length && !live(s.ensures).length) { pushLines(fnText(name, s.params, s.body, s.sig.ret, suspends(s.sig))); return; }
@@ -384,11 +392,13 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           blockStmts(s.body); ind--; emit('}'); return;
         }
         case 'For': {
+          const held = s.byRef && replaced(s.rec.type);
           if (s.iter.kind === 'Range') {
             const lo = expr(s.iter.lo), hi = expr(s.iter.hi), h = fresh('h');
             const v = declare(s.rec);
             emit(`for (let ${v} = ${lo}, ${h} = ${hi}; ${v} < ${h}; ${v}++) {`);
           } else {
+            if (held) { emit('$wa.held++; try {'); ind++; }
             const it = s.iter.ty && s.iter.ty.k;
             const src = it === 'arr' || it === 'str' || it === 'bytes' ? expr(s.iter) : `$iter(${expr(s.iter)})`;
             const copy = !s.byRef && V.mayHoldStruct(s.rec.type) && V.mayMutate(s.body);
@@ -397,7 +407,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           }
           ind++; tick();
           for (const iv of (s.invariants || []).filter(c => !c.proven)) emit(`if (!${cond(iv)}) $contract('invariant', '', ${JSON.stringify(iv.text)}, ${iv.line});`);
-          blockStmts(s.body); ind--; emit('}'); return;
+          blockStmts(s.body); ind--; emit('}'); if (held) { ind--; emit('} finally { $wa.held--; }'); } return;
         }
         case 'ExprStmt': {
           const e = s.expr;

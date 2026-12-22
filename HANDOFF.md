@@ -2,7 +2,7 @@
 
 Written 22 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 163 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 167 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 
 ## Speed today
@@ -21,6 +21,10 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 
 ## Done most recently
 
+- **Failures handled on the spot now compile to WebAssembly:** `f(x) or 0`, `if let`, and calls inside `try`, at any depth. Side by side, before and after: a lookup with `or` 451 to 90 ms (JavaScript 274), a `try` that undoes its writes 373 to 35, recursion that fails 78 to 9. `matrix.det` on its own got slower (about 75 to 100 ms; JavaScript takes 1100): its writes are now recorded one by one so that a failure can undo them.
+- The undo log grows when it needs to, instead of starting the whole call again on JavaScript at 65,536 writes. Loops that write a list many times over record the whole list once and then run at full speed.
+- Fixed three kinds of wrong answer, all older than this change (`examples/40.sp`): in WebAssembly, passing `&ps[0]` together with `ps`, or the same struct twice, gave the function two copies; an element replaced while someone held the old one by reference (`&ps[0]`, `for &x in ps`) stayed connected to it; and on JavaScript, undoing a list replaced its structs, so an outer undo missed them.
+- `tests/fails_fuzz.js`: random programs that fail and are caught, plus a small program for each condition above.
 - WebAssembly now handles arrays inside structs, enums and other arrays, and `sort()` of numbers and bools. An array held in two places is copied in once, so it stays one array. A test doing `matrix.det` and `matrix.mul` on a 150 by 150 matrix went from 1050 ms on JavaScript to about 125.
 - Copying arrays in for each call could cost far more than the call: reading one row of a big grid in a loop was up to 80 times slower than plain JavaScript for a flat array, and thousands of times for a nested one. Each function now times one call in 8 (`meter` in `src/wasm.js`) and leaves the next calls to JavaScript when copying dominates.
 - Passing the same array twice no longer sends the call to JavaScript.
@@ -42,12 +46,11 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 
 ## Next, in order
 
-1. **A failing call handled on the spot, in WebAssembly.** `f(x) or 0`, or `f(x)` inside `try`, keeps the whole function on JavaScript when `f` can fail. It's very common in Sprout code, and still holds back `matrix.mul` and `matrix.det` (their inner loops are compiled).
-2. **words in WebAssembly (1.2×), now the only one slower than hand-written JavaScript.** `run` stays on JavaScript because arrays of strings aren't supported there.
-3. **Prove more.** Floats and structs can't be verified yet, so three library modules check their contracts at runtime.
-4. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
-5. **More library:** FFT, primes.
-6. **Loops with one guarded index.** `if x > 0 { g[i - 1] }` makes the whole nest take the checked copy, on both backends, because the analysis ignores the `if`. Common in grid code; the gain isn't measured.
+1. **words in WebAssembly (1.2×), now the only one slower than hand-written JavaScript.** `run` stays on JavaScript because arrays of strings aren't supported there.
+2. **Prove more.** Floats and structs can't be verified yet, so three library modules check their contracts at runtime.
+3. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
+4. **More library:** FFT, primes.
+5. **Loops with one guarded index.** `if x > 0 { g[i - 1] }` makes the whole nest take the checked copy, on both backends, because the analysis ignores the `if`. Common in grid code; the gain isn't measured.
 
 ## Already settled: don't redo
 
@@ -59,6 +62,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 - Native can't build: untyped code, `<suspends>` functions (`sync`, `race`, `spawn`), closures, `open`. It says why, and `sprout run` still works.
 - A contract that uses `old(...)`, `forall`, `exists` or reads an array blocks a native build until it's proven. WebAssembly now runs them, so the same could be done natively.
 - `stats.quantile` and `stats.median` now run in WebAssembly but take the same time as on JavaScript: the sort is nearly all of it, and it's the same sort.
+- A call that passes `&ps[i]` along with a list that could hold the same struct stays on JavaScript, and so does a `for &x in ps` that replaces elements of `ps`'s type.
 - `old(xs[i])` inside a `forall` keeps a function on JavaScript.
 - Not in this repo: the package commands (`sprout add`, test, bench), the VS Code extension, sources for the bundled packages.
 - The Verse comparison (`benchmarks/verse/`) has never been compiled: it needs Fortnite's editor.

@@ -35,6 +35,9 @@
   // Returns null, or:
   //   known    [{ n: index node, lo(w), hi(w) }]: functions that work out the ends with the emitter w
   //   arrays   every array indexed by name that is the same array throughout; writes: which arrays are written
+  //   covers   every write goes to an element of one of `writes`, so recording those arrays can undo the nest
+  //   rounds   the range loops that every round goes through, one inside the other: [{ lo, hi }] as above
+  //            (at most this many rounds; null when it isn't known, or something could leave early)
   //   finish(w)  what the counting loops need tested; returns the ones that always move
   //   nsw      (filled in as the ends are worked out) operations that can't overflow in the unchecked copy
   // w has: start(rec), the variable's value now; len(rec); op(o, a, b), exact or the test fails;
@@ -141,7 +144,15 @@
       return null;
     }
     const known = acc.map((n) => ({ n, r: steady(n.obj.rec) ? range(n.idx) : null })).filter((x) => x.r).map(({ n, r }) => ({ n, lo: r.lo, hi: r.hi }));
+    let rounds = [], leaves = false;
+    walk(s, (n) => { if (['Break', 'Continue', 'Return', 'Fail'].includes(n.kind)) leaves = true; });
+    for (let at = s; at && rounds;) {
+      const a = at.iter && at.iter.kind === 'Range' ? range(at.iter.lo) : null, b = a && range(at.iter.hi);
+      if (b) rounds.push({ lo: a.lo, hi: b.hi }); else rounds = null;
+      at = at.body.stmts.find((x) => x.kind === 'For' || x.kind === 'While');
+    }
     return {
+      covers: logs && [...writes].every(steady), rounds: leaves ? null : rounds,
       known, nsw, logs, steady, writes: [...writes].filter(steady), wrote: writes.size > 0 || !logs, arrays: [...new Set(acc.map((n) => n.obj.rec).filter(steady))],
       finish(w) {
         const moving = new Set();

@@ -1728,6 +1728,9 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
       } else stmt(last);
     }
 
+    // Can compiled code put a new struct of this type where one was? (see `swaps` in wasm.js)
+    const replaced = (t) => !!(t && t.k === 'struct' && prog.wasm && prog.wasm.bytes && prog.wasm.swaps.has(t.name));
+
     function stmt(s) {
       switch (s.kind) {
         case 'Fn': {
@@ -1736,6 +1739,11 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             // Mixed mode: call the WebAssembly version; untyped callers passing other values get the JS one.
             pushLines(V.wasmWrapper(s, name, prog.wasm.types).split('\n'));
             name += '$js';
+          }
+          if (s.params.some(p => p.inout && replaced(p.type))) {
+            const isAsync = suspends(s.sig), ps = [...(isAsync ? ['$t'] : []), ...s.params.map((p, i) => `a${i}`)].join(', ');
+            emit(`${isAsync ? 'async ' : ''}function ${name}(${ps}) { $wa.held++; try { return ${isAsync ? 'await ' : ''}${name}$held(${ps}); } finally { $wa.held--; } }`);
+            name += '$held';
           }
           const live = (cs) => (cs || []).filter(c => !c.proven);
           if (!live(s.requires).length && !live(s.ensures).length) { pushLines(fnText(name, s.params, s.body, s.sig.ret, suspends(s.sig))); return; }
@@ -1813,11 +1821,13 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           blockStmts(s.body); ind--; emit('}'); return;
         }
         case 'For': {
+          const held = s.byRef && replaced(s.rec.type);
           if (s.iter.kind === 'Range') {
             const lo = expr(s.iter.lo), hi = expr(s.iter.hi), h = fresh('h');
             const v = declare(s.rec);
             emit(`for (let ${v} = ${lo}, ${h} = ${hi}; ${v} < ${h}; ${v}++) {`);
           } else {
+            if (held) { emit('$wa.held++; try {'); ind++; }
             const it = s.iter.ty && s.iter.ty.k;
             const src = it === 'arr' || it === 'str' || it === 'bytes' ? expr(s.iter) : `$iter(${expr(s.iter)})`;
             const copy = !s.byRef && V.mayHoldStruct(s.rec.type) && V.mayMutate(s.body);
@@ -1826,7 +1836,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           }
           ind++; tick();
           for (const iv of (s.invariants || []).filter(c => !c.proven)) emit(`if (!${cond(iv)}) $contract('invariant', '', ${JSON.stringify(iv.text)}, ${iv.line});`);
-          blockStmts(s.body); ind--; emit('}'); return;
+          blockStmts(s.body); ind--; emit('}'); if (held) { ind--; emit('} finally { $wa.held--; }'); } return;
         }
         case 'ExprStmt': {
           const e = s.expr;
@@ -2904,6 +2914,9 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
   // Returns null, or:
   //   known    [{ n: index node, lo(w), hi(w) }]: functions that work out the ends with the emitter w
   //   arrays   every array indexed by name that is the same array throughout; writes: which arrays are written
+  //   covers   every write goes to an element of one of `writes`, so recording those arrays can undo the nest
+  //   rounds   the range loops that every round goes through, one inside the other: [{ lo, hi }] as above
+  //            (at most this many rounds; null when it isn't known, or something could leave early)
   //   finish(w)  what the counting loops need tested; returns the ones that always move
   //   nsw      (filled in as the ends are worked out) operations that can't overflow in the unchecked copy
   // w has: start(rec), the variable's value now; len(rec); op(o, a, b), exact or the test fails;
@@ -3010,7 +3023,15 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       return null;
     }
     const known = acc.map((n) => ({ n, r: steady(n.obj.rec) ? range(n.idx) : null })).filter((x) => x.r).map(({ n, r }) => ({ n, lo: r.lo, hi: r.hi }));
+    let rounds = [], leaves = false;
+    walk(s, (n) => { if (['Break', 'Continue', 'Return', 'Fail'].includes(n.kind)) leaves = true; });
+    for (let at = s; at && rounds;) {
+      const a = at.iter && at.iter.kind === 'Range' ? range(at.iter.lo) : null, b = a && range(at.iter.hi);
+      if (b) rounds.push({ lo: a.lo, hi: b.hi }); else rounds = null;
+      at = at.body.stmts.find((x) => x.kind === 'For' || x.kind === 'While');
+    }
     return {
+      covers: logs && [...writes].every(steady), rounds: leaves ? null : rounds,
       known, nsw, logs, steady, writes: [...writes].filter(steady), wrote: writes.size > 0 || !logs, arrays: [...new Set(acc.map((n) => n.obj.rec).filter(steady))],
       finish(w) {
         const moving = new Set();
@@ -3038,6 +3059,8 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
 //    places is copied once, so it is still shared inside, and comes back as the same array.
 //  - Failure handled inside WebAssembly ('or', 'if', 'try') rolls back too: locals are restored
 //    from copies, and memory writes go to an undo log while a failure context is live.
+//  - A function whose failure is handled by compiled code ("soft") sets G_FAIL and returns zeros; each
+//    call to it checks the flag. Any other failure is thrown to JavaScript.
 //
 // Results must match the JS backend exactly, because the same program may run either way:
 //  - JavaScript keeps ints in doubles, exact up to 2^53; when an int would leave that range the
@@ -3066,6 +3089,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     ['m_setn', [EXT, EXT, F64], null], ['m_setb', [EXT, EXT, I32], null], ['m_sets', [EXT, EXT, EXT], null],
     ['m_has', [EXT, EXT], I32], ['m_del', [EXT, EXT], null], ['m_len', [EXT], F64],
     ['sort', [I32, I32, I32], null],   // (data, length, kind: 0 int, 1 float, 2 bool)
+    ['full', [I32], I32],   // the undo log is full: make room, and say where it now ends
     ['tx_enter', [], F64], ['tx_ok', [], null], ['tx_undo', [F64], null],
   ];
   const IMP = Object.fromEntries(IMPORTS.map((x, i) => [x[0], i]));
@@ -3080,7 +3104,11 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
   };
   // Memory: [0, LOG0) unused, [LOG0, LOG_END) the undo log (16 bytes an entry), then the heap.
   const LOG0 = 64, LOG_END = LOG0 + 16 * 65536, HEAP0 = LOG_END;
-  const G_HEAP = 0, G_D = 1, G_LOG = 2;
+  // In the unused part: where the log starts and ends (it moves when it grows), and where the innermost
+  // failure context that writes memory began in it.
+  const LOG_AT = 16, LOG_TO = 20, LOG_MARK = 24, LOG_MAX = 2 ** 27;
+  const HELD = 28, HELD_LEN = 32;   // a stretch of memory the innermost context has recorded in full: writes there need no log
+  const G_HEAP = 0, G_D = 1, G_LOG = 2, G_FAIL = 3;
 
   // ---- binary encoding helpers ----
   const uleb = (n) => { const o = []; do { let b = n & 0x7f; n = Math.floor(n / 128); if (n) b |= 0x80; o.push(b); } while (n); return o; };
@@ -3164,7 +3192,14 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       const f = d.fields.find(f => f.name === name);
       return [start, start + flat(f.type).length, f.type];
     };
-    return { holdsArr, deep, leaves, flat, isStruct, isEnum, named, isArr, ok, tys, fieldRange, decls, edecls, hasEnum, caseRange };
+    // An inout struct is copied in and out here, but is the very same struct on JavaScript. That shows
+    // when it can be reached another way too. within: every place a struct of type s can be inside t
+    // (or t itself), without going through an array. sharers: the array element types reachable from t
+    // that can hold an s.
+    const within = (t, s, path = '') => t.k !== 'struct' ? [] : t.name === s.name ? [path] : decls.get(t.name).fields.flatMap(f => within(f.type, s, `${path}.${f.name}`));
+    const sharers = (t, s) => !t ? [] : t.k === 'arr' ? [...(within(t.of, s).length ? [t.of] : []), ...sharers(t.of, s)]
+      : t.k === 'struct' ? decls.get(t.name).fields.flatMap(f => sharers(f.type, s)) : t.k === 'enum' ? edecls.get(t.name).variants.flatMap(v => v.fields.flatMap(f => sharers(f.type, s))) : [];
+    return { within, sharers, holdsArr, deep, leaves, flat, isStruct, isEnum, named, isArr, ok, tys, fieldRange, decls, edecls, hasEnum, caseRange };
   }
 
   function genWasm(prog, opts = {}) {
@@ -3196,10 +3231,19 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         });
         const rt = f.sig.ret;
         if (!(rt && (rt.k === 'void' || T.ok(rt)))) throw new Skip("it doesn't return a number, bool, struct, array or nothing", f);
-        const calls = new Set(), facts = { mutates: false, maps: false, loops: 0, callLoops: [], refs: false, loopRef: 0, loopNum: 0 };
+        const calls = new Set(), facts = { mutates: false, maps: false, loops: 0, callLoops: [], refs: false, loopRef: 0, loopNum: 0, swaps: new Set(), held: [] };
         scan(f, T, calls, facts);
         cand.set(f, calls); info.set(f, facts);
       } catch (e) { if (!(e instanceof Skip)) throw e; skipped.push({ name: f.name, line: e.line, reason: e.message }); }
+    }
+    // Which structs each one replaces, directly or through calls. A `for &x in ps` whose element is
+    // replaced meanwhile would find the new one there, not the one it holds: that stays on JavaScript.
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const [f, calls] of cand) for (const g of calls) if (cand.has(g)) for (const n of info.get(g).swaps) if (!info.get(f).swaps.has(n)) { info.get(f).swaps.add(n); changed = true; }
+    }
+    for (const [f] of [...cand]) for (const h of info.get(f).held) if (h.swaps.has(h.name) || h.calls.some(g => cand.has(g) && info.get(g).swaps.has(h.name))) {
+      if (cand.delete(f)) skipped.push({ name: f.name, line: h.line, reason: "it replaces elements of an array while a 'for &' loop holds one" });
     }
     // 2. Drop functions that call one that stays on JavaScript, until nothing changes.
     for (let changed = true; changed;) {
@@ -3216,6 +3260,12 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       for (const f of list) if (!info.get(f).mutates && [...cand.get(f)].some(g => info.get(g).mutates)) { info.get(f).mutates = true; changed = true; }
       for (const f of list) if (!info.get(f).maps && [...cand.get(f)].some(g => info.get(g).maps)) { info.get(f).maps = true; changed = true; }
     }
+    // Soft functions: those that can fail where compiled code handles it, and all that fail through them.
+    const soft = new Set(), soften = (f) => {
+      if (soft.has(f)) return;
+      soft.add(f); info.get(f).callLoops.forEach(([g, , inCtx]) => { if (!inCtx && canFail(g)) soften(g); });
+    };
+    for (const f of list) info.get(f).callLoops.forEach(([g, , inCtx]) => { if (inCtx && canFail(g)) soften(g); });
     const depth = new Map();
     const loopDepth = (f, stack = new Set()) => {
       if (depth.has(f)) return depth.get(f);
@@ -3236,7 +3286,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       const fi = info.get(f), textLoops = fi.loopRef > 0 && fi.loopNum < 2 * fi.loopRef;
       f.wasmEntry = (loopDepth(f) >= 1 && !textLoops) || !!opts.always;
       f.wasmAlways = !!opts.always;
-      f.wasmInfo = { mutates: info.get(f).mutates, maps: info.get(f).maps };
+      f.wasmInfo = { mutates: info.get(f).mutates, maps: info.get(f).maps, soft: soft.has(f), swaps: info.get(f).swaps.size > 0 };
     });
 
     // 3. Encode.
@@ -3254,14 +3304,14 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     const n = list.length, base = IMPORTS.length;
     const index = new Map(list.map((f, i) => [f, base + i]));
     const H = {}; // helper functions, after the shims
-    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8'];
+    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall'];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
     const env = { T, index, H, typeOf, sigOf, strs, outlined: [], outlinedBase: base + 2 * n + HELPERS.length };
     const imports = IMPORTS.map(([nm, ps, r]) => [...str('m'), ...str(nm), 0x00, ...uleb(typeOf(ps, r ? [r] : []))]);
     const helperTypes = {
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
-      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []],
+      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []],
     };
     const fbodies = [...list.map(f => body(f, env, { noChunk: !!opts.noChunk, noSimd: opts.simd === false })), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
     const funcs = [
@@ -3272,10 +3322,10 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     ];
     const exports = [
       ...list.map((f, i) => [...str(f.wasmName), 0x00, ...uleb(base + n + i)]),
-      [...str('mem'), 0x02, 0], [...str('enter'), 0x00, ...uleb(H.enter)], [...str('chk'), 0x00, ...uleb(H.chk)],
+      [...str('mem'), 0x02, 0], [...str('enter'), 0x00, ...uleb(H.enter)], [...str('chk'), 0x00, ...uleb(H.chk)], [...str('alloc'), 0x00, ...uleb(H.alloc)],
     ];
     const bodies = [...fbodies, ...env.outlined.map(o => o.bytes)].map(b => [...uleb(b.length), ...b]);
-    const globals = [[I32, 1, 0x41, ...sleb(HEAP0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, ...sleb(LOG0), 0x0b]];
+    const globals = [[I32, 1, 0x41, ...sleb(HEAP0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, ...sleb(LOG0), 0x0b], [I32, 1, 0x41, 0, 0x0b]];
     const pages = Math.ceil((HEAP0 + 65536) / 65536);
     const bytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
       ...section(1, vec(types)), ...section(2, vec(imports)), ...section(3, vec(funcs)),
@@ -3285,7 +3335,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       let why = 'invalid module'; try { new WebAssembly.Module(bytes); } catch (e) { why = e.message; }
       throw new Error('internal: the WebAssembly module did not validate: ' + why);
     }
-    return { bytes, fns: list.map(f => f.name), skipped, types: T, strs: [...strs.keys()], wide: env.wide || 0, fast: env.fast || 0, nests: env.nests || 0 };
+    return { bytes, fns: list.map(f => f.name), skipped, swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), types: T, strs: [...strs.keys()], wide: env.wide || 0, fast: env.fast || 0, nests: env.nests || 0 };
   }
 
   // Is this top-level name ever assigned? (A `let` can't be, but check anyway: a constant must stay one.)
@@ -3316,12 +3366,23 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     return out;
   };
 
+  const canFail = (f) => f.sig.effects.includes('fails');
+
   // ---- 1. check that a function body stays inside the subset ----
   function scan(f, T, calls, facts) {
     const local = (rec) => rec && rec.fnId === f.fnId && !rec.global && T.ok(rec.type);
     let inCtx = 0, loop = 0;   // inside a failure context; loop nesting
     const ctx = (fn) => { inCtx++; try { fn(); } finally { inCtx--; } };
     const loops = (fn) => { loop++; facts.loops = Math.max(facts.loops, loop); try { fn(); } finally { loop--; } };
+    // Putting a new struct where one was: on JavaScript, whoever holds the old one by reference keeps the
+    // old one, but copying memory back changes it in place. So such functions run on JavaScript while a
+    // reference to a struct of that type may be held there ($wa.held; see jsgen.js).
+    const holding = [];   // the `for &x` loops around this point
+    const swaps = (t) => {
+      if (!t || t.k !== 'struct' || !T.decls.has(t.name)) return;
+      facts.swaps.add(t.name); holding.forEach(h => h.swaps.add(t.name)); inner(t);
+    };
+    const inner = (t) => { if (t && t.k === 'struct' && T.decls.has(t.name)) T.decls.get(t.name).fields.forEach(x => swaps(x.type)); };
     const need = (t, what, n) => { if (!T.ok(t)) throw new Skip(`${what} isn't a number, bool, string, map, struct or array of those`, n); };
     const place = (e) => {   // something that can be written: a local, a field of one, an element
       if (e.kind === 'Ident') { if (!local(e.rec)) throw new Skip(`'${e.name}' isn't a local of this function`, e); return; }
@@ -3411,7 +3472,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
             }
             if (c.name === 'push' || c.name === 'pop') {
               if (!T.isArr(a[0].ty)) throw new Skip(`${c.name}() on something that isn't an array of numbers or structs`, e);
-              facts.mutates = true; if (a[1]) typed(a[1], a[0].ty.of); a.forEach(ex); return;
+              facts.mutates = true; if (c.name === 'pop') swaps(a[0].ty.of); if (a[1]) typed(a[1], a[0].ty.of); a.forEach(ex); return;
             }
             if (c.name === 'sort') {
               if (!T.isArr(a[0].ty) || !sc(a[0].ty.of)) throw new Skip("sort() of something that isn't an array of numbers or bools", e);
@@ -3427,11 +3488,18 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
           const cr = crec(c);
           if (!cr || cr.kind !== 'fn' || !cr.fn || cr.fn.kind !== 'Fn') throw new Skip(`'${c.name}' is foreign or a value`, e);
           const g = cr.fn;
-          if (inCtx && g.sig.effects.includes('fails')) throw new Skip(`a failing call to '${c.name}' handled right here`, e);
-          calls.add(g); facts.callLoops.push([g, loop]);
+          calls.add(g); holding.forEach(h => h.calls.push(g)); facts.callLoops.push([g, loop, inCtx > 0]);
           e.args.forEach((a, i) => {
             if (a.kind === 'Ref') { place(a.e); if (rootIsMem(a.e)) facts.mutates = true; }
             else { typed(a, g.params[i].type); ex(a); }
+          });
+          // the same struct reached two ways would be two copies
+          e.args.forEach((a, i) => {
+            if (a.kind !== 'Ref') return;
+            const s = g.params[i].type;
+            if (rootIsMem(a.e)) { if (g.params.some((q, j) => j !== i && T.sharers(q.type, s).length)) throw new Skip(`'${c.name}' takes an array element by reference, and could reach it through an array as well`, e); return; }
+            const path = (x) => x.kind === 'Field' ? [...path(x.obj), x.name] : [x.rec], mine = path(a.e);
+            e.args.forEach((b, j) => { if (j < i && b.kind === 'Ref' && !rootIsMem(b.e)) { const other = path(b.e); if (mine.every((x, k) => k >= other.length || x === other[k])) throw new Skip(`'${c.name}' takes the same struct by reference twice`, e); } });
           });
           return;
         }
@@ -3459,6 +3527,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
           if (t.kind === 'Index' && isRef(t.obj.ty)) refOp(); else if (loop && sc(t.ty || t.rec.type)) facts.loopNum++;
           if (s.op !== '=' && !sc(t.ty || t.rec.type)) throw new Skip(`'${s.op}' on something that isn't a number`, s);
           if (rootIsMem(t)) facts.mutates = true;
+          if (t.kind !== 'Ident') swaps(t.ty || t.rec.type); else if (t.rec.inout || t.rec.byRef) inner(t.rec.type);   // (`p = v` fills in the struct p already is)
           typed(s.value, t.ty || t.rec.type); ex(s.value); return;
         }
         case 'Return': if (s.value) { typed(s.value, f.sig.ret); ex(s.value); } return;
@@ -3470,7 +3539,11 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         case 'For':
           if (s.iter.kind === 'Range') { ex(s.iter.lo); ex(s.iter.hi); loops(() => { spec(s.invariants); blk(s.body); }); return; }
           if (!T.isArr(s.iter.ty)) throw new Skip("'for' over something other than a range or an array of numbers or structs", s);
-          ex(s.iter); loops(() => { spec(s.invariants); blk(s.body); }); return;
+          ex(s.iter);
+          if (s.byRef && T.isStruct(s.rec.type)) { const h = { name: s.rec.type.name, line: s.line, swaps: new Set(), calls: [] }; facts.held.push(h); holding.push(h); }
+          loops(() => { spec(s.invariants); blk(s.body); });
+          if (s.byRef && T.isStruct(s.rec.type)) holding.pop();
+          return;
         case 'ExprStmt': ex(s.expr); return;
       }
       throw new Skip(`${s.kind === 'Fn' ? 'a nested function' : s.kind} isn't compiled yet`, s);
@@ -3573,7 +3646,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
   // the loop), called once per CHUNK_ROUNDS back-edges; from its second or third call on, V8 runs it
   // optimized. The copy takes and returns every local of the function, so it is the same code.
   const INLINE_ROUNDS = 1 << 14, CHUNK_ROUNDS = 1 << 16, MAX_SHARED_LOCALS = 900;
-  const ST_DONE = 0, ST_YIELD = 1, ST_BAIL = 2, ST_RET = 3, ST_FAIL = 4;   // outlined loop exits; ST_FAIL + k: fail label k
+  const ST_DONE = 0, ST_YIELD = 1, ST_BAIL = 2, ST_RET = 3, ST_SOFT = 4, ST_FAIL = 5;   // outlined loop exits; ST_SOFT: the function fails; ST_FAIL + k: fail label k
   function body(f, env, bopts = {}) {
     const outlinedAt = env.outlined.length;
     try { return bodyOnce(f, env, bopts); }
@@ -3603,8 +3676,17 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     const end = () => { op(0x0b); labels.pop(); };
     const bt = (ts) => ts.length === 0 ? [EMPTY] : ts.length === 1 ? [ts[0]] : sleb(typeOf([], ts));
     const block = (ts, label) => { op(0x02, ...bt(ts)); labels.push(label); };
-    let fails = [];
-    const failNow = () => { if (fails.length) op(0x0c, ...uleb(depthTo(fails[fails.length - 1]))); else call(IMP.fail); };
+    let fails = [], outl = null;
+    const failNow = () => {
+      if (fails.length) op(0x0c, ...uleb(depthTo(fails[fails.length - 1])));
+      else if (!f.wasmInfo.soft) call(IMP.fail);
+      else if (outl) { op(0x41, ST_SOFT); set(outl.S); op(0x0c, ...uleb(depthTo(outl.exit))); }   // the call site does the rest
+      else {
+        op(0x41, 1); gset(G_FAIL);
+        sigOf(f).results.forEach(t => op(...(t === I64 ? [0x42, 0] : t === F64 ? [0x44, ...f64(0)] : t === EXT ? [0xd0, EXT] : [0x41, 0])));
+        op(0x0f);
+      }
+    };
     const bailIf = () => op(0x0d, ...uleb(depthTo('bail')));   // i32 on the stack: nonzero -> rerun on JavaScript
     const checkSafe = (c) => {
       const r = newLocal(I64); tee(r);
@@ -3800,15 +3882,20 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       const saved = [...r.locals].filter(rec => rec && slot.has(rec) && slot.get(rec).locals).flatMap(rec => slot.get(rec).locals);
       const copies = saved.map(l => { const c = newLocal(localType(l)); get(l); set(c); return c; });
       let mark = null, jmark = null;
-      if (r.mem) { mark = newLocal(I32); gget(G_LOG); set(mark); gget(G_D); op(0x41, 1, 0x6a); gset(G_D); }
-      if (r.mem) memDepth++;
+      if (r.mem) {
+        mark = newLocal(I32); const om = newLocal(I32);
+        op(0x41, 0, 0x28, 2, LOG_MARK); set(om);
+        op(0x41, 0); gget(G_LOG); op(0x41, 0, 0x28, 2, LOG_AT, 0x6b); tee(mark); op(0x36, 2, LOG_MARK);
+        op(0x41, 0, 0x41, 0, 0x36, 2, HELD_LEN);
+        gget(G_D); op(0x41, 1, 0x6a); gset(G_D); outerMarks[memDepth++] = om;
+      }
       if (r.js) { jmark = newLocal(F64); call(IMP.tx_enter); set(jmark); jsDepth++; }
-      fails.push(failLabel); try { run(); } finally { fails.pop(); if (r.js) jsDepth--; if (r.mem) memDepth--; }
+      fails.push(failLabel); try { run(); } finally { fails.pop(); if (r.js) jsDepth--; }
       if (r.js) call(IMP.tx_ok);
-      if (r.mem) memOk(1);
+      if (r.mem) { memOk(memDepth - 1); memDepth--; }
       ok();
       end();   // closes failLabel's block: the failure path continues here
-      if (r.mem) { get(mark); call(H.unwind); gget(G_D); op(0x41, 1, 0x6b); gset(G_D); }
+      if (r.mem) { get(mark); call(H.unwind); gget(G_D); op(0x41, 1, 0x6b); gset(G_D); markBack(memDepth); }
       if (r.js) { get(jmark); call(IMP.tx_undo); }
       saved.forEach((l, i) => { get(copies[i]); set(l); });
     }
@@ -3833,10 +3920,12 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     let jsDepth = 0;   // open failure contexts that started a JavaScript transaction (map writes)
     const loopCtx = [];   // for each loop around this code: jsDepth and memDepth outside it
     // `return`, `break` and `continue` out of failure contexts: what they wrote stays
-    const leave = (js, mem) => { for (let i = js; i < jsDepth; i++) call(IMP.tx_ok); if (memDepth > mem) memOk(memDepth - mem); };
-    function memOk(n) {   // close n contexts that log writes; the outermost one forgets its log
-      const d = newLocal(I32); gget(G_D); op(0x41, ...sleb(n), 0x6b); tee(d); gset(G_D);
-      get(d); op(0x45, 0x04, EMPTY); labels.push(null); op(0x41, ...sleb(LOG0)); gset(G_LOG); end();
+    const leave = (js, mem) => { for (let i = js; i < jsDepth; i++) call(IMP.tx_ok); if (memDepth > mem) memOk(mem); };
+    const outerMarks = [], markBack = (at) => { op(0x41, 0); get(outerMarks[at]); op(0x36, 2, LOG_MARK, 0x41, 0, 0x41, 0, 0x36, 2, HELD_LEN); };   // LOG_MARK as it was with `at` contexts open
+    function memOk(at) {   // close the contexts that log writes, down to `at` of them; the outermost one forgets its log
+      markBack(at);
+      const d = newLocal(I32); gget(G_D); op(0x41, ...sleb(memDepth - at), 0x6b); tee(d); gset(G_D);
+      get(d); op(0x45, 0x04, EMPTY); labels.push(null); op(0x41, 0, 0x28, 2, LOG_AT); gset(G_LOG); end();
     }
     const nullFails = () => { const r = newLocal(EXT); tee(r); op(0xd1, 0x04, EMPTY); labels.push(null); failNow(); end(); get(r); };
     const badFails = () => { call(IMP.bad); op(0x04, EMPTY); labels.push(null); failNow(); end(); };
@@ -4051,7 +4140,11 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         if (a.kind === 'Ref') { const p = place(a.e); refs.push(p); readPlace(p); }
         else as(a, pts);
       });
+      // two array elements by reference: if they're the same one, JavaScript runs this
+      const mems = refs.filter(p => p.base && p.base.addr !== undefined), from = (p, more) => { get(p.base.addr); op(0x41, ...sleb(p.off + more), 0x6a); };
+      mems.forEach((p, i) => mems.slice(0, i).forEach(q => { from(p, 0); from(q, 8 * q.leaves.length); op(0x49); from(q, 0); from(p, 8 * p.leaves.length); op(0x49, 0x71); bailIf(); }));
       call(index.get(g));
+      if (g.wasmInfo.soft) { gget(G_FAIL); op(0x04, EMPTY); labels.push(null); op(0x41, 0); gset(G_FAIL); failNow(); end(); }
       // inout structs come back after the result: write them to their places
       for (let i = refs.length - 1; i >= 0; i--) { const v = temps(refs[i].leaves.map(l => LEAF[l.k])); popTo(v); writePlace(refs[i], v); }
       const rt = T.tys(g.sig.ret);
@@ -4175,6 +4268,8 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     // front, or it writes to arrays, one test picks between two copies of it:
     //   fast: those indexes are in range, that arithmetic is exact, and no write needs undoing;
     //   slow: the loop with every check (but still with addresses and lengths at hand).
+    // Inside a failure context, the fast copy can still run when the loops do enough rounds to pay for
+    // recording the arrays they write, whole, before they start.
     let nest = null, memDepth = 0;   // the nest being emitted; failure contexts open here that log writes
     const NONE = new Set();
     function checkedOnce(s) {
@@ -4198,7 +4293,8 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         for (const rec of [...slot.keys()]) if (!had.has(rec)) slot.delete(rec);   // the other copy has its own
       };
       env.nests = (env.nests || 0) + 1;
-      if ((plan.wrote && memDepth) || (!plan.known.length && !plan.wrote)) { emitWith(slow); return true; }
+      const whole = plan.wrote && plan.covers && plan.rounds;
+      if ((plan.wrote && memDepth && !whole) || (!plan.known.length && !plan.wrote)) { emitWith(slow); return true; }
       const ok = newLocal(I32); op(0x41, 1); set(ok);
       const and = () => { get(ok); op(0x71); set(ok); };   // i32 on the stack: one more thing that must hold
       const seen = new Set(), need = (key, test) => { if (!seen.has(key)) { seen.add(key); test(); and(); } };
@@ -4226,9 +4322,22 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         need(`< ${typeof to} ${to} ${len}`, () => { put(to); get(len); op(0x53); });
       }
       const moving = plan.finish(w);
-      if (plan.wrote) { gget(G_D); op(0x45); and(); }
+      if (plan.wrote) {
+        gget(G_D); op(0x45);
+        if (whole) {
+          whole.forEach(({ lo, hi }, i) => { put(hi(w)); op(0xb9); put(lo(w)); op(0xb9, 0xa1, 0x44, ...f64(0), 0xa5); if (i) op(0xa2); });
+          plan.writes.forEach((rec, i) => { get(at(rec).len); op(0xb9, 0x44, ...f64(elemLeaves(rec.type).length), 0xa2); if (i) op(0xa0); });
+          op(0x66, 0x72);
+        }
+        and();
+      }
       env.fast = (env.fast || 0) + 1;
       get(ok); op(0x04, EMPTY); labels.push(null);
+      if (whole) {
+        gget(G_D); op(0x04, EMPTY); labels.push(null);
+        plan.writes.forEach(rec => { get(slot.get(rec).locals[0]); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); });
+        end();
+      }
       emitWith({ arrays, ok: new Set(plan.known.map((k) => k.n)), nsw: plan.nsw, moving, noLog: true });
       op(0x05); emitWith(slow); end();
       return true;
@@ -4453,7 +4562,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       if (!outer) { set(budget.B); return; }
       tee(budget.B); op(0x41, 0, 0x48, 0x0d, ...uleb(depthTo(budget.out)));
     }
-    let loopNest = 0, budget = null, outl = null, retLocals = null;
+    let loopNest = 0, budget = null, retLocals = null;
     function chunkedLoop(s, ctx) {
       const B = newLocal(I32), S = newLocal(I32);
       const rt = T.tys(f.sig.ret);
@@ -4483,6 +4592,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       get(S); op(0x41, ST_YIELD, 0x46, 0x0d, 0);
       get(S); op(0x45, 0x0d, ...uleb(depthTo('chunk.done')));
       get(S); op(0x41, ST_BAIL, 0x46, 0x0d, ...uleb(depthTo('bail')));
+      if (f.wasmInfo.soft && !outerFails.length) { get(S); op(0x41, ST_SOFT, 0x46, 0x04, EMPTY); labels.push(null); failNow(); end(); }
       outerFails.forEach((fl, k) => { get(S); op(0x41, ...sleb(ST_FAIL + k), 0x46, 0x0d, ...uleb(depthTo(fl))); });
       // what's left is a return from inside the loop
       pushFrom(retLocals); atReturn(); for (let i = 0; i < jsAt; i++) call(IMP.tx_ok); inoutOut(); op(0x0f);
@@ -4545,6 +4655,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     const s = sigOf(f), code = [], locals = [];
     s.params.forEach((t, i) => { code.push(0x20, ...uleb(i)); if (t === I64) code.push(0xb0); });
     code.push(0x10, ...uleb(index.get(f)));
+    if (f.wasmInfo.soft) code.push(0x23, G_FAIL, 0x04, EMPTY, 0x10, ...uleb(IMP.fail), 0x0b);
     if (s.results.length === 1) { if (s.results[0] === I64) code.push(0xb9); }
     else if (s.results.length > 1) {
       const base = s.params.length;
@@ -4605,7 +4716,8 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         break;
       }
       case 'log64': case 'log32': case 'log8': {   // (address): remember what's there before it changes
-        gget(G_LOG); i32(LOG_END); op(0x4f); op(0x04, EMPTY); call(IMP.bail); op(0x00, 0x0b);   // log full: rerun on JS
+        get(0); i32(0); op(0x28, 2, HELD, 0x6b); i32(0); op(0x28, 2, HELD_LEN, 0x49, 0x04, EMPTY, 0x0f, 0x0b);
+        gget(G_LOG); i32(0); op(0x28, 2, LOG_TO, 0x4f, 0x04, EMPTY); gget(G_LOG); call(IMP.full); gset(G_LOG); op(0x0b);
         gget(G_LOG); get(0); op(0x36, 2, 0);
         gget(G_LOG); i32({ log64: 0, log32: 1, log8: 2 }[name]); op(0x36, 2, 4);
         gget(G_LOG); get(0);
@@ -4614,8 +4726,19 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         gget(G_LOG); i32(16); op(0x6a); gset(G_LOG);
         break;
       }
-      case 'unwind': {  // (mark): undo logged writes back to mark
+      case 'logall': {  // (header, stride): remember a whole array
+        locals = [I32, I32];
+        get(0); op(0x28, 2, 8); tee(2); get(0); op(0x28, 2, 0); get(1); op(0x6c, 0x6a); set(3);
+        op(0x02, EMPTY, 0x03, EMPTY);
+        get(2); get(3); op(0x4f, 0x0d, 1);
+        get(1); i32(1); op(0x46, 0x04, EMPTY); get(2); call(H.log8); op(0x05); get(2); call(H.log64); op(0x0b);
+        get(2); get(1); i32(8); get(1); i32(8); op(0x49, 0x1b); op(0x6a); set(2);
+        op(0x0c, 0, 0x0b, 0x0b);
+        break;
+      }
+      case 'unwind': {  // (mark, counted from the log's start): undo logged writes back to it
         locals = [I32];
+        get(0); i32(0); op(0x28, 2, LOG_AT, 0x6a); set(0);
         op(0x02, EMPTY, 0x03, EMPTY);
         gget(G_LOG); get(0); op(0x4d, 0x0d, 1);
         gget(G_LOG); i32(16); op(0x6b); tee(1); gset(G_LOG);
@@ -4634,7 +4757,8 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       }
       case 'enter': {   // (heap start): called by JavaScript before each call in
         get(0); i32(7); op(0x6a); i32(-8); op(0x71); gset(G_HEAP);
-        i32(0); gset(G_D); i32(LOG0); gset(G_LOG);
+        i32(0); gset(G_D); i32(LOG0); gset(G_LOG); i32(0); gset(G_FAIL);
+        [[LOG_AT, LOG0], [LOG_TO, LOG_END], [LOG_MARK, 0], [HELD_LEN, 0]].forEach(([a, v]) => { i32(0); i32(v); op(0x36, 2, a); });
         break;
       }
       case 'chk': {     // (data, count) -> 1 if every f64 there is a whole number JavaScript keeps exact
@@ -4688,6 +4812,16 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     });
     // one array passed as two types (untyped code can): let JavaScript run that call
     for (let x = 0; x < arrays.length; x++) for (let y = x + 1; y < arrays.length; y++) if (!same(arrays[x], arrays[y])) checks.push(`${ps[arrays[x]]} !== ${ps[arrays[y]]}`);
+    // an inout struct that is also inside another argument: JavaScript runs that call
+    f.params.forEach((p, i) => {
+      if (!p.inout) return;
+      f.params.forEach((q, j) => {
+        if (j === i) return;
+        if (q.inout) T.within(q.type, p.type).forEach(path => { if (j < i || path) checks.push(`${ps[j]}${path} !== ${ps[i]}`); });
+        const at = T.sharers(q.type, p.type);
+        if (at.length) checks.push(at.length === 1 && q.type.k === 'arr' && at[0] === q.type.of && at[0].name === p.type.name ? `!${ps[j]}.includes(${ps[i]})` : 'false');
+      });
+    });
     if (deep) post.push(`$wa.back(${!!f.wasmInfo.mutates});`);
     else if (f.wasmInfo.mutates) arrays.forEach(i => post.push(`$wa.copyBack(${ps[i]}, p${i}, ${layoutJS(f.params[i].type.of, T)});`));
     // results: the return value, then inout structs
@@ -4721,7 +4855,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     const done = maps ? '$wa.commit(d0); ' : '';
     const undo = maps ? '$wa.rollback(d0, m0); ' : '';
     return `function ${name}(${ps.join(', ')}) {${metered ? ` const me = $wa.meters[${+f.wasmName.slice(1)}] || $wa.newMeter(${+f.wasmName.slice(1)});` : ''}
-  w: if (${['$W', enter, ...(metered ? ['(me.skip === 0 || !me.skip--)'] : []), ...checks].join(' && ')}) {
+  w: if (${['$W', enter, ...(metered ? ['(me.skip === 0 || !me.skip--)'] : []), ...(f.wasmInfo.swaps ? ['$wa.held === 0'] : []), ...checks].join(' && ')}) {
     ${metered ? 'const tm = (me.n++ & 7) === 0; ' : ''}${t(0)}${deep ? `$wa.start(); ${pre.join(' ')} const h = $wa.h;` : `let h = $wa.base; ${pre.join(' ')}`}
     ${t(1)}${tx}try { $W.enter(h); const r = $W.${f.wasmName}(${argv.join(', ')}); ${t(2)}${done}$wa.stats.calls++; ${post.length || ret.includes('$wa') ? '$wa.view(); ' : ''}${post.join(' ')} ${metered ? 'if (tm) $wa.meter(me, t1 - t0 + $b.now() - t2, t2 - t1); ' : ''}${deep ? `const v = ${ret}; $wa.start(); return v;` : `return ${ret};`} }
     catch ($e) { ${undo}${metered ? 'if (tm) $wa.meter(me, $e === $BAIL ? $b.now() - t0 : t1 - t0, $e === $BAIL ? 0 : $b.now() - t1); ' : ''}if ($e !== $BAIL) throw $e; $wa.stats.bails++; }
@@ -4858,11 +4992,12 @@ const $wasmInit = async (b64, strs) => {
       const f = $wa.F.subarray(p / 8, p / 8 + n);
       if (k === 1 && f.some((x) => Object.is(x, -0))) { const z = f.filter((x) => x === 0); f.sort(); f.set(z, f.indexOf(0)); }   // 0.0 and -0.0 are equal, so they keep their order
       else f.sort(); },
+    full: (end) => $wa.full(end),
     tx_enter: () => $enter(), tx_ok: () => $ok(), tx_undo: (mk) => $undo(mk) };
   try { const x = (await WebAssembly.instantiate($b64(b64), { m })).instance.exports; $wa.x = x; $wa.mem = x.mem; $wa.view(); return x; } catch (e) { return null; }
 };
 // Arrays cross into WebAssembly memory as {len, cap, data} + 8 bytes per number, or 1 per bool.
-const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { calls: 0, bails: 0 }, buf: null, F: null, I: null, U: null, strs: [], bad: 0,
+const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { calls: 0, bails: 0 }, buf: null, F: null, I: null, U: null, strs: [], bad: 0,
   // Seconds spent copying and working, from one call in 8 (reading the clock costs something too). When
   // copying takes over 4 times as long (compiled code is about that much faster), the next calls run on
   // JavaScript: 64 of them, or 16 for each one tried here if that's more; then another try, then 256, ...
@@ -4872,6 +5007,39 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
     m.copy += copy; m.run += run;
     if ((m.copy > 0.0005 && m.copy > 4 * m.run) || (m.n > 4096 && m.run < m.n * 4e-8)) { m.skip = Math.max(m.gap, 16 * m.n); m.gap = Math.min(m.gap * 4, 2 ** 24); m.n = m.copy = m.run = 0; }
     else if (m.copy + m.run > 0.02) { m.gap = 64; m.n = 0; m.copy /= 2; m.run /= 2; }
+  },
+  // The undo log is full. Undoing only needs the oldest entry for each place written since the innermost
+  // failure context began, so drop the others. If most were repeats, from one stretch of memory, record
+  // the rest of that stretch too: then nothing in it needs logging again. Keep at least half the log free.
+  seen: new Int32Array(0),
+  full(end) {
+    this.view(); let I = this.I, F = this.F; const at = I[${LOG_AT / 4}], to = I[${LOG_TO / 4}], from = at + I[${LOG_MARK / 4}];
+    let size = 1024; while (size < (end - from) / 8) size *= 2;
+    if (this.seen.length < size) this.seen = new Int32Array(size); else this.seen.fill(0, 0, size);
+    const seen = this.seen, find = (a) => { let h = Math.imul(a, 0x9E3779B1) >>> 7 & size - 1; while (seen[h] !== 0 && seen[h] !== a) h = h + 1 & size - 1; return h; };
+    let q = from, lo = 2 ** 31, hi = 0, part = false;
+    for (let p = from; p < end; p += 16) {
+      const a = I[p / 4], h = find(a);
+      if (seen[h] === a) continue;
+      seen[h] = a; if (a < lo) lo = a; if (a > hi) hi = a; if (I[p / 4 + 1] !== 0) part = true;
+      if (q !== p) for (let k = 0; k < 4; k++) I[q / 4 + k] = I[p / 4 + k];
+      q += 16;
+    }
+    lo &= ~7; hi = (hi & ~7) + 8;
+    const kept = (q - from) / 16, words = (hi - lo) / 8;
+    let more = kept * 2 < (end - from) / 16 && words < 8 * kept ? words : 0;   // (if the log lies in that stretch, it's too small for this and moves out of it below)
+    let room = to - at; while (q - at + more * 16 > room / 2) room *= 2;
+    if (room > ${LOG_MAX} && more) { more = 0; room = to - at; while (q - at > room / 2) room *= 2; }
+    if (room > ${LOG_MAX}) throw $BAIL;
+    if (room > to - at) {
+      const n = this.x.alloc(room); this.view(); I = this.I;
+      this.U.copyWithin(n, at, q); I[${LOG_AT / 4}] = n; I[${LOG_TO / 4}] = n + room; q += n - at;
+    }
+    if (more) {   // (undoing runs backwards, so an older entry for part of a word still has the last say)
+      for (let a = lo; a < hi; a += 8) if (part || seen[find(a)] !== a) { I[q / 4] = a; I[q / 4 + 1] = 0; I[q / 4 + 2] = I[a / 4]; I[q / 4 + 3] = I[a / 4 + 1]; q += 16; }
+      I[${HELD / 4}] = lo; I[${HELD_LEN / 4}] = hi - lo;
+    }
+    return q;
   },
   commit(d0) { while ($D > d0) $ok(); },   // the call's own transaction, and any a return left open
   rollback(d0, m0) { while ($L.length > m0) $L.pop()(); while ($D > d0) { $TX = $S.pop(); $D--; } if ($D === 0) $L.length = 0; $why = null; this.bad = 0; },
@@ -4889,9 +5057,13 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
     else { for (let i = 0; i < n; i++) { const v = a[i]; if (typeof v !== 'number') return -1; F[o + i] = v; } if (L.int && !this.x.chk(data, n)) return -1; }
     return (end + 15) & ~15;
   },
+  refill(o, v) { for (const k in v) if (k[0] !== '$') { const x = v[k]; if (x !== null && typeof x === 'object' && x.$s !== undefined && x.$v === undefined) this.refill(o[k], x); else o[k] = x; } },
   copyBack(a, p, L) {
     const I = this.I, F = this.F, n = I[p / 4], o = I[p / 4 + 2] / 8;
-    if ($logs(a)) { const old = a.map($cp); $L.push(() => { a.length = old.length; for (let i = 0; i < old.length; i++) a[i] = old[i]; }); }
+    if ($logs(a)) {   // structs are put back in place: an older undo step may hold on to the same one
+      const old = a.slice(), was = L.set ? a.map($cp) : null;
+      $L.push(() => { a.length = old.length; for (let i = 0; i < old.length; i++) { a[i] = old[i]; if (was) this.refill(old[i], was[i]); } });
+    }
     const keep = Math.min(n, a.length);
     if (L.set) { for (let i = 0; i < keep; i++) L.set(a[i], F, o + i * L.n); for (let i = keep; i < n; i++) a[i] = L.get(F, o + i * L.n); }
     else if (L.get) for (let i = 0; i < n; i++) a[i] = L.get(F, o + i * L.n);
