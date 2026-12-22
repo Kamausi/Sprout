@@ -218,6 +218,19 @@
     r.fns = ex.fns; r.FAIL = ex.fail; r.wasmStats = ex.stats;
     return r;
   }
+  // Like load, but lists and structs stay in WebAssembly memory between calls (src/live.js): for state
+  // that lives on, such as a world stepped every frame. Doesn't run the file's top level.
+  //   const p = await Sprout.open(src); const w = p.fns.make(1000); p.fns.step(w, dt); w.positions.view()
+  async function open(src, { out = (s) => console.log(s), host = {}, readFile = () => null, modules, official, simd, slack } = {}) {
+    const r = compile(src, { readFile, modules, official, simd, wasm: 'always', exports: true });
+    if (r.errors.length) return r;
+    return Object.assign(await new Function('$out', '$host', '$fs', V.liveJS(r.ast, { slack }))(out, Object.assign(defaultHost(), host), memoryFS()), { errors: [] });
+  }
+  // The same as a JavaScript module for a web page, with no compiler in it: { errors, text, skipped }.
+  function webModule(src, { name = 'main.sp', ...opts } = {}) {
+    const r = compile(src, { ...opts, wasm: 'always', exports: true });
+    return r.errors.length ? { errors: r.errors } : { errors: [], text: V.webText(r.ast, name), skipped: (r.ast.wasm.skipped || []).filter((s) => r.ast.body.some((f) => f.kind === 'Fn' && f.name === s.name)) };
+  }
   // Format an error against the right source: the user's file or the std module it came from.
   function report(src, e, file = 'main.sp', modules = {}) {
     if (e.file && modules[e.file]) return V.formatError(modules[e.file], e, (V.OFFICIAL || {})[e.file] ? `packages/${e.file}/src/lib.sp` : `${e.file}.sp`);
@@ -227,5 +240,5 @@
     return V.formatError(src, e, file);
   }
   V.report = report;
-  V.compile = compile; V.run = run; V.load = load; V.memoryFS = memoryFS; V.version = '0.5.0';
+  V.compile = compile; V.run = run; V.load = load; V.open = open; V.webModule = webModule; V.memoryFS = memoryFS; V.version = '0.5.0';
 })(globalThis.Sprout = globalThis.Sprout || {});

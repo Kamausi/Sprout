@@ -2,8 +2,9 @@
 
 Written 22 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 171 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 184 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
+- **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
 ## Speed today
 
@@ -21,6 +22,13 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 
 ## Done most recently
 
+- **Walking maps and crowds**, asked for by Blake after seeing Blood's `navcat.blood` (no source for it could be found; Blood's own compiler isn't public yet either). `std/checked/navmesh.sp` and `std/checked/crowd.sp` follow Recast and Detour. Compared with navcat (JavaScript): the same polygons on 400 random levels, and the same routes on 1,800 random trips. A 60 by 60 level takes about 168 ms in WebAssembly, navcat 160, Recast's C++ in WebAssembly 40. One step of a 400-person crowd takes about 7 ms, navcat 11.
+- **Data can stay in WebAssembly between calls** (`src/live.js`: `Sprout.open`, `sprout build --web`). `examples/web/` is a page made with it: town, map, crowd and a small WebGPU renderer, with a plain canvas where there's no WebGPU.
+- In headless Chromium a WebGPU canvas is lost at once unless it's started with `--enable-unsafe-webgpu --use-webgpu-adapter=swiftshader --enable-features=Vulkan --use-vulkan=swiftshader --use-angle=vulkan`. Even then screenshots can come out white; read the texture back.
+- WebAssembly no longer records writes to memory made since the current `try` or failing call began: undoing drops that memory anyway. Building a map got 4 times faster. Each condition was broken on purpose and a tester caught it.
+- **A branch that leaves gives no value:** `let x = if a { 1 } else { return 9 }` is now an int. Before, it was untyped: slow on the web and refused by native (`examples/44.sp`).
+- Fixed: native refused `[[], []]` where a `[[int]]` was wanted.
+- Fixed: ints and floats now mean the same on every backend, such as an int stored where a float is wanted, or a float too big to become an int (`examples/42.sp`, `tests/numbers_fuzz.js`).
 - **Maps are faster on JavaScript:** `m[k] or d`, `if let v = m[k]` and `m[k] = v` on typed maps are now direct lookups, without exceptions. `words` went from 258 to 209 ms side by side (hand-written JavaScript: 197), and a counting loop from 200 to 138. Not in the benchmark table yet.
 - Fixed a crash on JavaScript: in `xs[i % n] or d` or `xs[ys[i]] or d`, a failure while working out the index skipped the fallback. The other backends were right.
 - Fixed a wrong answer in WebAssembly: `m[k] += 1` with a missing key, inside a `try`, didn't put local variables back (`examples/41.sp`, as for the crash above).
@@ -51,7 +59,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 
 ## Next, in order
 
-1. **Prove more.** Floats and structs can't be verified yet, so three library modules check their contracts at runtime.
+1. **Prove more.** Floats and structs can't be verified yet, so five library modules check their contracts at runtime.
 2. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
 3. **More library:** FFT, primes.
 4. **Loops with one guarded index.** `if x > 0 { g[i - 1] }` makes the whole nest take the checked copy, on both backends, because the analysis ignores the `if`. Common in grid code; the gain isn't measured.
@@ -64,6 +72,10 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 
 ## Known gaps
 
+- **Struct names are shared by the whole program.** A module's struct clashes with one of the same name in the user's file ("declared twice"), and `navmesh.NavMesh` isn't a type you can write. That's why the names in `navmesh.sp` start with Nav.
+- **Map building is about 4 times slower than Recast's C++.** Removing every check saves at most 10%. The likely cause is that each number takes 8 bytes in WebAssembly memory; smaller ints in lists would be the thing to try.
+- Structs are passed to WebAssembly functions field by field, so programs with big structs compile large: the town page is 740 KB (210 KB zipped).
+- With `Sprout.open`, a contract that breaks or an int past 2^53 stops the call without saying which line; `Sprout.load` does say.
 - Native can't build: untyped code, `<suspends>` functions (`sync`, `race`, `spawn`), closures, `open`. It says why, and `sprout run` still works.
 - A contract that uses `old(...)`, `forall`, `exists` or reads an array blocks a native build until it's proven. WebAssembly now runs them, so the same could be done natively.
 - `stats.quantile` and `stats.median` now run in WebAssembly but take the same time as on JavaScript: the sort is nearly all of it, and it's the same sort.

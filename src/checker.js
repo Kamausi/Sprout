@@ -120,8 +120,12 @@
   }
   // An int where a float is wanted becomes `float(...)` right here, so that no backend has to remember.
   // Lists written out on the spot, `array(n, 0)` and the ends of blocks change inside.
+  // [[], []] where a [[int]] belongs is one: lists with nothing in them take the type they're wanted as
+  const hollow = (e) => e.kind === 'Array' && e.items.every(hollow);
+  const fill = (want, e) => { if (want.k === 'arr' && want.of && want.of.k !== 'any') { e.ty = want; e.items.forEach((x) => fill(want.of, x)); } };
   function widen(want, e) {
     if (!want || !e || !e.ty) return;
+    if (e.kind === 'Array' && e.items.length && hollow(e)) { fill(want, e); return; }
     const within = (b) => {      // a block used as a value: its last expression
       const s = b && b.stmts && b.stmts[b.stmts.length - 1];
       if (s && s.kind === 'ExprStmt') { widen(want, s.expr); b.ty = s.expr.ty; }
@@ -541,7 +545,18 @@
         }
       }
       e.fails = e.fails || anyFails(e.subj, ...e.arms.map(a => a.body));
-      if (!ts.length) return VOID;
+      return either(e, ts, e.arms.map((a) => a.body));
+    }
+    // A branch that always leaves (its last step is return, break, continue or fail) gives no value, so
+    // the others decide what the whole gives.
+    const leaves = (b) => {
+      const l = b && b.stmts && b.stmts[b.stmts.length - 1];
+      if (!l) return false;
+      return ['Return', 'Break', 'Continue', 'Fail'].includes(l.kind) || (l.kind === 'ExprStmt' && l.expr.kind === 'If' && !!l.expr.else && leaves(l.expr.then) && leaves(l.expr.else));
+    };
+    function either(e, all, bodies) {
+      const some = all.filter((_, i) => !leaves(bodies[i])), ts = some.length ? some : all;
+      if (!ts.length || ts.some((t) => t.k === 'void')) return VOID;     // one that gives nothing: a statement
       if (ts.every(t => t.k === ts[0].k && (t.k !== 'struct' && t.k !== 'enum' || t.name === ts[0].name))) return ts[0];
       if (ts.every(isNum)) { e.ty = FLOAT; widen(FLOAT, e); return FLOAT; }
       return ANY;
@@ -764,13 +779,12 @@
           const b = e.else ? blockExpr(e.else, scope) : VOID;
           e.fails = (e.then.fails) || (e.else && e.else.fails);
           if (!e.else) return VOID;
-          if (a.k !== b.k && isNum(a) && isNum(b)) { e.ty = FLOAT; widen(FLOAT, e); return FLOAT; }
-          return a.k === b.k ? a : ANY;
+          return either(e, [a, b], [e.then, e.else]);
         }
         case 'Try': {
           const a = inFail(() => blockExpr(e.body, scope));
           const b = blockExpr(e.else, scope);
-          return a.k === b.k ? a : ANY;
+          return either(e, [a, b], [e.body, e.else]);
         }
         case 'Or': {
           const c0 = failCount, s0 = softCount;

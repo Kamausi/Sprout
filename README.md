@@ -71,13 +71,15 @@ verified, in which case the prover checks each call site instead.
 | `arrays` | `largest`, `smallest`, `index_of`, `contains`, `count`, `sum`, `is_sorted`, `binary_search`, `copy`, `reversed`, `fill`, `swap` |
 | `math` | `abs`, `sign`, `min`, `max`, `clamp`, `midpoint`, `isqrt`, `div_floor`, `mod_floor`, `gcd`, `digits`, `checked_add`, `checked_sub` |
 
-Three more use floats, which the prover can't take yet, so their contracts are checked as they run:
+Five more use floats, which the prover can't take yet, so their contracts are checked as they run:
 
 | Module | What's in it |
 |---|---|
 | `rand` | `seeded`, `draw`, `between`, `shuffle`, `unit`, `chance`, `normal`, `exponential`: the same seed gives the same numbers on every device |
 | `stats` | `sum`, `mean`, `variance`, `stdev`, `median`, `quantile`, `lowest`, `highest`, `fit`, `histogram` |
 | `matrix` | `zeros`, `identity`, `of`, `at`, `transpose`, `add`, `scale`, `mul`, `solve`, `det`, `inverse` |
+| `navmesh` | `build` turns a level's triangles into a map of where someone can walk; `path`, `nearest`, `slide` and `sight` use it. Recast's and Detour's methods |
+| `crowd` | `start`, `add`, `send`, `step`, `place`: many people finding their way at once, round walls and each other |
 
 The compiled standard library also includes `bin`, `csv`, `json` and `zlib`.
 
@@ -115,6 +117,21 @@ bin/sprout verify examples/verify/arrays.sp
 bin/sprout verify benchmarks/bugs/overflow.sp --all   # check every function, contracts or not
 ```
 
+- **In a web page:** `sprout build world.sp --web` writes a JavaScript module with the program inside it as
+  WebAssembly. Its functions keep their lists and structs in WebAssembly memory between calls, so nothing is
+  copied each frame, and `view()` hands a list's numbers straight to WebGPU:
+
+```js
+import open from './world.js'
+const { fns } = await open()
+const world = fns.make(1000)              // a struct that stays in WebAssembly
+fns.step(world, 1 / 60)                   // changed in place
+gpu.queue.writeBuffer(buffer, 0, Float32Array.from(world.positions.view()))
+```
+
+  From Node, `await Sprout.open(source)` gives the same thing. `examples/web/` is a whole page made this way:
+  a town, its map, a crowd and a small WebGPU renderer (`node examples/web/build.js`).
+
 - **Native builds** need clang. Without it, typed code still compiles to WebAssembly.
 
 ## Layout
@@ -124,10 +141,10 @@ bin/sprout verify benchmarks/bugs/overflow.sp --all   # check every function, co
 | `src/` | The compiler: lexer, parser, checker, JS / WebAssembly / LLVM backends, comptime, formatter, linter, verifier (`verify.js`) and solver (`smt.js`) |
 | `src/stdlib_bundle.js` | The compiled standard library and official packages, with sample files |
 | `std/` | Standard modules written as Sprout files, all proven |
-| `std/checked/` | `rand` (random numbers that replay from a seed), `stats` and `matrix`: they use floats, which the prover can't take yet, so their contracts are checked as they run. The generator's int core is proven |
+| `std/checked/` | `rand` (random numbers that replay from a seed), `stats`, `matrix`, `navmesh` and `crowd`: they use floats, which the prover can't take yet, so their contracts are checked as they run. The generator's int core is proven |
 | `bin/sprout` | The command line: `run`, `build`, `check`, `verify`, `fmt` |
 | `bin/sprout-verify` | The prover on its own (`sprout verify` calls it) |
-| `examples/` | Example programs; `examples/verify/` are the contract examples |
+| `examples/` | Example programs; `examples/verify/` are the contract examples, `examples/web/` a web page with a crowd in it |
 | `playground/` | `build.py` makes `index.html` from `template.html` and the sources |
 | [`docs/algorithms.md`](docs/algorithms.md) | The published methods Sprout uses, and the ones worth adding next |
 | `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript and Python; `report.py` writes `docs/benchmarks.md` |

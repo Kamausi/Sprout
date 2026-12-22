@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Sprout town crowd</title>
+<meta name="claude:search" content="A small sunny 3D town full of walking people. Tap to call everyone to a place or drop crates that block the streets, and watch the walking map rebuild itself live. A pathfinding and crowd simulation demo, like a navmesh or Recast playground, written in the Sprout language and drawn with WebGPU.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600&family=Nunito+Sans:wght@400;600;700&display=swap">
+<style>
+:root{color-scheme:light;--sea:#0f6b78;--deep:#0a4a55;--foam:#f3fbf9;--ink:#0b2b31;--tile:#d9512c}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--sea);color:var(--foam);font:16px/1.45 "Nunito Sans",system-ui,sans-serif;overflow:hidden;display:grid;grid-template-rows:minmax(0,1fr) auto}
+main{position:relative;overflow:hidden}
+#stage{position:absolute;inset:0;touch-action:none;cursor:pointer;outline-offset:-4px}canvas{display:block;width:100%;height:100%}
+h1{position:absolute;left:16px;top:12px;margin:0;font:600 clamp(26px,5vw,40px)/1.05 Fredoka,system-ui,sans-serif;pointer-events:none}
+#hint{position:absolute;left:16px;top:clamp(42px,7.5vw,60px);margin:0;max-width:34ch;pointer-events:none}
+#stats{position:absolute;right:16px;top:14px;margin:0;display:flex;flex-direction:column;gap:2px;text-align:right;pointer-events:none;font-variant-numeric:tabular-nums}
+#stats div{display:flex;gap:6px;justify-content:flex-end;align-items:baseline}
+#stats dt{order:2;font-size:14px}#stats dd{margin:0;font:600 20px/1.1 Fredoka,system-ui,sans-serif}
+#oops{position:absolute;inset:auto 16px 16px;margin:0;padding:12px 14px;border-radius:12px;background:var(--foam);color:var(--ink)}
+footer{background:var(--deep);padding:10px 16px max(10px,env(safe-area-inset-bottom,0px));display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}
+fieldset{border:0;margin:0;padding:0;display:flex;border-radius:12px;overflow:hidden;background:#0d5965}
+fieldset label{position:relative;cursor:pointer}
+fieldset input{position:absolute;opacity:0;inset:0;width:100%;height:100%;margin:0;cursor:pointer}
+fieldset span{display:flex;align-items:center;min-height:44px;padding:0 14px;font-weight:700}
+fieldset input:checked+span{background:var(--foam);color:var(--ink)}
+fieldset input:focus-visible+span,button:focus-visible,.pick:focus-within,#stage:focus-visible{outline:3px solid #ffd27a;outline-offset:-3px}
+button{font:700 16px/1 "Nunito Sans",system-ui,sans-serif;min-height:44px;padding:0 16px;border:0;border-radius:12px;background:var(--tile);color:#fff;cursor:pointer}
+.pick{display:flex;align-items:center;gap:8px;min-height:44px;font-weight:700;border-radius:8px;cursor:pointer}
+.pick input[type=checkbox]{width:22px;height:22px;accent-color:var(--tile);margin:0}
+.pick input[type=range]{width:clamp(90px,18vw,180px);height:44px;margin:0;accent-color:var(--tile)}
+output{min-width:3ch;font-variant-numeric:tabular-nums}
+@media(max-width:560px){#stats dd{font-size:17px}#hint{max-width:22ch;font-size:15px}}
+</style></head><body>
+<main>
+  <div id="stage" tabindex="0" role="application" aria-label="A 3D town. Drag or use the arrow keys to look round, pinch, scroll or use plus and minus to zoom, tap to act."><canvas id="view"></canvas></div>
+  <h1>Sprout town</h1>
+  <p id="hint">Tap a square to call everyone there. Drag to look round.</p>
+  <dl id="stats">
+    <div><dt>frames a second</dt><dd id="fps">–</dd></div>
+    <div><dt>ms for the crowd</dt><dd id="crowd">–</dd></div>
+    <div><dt>ms to map the town</dt><dd id="built">–</dd></div>
+  </dl>
+  <p id="oops" hidden></p>
+</main>
+<footer>
+  <fieldset aria-label="What a tap does">
+    <label><input type="radio" name="tool" id="t-call" value="call" checked><span>Call everyone</span></label>
+    <label><input type="radio" name="tool" id="t-crate" value="crate"><span>Drop a crate</span></label>
+  </fieldset>
+  <label class="pick"><input type="checkbox" id="map" checked>Show the map</label>
+  <label class="pick">People<input type="range" id="many" min="20" max="600" step="20" value="200"><output id="count" for="many">200</output></label>
+  <button id="next">New town</button>
+</footer>
+<script type="module">
+// ---- the program: town.sp, compiled to WebAssembly by `sprout build --web` ----
+/*TOWN*/
+// ---- the page: it hands Sprout's lists to the graphics card, and taps to Sprout ----
+const $ = (id) => document.getElementById(id); let canvas = $('view'), gone = false, lost = () => { gone = true; };
+const oops = (m) => { $('oops').hidden = false; $('oops').textContent = m; };
+const sun = [0.48, 0.72, 0.36], calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const WGSL = /* wgsl */`
+struct Scene { cam: mat4x4f, light: mat4x4f, sun: vec4f, time: vec4f }
+@group(0) @binding(0) var<uniform> s: Scene;
+@group(1) @binding(0) var shade: texture_depth_2d;
+@group(1) @binding(1) var near: sampler_comparison;
+struct V { @builtin(position) at: vec4f, @location(0) n: vec3f, @location(1) c: vec3f, @location(2) w: vec3f }
+
+fn person(p: vec3f, a: vec4f, b: vec2f) -> vec3f {
+  let step = sin(s.time.x * 9.0 + b.y * 2.4) * min(b.x, 3.0);
+  let q = vec3f(p.x + step * 0.022 * p.y, p.y + abs(step) * 0.022, p.z + p.y * b.x * 0.035);   // sway, bounce, lean
+  return vec3f(q.x * cos(a.w) + q.z * sin(a.w), q.y, q.z * cos(a.w) - q.x * sin(a.w)) + a.xyz;
+}
+fn clothes(i: f32) -> vec3f {
+  let k = u32(i) % 6u;
+  if (k == 0u) { return vec3f(0.85, 0.24, 0.20); } if (k == 1u) { return vec3f(0.98, 0.78, 0.25); }
+  if (k == 2u) { return vec3f(0.16, 0.33, 0.62); } if (k == 3u) { return vec3f(0.97, 0.95, 0.90); }
+  if (k == 4u) { return vec3f(0.10, 0.50, 0.48); } return vec3f(0.55, 0.22, 0.42);
+}
+fn skin(i: f32) -> vec3f { return mix(vec3f(0.96, 0.78, 0.64), vec3f(0.42, 0.26, 0.18), fract(i * 0.618)); }
+
+@vertex fn town(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) c: vec3f) -> V { return V(s.cam * vec4f(p, 1), n, c, p); }
+@vertex fn town_shadow(@location(0) p: vec3f) -> @builtin(position) vec4f { return s.light * vec4f(p, 1); }
+@vertex fn people(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) c: vec3f, @location(3) a: vec4f, @location(4) b: vec2f) -> V {
+  let w = person(p, a, b);
+  let m = vec3f(n.x * cos(a.w) + n.z * sin(a.w), n.y, n.z * cos(a.w) - n.x * sin(a.w));
+  return V(s.cam * vec4f(w, 1), m, clothes(b.y) * c.x + skin(b.y) * c.y, w);
+}
+@vertex fn people_shadow(@location(0) p: vec3f, @location(3) a: vec4f, @location(4) b: vec2f) -> @builtin(position) vec4f { return s.light * vec4f(person(p, a, b), 1); }
+
+@fragment fn lit(v: V) -> @location(0) vec4f {
+  let n = normalize(v.n);
+  let l = s.light * vec4f(v.w + n * 0.06, 1);
+  let uv = vec2f(l.x * 0.5 + 0.5, 0.5 - l.y * 0.5);
+  let px = 1.0 / f32(textureDimensions(shade).x);
+  var sunny = 0.0;
+  for (var i = 0; i < 9; i++) { sunny += textureSampleCompareLevel(shade, near, uv + vec2f(f32(i % 3 - 1), f32(i / 3 - 1)) * px, l.z - 0.0012); }
+  let direct = max(dot(n, s.sun.xyz), 0.0) * sunny / 9.0;
+  let sky = mix(vec3f(0.44, 0.40, 0.42), vec3f(0.52, 0.62, 0.72), n.y * 0.5 + 0.5);
+  return vec4f(v.c * (sky + vec3f(1.0, 0.90, 0.70) * direct * 0.78), 1);
+}
+
+struct M { @builtin(position) at: vec4f, @location(0) k: f32, @location(1) e: vec3f }
+@vertex fn sheet(@location(0) p: vec3f, @location(1) k: f32, @location(2) e: vec3f, @builtin(vertex_index) i: u32) -> M {
+  return M(s.cam * vec4f(p, 1), k, e);
+}
+@fragment fn tint(m: M) -> @location(0) vec4f {
+  let far = m.e / max(fwidth(m.e), vec3f(1e-6));                 // pixels from each edge
+  let line = 1.0 - smoothstep(0.6, 1.6, min(far.x, min(far.y, far.z)));
+  let c = mix(vec3f(0.05, 0.55, 0.62), vec3f(0.10, 0.78, 0.70), m.k);
+  return vec4f(mix(c, vec3f(0.95, 1.0, 0.98), line), mix(0.30, 0.75, line));
+}`;
+
+// The graphics card. Every list arrives as Sprout's own memory and is only narrowed to 32 bits here.
+async function webgpu() {
+  if (!navigator.gpu) return null;
+  const adapter = await navigator.gpu.requestAdapter(); if (!adapter) return null;
+  const gpu = await adapter.requestDevice(); gpu.addEventListener('uncapturederror', (e) => console.error(e.error.message));
+  gpu.lost.then((e) => { console.error('graphics card lost: ' + e.message); lost(); });
+  const format = navigator.gpu.getPreferredCanvasFormat(), ctx = canvas.getContext('webgpu'), F = 'float32';
+  ctx.configure({ device: gpu, format, alphaMode: 'opaque' });
+  const code = gpu.createShaderModule({ code: WGSL }), scene = gpu.createBuffer({ size: 160, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const both = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
+  const g0 = gpu.createBindGroupLayout({ entries: [{ binding: 0, visibility: both, buffer: {} }] });
+  const g1 = gpu.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } }, { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } }] });
+  const shadow = gpu.createTexture({ size: [2048, 2048], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }).createView();
+  const b0 = gpu.createBindGroup({ layout: g0, entries: [{ binding: 0, resource: { buffer: scene } }] });
+  const b1 = gpu.createBindGroup({ layout: g1, entries: [{ binding: 0, resource: shadow }, { binding: 1, resource: gpu.createSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' }) }] });
+  const at = (list, stepMode = 'vertex') => { let o = 0; const attributes = list.map(([shaderLocation, n]) => { const a = { shaderLocation, offset: o, format: F + (n > 1 ? 'x' + n : '') }; o += n * 4; return a; }); return { arrayStride: o, stepMode, attributes }; };
+  const solid = at([[0, 3], [1, 3], [2, 3]]), each = at([[3, 4], [4, 2]], 'instance'), flat = at([[0, 3], [1, 1], [2, 3]]);
+  const pipe = (vs, buffers, fs, more = {}) => gpu.createRenderPipeline({
+    layout: gpu.createPipelineLayout({ bindGroupLayouts: fs ? [g0, g1] : [g0] }), vertex: { module: code, entryPoint: vs, buffers },
+    fragment: fs && { module: code, entryPoint: fs, targets: [{ format, blend: more.blend }] }, multisample: { count: fs ? 4 : 1 }, primitive: { topology: 'triangle-list' },
+    depthStencil: fs ? { format: 'depth24plus', depthWriteEnabled: !more.blend, depthCompare: 'less' } : { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2 } });
+  const over = { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'one', dstFactor: 'one' } };
+  const P = { town: pipe('town', [solid], 'lit'), people: pipe('people', [solid, each], 'lit'), sheet: pipe('sheet', [flat], 'tint', { blend: over }), ts: pipe('town_shadow', [solid]), ps: pipe('people_shadow', [solid, each]) };
+  const bufs = {}; let w = 0, h = 0, colour, depth;
+  const put = (name, list) => {
+    const data = Float32Array.from(list), b = bufs[name];
+    if (!b || b.size < data.byteLength) { if (b) b.destroy(); bufs[name] = gpu.createBuffer({ size: Math.max(64, Math.ceil(data.byteLength * 1.5 / 4) * 4), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST }); }
+    gpu.queue.writeBuffer(bufs[name], 0, data); bufs[name].n = data.length;
+  };
+  return { name: 'WebGPU', put, draw(cam, light, time, map) {
+    if (w !== canvas.width || h !== canvas.height) {
+      w = canvas.width; h = canvas.height; const tex = (f) => gpu.createTexture({ size: [w, h], sampleCount: 4, format: f, usage: GPUTextureUsage.RENDER_ATTACHMENT }).createView();
+      colour = tex(format); depth = tex('depth24plus');
+    }
+    gpu.queue.writeBuffer(scene, 0, new Float32Array([...cam, ...light, ...sun, 0, time, 0, 0, 0]));
+    const enc = gpu.createCommandEncoder();
+    const pass = (d, list) => { const p = enc.beginRenderPass(d); p.setBindGroup(0, b0); if (d.colorAttachments.length) p.setBindGroup(1, b1);
+      for (const [pl, v, inst] of list) { p.setPipeline(pl); p.setVertexBuffer(0, bufs[v]); if (inst) p.setVertexBuffer(1, bufs[inst]); p.draw(bufs[v].n / (v === 'sheet' ? 7 : 9), inst ? bufs[inst].n / 6 : 1); } p.end(); };
+    pass({ colorAttachments: [], depthStencilAttachment: { view: shadow, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' } }, [[P.ts, 'town'], [P.ps, 'doll', 'people']]);
+    pass({ colorAttachments: [{ view: colour, resolveTarget: ctx.getCurrentTexture().createView(), clearValue: { r: 0.059, g: 0.42, b: 0.47, a: 1 }, loadOp: 'clear', storeOp: 'discard' }], depthStencilAttachment: { view: depth, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' } },
+      [[P.town, 'town'], ...(map ? [[P.sheet, 'sheet']] : []), [P.people, 'doll', 'people']]);
+    gpu.queue.submit([enc.finish()]);
+  } };
+}
+
+// Without WebGPU: the same lists painted back to front on an ordinary canvas. Plainer, but it runs anywhere.
+function painter() {
+  const g = canvas.getContext('2d'), L = { people: [] };
+  const cloth = ['#d93d33', '#fac740', '#29549e', '#f7f2e6', '#1a807a', '#8c386b'];
+  return { name: 'a plain canvas', put(name, list) { if (name !== 'doll') L[name] = Float32Array.from(list); }, draw(m, light, time, map) {
+    const W = canvas.width, H = canvas.height; g.fillStyle = '#0f6b78'; g.fillRect(0, 0, W, H);
+    const to = (x, y, z) => { const w = m[3] * x + m[7] * y + m[11] * z + m[15]; return [(1 + (m[0] * x + m[4] * y + m[8] * z + m[12]) / w) * W / 2, (1 - (m[1] * x + m[5] * y + m[9] * z + m[13]) / w) * H / 2, w]; };
+    const jobs = [], T = L.town, q = (x) => Math.min(255, x * 255 | 0);
+    const face = (A, i, n, fill, lift) => { const p = []; let far = 0; for (let k = 0; k < 3; k++) { const v = to(A[i + k * n], A[i + k * n + 1], A[i + k * n + 2]); if (v[2] < 1) return; far += v[2] / 3; p.push(v); }
+      if ((p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]) < 0) jobs.push([far + lift, p, fill]); };
+    for (let i = 0; i < T.length; i += 27) { const d = 0.6 + 0.5 * Math.max(0, T[i + 3] * sun[0] + T[i + 4] * sun[1] + T[i + 5] * sun[2]); face(T, i, 9, `rgb(${q(T[i + 6] * d)},${q(T[i + 7] * d)},${q(T[i + 8] * d)})`, T[i + 1] + T[i + 10] + T[i + 19] <= 0 ? 1e4 : 0); }
+    if (map) for (let i = 0; i < L.sheet.length; i += 21) face(L.sheet, i, 7, `hsla(178,75%,${34 + L.sheet[i + 3] * 16}%,.42)`, L.sheet[i + 1] < 0.4 ? 5e3 : -1);
+    const P = L.people; for (let i = 0; i < P.length; i += 6) { const a = to(P[i], P[i + 1], P[i + 2]), b = to(P[i], P[i + 1] + 1.7, P[i + 2]); if (a[2] > 1) jobs.push([a[2] - 0.8, a, cloth[P[i + 5] % 6], b]); }
+    jobs.sort((a, b) => b[0] - a[0]);
+    for (const [, p, fill, top] of jobs) { g.fillStyle = fill; g.beginPath();
+      if (!top) { g.moveTo(p[0][0], p[0][1]); g.lineTo(p[1][0], p[1][1]); g.lineTo(p[2][0], p[2][1]); g.closePath(); g.fill(); if (!fill.startsWith('hsla')) { g.strokeStyle = fill; g.lineWidth = 1; g.stroke(); } continue; }
+      const r = Math.max(1.5, (p[1] - top[1]) * 0.15); g.roundRect(p[0] - r, top[1] + r * 1.8, r * 2, Math.max(1, p[1] - top[1] - r * 1.8), r); g.fill(); g.fillStyle = '#d9a583'; g.beginPath(); g.arc(top[0], top[1] + r, r, 0, 7); g.fill(); }
+  } };
+}
+
+{
+  const { fns } = await openTown();
+  let R = null; try { R = new URLSearchParams(location.search).has('plain') ? null : await webgpu(); } catch (e) { console.warn(e); } R ||= painter();
+  const plots = 5, eye = { round: 0.62, up: 0.72, far: 74 };
+  let number = 1, level, map, people, view, light, time = 0, crowdMs = 0, frames = 0, since = 0, last = 0;
+
+  const show = () => { R.put('doll', fns.doll().view()); R.put('town', level.shape.view()); R.put('sheet', fns.sheet(map).view()); };
+  const survey = () => { const t = performance.now(); map = fns.survey(level); $('built').textContent = (performance.now() - t).toFixed(0); show(); };
+  const want = () => +$('many').value;
+  const settle = () => { if (people.facing.length > want()) people = fns.nobody(map, number); fns.fill(people, want()); $('count').textContent = want(); };
+  const found = () => { level = fns.town(number, plots); survey(); people = fns.nobody(map, number); settle(); };
+  // the sun looks straight down its own direction at the whole town
+  { const [x, y, z] = sun, d = Math.hypot(x, z), rx = [z / d, 0, -x / d], u = [y * rx[2], z * rx[0] - x * rx[2], -y * rx[0]], s = 1 / 42, f = -1 / 160; light = [rx[0] * s, u[0] * s, x * f, 0, 0, u[1] * s, y * f, 0, rx[2] * s, u[2] * s, z * f, 0, 0, 0, 0.5, 1]; }
+  found();
+
+  const size = () => { const k = Math.min(devicePixelRatio || 1, 2), b = canvas.getBoundingClientRect(); canvas.width = Math.max(2, Math.round(b.width * k)); canvas.height = Math.max(2, Math.round(b.height * k)); };
+  const watch = new ResizeObserver(size); watch.observe(canvas); size();
+  const frame = (now) => {
+    const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000)); last = now; time += calm ? 0 : dt;
+    const t = performance.now(); fns.live(people, dt); crowdMs += performance.now() - t;
+    const shape = canvas.width / canvas.height; view = fns.look(0, 0, 0, eye.round, eye.up, eye.far / Math.min(1, shape ** 0.75), 0.36, shape);
+    R.put('people', people.draw.view()); R.draw(view.m.view(), light, time, $('map').checked);
+    frames++; if (now - since > 700) { $('fps').textContent = Math.round(frames * 1000 / (now - since)); $('crowd').textContent = (crowdMs / frames).toFixed(1); frames = 0; crowdMs = 0; since = now; }
+    requestAnimationFrame(frame);
+  };
+  last = since = performance.now(); requestAnimationFrame(frame);
+
+  const tap = (x, y) => {
+    const h = fns.touch(level, view, x, y); if (!h.found) return;
+    if ($('t-call').checked) fns.call_all(people, h.x, h.y, h.z);
+    else if (fns.put_crate(level, map, h.x, h.y, h.z)) { survey(); people = fns.carry(people, map); }
+  };
+  const turn = (dx, dy) => { eye.round -= dx; eye.up = Math.min(1.45, Math.max(0.15, eye.up + dy)); }, zoom = (k) => { eye.far = Math.min(130, Math.max(18, eye.far * k)); };
+  const stage = $('stage'), down = new Map(); let moved = 0;
+  stage.addEventListener('pointerdown', (e) => { if (!down.size) moved = 0; down.set(e.pointerId, [e.clientX, e.clientY]); stage.setPointerCapture(e.pointerId); });
+  stage.addEventListener('pointermove', (e) => {
+    const p = down.get(e.pointerId); if (!p) return; const dx = e.clientX - p[0], dy = e.clientY - p[1]; moved += Math.abs(dx) + Math.abs(dy);
+    if (down.size === 1) { if (moved > 6) turn(dx * 0.006, dy * 0.006); }
+    else { const o = [...down].find(([id]) => id !== e.pointerId)[1]; moved = 99; zoom(Math.hypot(p[0] - o[0], p[1] - o[1]) / Math.max(1, Math.hypot(e.clientX - o[0], e.clientY - o[1]))); }
+    p[0] = e.clientX; p[1] = e.clientY;
+  });
+  stage.addEventListener('pointerup', (e) => { if (down.delete(e.pointerId) && !down.size && moved <= 6) { const b = canvas.getBoundingClientRect(); tap((e.clientX - b.left) / b.width * 2 - 1, 1 - (e.clientY - b.top) / b.height * 2); } });
+  stage.addEventListener('pointercancel', (e) => down.delete(e.pointerId));
+  stage.addEventListener('wheel', (e) => { e.preventDefault(); zoom(Math.exp(e.deltaY * 0.001)); }, { passive: false });
+  stage.addEventListener('keydown', (e) => { const k = { ArrowLeft: () => turn(-0.08, 0), ArrowRight: () => turn(0.08, 0), ArrowUp: () => turn(0, 0.06), ArrowDown: () => turn(0, -0.06), '+': () => zoom(0.9), '=': () => zoom(0.9), '-': () => zoom(1.1), Enter: () => tap(0, 0) }[e.key]; if (k) { k(); e.preventDefault(); } });
+  $('many').addEventListener('input', settle);
+  $('next').addEventListener('click', () => { number++; found(); });
+  const hint = () => { $('hint').textContent = $('t-call').checked ? 'Tap a square to call everyone there. Drag to look round.' : 'Tap a street to block it. The map is made again and people find another way.'; };
+  $('t-call').addEventListener('change', hint); $('t-crate').addEventListener('change', hint);
+  const plain = (why) => oops(`${why}, so the town is drawn on a plain canvas: no shadows, but the same map and crowd.`);
+  if (R.name !== 'WebGPU') plain('This browser has no WebGPU');
+  lost = () => { const c = canvas.cloneNode(); canvas.replaceWith(c); watch.unobserve(canvas); canvas = c; watch.observe(c); size(); R = painter(); show(); plain('The graphics card stopped'); };
+  if (gone) lost();
+}
+</script>
+</body></html>

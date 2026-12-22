@@ -64,7 +64,9 @@
   // failure context that writes memory began in it.
   const LOG_AT = 16, LOG_TO = 20, LOG_MARK = 24, LOG_MAX = 2 ** 27;
   const HELD = 28, HELD_LEN = 32;   // a stretch of memory the innermost context has recorded in full: writes there need no log
-  const G_HEAP = 0, G_D = 1, G_LOG = 2, G_FAIL = 3;
+  // G_NEW: where the heap ended when the innermost failure context that writes memory began (0 outside one).
+  // A call only ever adds memory, so whatever lies past it is new: undoing needn't put it back.
+  const G_HEAP = 0, G_D = 1, G_LOG = 2, G_FAIL = 3, G_NEW = 4;
 
   // ---- binary encoding helpers ----
   const uleb = (n) => { const o = []; do { let b = n & 0x7f; n = Math.floor(n / 128); if (n) b |= 0x80; o.push(b); } while (n); return o; };
@@ -260,14 +262,14 @@
     const n = list.length, base = IMPORTS.length;
     const index = new Map(list.map((f, i) => [f, base + i]));
     const H = {}; // helper functions, after the shims
-    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall'];
+    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'top', 'guard'];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
     const env = { T, index, H, typeOf, sigOf, strs, outlined: [], outlinedBase: base + 2 * n + HELPERS.length };
     const imports = IMPORTS.map(([nm, ps, r]) => [...str('m'), ...str(nm), 0x00, ...uleb(typeOf(ps, r ? [r] : []))]);
     const helperTypes = {
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
-      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []],
+      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], top: [[], [I32]], guard: [[], []],
     };
     const fbodies = [...list.map(f => body(f, env, { noChunk: !!opts.noChunk, noSimd: opts.simd === false })), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
     const funcs = [
@@ -279,9 +281,10 @@
     const exports = [
       ...list.map((f, i) => [...str(f.wasmName), 0x00, ...uleb(base + n + i)]),
       [...str('mem'), 0x02, 0], [...str('enter'), 0x00, ...uleb(H.enter)], [...str('chk'), 0x00, ...uleb(H.chk)], [...str('alloc'), 0x00, ...uleb(H.alloc)],
+      [...str('top'), 0x00, ...uleb(H.top)], [...str('guard'), 0x00, ...uleb(H.guard)], [...str('unwind'), 0x00, ...uleb(H.unwind)],   // for live.js
     ];
     const bodies = [...fbodies, ...env.outlined.map(o => o.bytes)].map(b => [...uleb(b.length), ...b]);
-    const globals = [[I32, 1, 0x41, ...sleb(HEAP0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, ...sleb(LOG0), 0x0b], [I32, 1, 0x41, 0, 0x0b]];
+    const globals = [[I32, 1, 0x41, ...sleb(HEAP0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, ...sleb(LOG0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 0, 0x0b]];
     const pages = Math.ceil((HEAP0 + 65536) / 65536);
     const bytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
       ...section(1, vec(types)), ...section(2, vec(imports)), ...section(3, vec(funcs)),
@@ -671,7 +674,7 @@
     };
     const toMem = (k) => { if (k === 'int') op(0xb9); else if (k === 'bool' || k === 'arr') op(0xb8); };
     const storeLeaf = (addr, off, k, val, log) => {      // val: a local holding the value
-      if (log) { gget(G_D); op(0x04, EMPTY); labels.push(null); get(addr); if (off) op(0x41, ...sleb(off), 0x6a); call(k === 'bit' ? H.log8 : H.log64); end(); }
+      if (log) { get(addr); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(addr); if (off) op(0x41, ...sleb(off), 0x6a); call(k === 'bit' ? H.log8 : H.log64); end(); }
       if (k === 'bit') { get(addr); get(val); op(0x3a, 0, ...uleb(off)); return; }
       get(addr); get(val); toMem(k); op(0x39, ...MA(off));
     };
@@ -839,11 +842,12 @@
       const copies = saved.map(l => { const c = newLocal(localType(l)); get(l); set(c); return c; });
       let mark = null, jmark = null;
       if (r.mem) {
-        mark = newLocal(I32); const om = newLocal(I32);
+        mark = newLocal(I32); const om = newLocal(I32), on = newLocal(I32);
+        gget(G_NEW); set(on); gget(G_HEAP); gset(G_NEW);
         op(0x41, 0, 0x28, 2, LOG_MARK); set(om);
         op(0x41, 0); gget(G_LOG); op(0x41, 0, 0x28, 2, LOG_AT, 0x6b); tee(mark); op(0x36, 2, LOG_MARK);
         op(0x41, 0, 0x41, 0, 0x36, 2, HELD_LEN);
-        gget(G_D); op(0x41, 1, 0x6a); gset(G_D); outerMarks[memDepth++] = om;
+        gget(G_D); op(0x41, 1, 0x6a); gset(G_D); outerMarks[memDepth++] = [om, on];
       }
       if (r.js) { jmark = newLocal(F64); call(IMP.tx_enter); set(jmark); jsDepth++; }
       fails.push(failLabel); try { run(); } finally { fails.pop(); if (r.js) jsDepth--; }
@@ -877,7 +881,7 @@
     const loopCtx = [];   // for each loop around this code: jsDepth and memDepth outside it
     // `return`, `break` and `continue` out of failure contexts: what they wrote stays
     const leave = (js, mem) => { for (let i = js; i < jsDepth; i++) call(IMP.tx_ok); if (memDepth > mem) memOk(mem); };
-    const outerMarks = [], markBack = (at) => { op(0x41, 0); get(outerMarks[at]); op(0x36, 2, LOG_MARK, 0x41, 0, 0x41, 0, 0x36, 2, HELD_LEN); };   // LOG_MARK as it was with `at` contexts open
+    const outerMarks = [], markBack = (at) => { op(0x41, 0); get(outerMarks[at][0]); op(0x36, 2, LOG_MARK, 0x41, 0, 0x41, 0, 0x36, 2, HELD_LEN); get(outerMarks[at][1]); gset(G_NEW); };   // LOG_MARK and G_NEW as they were with `at` contexts open
     function memOk(at) {   // close the contexts that log writes, down to `at` of them; the outermost one forgets its log
       markBack(at);
       const d = newLocal(I32); gget(G_D); op(0x41, ...sleb(memDepth - at), 0x6b); tee(d); gset(G_D);
@@ -1042,8 +1046,8 @@
         if (n === 'sort') {   // JavaScript's own number sort, on this memory
           const at = args[0].ty, stride = arrStride(at), a = newLocal(I32), i = newLocal(I32), end_ = newLocal(I32);
           expr(args[0]); set(a);
-          gget(G_D); op(0x04, EMPTY); labels.push(null);   // a failure puts the old order back
-          get(a); op(0x28, 2, 8); tee(i); get(a); op(0x28, 2, 0, 0x41, ...sleb(stride), 0x6c, 0x6a); set(end_);
+          get(a); op(0x28, 2, 8); tee(i); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null);   // a failure puts the old order back
+          get(i); get(a); op(0x28, 2, 0, 0x41, ...sleb(stride), 0x6c, 0x6a); set(end_);
           block([], 'logged'); op(0x03, EMPTY); labels.push(null);
           get(i); get(end_); op(0x4f, 0x0d, ...uleb(depthTo('logged')));
           get(i); call(stride === 1 ? H.log8 : H.log64); get(i); op(0x41, ...sleb(stride), 0x6a); set(i); op(0x0c, 0);
@@ -1055,7 +1059,7 @@
           const a = newLocal(I32), len = newLocal(I32), p = newLocal(I32);
           expr(args[0]); set(a);
           get(a); op(0x28, 2, 0); tee(len); op(0x45, 0x04, EMPTY); labels.push(null); failNow(); end();
-          gget(G_D); op(0x04, EMPTY); labels.push(null); get(a); call(H.log32); end();
+          get(a); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(a); call(H.log32); end();
           get(a); get(len); op(0x41, 1, 0x6b); tee(len); op(0x36, 2, 0);
           get(a); op(0x28, 2, 8); get(len); op(0x41, ...sleb(stride), 0x6c, 0x6a); set(p);
           readPlace(memPlace(p, elemLeaves(at))); return;
@@ -1250,7 +1254,7 @@
       };
       env.nests = (env.nests || 0) + 1;
       const whole = plan.wrote && plan.covers && plan.rounds;
-      if ((plan.wrote && memDepth && !whole) || (!plan.known.length && !plan.wrote)) { emitWith(slow); return true; }
+      if (!plan.known.length && !plan.wrote) { emitWith(slow); return true; }
       const ok = newLocal(I32); op(0x41, 1); set(ok);
       const and = () => { get(ok); op(0x71); set(ok); };   // i32 on the stack: one more thing that must hold
       const seen = new Set(), need = (key, test) => { if (!seen.has(key)) { seen.add(key); test(); and(); } };
@@ -1279,7 +1283,8 @@
       }
       const moving = plan.finish(w);
       if (plan.wrote) {
-        gget(G_D); op(0x45);
+        if (!plan.covers) { gget(G_NEW); op(0x45); }   // no failure context
+        else { op(0x41, 1); plan.writes.forEach(rec => { get(at(rec).data); gget(G_NEW); op(0x4f, 0x71); }); }   // or everything it writes is new
         if (whole) {
           whole.forEach(({ lo, hi }, i) => { put(hi(w)); op(0xb9); put(lo(w)); op(0xb9, 0xa1, 0x44, ...f64(0), 0xa5); if (i) op(0xa2); });
           plan.writes.forEach((rec, i) => { get(at(rec).len); op(0xb9, 0x44, ...f64(elemLeaves(rec.type).length), 0xa2); if (i) op(0xa0); });
@@ -1290,9 +1295,7 @@
       env.fast = (env.fast || 0) + 1;
       get(ok); op(0x04, EMPTY); labels.push(null);
       if (whole) {
-        gget(G_D); op(0x04, EMPTY); labels.push(null);
-        plan.writes.forEach(rec => { get(slot.get(rec).locals[0]); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); });
-        end();
+        plan.writes.forEach(rec => { get(at(rec).data); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(slot.get(rec).locals[0]); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); end(); });
       }
       emitWith({ arrays, ok: new Set(plan.known.map((k) => k.n)), nsw: plan.nsw, moving, noLog: true });
       op(0x05); emitWith(slow); end();
@@ -1663,10 +1666,10 @@
         get(3); get(3); op(0x6a); i32(4); get(3); i32(4); op(0x4f, 0x1b); set(3);   // cap = max(4, 2 cap)
         get(3); get(1); op(0x6c); call(H.alloc); set(4);
         get(4); get(0); op(0x28, 2, 8); get(2); get(1); op(0x6c); op(0xfc, 10, 0, 0);   // memory.copy
-        gget(G_D); op(0x04, EMPTY); get(0); i32(4); op(0x6a); call(H.log32); get(0); i32(8); op(0x6a); call(H.log32); op(0x0b);
+        get(0); gget(G_NEW); op(0x49, 0x04, EMPTY); get(0); i32(4); op(0x6a); call(H.log32); get(0); i32(8); op(0x6a); call(H.log32); op(0x0b);
         get(0); get(3); op(0x36, 2, 4); get(0); get(4); op(0x36, 2, 8);
         op(0x0b);
-        gget(G_D); op(0x04, EMPTY); get(0); call(H.log32); op(0x0b);
+        get(0); gget(G_NEW); op(0x49, 0x04, EMPTY); get(0); call(H.log32); op(0x0b);
         get(0); get(2); i32(1); op(0x6a); op(0x36, 2, 0);
         get(0); op(0x28, 2, 8); get(2); get(1); op(0x6c); op(0x6a);
         break;
@@ -1713,10 +1716,12 @@
       }
       case 'enter': {   // (heap start): called by JavaScript before each call in
         get(0); i32(7); op(0x6a); i32(-8); op(0x71); gset(G_HEAP);
-        i32(0); gset(G_D); i32(LOG0); gset(G_LOG); i32(0); gset(G_FAIL);
+        i32(0); gset(G_D); i32(0); gset(G_NEW); i32(LOG0); gset(G_LOG); i32(0); gset(G_FAIL);
         [[LOG_AT, LOG0], [LOG_TO, LOG_END], [LOG_MARK, 0], [HELD_LEN, 0]].forEach(([a, v]) => { i32(0); i32(v); op(0x36, 2, a); });
         break;
       }
+      case 'top': gget(G_HEAP); break;            // where the heap ends now
+      case 'guard': i32(1); gset(G_D); gget(G_HEAP); gset(G_NEW); break;     // after `enter`: record writes, so JavaScript can undo a call that fails
       case 'chk': {     // (data, count) -> 1 if every f64 there is a whole number JavaScript keeps exact
         locals = [I32, F64];
         get(0); get(1); i32(8); op(0x6c, 0x6a); set(2);

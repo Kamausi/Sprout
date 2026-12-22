@@ -19,7 +19,7 @@
     const n = e.line || 1, text = lines[n - 1] ?? '';
     const w = String(n + 1).length;
     const pad = ' '.repeat(w);
-    const out = [`error: ${e.message}`, `${pad}--> ${file}:${n}:${e.col}`, `${pad} |`];
+    const out = [`error: ${e.message}`, `${pad}--> ${file}:${n}${e.col ? ':' + e.col : ''}`, `${pad} |`];
     if (n > 1 && lines[n - 2] && lines[n - 2].trim()) out.push(`${String(n - 1).padStart(w)} | ${lines[n - 2]}`);
     out.push(`${String(n).padStart(w)} | ${text}`);
     const start = Math.max(0, (e.col || 1) - 1);

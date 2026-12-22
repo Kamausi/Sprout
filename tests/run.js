@@ -71,6 +71,12 @@ function native(code) {
     if (!unproven && !skipped && ends) pass++;
     else { fail++; console.log(`FAIL std/${f}: ${unproven} unproven, ${skipped} not verifiable, ${v.gen.fns.length - v.ending} not proven to terminate\n` + v.lines.map((l) => l.text).join('\n')); }
   }
+  // the web example must compile to WebAssembly whole: a function left out would only show in a browser
+  {
+    const w = S.webModule(fs.readFileSync(path.join(root, 'examples/web/town.sp'), 'utf8'), { name: 'town.sp' });
+    if (!w.errors.length && !w.skipped.length) pass++;
+    else { fail++; console.log('FAIL web/town.sp: ' + (w.errors[0] || w.skipped[0].name + ': ' + w.skipped[0].reason)); }
+  }
   // ---- the command line: the same program run and built must print the same; bad input exits non-zero
   {
     const cp = require('child_process'), os = require('os'), d = fs.mkdtempSync(path.join(os.tmpdir(), 'sprout-cli-'));
