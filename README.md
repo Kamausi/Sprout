@@ -78,9 +78,9 @@ Seven programs in Sprout, C, Rust, Go, Java, JavaScript and Python, plus the sam
 each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/`):
 
 - **Native Sprout against C**, as a share of C's time, with bounds and overflow checks on: faster on
-  fib (0.71×), sort (0.20×), words (0.90×); within 5% on mandelbrot (1.03×), nbody (1.02×); slower on sieve (1.08×), quicksort (1.14×).
+  fib (0.82×), sieve (0.83×), sort (0.20×), words (0.86×); within 5% on nbody (0.97×); slower on mandelbrot (1.07×), quicksort (1.16×).
 - **In the browser or Node**, with nothing to install, typed code runs as WebAssembly:
-  0.3–1.9× the time of hand-written JavaScript, and 4–118× faster than Python.
+  0.3–1.9× the time of hand-written JavaScript, and 4–108× faster than Python.
 - **Bugs:** out-of-bounds indexing and division by zero don't compile until the code says what
   happens. Overflow and a never-ending loop get a counterexample from the prover, and without
   it they stop the program with a line number. The others crash, hang, print a wrong answer or
@@ -117,6 +117,7 @@ bin/sprout verify benchmarks/bugs/overflow.sp --all   # check every function, co
 | `bin/sprout-verify` | The prover on its own (`sprout verify` calls it) |
 | `examples/` | Example programs; `examples/verify/` are the contract examples |
 | `playground/` | `build.py` makes `index.html` from `template.html` and the sources |
+| [`docs/algorithms.md`](docs/algorithms.md) | The published methods Sprout uses, and the ones worth adding next |
 | `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript and Python; `report.py` writes `docs/benchmarks.md` |
 | `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked; `loops_fuzz.js` checks that no loop that would end is ever stopped; `fastloops_fuzz.js` checks native's unchecked loop copies against JavaScript |
 
