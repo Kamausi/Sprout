@@ -111,7 +111,7 @@ each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/
 
 ## Try it
 
-- **In your editor:** `sprout lsp` gives live mistakes, suggestions, go-to-definition and safe renames: [docs/editors.md](docs/editors.md).
+- **In your editor:** `sprout lsp` gives live mistakes, suggestions, go-to-definition and safe renames, with an extension for VS Code: [docs/editors.md](docs/editors.md).
 - **Playground:** open `playground/index.html` in any browser. It works offline, and the
   Proofs tab proves your code on the device.
 - **Node (18 or later):**
@@ -169,8 +169,8 @@ python3 playground/build.py    # rebuild the playground (fails if a script doesn
 
 ## Not here yet
 
-- The package commands (`sprout add`, test, bench) and the VS Code extension. This repository
-  holds the compiler, prover, library and playground.
+- The package commands (`sprout add`, test, bench) aren't in this repository, which
+  holds the compiler, prover, library, playground and editor support.
 - Proofs about enums, globals and single characters of a string: functions using them keep their contracts
   as runtime checks.
 - Termination proofs for mutual recursion.

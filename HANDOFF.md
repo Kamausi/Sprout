@@ -22,6 +22,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Done most recently
 
+- **A VS Code extension** (`editors/vscode/`, packed by `python3 tools/vscode.py` into `sprout.vsix`). It has no dependencies: `extension.js` is its own small client for `sprout lsp`, and the whole compiler is inside, run by VS Code's own Node. Tried in a real VS Code 1.105 in the browser (`code-server` from npm; `kerberos` won't build here, so install with `--ignore-scripts` and rebuild only `argon2`, `node-pty`, `@vscode/spdlog` and `@parcel/watcher`). The desktop app hasn't been tried. It isn't in the marketplace: that needs Blake's account, and a `publisher` name in `package.json` to match.
 - **A language server**, `sprout lsp` ([docs/editors.md](docs/editors.md)): `src/editor.js` knows the answers, `src/lsp.js` speaks the protocol. Names are looked up in the plain parse, so it works in code with mistakes in it; types come from the checker (`checkOnly`). `rename` is done on a copy first, and refused if any name would then mean something else. Checked in Neovim 0.9.5; mistakes appear in about 0.1 s for the 1,639 lines of `navmesh.sp`. Every edit checks the whole file again, which is the thing to improve if that becomes slow.
 - `comptime f()` had no step limit, so an endless loop hung the compiler. It now stops after 50 million steps, like `comptime { }`.
 - **Conditions count as proof that an index is in range** (`src/fastloops.js`, `examples/52.sp`). `if x > 0 { g[i - 1] }` used to make the whole loop nest keep all its checks. Now the range analysis learns from `if`, `else`, `&&`, `||` and `!`, for comparisons between ints. A 400 by 400 grid spreading heat went from 172 to 93 ms natively and 221 to 163 in WebAssembly; a game-of-life step from 64 to 43 and 198 to 163. C takes 41 ms on the heat grid, but 99 with overflow checks (`-ftrapv`), the same as Sprout. The other benchmarks are the same. Remember that a condition that *fails* takes the `else` too, so then the `else` learns nothing.
@@ -75,7 +76,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Next, in order
 
-0. **A VS Code extension** for the language server, since that's the editor most people use. It needs a client: `vscode-languageclient` from npm, or a small one of our own to keep to no dependencies. After that: a debugger, and the package commands.
+0. **Browser features from Sprout.** Pages still need hand-written JavaScript to touch the page, draw or fetch. Design it first: what a program says, how it checks, and how it crosses from WebAssembly cheaply. After that: a debugger, and the package commands.
 1. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
 2. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
 3. **More library:** FFT, primes.
@@ -100,7 +101,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 - `stats.quantile` and `stats.median` now run in WebAssembly but take the same time as on JavaScript: the sort is nearly all of it, and it's the same sort.
 - A call that passes `&ps[i]` along with a list that could hold the same struct stays on JavaScript, and so does a `for &x in ps` that replaces elements of `ps`'s type.
 - `old(xs[i])` inside a `forall` keeps a function on JavaScript.
-- Not in this repo: the package commands (`sprout add`, test, bench), the VS Code extension, sources for the bundled packages.
+- Not in this repo: the package commands (`sprout add`, test, bench), sources for the bundled packages.
 - The Verse comparison (`benchmarks/verse/`) has never been compiled: it needs Fortnite's editor.
 - **Unanswered from Blake:** he wanted his starred GitHub repos checked for anything useful. They couldn't be read from the last environment. `gh api user/starred` works if `gh` is signed in as him.
 - Blake says Claude Duet has worked on Sprout too, so run `git pull` before starting.

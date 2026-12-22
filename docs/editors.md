@@ -15,6 +15,16 @@ Sprout and needs only Node. Any editor that speaks the Language Server Protocol 
 
 It looks at the files in the same folder, because that's where `import` looks.
 
+## VS Code
+
+The extension is in `editors/vscode/`, with the compiler inside, so there's nothing else to install.
+
+1. `python3 tools/vscode.py` packs it into `sprout.vsix`.
+2. In VS Code, open the Extensions view, then the `...` menu, and choose **Install from VSIX...**
+
+It also adds **Run This File** and **Prove This File** at the top right of the editor. Tested in
+VS Code 1.105 running in a browser, but not in the desktop app yet.
+
 ## Neovim
 
 Tested with 0.9.5. Put this in `init.lua`, with `sprout` on your `PATH` or its full path in `cmd`:
@@ -52,10 +62,6 @@ Not tested yet:
 (add-to-list 'auto-mode-alist '("\\.sp\\'" . sprout-mode))
 (with-eval-after-load 'eglot (add-to-list 'eglot-server-programs '(sprout-mode . ("sprout" "lsp"))))
 ```
-
-## VS Code
-
-VS Code starts language servers only through an extension, and this repository doesn't have one that does.
 
 ## What it can't do
 

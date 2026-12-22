@@ -159,7 +159,7 @@ module.exports = function editor(S, host) {
               if (a.pat.mod) { use(i, get(s, a.pat.mod)); i += 2; }
               let en = null;
               if (a.pat.en) { const m = a.pat.mod && ix.imports.get(a.pat.mod); en = a.pat.mod ? m && m.types.get(a.pat.en) : typeNamed(a.pat.en); use(i, en); i += 2; }
-              ix.late.push({ i, name: a.pat.name, node: n.subj, en });
+              ix.late.push({ i, name: a.pat.name, node: n.subj, en, pat: true });
               (a.pat.binds || []).forEach((b, k) => { if (b.name !== '_') x.vars.set(b.name, decl('let', b.name, tk(b), b)); });
             }
             const b = tk(a.body); if (b != null) { x.from = toks[b].pos; x.to = toks[b].type === '{' ? toks[close(b)].end : (text.indexOf('\n', toks[b].pos) + 1 || text.length + 1) - 1; }
@@ -435,13 +435,22 @@ module.exports = function editor(S, host) {
       const stem = text.slice(a, off - chain.length), braces = []; { let q = false; for (let k = 0; k < stem.length; k++) { const c = stem[k]; if (q) { if (c === '\\') k++; else if (c === '"') q = false; } else if (c === '"') q = true; else if (c === '{') braces.push(k); else if (c === '}') braces.pop(); } }
       if (braces.length && braces.length >= d) { const head = stem.slice(0, braces[braces.length - 1] + 1) + ' '; tries.push([text.slice(0, a) + head + chain + here + ' }'.repeat(braces.length - d) + text.slice(z), a + head.length + chain.length - (off - from)]); }
       tries.push([text.slice(0, a) + lead + (/^\}/.test(line.trim()) && d <= 0 ? '} ' : '') + chain + here + (d > 0 ? '; if true {'.repeat(d) : '') + text.slice(z), a + lead.length + (/^\}/.test(line.trim()) && d <= 0 ? 2 : 0) + chain.length - (off - from)]);
+      // and each of them again as the start of an arm of a match
+      const arm = (t, end) => t.slice(0, end) + ' => 0' + t.slice(end);
+      const each = tries.flatMap(([t, at], k) => [[t, at], k ? [arm(t, at + off - from + here.length), at] : [arm(text.slice(0, off) + here + text.slice(z), off + here.length), at]]);
       let L = null, i = null, ok = false;
-      for (const [t, at] of tries) {
+      for (const [t, at] of each) {
         L = look(path, t); i = L.ix.toks.findIndex((x) => x.pos === at && x.type !== 'eof'); ok = !L.ix.gone.some(([x, y]) => x <= at && at < y) && i >= 0;
         if (ok) { from = at; break; }
       }
       const K = { fn: 3, module: 9, struct: 22, enum: 13, field: 5, case: 20, type: 25, let: 6, var: 6, for: 6, param: 6, result: 6 }, out = new Map();
       const add = (d, rank, name = d.name) => { if (!out.has(name) && d.name !== 'zz__') out.set(name, { label: name, kind: K[d.kind], detail: describe(d, L).split('\n')[0], documentation: docs(d, L) || undefined, sortText: rank + name }); };
+      const pat = ok && L.ix.late.find((x) => x.pat && x.i === i);
+      if (pat) {                             // match x { here: the cases there are
+        const en = pat.en || L.typeDecl(L.types().ex.get(key(pat.node))); if (en && en.kind === 'enum') for (const m of en.members.values()) add(m, 0);
+        if (!before.endsWith('.')) { if (en && en.kind === 'enum' && !en.module) add(en, 1); for (const v of L.ix.top.vars.values()) if (v.kind === 'module') add(v, 2); }
+        return [...out.values()];
+      }
       if (before.endsWith('.') && !before.endsWith('..')) {
         if (!ok) return [];
         const f = L.ix.fields.get(i), t = L.ix.typeAt.get(i);

@@ -1,0 +1,31 @@
+{
+  "name": "sprout-lang",
+  "displayName": "Sprout",
+  "description": "The Sprout programming language: live mistakes, suggestions, go to definition, safe renames, and running and proving programs. Nothing else to install.",
+  "version": "0.5.0",
+  "publisher": "sprout",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/kamausi/sprout" },
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages", "Formatters", "Linters"],
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:sprout"],
+  "extensionKind": ["workspace"],
+  "capabilities": { "untrustedWorkspaces": { "supported": "limited", "description": "Programs only run in folders you trust.", "restrictedConfigurations": ["sprout.path"] }, "virtualWorkspaces": false },
+  "contributes": {
+    "languages": [{ "id": "sprout", "aliases": ["Sprout"], "extensions": [".sp"], "configuration": "./language.json" }],
+    "grammars": [{ "language": "sprout", "scopeName": "source.sprout", "path": "./grammar.json" }],
+    "configuration": { "title": "Sprout", "properties": {
+      "sprout.path": { "type": "string", "default": "", "scope": "machine-overridable", "markdownDescription": "Where another Sprout is (its `bin/sprout`), to use in place of the one inside this extension." }
+    } },
+    "commands": [
+      { "command": "sprout.run", "title": "Run This File", "category": "Sprout", "icon": "$(play)" },
+      { "command": "sprout.verify", "title": "Prove This File", "category": "Sprout", "icon": "$(verified)" },
+      { "command": "sprout.restart", "title": "Restart the Language Server", "category": "Sprout" }
+    ],
+    "menus": {
+      "editor/title/run": [{ "command": "sprout.run", "when": "resourceLangId == sprout", "group": "navigation@1" }, { "command": "sprout.verify", "when": "resourceLangId == sprout", "group": "navigation@2" }],
+      "commandPalette": [{ "command": "sprout.run", "when": "editorLangId == sprout" }, { "command": "sprout.verify", "when": "editorLangId == sprout" }]
+    }
+  }
+}

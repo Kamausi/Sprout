@@ -164,8 +164,18 @@ function refusals() {
   no('a program with a mistake in it', 'let a = 1\nprint(a)\nfn g( {\n', 'a = 1', 'b', /syntax errors/);
 }
 
+// inside a match, the cases of what's matched, however little of it is there
+function cases() {
+  const H = 'enum Shape { Dot, Circle(r: float), Box(w: float, h: float) }\nfn area(s: Shape) -> float {\n';
+  for (const [t, want] of [['  match s {\n    D| => 0.0\n    _ => 1.0\n  }\n}\n', 1], ['  match s {\n    |\n  }\n}\n', 1], ['  match s {\n    Dot => 0.0\n    C|\n  }\n}\n', 1], ['  match s { Dot => 0.0, C|\n}\n', 1], ['  match s {\n    Shape.|\n  }\n}\n', 1], ['  match s {\n    Shape.C|\n  }\n}\n', 1],
+    ['  match s {\n    Circle(rad) => 2.0 * r|\n  }\n}\n', 0], ['  match s { Dot => 0.0, Circle(rad) => r|\n}\n', 0], ['  let rad = 1\n  D|\n  0.0\n}\n', 0]]) {
+    E.forget(); const s = H + t, o = s.indexOf('|'), b = s.slice(0, o).split('\n'), l = E.complete('/x/a.sp', s.replace('|', ''), { line: b.length - 1, character: b[b.length - 1].length }).map((x) => x.label);
+    ok(`cases offered in ${JSON.stringify(t)}`, want ? ['Dot', 'Circle', 'Box'].every((c) => l.includes(c)) && !l.includes('s') : l.includes('rad') && !l.includes('Circle'), l.slice(0, 12));
+  }
+}
+
 (async () => {
-  await talk(); refusals();
+  await talk(); refusals(); cases();
   // every name in every program and library module means something
   let names = 0; for (const f of files) {
     const L = E.look(f, fs.readFileSync(f, 'utf8')), refs = L.refs(); ok(`${path.basename(f)} is read without mistakes`, !L.ix.errors.length);

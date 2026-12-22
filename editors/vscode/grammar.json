@@ -1,0 +1,24 @@
+{
+  "scopeName": "source.sprout",
+  "patterns": [{ "include": "#code" }],
+  "repository": {
+    "code": { "patterns": [
+      { "name": "comment.line.number-sign.sprout", "match": "#.*$" },
+      { "include": "#string" },
+      { "name": "constant.numeric.sprout", "match": "\\b(0[xX][0-9a-fA-F_]+|0[bB][01_]+|[0-9][0-9_]*(\\.[0-9][0-9_]*)?([eE][-+]?[0-9]+)?)\\b" },
+      { "match": "\\b(fn)\\s+([A-Za-z_]\\w*)", "captures": { "1": { "name": "storage.type.function.sprout" }, "2": { "name": "entity.name.function.sprout" } } },
+      { "match": "\\b(struct|enum)\\s+([A-Za-z_]\\w*)", "captures": { "1": { "name": "storage.type.sprout" }, "2": { "name": "entity.name.type.sprout" } } },
+      { "name": "constant.language.sprout", "match": "\\b(true|false|null)\\b" },
+      { "name": "storage.type.sprout", "match": "\\b(let|var|fn|inout|extern)\\b" },
+      { "name": "keyword.control.sprout", "match": "\\b(if|else|while|for|in|return|break|continue|match|import|fail|try|or|spawn|sync|race|unsafe|comptime|arena)\\b" },
+      { "name": "keyword.other.contract.sprout", "match": "\\b(requires|ensures|invariant|decreases|assert|forall)\\b" },
+      { "name": "storage.modifier.effect.sprout", "match": "<(fails|pure|suspends|unsafe)(\\s*,\\s*(fails|pure|suspends|unsafe))*>" },
+      { "name": "support.type.sprout", "match": "\\b(int|float|bool|str|bytes|any|map|void)\\b(?!\\s*\\()" },
+      { "name": "entity.name.type.sprout", "match": "\\b[A-Z]\\w*[a-z]\\w*\\b" },
+      { "name": "entity.name.function.sprout", "match": "\\b[A-Za-z_]\\w*(?=\\()" }
+    ] },
+    "string": { "name": "string.quoted.double.sprout", "begin": "\"", "end": "\"", "patterns": [
+      { "name": "constant.character.escape.sprout", "match": "\\\\(u\\{[0-9a-fA-F]+\\}|.)" }
+    ] }
+  }
+}
