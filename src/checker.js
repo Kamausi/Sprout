@@ -113,11 +113,40 @@
     if (!want || !got || want.k === 'any' || got.k === 'any') return true;
     if (want.k === 'float' && got.k === 'int') return true; // numeric widening
     if (want.k !== got.k) return false;
-    if (want.k === 'arr') return compatible(want.of, got.of);
+    // a list of ints isn't a list of floats: they're held differently, and both names would share it
+    if (want.k === 'arr' || want.k === 'map') { const w = want.of, g = got.of; return compatible(w, g) && !(w && g && w.k === 'float' && g.k === 'int'); }
     if (want.k === 'struct' || want.k === 'enum') return want.name === got.name;
-    if (want.k === 'map') return compatible(want.of, got.of);   // a bare map (any values) fits map[T]
     return true;
   }
+  // An int where a float is wanted becomes `float(...)` right here, so that no backend has to remember.
+  // Lists written out on the spot, `array(n, 0)` and the ends of blocks change inside.
+  function widen(want, e) {
+    if (!want || !e || !e.ty) return;
+    const within = (b) => {      // a block used as a value: its last expression
+      const s = b && b.stmts && b.stmts[b.stmts.length - 1];
+      if (s && s.kind === 'ExprStmt') { widen(want, s.expr); b.ty = s.expr.ty; }
+    };
+    const nested = want.k === 'arr' && want.of && e.ty.k === 'arr' && !compatible(want, e.ty);
+    if (!nested && !(want.k === 'float' && (e.ty.k === 'int' || (e.ty.k === 'float' && ['If', 'Match'].includes(e.kind))))) return;
+    switch (e.kind) {
+      case 'If': if (e.else) { within(e.then); within(e.else); e.ty = want; return; } break;
+      case 'Try': within(e.body); within(e.else); e.ty = want; return;
+      case 'Match': for (const a of e.arms) widen(want, a.body); e.ty = want; return;
+      case 'Block': within(e); e.ty = want; return;
+      case 'Or': widen(want, e.l); widen(want, e.r); e.ty = nested ? e.l.ty : want; return;
+      case 'Array': if (nested) { for (const x of e.items) widen(want.of, x); if (e.items.every((x) => compatible(want.of, x.ty) && !(want.of.k === 'float' && x.ty.k === 'int'))) e.ty = want; return; } break;
+      case 'Call': if (nested && e.callee.builtin && e.callee.name === 'array') { widen(want.of, e.args[1]); e.ty = T('arr', { of: e.args[1].ty }); return; } break;
+      case 'Num': if (want.k === 'float') { e.value = Number(e.value); e.isFloat = true; delete e.raw; e.ty = FLOAT; return; } break;
+      case 'Unary': if (want.k === 'float' && e.op === '-' && e.e.kind === 'Num' && Number(e.e.value) !== 0) { widen(want, e.e); e.ty = FLOAT; return; } break;
+    }
+    if (nested) return;
+    const { line, col, file } = e, inner = Object.assign({}, e);
+    for (const k of Object.keys(e)) delete e[k];
+    const [ps, r, effects] = BUILTINS.float;
+    Object.assign(e, { kind: 'Call', line, col, file, target: 'builtin', fails: inner.fails, ty: FLOAT, args: [inner],
+      callee: { kind: 'Ident', name: 'float', builtin: true, line, col, file, ty: T('fn', { params: ps, ret: r, effects, variadic: false }) } });
+  }
+  const fits = (want, e) => { widen(want, e); return compatible(want, e.ty); };
 
   function check(prog) {
     const errors = [];
@@ -281,7 +310,7 @@
       const declared = ctx.ret;
       if (declared) {
         if (declared.k !== 'void' && !f.body.stmts.length && declared.k !== 'any') error(f, `'${f.name || 'fn'}' should return ${show(declared)} but its body is empty`);
-        else if (declared.k !== 'void' && !endsWithReturn(f.body) && !compatible(declared, tail))
+        else if (declared.k !== 'void' && !endsWithReturn(f.body) && !fits(declared, asTail(f.body, tail)))
           error(f, `'${f.name || 'fn'}' should return ${show(declared)} but its last expression is ${show(tail)}`);
       } else {
         const all = [...ctx.retTypes, tail].filter(t => t.k !== 'void' || ctx.retTypes.length === 0);
@@ -295,6 +324,7 @@
       f.fnId = ctx.id;
       ctx = saved;
     }
+    const asTail = (b, ty) => { const l = b.stmts[b.stmts.length - 1]; return l && l.kind === 'ExprStmt' && !b.voidTail ? l.expr : { ty }; };
     const endsWithReturn = (b) => { const l = b.stmts[b.stmts.length - 1]; return l && (l.kind === 'Return' || l.kind === 'Fail'); };
 
     function blockExpr(b, parent) {
@@ -335,7 +365,7 @@
         case 'Let': {
           const vt = expr(s.value, scope);
           const want = resolveType(s.type);
-          if (want && !compatible(want, vt)) error(s.value, `'${s.name}' is declared ${show(want)} but this is ${show(vt)}`, convHint(want, vt));
+          if (want && !fits(want, s.value)) error(s.value, `'${s.name}' is declared ${show(want)} but this is ${show(vt)}`, convHint(want, vt));
           s.rec = scope.add(s.name, { name: s.name, type: want || vt, mut: s.mut, fnId: ctx.id, global: !!ctx.top });
           return VOID;
         }
@@ -355,7 +385,7 @@
             const rec = s.target.rec;
             if (rec && !rec.mut) error(s, ...cantChange(rec));
           } else if (s.target.kind === 'Field') checkChangeable(s.target, s);
-          if (!compatible(tt, vt)) error(s, `can't assign ${show(vt)} to ${show(tt)}`);
+          if (s.op === '=' ? !fits(tt, s.value) : !compatible(tt, vt)) error(s, `can't assign ${show(vt)} to ${show(tt)}`, convHint(tt, vt));
           const outer = !root || !root.rec || root.rec.fnId !== ctx.id;
           if (ctx.effects.has('pure') && outer) error(s, `<pure> function can't mutate state it doesn't own`);
           // Log for rollback if this write could be inside an active transaction
@@ -366,7 +396,7 @@
           if (ctx.top) error(s, `'return' outside a function`);
           if (ctx.concDepth > 0) error(s, `'return' can't jump out of a sync/race/spawn branch`);
           const t = s.value ? expr(s.value, scope) : VOID;
-          if (ctx.ret && !compatible(ctx.ret, t)) error(s, `returning ${show(t)} from a function declared -> ${show(ctx.ret)}`);
+          if (ctx.ret && !(s.value ? fits(ctx.ret, s.value) : compatible(ctx.ret, t))) error(s, `returning ${show(t)} from a function declared -> ${show(ctx.ret)}`, convHint(ctx.ret, t));
           ctx.retTypes.push(t);
           return VOID;
         }
@@ -409,7 +439,8 @@
 
     const convHint = (want, got) =>
       want.k === 'str' ? 'convert with `str(...)`' : want.k === 'int' && got.k === 'str' ? 'parse it with `int(...)`'
-        : want.k === 'int' && got.k === 'float' ? 'round down with `floor(...)`' : want.k === 'float' ? 'convert with `float(...)`' : undefined;
+        : want.k === 'int' && got.k === 'float' ? 'round down with `floor(...)`' : want.k === 'float' ? 'convert with `float(...)`'
+        : want.k === 'arr' && got.k === 'arr' && want.of && got.of && want.of.k === 'float' && got.of.k === 'int' ? 'a list of ints isn\'t a list of floats: make a new list and `push(list, float(x))` each one' : undefined;
     const retKey = (f) => `${f.file || curFile || ''}:${f.line}:${f.col}:${f.name}`;
     const allNames = (sc) => { const out = []; for (; sc; sc = sc.parent) out.push(...sc.vars.keys()); return out; };
     function closest(name, names) {
@@ -448,7 +479,7 @@
       if (args && !v.fields.length) error(e, `${en.name}.${tag} has no fields, so it's written without ()`, `write \`${en.name}.${tag}\``);
       else if (!args && v.fields.length) error(e, `${en.name}.${tag} needs its field${v.fields.length > 1 ? 's' : ''} (${sig})`, `write \`${en.name}.${tag}(${v.fields.map(f => f.name).join(', ')})\``);
       else if (ats.length !== v.fields.length) error(e, `${en.name}.${tag} takes ${v.fields.length} value${v.fields.length === 1 ? '' : 's'} (${sig}), got ${ats.length}`);
-      else v.fields.forEach((f, i) => { if (!compatible(f.type, ats[i])) error(e.args[i], `${en.name}.${tag}'s field '${f.name}' wants ${show(f.type)}, got ${show(ats[i])}`, convHint(f.type, ats[i])); });
+      else v.fields.forEach((f, i) => { if (!fits(f.type, e.args[i])) error(e.args[i], `${en.name}.${tag}'s field '${f.name}' wants ${show(f.type)}, got ${show(ats[i])}`, convHint(f.type, ats[i])); });
       return T('enum', { name: en.name });
     }
 
@@ -512,7 +543,7 @@
       e.fails = e.fails || anyFails(e.subj, ...e.arms.map(a => a.body));
       if (!ts.length) return VOID;
       if (ts.every(t => t.k === ts[0].k && (t.k !== 'struct' && t.k !== 'enum' || t.name === ts[0].name))) return ts[0];
-      if (ts.every(isNum)) return FLOAT;
+      if (ts.every(isNum)) { e.ty = FLOAT; widen(FLOAT, e); return FLOAT; }
       return ANY;
     }
     function expr_(e, scope) {
@@ -541,6 +572,7 @@
           const first = ts[0];
           const same = ts.every(t => t.k === first.k);
           const num = ts.every(isNum);
+          if (!same && num) e.items.forEach(i => widen(FLOAT, i));
           return T('arr', { of: same ? first : num ? FLOAT : ANY });
         }
         case 'StructLit': {
@@ -552,7 +584,7 @@
           for (const f of st.fields) {
             const given = e.fields.find(g => g.name === f.name);
             if (!given) error(e, `missing field '${f.name}' in ${e.name}`);
-            else if (!compatible(f.type, given.value.ty)) error(given.value, `field '${f.name}' wants ${show(f.type)}, got ${show(given.value.ty)}`);
+            else if (!fits(f.type, given.value)) error(given.value, `field '${f.name}' wants ${show(f.type)}, got ${show(given.value.ty)}`, convHint(f.type, given.value.ty));
           }
           for (const g of e.fields) if (!st.fields.some(f => f.name === g.name)) error(e, `${e.name} has no field '${g.name}'`);
           e.order = st.fields.map(f => f.name);   // declared order, which printing follows
@@ -671,7 +703,8 @@
           if (ft.k !== 'fn') { error(e, `${show(ft)} isn't callable`); return ANY; }
           if (!ft.variadic) {
             if (ft.params.length !== ats.length) error(e, `expected ${ft.params.length} argument(s), got ${ats.length}`);
-            ft.params.forEach((pt, i) => { if (i < ats.length && !compatible(pt, ats[i])) error(e.args[i], `argument ${i + 1} should be ${show(pt)}, but this is ${show(ats[i])}`, convHint(pt, ats[i])); });
+            const whole = e.callee.builtin && (['floor', 'round'].includes(e.callee.name) || (['min', 'max'].includes(e.callee.name) && ats.every(t => t && t.k === 'int')));   // an int stays one
+            ft.params.forEach((pt, i) => { if (i < ats.length && !(whole ? compatible(pt, ats[i]) : fits(pt, e.args[i]))) error(e.args[i], `argument ${i + 1} should be ${show(pt)}, but this is ${show(ats[i])}`, convHint(pt, ats[i])); });
           }
           const name = e.callee.kind === 'Ident' ? `'${e.callee.name}'` : 'this call';
           // Checked boundary: untyped values passed to a typed function are checked when the call runs.
@@ -689,7 +722,7 @@
           if (callee && callee.fn && callee.fn.kind === 'Fn') { if (ctx.fnNode) ctx.fnNode.calls.add(callee.fn); for (const c of collectors) c.add(callee.fn); }
           useEffects(e, ft.effects || [], name, true);
           e.fails = e.fails || argFails;
-          if (e.callee.builtin && e.callee.name === 'push' && ats[0] && ats[0].k === 'arr' && !compatible(ats[0].of, ats[1]))
+          if (e.callee.builtin && e.callee.name === 'push' && ats[0] && ats[0].k === 'arr' && !fits(ats[0].of, e.args[1]))
             error(e, `can't push ${show(ats[1])} onto ${show(ats[0])}`);
           if (e.callee.builtin && (e.callee.name === 'slice' || e.callee.name === 'concat')) return ats[0] || ANY;
           if (e.callee.builtin && (e.callee.name === 'min' || e.callee.name === 'max') && ats.every(t => t && t.k === 'int')) return INT;
@@ -731,7 +764,8 @@
           const b = e.else ? blockExpr(e.else, scope) : VOID;
           e.fails = (e.then.fails) || (e.else && e.else.fails);
           if (!e.else) return VOID;
-          return a.k === b.k ? a : (isNum(a) && isNum(b)) ? FLOAT : ANY;
+          if (a.k !== b.k && isNum(a) && isNum(b)) { e.ty = FLOAT; widen(FLOAT, e); return FLOAT; }
+          return a.k === b.k ? a : ANY;
         }
         case 'Try': {
           const a = inFail(() => blockExpr(e.body, scope));
@@ -748,6 +782,8 @@
           if (!leftFails) { if (calls.size) deferred.push({ kind: 'or', e, calls }); else error(e, `left side of 'or' can never fail, so the fallback is dead code`); }
           e.fails = e.r.fails;
           if (!compatible(a, b) && !compatible(b, a)) error(e, `'or' branches disagree: ${show(a)} vs ${show(b)}`);
+          if (a.k === 'int' && b.k === 'float') { widen(b, e.l); return b; }
+          widen(a, e.r);
           return a.k === 'any' || b.k === 'any' ? ANY : a;
         }
         case 'Sync': case 'Race': {

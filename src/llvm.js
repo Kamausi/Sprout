@@ -242,6 +242,14 @@
       }
       return names.get(rec);
     };
+    // a float to an int stops the program when it doesn't fit (NaN never does)
+    function toInt(v, x, name, line) {
+      const a = t(), b = t(), ok = t(), r = t(), good = L('fit'), bad = L('nofit');
+      emit(`${a} = fcmp oge double ${v}, ${fmtF(-(2 ** 63))}`); emit(`${b} = fcmp olt double ${v}, ${fmtF(2 ** 63)}`); emit(`${ok} = and i1 ${a}, ${b}`);
+      emit(`br i1 ${ok}, label %${good}, label %${bad}, !prof !912`); label(bad);
+      call('void', '@sprout_no_int', `i32 ${name.charCodeAt(0)}, double ${x}, i64 ${line || 0}`); emit('unreachable'); label(good);
+      emit(`${r} = fptosi double ${v} to i64`); return { v: r, t: 'i64' };
+    }
     const conv = (v, from, to, n) => {
       if (from === to) return v;
       if (from === 'i64' && to === 'double') { const r = t(); emit(`${r} = sitofp i64 ${v} to double`); return r; }
@@ -824,17 +832,37 @@
         }
         case 'str': return { v: toStr(e.args[0], true), t: 'ptr' };
         case 'float': { if (K(0) === 'str') return { v: call('double', '@sprout_str_number', `ptr ${A(0).v}`), t: 'double' }; const x = A(0); return { v: conv(x.v, x.t, 'double', e), t: 'double' }; }
-        case 'int': { if (K(0) === 'str') return { v: call('i64', '@sprout_str_parse_int', `ptr ${A(0).v}`), t: 'i64' }; const x = A(0); if (x.t === 'i64') return x; if (x.t !== 'double') no(`int() of ${V.showType(e.args[0].ty)} isn't native`, e); emit(`${r} = fptosi double ${x.v} to i64`); return { v: r, t: 'i64' }; }
+        case 'int': { if (K(0) === 'str') return { v: call('i64', '@sprout_str_parse_int', `ptr ${A(0).v}`), t: 'i64' }; const x = A(0); if (x.t === 'i64') return x; if (x.t !== 'double') no(`int() of ${V.showType(e.args[0].ty)} isn't native`, e); return toInt(x.v, x.v, 'int', e.line); }
         case 'floor': case 'round': {
-          const x = A(0); const v = conv(x.v, x.t, 'double', e); const f2 = t(); const intr = `llvm.${name}.f64`;
-          declare(`declare double @${intr}(double)`); emit(`${f2} = call double @${intr}(double ${v})`); emit(`${r} = fptosi double ${f2} to i64`); return { v: r, t: 'i64' };
+          const x = A(0); if (x.t === 'i64') return x;
+          const f2 = t(); declare('declare double @llvm.floor.f64(double)'); emit(`${f2} = call double @llvm.floor.f64(double ${x.v})`);
+          if (name === 'floor') return toInt(f2, x.v, 'floor', e.line);
+          // halves round up, like JavaScript's Math.round: x - floor(x) is exact
+          const d = t(), up = t(), f3 = t(), f4 = t();
+          emit(`${d} = fsub double ${x.v}, ${f2}`); emit(`${up} = fcmp oge double ${d}, 5.0e-1`); emit(`${f3} = fadd double ${f2}, 1.0e0`); emit(`${f4} = select i1 ${up}, double ${f3}, double ${f2}`);
+          return toInt(f4, x.v, 'round', e.line);
         }
         case 'pow': case 'atan2': case 'min': case 'max': {
           if ((name === 'min' || name === 'max') && e.ty.k === 'int') {
             const a = A(0), b = A(1), c = t(); emit(`${c} = icmp ${name === 'min' ? 'slt' : 'sgt'} i64 ${a.v}, ${b.v}`); emit(`${r} = select i1 ${c}, i64 ${a.v}, i64 ${b.v}`); return { v: r, t: 'i64' };
           }
           const a = A(0), b = A(1); const av = conv(a.v, a.t, 'double', e), bv = conv(b.v, b.t, 'double', e);
-          const fn = { pow: 'llvm.pow.f64', atan2: 'atan2', min: 'llvm.minnum.f64', max: 'llvm.maxnum.f64' }[name];
+          // one compare is enough when one side is known not to be NaN, and the sign of a zero can't matter
+          const plain = (k) => k.kind === 'Num' && Number(k.value) !== 0, whole = (k) => name === 'min' && k.kind === 'Call' && k.callee.builtin && k.callee.name === 'float' && k.args[0].ty.k === 'int';
+          const safe = (k) => plain(k) || whole(k);
+          if ((name === 'min' || name === 'max') && (safe(e.args[0]) || safe(e.args[1]))) {
+            const [x, k] = safe(e.args[1]) ? [av, bv] : [bv, av], c = t();
+            emit(`${c} = fcmp ${name === 'min' ? 'ogt' : 'olt'} double ${x}, ${k}`); emit(`${r} = select i1 ${c}, double ${k}, double ${x}`); return { v: r, t: 'double' };
+          }
+          const fn = { pow: 'llvm.pow.f64', atan2: 'atan2', min: 'llvm.minimum.f64', max: 'llvm.maximum.f64' }[name];
+          if (name === 'min' || name === 'max') {     // different and neither is NaN: one instruction. Otherwise the exact, slower one
+            const slot = t(), c = t(), c2 = t(), q = t(), x = t(), fast = L('mm.fast'), slow = L('mm.slow'), done = L('mm.done');
+            declare(`declare double @${fn}(double, double)`); F.entry.push(`  ${slot} = alloca double`);
+            emit(`${c} = fcmp one double ${av}, ${bv}`); emit(`br i1 ${c}, label %${fast}, label %${slow}, !prof !912`);
+            label(fast); emit(`${c2} = fcmp ${name === 'min' ? 'olt' : 'ogt'} double ${av}, ${bv}`); emit(`${q} = select i1 ${c2}, double ${av}, double ${bv}`); emit(`store double ${q}, ptr ${slot}`); emit(`br label %${done}`);
+            label(slow); emit(`${x} = call double @${fn}(double ${av}, double ${bv})`); emit(`store double ${x}, ptr ${slot}`); emit(`br label %${done}`);
+            label(done); emit(`${r} = load double, ptr ${slot}`); return { v: r, t: 'double' };
+          }
           declare(`declare double @${fn}(double, double)`); emit(`${r} = call double @${fn}(double ${av}, double ${bv})`); return { v: r, t: 'double' };
         }
         case 'now': declare('declare double @sprout_now()'); emit(`${r} = call double @sprout_now()`); return { v: r, t: 'double' };
@@ -1582,7 +1610,7 @@
     const rt = [
       '%VB = type { i64, ptr, i64, ptr }', '%VA = type { i64, i64, ptr }', '%VAF = type { i64, i64, ptr, i64, ptr, i64, i64 }', '%VBF = type { i64, ptr, i64, ptr, i64 }',
       '@sprout.failed = internal global i1 0',
-      'declare void @sprout_contract_fail(ptr) noreturn cold', 'declare void @sprout_overflow(i32, i64, i64, i64) noreturn cold',
+      'declare void @sprout_contract_fail(ptr) noreturn cold', 'declare void @sprout_overflow(i32, i64, i64, i64) noreturn cold', 'declare void @sprout_no_int(i32, double, i64) noreturn cold',
       'declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)', 'declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)', 'declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)', 'declare void @sprout_print_i(i64)', 'declare void @sprout_print_f(double)', 'declare void @sprout_print_b(i1)',
       'declare void @sprout_print_s(ptr)', 'declare void @sprout_print_bytes(ptr)', 'declare void @sprout_print_arr(ptr, ptr)', 'declare void @sprout_sp()', 'declare void @sprout_nl()',
       'declare ptr @sprout_str_concat(ptr, ptr)', 'declare i32 @sprout_str_cmp(ptr, ptr)', 'declare i64 @sprout_str_len(ptr)',
@@ -1609,7 +1637,7 @@
       'declare ptr @sprout_map_new()', 'declare ptr @sprout_map_get(ptr, ptr)', 'declare i1 @sprout_map_has(ptr, ptr)', 'declare ptr @sprout_map_slot(ptr, ptr, ptr)', 'declare void @sprout_map_put(ptr, i64)', 'declare void @sprout_map_remove(ptr, ptr)',
       'declare void @sprout_arr_sort(ptr, i8)', 'declare i64 @sprout_map_len(ptr)', 'declare ptr @sprout_map_keys(ptr)', 'declare ptr @sprout_map_values(ptr)', 'declare ptr @sprout_arr_concat(ptr, ptr)', 'declare ptr @sprout_arr_slice(ptr, i64, i64)',
     ];
-    const tbaa = ['!911 = !{i64 0, i64 1152921504606846976}', '!910 = !{!"branch_weights", i32 1, i32 1000000}', '!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
+    const tbaa = ['!911 = !{i64 0, i64 1152921504606846976}', '!910 = !{!"branch_weights", i32 1, i32 1000000}', '!912 = !{!"branch_weights", i32 1000000, i32 1}', '!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
       '!901 = !{!904, !904, i64 0}', '!902 = !{!905, !905, i64 0}', '!903 = !{!906, !906, i64 0}'];
     // C expects a bool argument to fill its register; without `zeroext` the bits above the first are whatever was there
     const abi = (d) => (/^declare .*@llvm\./.test(d) ? d : d.replace(/\(.*\)/, (ps) => ps.replace(/\bi1\b(?! zeroext)/g, 'i1 zeroext')));
@@ -1803,6 +1831,11 @@ void sprout_overflow(int op, int64_t a, int64_t b, int64_t line){
   fflush(stdout);
   if (op == 'n') fprintf(stderr, "integer overflow: -(%lld) doesn't fit in 64 bits (line %lld)\n", (long long)a, (long long)line);
   else fprintf(stderr, "integer overflow: %lld %c %lld doesn't fit in 64 bits (line %lld)\n", (long long)a, op, (long long)b, (long long)line);
+  exit(3);
+}
+void sprout_no_int(int op, double x, int64_t line){
+  char b[64]; fmt_f(b, sizeof b, x); fflush(stdout);
+  fprintf(stderr, "integer overflow: %s(%s) doesn't fit in 64 bits (line %lld)\n", op == 'i' ? "int" : op == 'f' ? "floor" : "round", b, (long long)line);
   exit(3);
 }
 void sprout_contract_fail(const char *msg){ fflush(stdout); fprintf(stderr, "%s\n", msg); exit(3); }

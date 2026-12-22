@@ -64,6 +64,12 @@ const $ssub = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { 
 const $smul = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a * b; if (r <= $MS && r >= -$MS) return r; } return $In(BigInt(a) * BigInt(b)); };
 const $sneg = (a) => (typeof a === 'number' ? -a : $In(-a));
 const $sdiv = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { if (b === 0) throw $FAIL; return Math.trunc(a / b); } const B = BigInt(b); if (B === 0n) throw $FAIL; return $In(BigInt(a) / B); };
+// a float to an int: stops when it doesn't fit (NaN never does); + 0 turns -0 into 0
+const $toi = (r, x, name, line) => { if (typeof x === 'bigint') return x; if (!(r >= -9223372036854775808 && r < 9223372036854775808)) throw new Error('integer overflow: ' + name + '(' + $showf(x) + ") doesn't fit in 64 bits (line " + line + ')'); return $In(BigInt(r)); };
+const $int = (x, l) => { const r = typeof x === 'number' ? Math.trunc(x) : x; return r >= -$MS && r <= $MS ? Number(r) + 0 : $toi(r, x, 'int', l); };
+const $floor = (x, l) => { const r = typeof x === 'number' ? Math.floor(x) : x; return r >= -$MS && r <= $MS ? Number(r) + 0 : $toi(r, x, 'floor', l); };
+const $round = (x, l) => { const r = typeof x === 'number' ? Math.round(x) : x; return r >= -$MS && r <= $MS ? Number(r) + 0 : $toi(r, x, 'round', l); };
+const $imin = (a, b) => (a < b ? a : b), $imax = (a, b) => (a > b ? a : b);
 const $i32 = (x) => (typeof x === 'bigint' ? Number(BigInt.asIntN(32, x)) : x);   // bit operations work on 32 bits
 const $div = (a, b) => { if (b === 0) throw $FAIL; return Math.trunc(a / b); };
 const $mod = (a, b) => { if (b === 0) throw $FAIL; return a % b; };
@@ -398,7 +404,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           const held = s.byRef && replaced(s.rec.type);
           if (s.iter.kind === 'Range') {
             const lo = expr(s.iter.lo), hi = expr(s.iter.hi), h = fresh('h');
-            const v = declare(s.rec);
+            const v = declare(s.rec); s.rec.counter = small(s.iter.lo);
             emit(`for (let ${v} = ${lo}, ${h} = ${hi}; ${v} < ${h}; ${v}++) {`);
           } else {
             if (held) { emit('$wa.held++; try {'); ind++; }
@@ -425,6 +431,10 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     function blockStmts(b) { predeclare(b.stmts); b.stmts.forEach(stmt); }
 
     const cpVal = (e) => V.needsCopy(e) ? `$cp(${expr(e)})` : expr(e);
+    // an int used as a float. Beyond 2^53 it's a BigInt, and a zero may be -0 (from -1 / 3), which an int
+    // doesn't have: + 0 clears that. Plain counters and lengths are never either.
+    const small = (e) => (e.kind === 'Num' && Number.isSafeInteger(Number(e.value))) || (e.kind === 'Ident' && !!e.rec && !!e.rec.counter) || (e.kind === 'Call' && !!e.callee.builtin && e.callee.name === 'len');
+    const num = (x, e) => (small(e) ? x : `(Number(${x}) + 0)`);
     const cpRet = (e) => V.needsCopyOnReturn(e) ? `$cp(${expr(e)})` : expr(e);
     function assign(s) {
       const t = s.target;
@@ -432,7 +442,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
       const rhs = (cur) => {
         if (s.op === '=') return cpVal(s.value);
         const [c, v] = inOrder([() => cur, () => expr(s.value)]);     // what it was, read before the value's code runs
-        return intOp && isInt(s.value) && (isInt(s.target) || (s.target.rec && s.target.rec.type && s.target.rec.type.k === 'int')) ? `${intOp}(${c}, ${v}, ${s.line})` : `(${c} ${s.op[0]} ${v})`;
+        return intOp && isInt(s.value) && (isInt(s.target) || (s.target.rec && s.target.rec.type && s.target.rec.type.k === 'int')) ? `${intOp}(${c}, ${v}, ${s.line})` : `(${c} ${s.op[0]} ${isInt(s.value) && s.value.kind !== 'Num' && (s.target.ty || (s.target.rec && s.target.rec.type) || {}).k === 'float' ? num(v, s.value) : v})`;
       };
       if (t.kind === 'Ident' && s.op === '=' && (t.rec.inout || t.rec.byRef)) { emit(`$setall(${t.rec.js}, ${cpVal(s.value)});`); return; }
       if (t.kind === 'Ident') {
@@ -651,6 +661,12 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             if (e.op === '*') return `${P}mul(${a}, ${b}${at})`;
             if (['&', '|', '^', '<<', '>>'].includes(e.op)) return `($i32(${a}) ${e.op} $i32(${b}))`;
           }
+          // an int beyond 2^53 is a BigInt, which doesn't mix with floats
+          const ff = (k) => (k.ty && k.ty.k) === 'float', f = (x, k, other) => (isInt(k) && k.kind !== 'Num' && ff(other) ? num(x, k) : x);
+          if (ff(e.l) !== ff(e.r) && (isInt(e.l) || isInt(e.r))) {
+            const fa = f(a, e.l, e.r), fb = f(b, e.r, e.l);
+            return e.op === '==' ? `(${fa} === ${fb})` : e.op === '!=' ? `(${fa} !== ${fb})` : `(${fa} ${e.op} ${fb})`;
+          }
           if (e.dyndiv) return `$ddiv(${a}, ${b})`;
           if (e.op === '==' || e.op === '!=') {
             const prim = ['int', 'float', 'bool', 'str'].includes(e.l.ty && e.l.ty.k);
@@ -686,6 +702,10 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             if (n === 'str' && k0 === 'int') return `String(${expr(e.args[0])})`;
             if (n === 'len' && ['arr', 'str', 'bytes', 'map'].includes(k0)) return `(${expr(e.args[0])}).${k0 === 'map' ? 'size' : 'length'}`;
             if (n === 'str' && e.args[0] && e.args[0].ty && e.args[0].ty.k === 'float') return `$showf(${expr(e.args[0])})`;
+            if (['int', 'floor', 'round'].includes(n) && k0 === 'int') return expr(e.args[0]);
+            if ((['floor', 'round'].includes(n)) || (n === 'int' && k0 === 'float')) return `$${n}(${expr(e.args[0])}, ${e.line})`;
+            if ((n === 'min' || n === 'max') && e.args.every(isInt)) return `$i${n}(${each(e.args, expr).join(', ')})`;
+            if (n === 'float' && (k0 === 'int' || k0 === 'float')) return k0 === 'int' ? num(expr(e.args[0]), e.args[0]) : expr(e.args[0]);
             if (n === 'embed') return JSON.stringify(e.embedded);
             if (n === 'embed_bytes') return `$b64(${JSON.stringify(e.embedded)})`;
             if (n === 'push') return `$b.push(${each(e.args, (a, i) => (i ? cpVal(a) : expr(a))).join(', ')})`;

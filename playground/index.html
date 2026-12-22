@@ -607,11 +607,40 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
     if (!want || !got || want.k === 'any' || got.k === 'any') return true;
     if (want.k === 'float' && got.k === 'int') return true; // numeric widening
     if (want.k !== got.k) return false;
-    if (want.k === 'arr') return compatible(want.of, got.of);
+    // a list of ints isn't a list of floats: they're held differently, and both names would share it
+    if (want.k === 'arr' || want.k === 'map') { const w = want.of, g = got.of; return compatible(w, g) && !(w && g && w.k === 'float' && g.k === 'int'); }
     if (want.k === 'struct' || want.k === 'enum') return want.name === got.name;
-    if (want.k === 'map') return compatible(want.of, got.of);   // a bare map (any values) fits map[T]
     return true;
   }
+  // An int where a float is wanted becomes `float(...)` right here, so that no backend has to remember.
+  // Lists written out on the spot, `array(n, 0)` and the ends of blocks change inside.
+  function widen(want, e) {
+    if (!want || !e || !e.ty) return;
+    const within = (b) => {      // a block used as a value: its last expression
+      const s = b && b.stmts && b.stmts[b.stmts.length - 1];
+      if (s && s.kind === 'ExprStmt') { widen(want, s.expr); b.ty = s.expr.ty; }
+    };
+    const nested = want.k === 'arr' && want.of && e.ty.k === 'arr' && !compatible(want, e.ty);
+    if (!nested && !(want.k === 'float' && (e.ty.k === 'int' || (e.ty.k === 'float' && ['If', 'Match'].includes(e.kind))))) return;
+    switch (e.kind) {
+      case 'If': if (e.else) { within(e.then); within(e.else); e.ty = want; return; } break;
+      case 'Try': within(e.body); within(e.else); e.ty = want; return;
+      case 'Match': for (const a of e.arms) widen(want, a.body); e.ty = want; return;
+      case 'Block': within(e); e.ty = want; return;
+      case 'Or': widen(want, e.l); widen(want, e.r); e.ty = nested ? e.l.ty : want; return;
+      case 'Array': if (nested) { for (const x of e.items) widen(want.of, x); if (e.items.every((x) => compatible(want.of, x.ty) && !(want.of.k === 'float' && x.ty.k === 'int'))) e.ty = want; return; } break;
+      case 'Call': if (nested && e.callee.builtin && e.callee.name === 'array') { widen(want.of, e.args[1]); e.ty = T('arr', { of: e.args[1].ty }); return; } break;
+      case 'Num': if (want.k === 'float') { e.value = Number(e.value); e.isFloat = true; delete e.raw; e.ty = FLOAT; return; } break;
+      case 'Unary': if (want.k === 'float' && e.op === '-' && e.e.kind === 'Num' && Number(e.e.value) !== 0) { widen(want, e.e); e.ty = FLOAT; return; } break;
+    }
+    if (nested) return;
+    const { line, col, file } = e, inner = Object.assign({}, e);
+    for (const k of Object.keys(e)) delete e[k];
+    const [ps, r, effects] = BUILTINS.float;
+    Object.assign(e, { kind: 'Call', line, col, file, target: 'builtin', fails: inner.fails, ty: FLOAT, args: [inner],
+      callee: { kind: 'Ident', name: 'float', builtin: true, line, col, file, ty: T('fn', { params: ps, ret: r, effects, variadic: false }) } });
+  }
+  const fits = (want, e) => { widen(want, e); return compatible(want, e.ty); };
 
   function check(prog) {
     const errors = [];
@@ -775,7 +804,7 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
       const declared = ctx.ret;
       if (declared) {
         if (declared.k !== 'void' && !f.body.stmts.length && declared.k !== 'any') error(f, `'${f.name || 'fn'}' should return ${show(declared)} but its body is empty`);
-        else if (declared.k !== 'void' && !endsWithReturn(f.body) && !compatible(declared, tail))
+        else if (declared.k !== 'void' && !endsWithReturn(f.body) && !fits(declared, asTail(f.body, tail)))
           error(f, `'${f.name || 'fn'}' should return ${show(declared)} but its last expression is ${show(tail)}`);
       } else {
         const all = [...ctx.retTypes, tail].filter(t => t.k !== 'void' || ctx.retTypes.length === 0);
@@ -789,6 +818,7 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
       f.fnId = ctx.id;
       ctx = saved;
     }
+    const asTail = (b, ty) => { const l = b.stmts[b.stmts.length - 1]; return l && l.kind === 'ExprStmt' && !b.voidTail ? l.expr : { ty }; };
     const endsWithReturn = (b) => { const l = b.stmts[b.stmts.length - 1]; return l && (l.kind === 'Return' || l.kind === 'Fail'); };
 
     function blockExpr(b, parent) {
@@ -829,7 +859,7 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
         case 'Let': {
           const vt = expr(s.value, scope);
           const want = resolveType(s.type);
-          if (want && !compatible(want, vt)) error(s.value, `'${s.name}' is declared ${show(want)} but this is ${show(vt)}`, convHint(want, vt));
+          if (want && !fits(want, s.value)) error(s.value, `'${s.name}' is declared ${show(want)} but this is ${show(vt)}`, convHint(want, vt));
           s.rec = scope.add(s.name, { name: s.name, type: want || vt, mut: s.mut, fnId: ctx.id, global: !!ctx.top });
           return VOID;
         }
@@ -849,7 +879,7 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
             const rec = s.target.rec;
             if (rec && !rec.mut) error(s, ...cantChange(rec));
           } else if (s.target.kind === 'Field') checkChangeable(s.target, s);
-          if (!compatible(tt, vt)) error(s, `can't assign ${show(vt)} to ${show(tt)}`);
+          if (s.op === '=' ? !fits(tt, s.value) : !compatible(tt, vt)) error(s, `can't assign ${show(vt)} to ${show(tt)}`, convHint(tt, vt));
           const outer = !root || !root.rec || root.rec.fnId !== ctx.id;
           if (ctx.effects.has('pure') && outer) error(s, `<pure> function can't mutate state it doesn't own`);
           // Log for rollback if this write could be inside an active transaction
@@ -860,7 +890,7 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
           if (ctx.top) error(s, `'return' outside a function`);
           if (ctx.concDepth > 0) error(s, `'return' can't jump out of a sync/race/spawn branch`);
           const t = s.value ? expr(s.value, scope) : VOID;
-          if (ctx.ret && !compatible(ctx.ret, t)) error(s, `returning ${show(t)} from a function declared -> ${show(ctx.ret)}`);
+          if (ctx.ret && !(s.value ? fits(ctx.ret, s.value) : compatible(ctx.ret, t))) error(s, `returning ${show(t)} from a function declared -> ${show(ctx.ret)}`, convHint(ctx.ret, t));
           ctx.retTypes.push(t);
           return VOID;
         }
@@ -903,7 +933,8 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
 
     const convHint = (want, got) =>
       want.k === 'str' ? 'convert with `str(...)`' : want.k === 'int' && got.k === 'str' ? 'parse it with `int(...)`'
-        : want.k === 'int' && got.k === 'float' ? 'round down with `floor(...)`' : want.k === 'float' ? 'convert with `float(...)`' : undefined;
+        : want.k === 'int' && got.k === 'float' ? 'round down with `floor(...)`' : want.k === 'float' ? 'convert with `float(...)`'
+        : want.k === 'arr' && got.k === 'arr' && want.of && got.of && want.of.k === 'float' && got.of.k === 'int' ? 'a list of ints isn\'t a list of floats: make a new list and `push(list, float(x))` each one' : undefined;
     const retKey = (f) => `${f.file || curFile || ''}:${f.line}:${f.col}:${f.name}`;
     const allNames = (sc) => { const out = []; for (; sc; sc = sc.parent) out.push(...sc.vars.keys()); return out; };
     function closest(name, names) {
@@ -942,7 +973,7 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
       if (args && !v.fields.length) error(e, `${en.name}.${tag} has no fields, so it's written without ()`, `write \`${en.name}.${tag}\``);
       else if (!args && v.fields.length) error(e, `${en.name}.${tag} needs its field${v.fields.length > 1 ? 's' : ''} (${sig})`, `write \`${en.name}.${tag}(${v.fields.map(f => f.name).join(', ')})\``);
       else if (ats.length !== v.fields.length) error(e, `${en.name}.${tag} takes ${v.fields.length} value${v.fields.length === 1 ? '' : 's'} (${sig}), got ${ats.length}`);
-      else v.fields.forEach((f, i) => { if (!compatible(f.type, ats[i])) error(e.args[i], `${en.name}.${tag}'s field '${f.name}' wants ${show(f.type)}, got ${show(ats[i])}`, convHint(f.type, ats[i])); });
+      else v.fields.forEach((f, i) => { if (!fits(f.type, e.args[i])) error(e.args[i], `${en.name}.${tag}'s field '${f.name}' wants ${show(f.type)}, got ${show(ats[i])}`, convHint(f.type, ats[i])); });
       return T('enum', { name: en.name });
     }
 
@@ -1006,7 +1037,7 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
       e.fails = e.fails || anyFails(e.subj, ...e.arms.map(a => a.body));
       if (!ts.length) return VOID;
       if (ts.every(t => t.k === ts[0].k && (t.k !== 'struct' && t.k !== 'enum' || t.name === ts[0].name))) return ts[0];
-      if (ts.every(isNum)) return FLOAT;
+      if (ts.every(isNum)) { e.ty = FLOAT; widen(FLOAT, e); return FLOAT; }
       return ANY;
     }
     function expr_(e, scope) {
@@ -1035,6 +1066,7 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
           const first = ts[0];
           const same = ts.every(t => t.k === first.k);
           const num = ts.every(isNum);
+          if (!same && num) e.items.forEach(i => widen(FLOAT, i));
           return T('arr', { of: same ? first : num ? FLOAT : ANY });
         }
         case 'StructLit': {
@@ -1046,7 +1078,7 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
           for (const f of st.fields) {
             const given = e.fields.find(g => g.name === f.name);
             if (!given) error(e, `missing field '${f.name}' in ${e.name}`);
-            else if (!compatible(f.type, given.value.ty)) error(given.value, `field '${f.name}' wants ${show(f.type)}, got ${show(given.value.ty)}`);
+            else if (!fits(f.type, given.value)) error(given.value, `field '${f.name}' wants ${show(f.type)}, got ${show(given.value.ty)}`, convHint(f.type, given.value.ty));
           }
           for (const g of e.fields) if (!st.fields.some(f => f.name === g.name)) error(e, `${e.name} has no field '${g.name}'`);
           e.order = st.fields.map(f => f.name);   // declared order, which printing follows
@@ -1165,7 +1197,8 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
           if (ft.k !== 'fn') { error(e, `${show(ft)} isn't callable`); return ANY; }
           if (!ft.variadic) {
             if (ft.params.length !== ats.length) error(e, `expected ${ft.params.length} argument(s), got ${ats.length}`);
-            ft.params.forEach((pt, i) => { if (i < ats.length && !compatible(pt, ats[i])) error(e.args[i], `argument ${i + 1} should be ${show(pt)}, but this is ${show(ats[i])}`, convHint(pt, ats[i])); });
+            const whole = e.callee.builtin && (['floor', 'round'].includes(e.callee.name) || (['min', 'max'].includes(e.callee.name) && ats.every(t => t && t.k === 'int')));   // an int stays one
+            ft.params.forEach((pt, i) => { if (i < ats.length && !(whole ? compatible(pt, ats[i]) : fits(pt, e.args[i]))) error(e.args[i], `argument ${i + 1} should be ${show(pt)}, but this is ${show(ats[i])}`, convHint(pt, ats[i])); });
           }
           const name = e.callee.kind === 'Ident' ? `'${e.callee.name}'` : 'this call';
           // Checked boundary: untyped values passed to a typed function are checked when the call runs.
@@ -1183,7 +1216,7 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
           if (callee && callee.fn && callee.fn.kind === 'Fn') { if (ctx.fnNode) ctx.fnNode.calls.add(callee.fn); for (const c of collectors) c.add(callee.fn); }
           useEffects(e, ft.effects || [], name, true);
           e.fails = e.fails || argFails;
-          if (e.callee.builtin && e.callee.name === 'push' && ats[0] && ats[0].k === 'arr' && !compatible(ats[0].of, ats[1]))
+          if (e.callee.builtin && e.callee.name === 'push' && ats[0] && ats[0].k === 'arr' && !fits(ats[0].of, e.args[1]))
             error(e, `can't push ${show(ats[1])} onto ${show(ats[0])}`);
           if (e.callee.builtin && (e.callee.name === 'slice' || e.callee.name === 'concat')) return ats[0] || ANY;
           if (e.callee.builtin && (e.callee.name === 'min' || e.callee.name === 'max') && ats.every(t => t && t.k === 'int')) return INT;
@@ -1225,7 +1258,8 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
           const b = e.else ? blockExpr(e.else, scope) : VOID;
           e.fails = (e.then.fails) || (e.else && e.else.fails);
           if (!e.else) return VOID;
-          return a.k === b.k ? a : (isNum(a) && isNum(b)) ? FLOAT : ANY;
+          if (a.k !== b.k && isNum(a) && isNum(b)) { e.ty = FLOAT; widen(FLOAT, e); return FLOAT; }
+          return a.k === b.k ? a : ANY;
         }
         case 'Try': {
           const a = inFail(() => blockExpr(e.body, scope));
@@ -1242,6 +1276,8 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
           if (!leftFails) { if (calls.size) deferred.push({ kind: 'or', e, calls }); else error(e, `left side of 'or' can never fail, so the fallback is dead code`); }
           e.fails = e.r.fails;
           if (!compatible(a, b) && !compatible(b, a)) error(e, `'or' branches disagree: ${show(a)} vs ${show(b)}`);
+          if (a.k === 'int' && b.k === 'float') { widen(b, e.l); return b; }
+          widen(a, e.r);
           return a.k === 'any' || b.k === 'any' ? ANY : a;
         }
         case 'Sync': case 'Race': {
@@ -1493,6 +1529,12 @@ const $ssub = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { 
 const $smul = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a * b; if (r <= $MS && r >= -$MS) return r; } return $In(BigInt(a) * BigInt(b)); };
 const $sneg = (a) => (typeof a === 'number' ? -a : $In(-a));
 const $sdiv = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { if (b === 0) throw $FAIL; return Math.trunc(a / b); } const B = BigInt(b); if (B === 0n) throw $FAIL; return $In(BigInt(a) / B); };
+// a float to an int: stops when it doesn't fit (NaN never does); + 0 turns -0 into 0
+const $toi = (r, x, name, line) => { if (typeof x === 'bigint') return x; if (!(r >= -9223372036854775808 && r < 9223372036854775808)) throw new Error('integer overflow: ' + name + '(' + $showf(x) + ") doesn't fit in 64 bits (line " + line + ')'); return $In(BigInt(r)); };
+const $int = (x, l) => { const r = typeof x === 'number' ? Math.trunc(x) : x; return r >= -$MS && r <= $MS ? Number(r) + 0 : $toi(r, x, 'int', l); };
+const $floor = (x, l) => { const r = typeof x === 'number' ? Math.floor(x) : x; return r >= -$MS && r <= $MS ? Number(r) + 0 : $toi(r, x, 'floor', l); };
+const $round = (x, l) => { const r = typeof x === 'number' ? Math.round(x) : x; return r >= -$MS && r <= $MS ? Number(r) + 0 : $toi(r, x, 'round', l); };
+const $imin = (a, b) => (a < b ? a : b), $imax = (a, b) => (a > b ? a : b);
 const $i32 = (x) => (typeof x === 'bigint' ? Number(BigInt.asIntN(32, x)) : x);   // bit operations work on 32 bits
 const $div = (a, b) => { if (b === 0) throw $FAIL; return Math.trunc(a / b); };
 const $mod = (a, b) => { if (b === 0) throw $FAIL; return a % b; };
@@ -1827,7 +1869,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           const held = s.byRef && replaced(s.rec.type);
           if (s.iter.kind === 'Range') {
             const lo = expr(s.iter.lo), hi = expr(s.iter.hi), h = fresh('h');
-            const v = declare(s.rec);
+            const v = declare(s.rec); s.rec.counter = small(s.iter.lo);
             emit(`for (let ${v} = ${lo}, ${h} = ${hi}; ${v} < ${h}; ${v}++) {`);
           } else {
             if (held) { emit('$wa.held++; try {'); ind++; }
@@ -1854,6 +1896,10 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     function blockStmts(b) { predeclare(b.stmts); b.stmts.forEach(stmt); }
 
     const cpVal = (e) => V.needsCopy(e) ? `$cp(${expr(e)})` : expr(e);
+    // an int used as a float. Beyond 2^53 it's a BigInt, and a zero may be -0 (from -1 / 3), which an int
+    // doesn't have: + 0 clears that. Plain counters and lengths are never either.
+    const small = (e) => (e.kind === 'Num' && Number.isSafeInteger(Number(e.value))) || (e.kind === 'Ident' && !!e.rec && !!e.rec.counter) || (e.kind === 'Call' && !!e.callee.builtin && e.callee.name === 'len');
+    const num = (x, e) => (small(e) ? x : `(Number(${x}) + 0)`);
     const cpRet = (e) => V.needsCopyOnReturn(e) ? `$cp(${expr(e)})` : expr(e);
     function assign(s) {
       const t = s.target;
@@ -1861,7 +1907,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
       const rhs = (cur) => {
         if (s.op === '=') return cpVal(s.value);
         const [c, v] = inOrder([() => cur, () => expr(s.value)]);     // what it was, read before the value's code runs
-        return intOp && isInt(s.value) && (isInt(s.target) || (s.target.rec && s.target.rec.type && s.target.rec.type.k === 'int')) ? `${intOp}(${c}, ${v}, ${s.line})` : `(${c} ${s.op[0]} ${v})`;
+        return intOp && isInt(s.value) && (isInt(s.target) || (s.target.rec && s.target.rec.type && s.target.rec.type.k === 'int')) ? `${intOp}(${c}, ${v}, ${s.line})` : `(${c} ${s.op[0]} ${isInt(s.value) && s.value.kind !== 'Num' && (s.target.ty || (s.target.rec && s.target.rec.type) || {}).k === 'float' ? num(v, s.value) : v})`;
       };
       if (t.kind === 'Ident' && s.op === '=' && (t.rec.inout || t.rec.byRef)) { emit(`$setall(${t.rec.js}, ${cpVal(s.value)});`); return; }
       if (t.kind === 'Ident') {
@@ -2080,6 +2126,12 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             if (e.op === '*') return `${P}mul(${a}, ${b}${at})`;
             if (['&', '|', '^', '<<', '>>'].includes(e.op)) return `($i32(${a}) ${e.op} $i32(${b}))`;
           }
+          // an int beyond 2^53 is a BigInt, which doesn't mix with floats
+          const ff = (k) => (k.ty && k.ty.k) === 'float', f = (x, k, other) => (isInt(k) && k.kind !== 'Num' && ff(other) ? num(x, k) : x);
+          if (ff(e.l) !== ff(e.r) && (isInt(e.l) || isInt(e.r))) {
+            const fa = f(a, e.l, e.r), fb = f(b, e.r, e.l);
+            return e.op === '==' ? `(${fa} === ${fb})` : e.op === '!=' ? `(${fa} !== ${fb})` : `(${fa} ${e.op} ${fb})`;
+          }
           if (e.dyndiv) return `$ddiv(${a}, ${b})`;
           if (e.op === '==' || e.op === '!=') {
             const prim = ['int', 'float', 'bool', 'str'].includes(e.l.ty && e.l.ty.k);
@@ -2115,6 +2167,10 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             if (n === 'str' && k0 === 'int') return `String(${expr(e.args[0])})`;
             if (n === 'len' && ['arr', 'str', 'bytes', 'map'].includes(k0)) return `(${expr(e.args[0])}).${k0 === 'map' ? 'size' : 'length'}`;
             if (n === 'str' && e.args[0] && e.args[0].ty && e.args[0].ty.k === 'float') return `$showf(${expr(e.args[0])})`;
+            if (['int', 'floor', 'round'].includes(n) && k0 === 'int') return expr(e.args[0]);
+            if ((['floor', 'round'].includes(n)) || (n === 'int' && k0 === 'float')) return `$${n}(${expr(e.args[0])}, ${e.line})`;
+            if ((n === 'min' || n === 'max') && e.args.every(isInt)) return `$i${n}(${each(e.args, expr).join(', ')})`;
+            if (n === 'float' && (k0 === 'int' || k0 === 'float')) return k0 === 'int' ? num(expr(e.args[0]), e.args[0]) : expr(e.args[0]);
             if (n === 'embed') return JSON.stringify(e.embedded);
             if (n === 'embed_bytes') return `$b64(${JSON.stringify(e.embedded)})`;
             if (n === 'push') return `$b.push(${each(e.args, (a, i) => (i ? cpVal(a) : expr(a))).join(', ')})`;
@@ -5368,6 +5424,14 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
       }
       return names.get(rec);
     };
+    // a float to an int stops the program when it doesn't fit (NaN never does)
+    function toInt(v, x, name, line) {
+      const a = t(), b = t(), ok = t(), r = t(), good = L('fit'), bad = L('nofit');
+      emit(`${a} = fcmp oge double ${v}, ${fmtF(-(2 ** 63))}`); emit(`${b} = fcmp olt double ${v}, ${fmtF(2 ** 63)}`); emit(`${ok} = and i1 ${a}, ${b}`);
+      emit(`br i1 ${ok}, label %${good}, label %${bad}, !prof !912`); label(bad);
+      call('void', '@sprout_no_int', `i32 ${name.charCodeAt(0)}, double ${x}, i64 ${line || 0}`); emit('unreachable'); label(good);
+      emit(`${r} = fptosi double ${v} to i64`); return { v: r, t: 'i64' };
+    }
     const conv = (v, from, to, n) => {
       if (from === to) return v;
       if (from === 'i64' && to === 'double') { const r = t(); emit(`${r} = sitofp i64 ${v} to double`); return r; }
@@ -5950,17 +6014,37 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
         }
         case 'str': return { v: toStr(e.args[0], true), t: 'ptr' };
         case 'float': { if (K(0) === 'str') return { v: call('double', '@sprout_str_number', `ptr ${A(0).v}`), t: 'double' }; const x = A(0); return { v: conv(x.v, x.t, 'double', e), t: 'double' }; }
-        case 'int': { if (K(0) === 'str') return { v: call('i64', '@sprout_str_parse_int', `ptr ${A(0).v}`), t: 'i64' }; const x = A(0); if (x.t === 'i64') return x; if (x.t !== 'double') no(`int() of ${V.showType(e.args[0].ty)} isn't native`, e); emit(`${r} = fptosi double ${x.v} to i64`); return { v: r, t: 'i64' }; }
+        case 'int': { if (K(0) === 'str') return { v: call('i64', '@sprout_str_parse_int', `ptr ${A(0).v}`), t: 'i64' }; const x = A(0); if (x.t === 'i64') return x; if (x.t !== 'double') no(`int() of ${V.showType(e.args[0].ty)} isn't native`, e); return toInt(x.v, x.v, 'int', e.line); }
         case 'floor': case 'round': {
-          const x = A(0); const v = conv(x.v, x.t, 'double', e); const f2 = t(); const intr = `llvm.${name}.f64`;
-          declare(`declare double @${intr}(double)`); emit(`${f2} = call double @${intr}(double ${v})`); emit(`${r} = fptosi double ${f2} to i64`); return { v: r, t: 'i64' };
+          const x = A(0); if (x.t === 'i64') return x;
+          const f2 = t(); declare('declare double @llvm.floor.f64(double)'); emit(`${f2} = call double @llvm.floor.f64(double ${x.v})`);
+          if (name === 'floor') return toInt(f2, x.v, 'floor', e.line);
+          // halves round up, like JavaScript's Math.round: x - floor(x) is exact
+          const d = t(), up = t(), f3 = t(), f4 = t();
+          emit(`${d} = fsub double ${x.v}, ${f2}`); emit(`${up} = fcmp oge double ${d}, 5.0e-1`); emit(`${f3} = fadd double ${f2}, 1.0e0`); emit(`${f4} = select i1 ${up}, double ${f3}, double ${f2}`);
+          return toInt(f4, x.v, 'round', e.line);
         }
         case 'pow': case 'atan2': case 'min': case 'max': {
           if ((name === 'min' || name === 'max') && e.ty.k === 'int') {
             const a = A(0), b = A(1), c = t(); emit(`${c} = icmp ${name === 'min' ? 'slt' : 'sgt'} i64 ${a.v}, ${b.v}`); emit(`${r} = select i1 ${c}, i64 ${a.v}, i64 ${b.v}`); return { v: r, t: 'i64' };
           }
           const a = A(0), b = A(1); const av = conv(a.v, a.t, 'double', e), bv = conv(b.v, b.t, 'double', e);
-          const fn = { pow: 'llvm.pow.f64', atan2: 'atan2', min: 'llvm.minnum.f64', max: 'llvm.maxnum.f64' }[name];
+          // one compare is enough when one side is known not to be NaN, and the sign of a zero can't matter
+          const plain = (k) => k.kind === 'Num' && Number(k.value) !== 0, whole = (k) => name === 'min' && k.kind === 'Call' && k.callee.builtin && k.callee.name === 'float' && k.args[0].ty.k === 'int';
+          const safe = (k) => plain(k) || whole(k);
+          if ((name === 'min' || name === 'max') && (safe(e.args[0]) || safe(e.args[1]))) {
+            const [x, k] = safe(e.args[1]) ? [av, bv] : [bv, av], c = t();
+            emit(`${c} = fcmp ${name === 'min' ? 'ogt' : 'olt'} double ${x}, ${k}`); emit(`${r} = select i1 ${c}, double ${k}, double ${x}`); return { v: r, t: 'double' };
+          }
+          const fn = { pow: 'llvm.pow.f64', atan2: 'atan2', min: 'llvm.minimum.f64', max: 'llvm.maximum.f64' }[name];
+          if (name === 'min' || name === 'max') {     // different and neither is NaN: one instruction. Otherwise the exact, slower one
+            const slot = t(), c = t(), c2 = t(), q = t(), x = t(), fast = L('mm.fast'), slow = L('mm.slow'), done = L('mm.done');
+            declare(`declare double @${fn}(double, double)`); F.entry.push(`  ${slot} = alloca double`);
+            emit(`${c} = fcmp one double ${av}, ${bv}`); emit(`br i1 ${c}, label %${fast}, label %${slow}, !prof !912`);
+            label(fast); emit(`${c2} = fcmp ${name === 'min' ? 'olt' : 'ogt'} double ${av}, ${bv}`); emit(`${q} = select i1 ${c2}, double ${av}, double ${bv}`); emit(`store double ${q}, ptr ${slot}`); emit(`br label %${done}`);
+            label(slow); emit(`${x} = call double @${fn}(double ${av}, double ${bv})`); emit(`store double ${x}, ptr ${slot}`); emit(`br label %${done}`);
+            label(done); emit(`${r} = load double, ptr ${slot}`); return { v: r, t: 'double' };
+          }
           declare(`declare double @${fn}(double, double)`); emit(`${r} = call double @${fn}(double ${av}, double ${bv})`); return { v: r, t: 'double' };
         }
         case 'now': declare('declare double @sprout_now()'); emit(`${r} = call double @sprout_now()`); return { v: r, t: 'double' };
@@ -6708,7 +6792,7 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
     const rt = [
       '%VB = type { i64, ptr, i64, ptr }', '%VA = type { i64, i64, ptr }', '%VAF = type { i64, i64, ptr, i64, ptr, i64, i64 }', '%VBF = type { i64, ptr, i64, ptr, i64 }',
       '@sprout.failed = internal global i1 0',
-      'declare void @sprout_contract_fail(ptr) noreturn cold', 'declare void @sprout_overflow(i32, i64, i64, i64) noreturn cold',
+      'declare void @sprout_contract_fail(ptr) noreturn cold', 'declare void @sprout_overflow(i32, i64, i64, i64) noreturn cold', 'declare void @sprout_no_int(i32, double, i64) noreturn cold',
       'declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)', 'declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)', 'declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)', 'declare void @sprout_print_i(i64)', 'declare void @sprout_print_f(double)', 'declare void @sprout_print_b(i1)',
       'declare void @sprout_print_s(ptr)', 'declare void @sprout_print_bytes(ptr)', 'declare void @sprout_print_arr(ptr, ptr)', 'declare void @sprout_sp()', 'declare void @sprout_nl()',
       'declare ptr @sprout_str_concat(ptr, ptr)', 'declare i32 @sprout_str_cmp(ptr, ptr)', 'declare i64 @sprout_str_len(ptr)',
@@ -6735,7 +6819,7 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
       'declare ptr @sprout_map_new()', 'declare ptr @sprout_map_get(ptr, ptr)', 'declare i1 @sprout_map_has(ptr, ptr)', 'declare ptr @sprout_map_slot(ptr, ptr, ptr)', 'declare void @sprout_map_put(ptr, i64)', 'declare void @sprout_map_remove(ptr, ptr)',
       'declare void @sprout_arr_sort(ptr, i8)', 'declare i64 @sprout_map_len(ptr)', 'declare ptr @sprout_map_keys(ptr)', 'declare ptr @sprout_map_values(ptr)', 'declare ptr @sprout_arr_concat(ptr, ptr)', 'declare ptr @sprout_arr_slice(ptr, i64, i64)',
     ];
-    const tbaa = ['!911 = !{i64 0, i64 1152921504606846976}', '!910 = !{!"branch_weights", i32 1, i32 1000000}', '!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
+    const tbaa = ['!911 = !{i64 0, i64 1152921504606846976}', '!910 = !{!"branch_weights", i32 1, i32 1000000}', '!912 = !{!"branch_weights", i32 1000000, i32 1}', '!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
       '!901 = !{!904, !904, i64 0}', '!902 = !{!905, !905, i64 0}', '!903 = !{!906, !906, i64 0}'];
     // C expects a bool argument to fill its register; without `zeroext` the bits above the first are whatever was there
     const abi = (d) => (/^declare .*@llvm\./.test(d) ? d : d.replace(/\(.*\)/, (ps) => ps.replace(/\bi1\b(?! zeroext)/g, 'i1 zeroext')));
@@ -6929,6 +7013,11 @@ void sprout_overflow(int op, int64_t a, int64_t b, int64_t line){
   fflush(stdout);
   if (op == 'n') fprintf(stderr, "integer overflow: -(%lld) doesn't fit in 64 bits (line %lld)\n", (long long)a, (long long)line);
   else fprintf(stderr, "integer overflow: %lld %c %lld doesn't fit in 64 bits (line %lld)\n", (long long)a, op, (long long)b, (long long)line);
+  exit(3);
+}
+void sprout_no_int(int op, double x, int64_t line){
+  char b[64]; fmt_f(b, sizeof b, x); fflush(stdout);
+  fprintf(stderr, "integer overflow: %s(%s) doesn't fit in 64 bits (line %lld)\n", op == 'i' ? "int" : op == 'f' ? "floor" : "round", b, (long long)line);
   exit(3);
 }
 void sprout_contract_fail(const char *msg){ fflush(stdout); fprintf(stderr, "%s\n", msg); exit(3); }
