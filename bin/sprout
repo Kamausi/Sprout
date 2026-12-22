@@ -13,11 +13,13 @@ const USAGE = `sprout ${S.version}
   sprout check file.sp                 report errors without running
   sprout verify file.sp [--all]        prove contracts, overflow safety and termination
   sprout fmt file.sp [--check]         format in place (--check: only say if it would change)
+  sprout lsp                           answer an editor's questions (docs/editors.md)
   sprout version`;
 const die = (msg, code = 1) => { console.error(msg); process.exit(code); };
 const [cmd, ...rest] = process.argv.slice(2);
 if (cmd === 'version' || cmd === '--version') { console.log(S.version); process.exit(0); }
 if (!cmd || cmd === 'help' || cmd === '--help') { console.log(USAGE); process.exit(0); }
+if (cmd === 'lsp') { require('../src/lsp.js').serve(S, process.stdin, process.stdout, (code) => process.exit(code)); return; }
 if (!['run', 'build', 'check', 'verify', 'fmt'].includes(cmd)) die(`unknown command: ${cmd}\n\n${USAGE}`);
 
 const has = (f) => rest.includes(f);

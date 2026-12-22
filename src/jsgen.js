@@ -766,12 +766,14 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
   }
 
   // Compile a whole program to a standalone JS function body.
-  function toJS(prog) {
-    const { runtime, body } = genJS(prog);
+  // steps: loop turns and calls it may take before $host.$tooLong() (0: any number)
+  function toJS(prog, steps = 0) {
+    const { runtime, body } = genJS(prog, { budget: !!steps });
+    const limit = steps ? `let $steps = 0; const $tick = () => { if (++$steps > ${steps}) $host.$tooLong(); };\n` : '';
     const hasW = prog.wasm && prog.wasm.bytes;
     const w = hasW ? `${V.WASM_RUNTIME}\n${V.wasmLayouts(prog.wasm.types)}\n` : '';
     const init = hasW ? `  const $W = await $wasmInit(${JSON.stringify(V.wasmB64(prog.wasm.bytes))}, ${JSON.stringify(prog.wasm.strs || [])});\n` : '';
-    return `${runtime}\n${w}async function $main($t) {\n${init}${body}\n}\nreturn $main({ c: false, p: null }).then(() => Promise.all($tasks)).catch(e => { throw e === $FAIL ? new Error('unhandled failure' + ($why ? ': ' + $why : '')) : e; });`;
+    return `${runtime}\n${limit}${w}async function $main($t) {\n${init}${body}\n}\nreturn $main({ c: false, p: null }).then(() => Promise.all($tasks)).catch(e => { throw e === $FAIL ? new Error('unhandled failure' + ($why ? ': ' + $why : '')) : e; });`;
   }
 
   V.genJS = genJS; V.toJS = toJS; V.JS_RUNTIME = RUNTIME;

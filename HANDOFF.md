@@ -2,7 +2,7 @@
 
 Written 22 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 243 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 244 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -22,6 +22,8 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Done most recently
 
+- **A language server**, `sprout lsp` ([docs/editors.md](docs/editors.md)): `src/editor.js` knows the answers, `src/lsp.js` speaks the protocol. Names are looked up in the plain parse, so it works in code with mistakes in it; types come from the checker (`checkOnly`). `rename` is done on a copy first, and refused if any name would then mean something else. Checked in Neovim 0.9.5; mistakes appear in about 0.1 s for the 1,639 lines of `navmesh.sp`. Every edit checks the whole file again, which is the thing to improve if that becomes slow.
+- `comptime f()` had no step limit, so an endless loop hung the compiler. It now stops after 50 million steps, like `comptime { }`.
 - **Conditions count as proof that an index is in range** (`src/fastloops.js`, `examples/52.sp`). `if x > 0 { g[i - 1] }` used to make the whole loop nest keep all its checks. Now the range analysis learns from `if`, `else`, `&&`, `||` and `!`, for comparisons between ints. A 400 by 400 grid spreading heat went from 172 to 93 ms natively and 221 to 163 in WebAssembly; a game-of-life step from 64 to 43 and 198 to 163. C takes 41 ms on the heat grid, but 99 with overflow checks (`-ftrapv`), the same as Sprout. The other benchmarks are the same. Remember that a condition that *fails* takes the `else` too, so then the `else` learns nothing.
 - `tests/fastloops_fuzz.js` makes guarded indexes too, and has a small program for each new condition. The first sabotage run showed a third of them weren't tested.
 - Fixed wrong answers in WebAssembly for ints written past 2^53: `9007199254740993 % 10` gave 4 there with the literal rounded, and a literal near 2^63 made the whole module invalid, so the program ran on JavaScript without saying so. Functions with such a literal now stay on JavaScript.
@@ -73,6 +75,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Next, in order
 
+0. **A VS Code extension** for the language server, since that's the editor most people use. It needs a client: `vscode-languageclient` from npm, or a small one of our own to keep to no dependencies. After that: a debugger, and the package commands.
 1. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
 2. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
 3. **More library:** FFT, primes.

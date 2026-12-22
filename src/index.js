@@ -87,10 +87,10 @@
     ast.exportFns = !!opts.exports;
     ast.retHints = opts.retHints || null;
     const errors = V.check(ast).filter(e => { const k = `${e.file}:${e.line}:${e.col}:${e.message}`; return !seen.has(k) && seen.add(k); });
-    if (errors.length) return { ast, errors };
+    if (errors.length || opts.checkOnly) return { ast, errors };   // checkOnly: an editor wants the types, not the code
     // Mixed mode: typed numeric functions also compile to WebAssembly (opts.wasm === false turns it off).
     if (opts.wasm !== false && V.genWasm) { try { ast.wasm = V.genWasm(ast, { always: opts.wasm === 'always', noChunk: !!opts.wasmNoChunk, simd: opts.simd }); } catch (e) { ast.wasm = { bytes: null, fns: [], skipped: [], error: String(e && e.message || e) }; } }
-    return { ast, errors, js: V.toJS(ast), wasm: ast.wasm };
+    return { ast, errors, js: V.toJS(ast, opts.comptimeDepth ? CT_STEPS : 0), wasm: ast.wasm };
   }
   // comptime: evaluate each `comptime <expr>` while compiling, by compiling and running a small
   // program made of this file's declarations plus that expression, then bake the value in as a
@@ -125,7 +125,7 @@
       const prog = keep.join('\n') + `\nextern fn __sprout_ct(x: any)\nunsafe { __sprout_ct(${n.src}) }\n`;
       const ck = opts.ctCache && depth + '\u0000' + prog;
       if (ck && opts.ctCache.has(ck)) { const c = opts.ctCache.get(ck); if (c.error) errors.push(c.error); else { (function names(x) { if (!x || typeof x !== 'object') return; if (x.kind === 'Ident') (ast.comptimeUses = ast.comptimeUses || new Set()).add(x.name); for (const k in x) if (k !== 'module') names(x[k]); })(n.expr); for (const k of Object.keys(n)) delete n[k]; Object.assign(n, JSON.parse(c.lit)); } continue; }
-      const r = compile(prog, { ...opts, wasm: false, comptimeDepth: depth, retHints: undefined, ctCache: undefined });
+      const r = compile(prog, { ...opts, wasm: false, checkOnly: false, comptimeDepth: depth, retHints: undefined, ctCache: undefined });
       if (r.errors.length) {
         const e = r.errors[0], m = /^nothing named '(\w+)'/.exec(e.message);
         if (m && new RegExp(`\\b${m[1]}\\b`).test(src)) errors.push(err(n, `comptime code can't use '${m[1]}': it only exists when the program runs`, 'comptime code can use functions, structs, imports, and lets that are known while compiling'));
@@ -140,7 +140,7 @@
         // comptime code can read files the way embed() does (but not write them)
         const enc = (d) => d == null ? null : typeof d === 'string' ? new TextEncoder().encode(d) : new Uint8Array(d);
         const ctfs = { read: (p) => enc(opts.readFile ? opts.readFile(p) : null), write: () => {}, exists: (p) => !!(opts.readFile && opts.readFile(p) != null), open: () => null };
-        const p = new Function('$out', '$host', '$fs', r.js)((s) => out.push(s), { __sprout_ct: (v) => { got = true; value = v; } }, ctfs);
+        const p = new Function('$out', '$host', '$fs', r.js)((s) => out.push(s), { __sprout_ct: (v) => { got = true; value = v; }, $tooLong() { throw (failed = new Error(`it ran for more than ${CT_STEPS / 1e6} million steps; is there a loop that never ends?`)); } }, ctfs);
         p.catch(() => {});
       } catch (e) { failed = e; }
       if (!got) { errors.push(err(n, failed ? `comptime code failed: ${failed.message || failed}` : `comptime code didn't finish while compiling`, 'comptime code runs in the compiler: it can call your functions, but not wait or read files')); if (ck) opts.ctCache.set(ck, { error: errors[errors.length - 1] }); continue; }
@@ -153,6 +153,7 @@
     }
     return errors;
   }
+  const CT_STEPS = 50000000;   // loop turns + calls, the same as for a comptime { } block
   const litSrc = (e) => e.kind === 'Num' ? (e.isFloat && Number.isInteger(e.value) ? e.value.toFixed(1) : String(e.value)) : e.kind === 'Str' ? JSON.stringify(e.value)
     : e.kind === 'Bool' ? String(e.value) : e.kind === 'Unary' ? e.op + litSrc(e.e) : e.kind === 'Array' ? `[${e.items.map(litSrc).join(', ')}]`
     : e.kind === 'StructLit' ? `${V.fullName(e.name)} { ${e.fields.map(f => `${f.name}: ${litSrc(f.value)}`).join(', ')} }` : 'null';

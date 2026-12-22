@@ -63,7 +63,7 @@
           if (at('ident') && peek().value === 'inout' && (peek(1).type === 'ident' || peek(1).type === '[')) { p++; inout = true; }
           pt = type();
         }
-        ps.push({ name: n.value, type: pt, inout, line: n.line });
+        ps.push({ name: n.value, type: pt, inout, line: n.line, col: n.col });
         if (!opt(',')) break;
       }
       eat(')'); return ps;
@@ -107,7 +107,7 @@
         case 'fn': if (peek(1).type === 'ident') { p++; const name = eat('ident').value; return node('Fn', t, { name, ...signature(), body: block() }); } break;
         case 'struct': {
           p++; const name = eat('ident').value; eat('{'); const fields = [];
-          while (!at('}')) { const f = eat('ident').value; eat(':'); fields.push({ name: f, type: type() }); if (!opt(',')) break; }
+          while (!at('}')) { const f = eat('ident'); eat(':'); fields.push({ name: f.value, type: type(), line: f.line, col: f.col }); if (!opt(',')) break; }
           eat('}'); return node('Struct', t, { name, fields });
         }
         case 'extern': {
@@ -259,7 +259,7 @@
     }
     function structFields() {
       eat('{'); const fields = [];
-      while (!at('}')) { const f = eat('ident').value; eat(':'); fields.push({ name: f, value: expr() }); if (!opt(',')) break; }
+      while (!at('}')) { const f = eat('ident'); eat(':'); fields.push({ name: f.value, value: expr(), line: f.line, col: f.col }); if (!opt(',')) break; }
       eat('}'); return fields;
     }
     // `match (x) {` vs a call `match(x)`: a match has a '{' right after the value

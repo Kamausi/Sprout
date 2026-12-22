@@ -125,6 +125,7 @@ function native(code) {
     const expect = (name, ok, r) => { if (ok) pass++; else { fail++; console.log(`FAIL cli: ${name}\n${JSON.stringify(r)}`); } };
     fs.writeFileSync(path.join(d, 'shapes.sp'), 'fn area(w: int, h: int) -> int { w * h }\n');
     fs.writeFileSync(path.join(d, 'main.sp'), 'import shapes\nprint(shapes.area(6, 7))\nwrite_file("note.txt", "hi")\nprint(text(read_file("note.txt")) or "none", exists("nope.txt"))\n');
+    fs.writeFileSync(path.join(d, 'endless.sp'), 'fn f() -> int {\n  var i = 0\n  while true { i = (i + 1) % 7 }\n  i\n}\nprint(comptime f())\n');
     fs.writeFileSync(path.join(d, 'bad.sp'), 'print(1 +)\n');
     fs.writeFileSync(path.join(d, 'over.sp'), 'fn avg(a: int, b: int) -> int <pure> { (a + b) / 2 }\nprint(avg(1, 3))\n');
     let r = cli('run', 'main.sp'); expect('run', r.code === 0 && r.out === '42\nhi false\n', r);
@@ -139,6 +140,7 @@ function native(code) {
     r = cli('run', 'types.sp'); expect('types with one name', r.code === 0 && r.out === typed, r);
     r = cli('verify', 'types.sp'); expect('verify reads modules', r.code === 0 && /proven/.test(r.out), r);
     r = cli('check', 'which.sp'); expect('a name two modules have', r.code === 1 && /'Point' could be plane\.Point or globe\.Point/.test(r.err), r);
+    r = cli('check', 'endless.sp'); expect('endless comptime stops', r.code === 1 && /more than 50 million steps/.test(r.err), r);
     r = cli('run', 'gone.sp'); expect('missing file', r.code === 1 && /can't read/.test(r.err), r);
     r = cli('nonsense'); expect('unknown command', r.code === 1, r);
     if (cp.spawnSync('clang', ['--version']).status === 0) for (const k of ['first build', 'cached build', 'portable build']) {

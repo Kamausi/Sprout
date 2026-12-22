@@ -111,6 +111,7 @@ each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/
 
 ## Try it
 
+- **In your editor:** `sprout lsp` gives live mistakes, suggestions, go-to-definition and safe renames: [docs/editors.md](docs/editors.md).
 - **Playground:** open `playground/index.html` in any browser. It works offline, and the
   Proofs tab proves your code on the device.
 - **Node (18 or later):**

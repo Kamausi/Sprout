@@ -27,6 +27,7 @@ One source file goes lexer → parser → names → checker, then to a backend. 
 | `src/native.js` | Runs clang; caches the compiled runtime in `~/.cache/sprout` |
 | `src/verify.js`, `src/smt.js` | The prover and its solver |
 | `src/floatfacts.js` | What the prover knows about floats. Every fact must be true of every float: a false one lets it prove anything |
+| `src/editor.js`, `src/lsp.js` | The language server (`sprout lsp`): what an editor asks, and the protocol. Node only, so not in `load.js` or the playground |
 | `src/index.js`, `src/load.js` | The API (`compile`, `run`, `load`, `open`, `webModule`) and the Node loader |
 | `std/*.sp` | Library modules that must prove completely: their checks are then dropped |
 | `std/checked/*.sp` | Library modules that don't prove completely: contracts are checked as they run |
@@ -65,6 +66,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/numbers_fuzz.js` | int and float conversions, `min`, `max`, `floor`, `round` |
 | `tests/loops_fuzz.js` | the never-ending-loop check |
 | `tests/live.js` | `live.js`, or how WebAssembly lays out memory (`node --expose-gc tests/live.js` also checks that memory is let go) |
+| `tests/lsp.js` | `editor.js`, `lsp.js`, or the syntax (new syntax needs a case in `index` in `editor.js`) |
 | `tests/floats.js` | how floats print |
 | `tests/prover_fuzz.js` | `verify.js`, `smt.js` or `floatfacts.js` |
 | `tests/library.js`, `tests/std_property.js` | the library |
