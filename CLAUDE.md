@@ -72,6 +72,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/shrink.js` | `shrink.js`, `live.js`, or the runtimes in `jsgen.js` and `wasm.js` (four at once: `0 4`, `1 4`, `2 4`, `3 4`) |
 | `tests/sort.js` | `sort` in WebAssembly |
 | `tests/page.js` | `page.js` or `page.sp` (needs Playwright) |
+| `tests/preview.js` | the playground's page preview, or `previewSide` in `page.js` (build the playground first; needs Playwright; give it a folder for pictures) |
 | `tests/lsp.js` | `editor.js`, `lsp.js`, or the syntax (new syntax needs a case in `index` in `editor.js`) |
 | `tests/vscode.js` | `editors/vscode/`, `tools/vscode.py`, or what `lsp.js` answers |
 | `tests/floats.js` | how floats print |

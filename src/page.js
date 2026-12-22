@@ -134,8 +134,33 @@
     };
   }
 
+  // For a page shown in a frame: tells the page around it, as { sprout: 'page', ... }, that the first turn is
+  // there (ready), what is printed (out), why the program stopped (error) and which address a link asked for
+  // (link), since a frame has nowhere to go. Its text goes into the page. Gives the host's $tooLong, which
+  // stops a loop that keeps the browser busy for 3 seconds; WebAssembly doesn't ask, so it can't stop there.
+  function previewSide(root) {
+    const say = (m) => parent.postMessage({ sprout: 'page', ...m }, '*');
+    console.log = (...a) => say({ out: a.join(' ') });
+    addEventListener('error', (e) => say({ error: String(e.message) })); addEventListener('unhandledrejection', (e) => say({ error: String(e.reason && e.reason.message || e.reason) }));
+    document.addEventListener('click', (e) => {
+      const a = e.target.closest && e.target.closest('a[href]'); if (!a) return;
+      const to = a.getAttribute('href'); e.preventDefault();
+      if (to[0] !== '#') say({ link: to }); else { const at = document.getElementById(to.slice(1)); if (at) at.scrollIntoView(); }
+    });
+    document.addEventListener('submit', (e) => e.preventDefault());
+    const first = new MutationObserver(() => { first.disconnect(); say({ ready: true }); }); first.observe(root, { childList: true });
+    let since = 0;
+    return () => {
+      const t = performance.now();
+      if (!since) { since = t; setTimeout(() => { since = 0; }, 0); }   // the timer runs once the browser gets a turn
+      else if (t - since > 3000) throw new Error('it was busy for 3 seconds without a pause, so the preview stopped it. Is there a loop that never ends?');
+      return 0;
+    };
+  }
+
   // One HTML file with the whole program in it. title: until the program sets its own.
-  function pageText(js, title) {
+  // preview: { theme: 'light', 'dark' or '' for the device's own } for one that is shown in a frame.
+  function pageText(js, title, preview) {
     // the opening of an HTML comment, written out whole here, would break the playground, which holds this file in a <script>
     const safe = (s) => s.replace(/<\/(?=script)/gi, '<\\/').replace(/<(?=!--)/g, '<\\');
     return `<!doctype html>
@@ -144,7 +169,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title.replace(/[&<]/g, (c) => (c === '&' ? '&amp;' : '&lt;'))}</title>
 <style>
-:root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif }
+:root { color-scheme: ${preview && /^(?:light|dark)$/.test(preview.theme) ? preview.theme : 'light dark'}; font: 16px/1.5 system-ui, sans-serif }
 body { margin: 0 auto; max-width: 42rem; padding: 1rem }
 button, input, select, textarea { font: inherit }
 #error { color: #c22; white-space: pre-wrap }
@@ -156,7 +181,7 @@ button, input, select, textarea { font: inherit }
   const root = document.getElementById('page'), host = Object.create(null);
   for (const k of Object.getOwnPropertyNames(Math)) if (typeof Math[k] === 'function') host[k] = Math[k];
   Object.assign(host, (${safe(String(pageHost))})(root, console.log));
-  const files = { read: () => null, write() { throw new Error('a page can\\'t write files'); }, exists: () => false, open: () => null };
+${preview ? `  host.$tooLong = (${safe(String(previewSide))})(root);\n` : ''}  const files = { read: () => null, write() { throw new Error('a page can\\'t write files'); }, exists: () => false, open: () => null };
   try { await (function ($out, $host, $fs) {
 ${safe(js)}
 })((s) => console.log(s), host, files); }

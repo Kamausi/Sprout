@@ -24,7 +24,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 - **Built web files hold only what the program uses** (`src/shrink.js`, `pack` in `src/wasm.js`): the smallest `--web` module went from 15.4 to 1.8 KB zipped, a small page from 11 to 5.5, the town module from 211 to 162. The compiled part is written as characters, not base64, which zips up to a fifth smaller and makes the file itself up to 15% bigger.
 - **Fixed: a failed call into a `--web` build or `Sprout.open` left its changes to a map behind.** `tests/shrink.js` checks it.
-- **Web pages written in Sprout** (`std/checked/page.sp`, `src/page.js`, [docs/pages.md](docs/pages.md)): `while page.next() { ... }` describes the page each turn, and only what differs is changed. `sprout build app.sp --page` makes one HTML file. It covers elements, inputs, keys, fetching and 2D drawing. `tests/page.js` runs 35 checks in Chromium. Not there yet: a preview in the playground, WebGPU, sound, storage, addresses within a page, and pages in more than one `.sp` file haven't been tried.
+- **Web pages written in Sprout** (`std/checked/page.sp`, `src/page.js`, [docs/pages.md](docs/pages.md)): `while page.next() { ... }` describes the page each turn, and only what differs is changed. `sprout build app.sp --page` makes one HTML file. The playground shows it live as you type, in a sandboxed frame (`preview` in `V.webPage`). It covers elements, inputs, keys, fetching and 2D drawing. `tests/page.js` runs 35 checks in Chromium. Not there yet: a preview in the playground, WebGPU, sound, storage, addresses within a page, and pages in more than one `.sp` file haven't been tried.
 - **Compared with Blood 0.0.19** (`benchmarks/blood.py`, `docs/benchmarks.md`). Its compiler is public now, but nothing in its repository is `navcat.blood`. Its installer needs `--version 0.0.19` where GitHub's API is blocked, and its WebAssembly output needs clang 20, though its README says 16.
 - **Sorting is about 2.5 times faster in WebAssembly** (`$wa.radix` in `src/wasm.js`): 3 million numbers went from 350 to 125-140 ms. Blood takes 75. Other digit sizes gained nothing natively.
 - **A library function used only inside `fn() { ... }` was left out of the program**, which then stopped (`examples/53.sp`).
@@ -84,7 +84,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Next, in order
 
-0. **More of the page library:** a preview in the playground, then storage and WebGPU. After that: a debugger, and the package commands.
+0. **More of the page library:** storage, then WebGPU. After that: a debugger, and the package commands.
 0. **Where Blood is ahead:** lists of strings can't be in a `--web` build at all, and sorting on the web. Its property tests with shrinking are worth having too.
 1. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
 2. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.

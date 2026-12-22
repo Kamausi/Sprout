@@ -22,11 +22,13 @@ assert '<!--' not in comp, 'an opening HTML comment in the compiler would swallo
 for m in ['comptime', 'fmt', 'lint']:  # untouched modules match the live page byte for byte
     assert open(f'src/{m}.js').read().rstrip('\n') in comp_old, m
 
-# 2. examples: the two contract examples go at the end, so saved selections keep their index
+# 2. examples: contracts and web pages go at the end, so saved selections keep their index
 m = re.search(r'const EXAMPLES = (\[.*?\]);\n', ui, re.S)
 ex = json.loads(m.group(1).replace('<\\/', '</'))
 for n, title in [('proven', 'Contracts: proven for every input'), ('bugs', 'Contracts: bugs the prover finds'), ('arrays', 'Contracts: arrays and forall')]:
     ex.append({'name': title, 'code': open(f'examples/verify/{n}.sp').read()})
+for n, title in [('list', 'Web page: a list'), ('moving', 'Web page: things that move')]:
+    ex.append({'name': title, 'code': open(f'examples/pages/{n}.sp').read()})
 ui = ui.replace(m.group(0), 'const EXAMPLES = ' + json.dumps(ex).replace('</', '<\\/') + ';\n')
 
 # 3. Proofs tab: the built-in solver runs in a worker, on this device, as you type
@@ -95,10 +97,10 @@ h2 = h[:ms[0].start(1)] + '<script id="sprout-compiler">' + comp + h[ms[0].end(2
 tab = '      <button role="tab" data-t="ir" aria-selected="false">LLVM IR</button>'
 h2 = edit(h2, tab, tab + '\n      <button role="tab" data-t="proof" aria-selected="false">Proofs</button>')
 tour = '  <h2>One language, sketch to native</h2>\n'
-h2 = edit(h2, tour, tour + '  <div><h3>Contracts, proven on your device</h3><p><code>requires</code>, <code>ensures</code>, <code>invariant</code> and <code>assert</code> are checked while code runs, on every backend. The Proofs tab proves them for every input with Sprout\'s own solver, right in the browser. Integers are exact, every overflow is ruled out, and <code>decreases</code> proves loops and recursion always end. A failed proof comes with a counterexample, and proven checks are dropped from the build.</p></div>\n')
+h2 = edit(h2, tour, tour + '  <div><h3>Web pages, live as you type</h3><p><code>import page</code> and describe the page in a loop: no HTML, no JavaScript. Try the Web page examples and change something. <em>Copy as HTML</em> gives the whole page as one file.</p></div>\n  <div><h3>Contracts, proven on your device</h3><p><code>requires</code>, <code>ensures</code>, <code>invariant</code> and <code>assert</code> are checked while code runs, on every backend. The Proofs tab proves them for every input with Sprout\'s own solver, right in the browser. Integers are exact, every overflow is ruled out, and <code>decreases</code> proves loops and recursion always end. A failed proof comes with a counterexample, and proven checks are dropped from the build.</p></div>\n')
 sm = re.search(r'<meta name="claude:search" content="([^"]*)">', h2)
 txt = sm.group(1)
-new = txt.replace('Write code in the editor,', 'It also has contracts (requires, ensures, loop invariants) that are checked at runtime and proven in the browser by a built-in solver. Write code in the editor,', 1)
+new = txt.replace('Write code in the editor,', 'A program can be a web page, shown live beside the code as it is typed. It also has contracts (requires, ensures, loop invariants) that are checked at runtime and proven in the browser by a built-in solver. Write code in the editor,', 1)
 assert new != txt
 h2 = h2.replace(sm.group(0), f'<meta name="claude:search" content="{new}">')
 open('playground/index.html', 'w', encoding='utf-8').write(h2)

@@ -18,6 +18,9 @@ bin/sprout build count.sp --page      # count.html: one file, nothing else neede
 bin/sprout run count.sp               # prints the page's first HTML, for a quick look or a test
 ```
 
+The playground shows the page live while you type, with nothing to install: pick one of its two *Web page* examples.
+*Copy as HTML* there gives the same file as `--page`.
+
 There is no HTML, no JavaScript and nothing to subscribe to. Only what differs is changed on the real page, so
 what's typed, chosen or focused stays.
 

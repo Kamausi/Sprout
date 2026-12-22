@@ -47,7 +47,7 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px sol
 <style>
 .work{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:0;min-height:min(74vh,760px)}
 .ed{position:relative;display:flex;border-right:1px solid var(--line);background:var(--code)}
-.gut{padding:16px 8px 16px 12px;text-align:right;color:var(--mute);font:14px/1.6 "JetBrains Mono",monospace;user-select:none;white-space:pre;opacity:.7}
+.gut{padding:16px 8px 16px 12px;text-align:right;color:var(--mute);font:14px/1.6 "JetBrains Mono",monospace;user-select:none;white-space:pre;opacity:.7;overflow:hidden}
 textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);font-size:14px;line-height:1.6;padding:16px 16px 16px 6px;tab-size:2;white-space:pre;overflow:auto;outline:none}
 .side{display:flex;flex-direction:column;background:var(--panel)}
 .tabs{display:flex;gap:4px;padding:8px 10px 0;border-bottom:1px solid var(--line);overflow-x:auto}
@@ -56,22 +56,29 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
 .pane{flex:1;margin:0;padding:16px;overflow:auto;font-size:13.5px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
 .pane.code{white-space:pre;overflow-wrap:normal}
 .err{color:var(--sig)}.dim{color:var(--mute)}
+.stage{flex:1;position:relative;min-height:340px}
+.stage iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+.stage iframe.next{visibility:hidden}
+.pane[hidden],.stage[hidden],.tabs button[hidden],#copy[hidden]{display:none}
+#copy{margin-left:auto}
 .status{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 16px;border-top:1px solid var(--line);font-size:14px;color:var(--mute)}
 .pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:14px;border:1px solid var(--line)}.pill i{flex:none}
 .pill i{width:8px;height:8px;border-radius:50%;background:var(--mute)}
 .pill.on i{background:var(--ok)}.pill.off i{background:var(--sig)}
-@media(max-width:860px){.work{grid-template-columns:1fr}.ed{border-right:0;border-bottom:1px solid var(--line);min-height:52vh}.side{min-height:44vh}}
+@media(max-width:860px){.work{grid-template-columns:1fr}.ed{border-right:0;border-bottom:1px solid var(--line);min-height:52vh}.side{min-height:44vh}.gut,textarea{font-size:16px}.work.live .ed{min-height:0;height:38vh}.work.live .stage{min-height:46vh}}
 </style>
 <main class="work">
   <div class="ed"><div class="gut" id="gut" aria-hidden="true">1</div><textarea id="src" spellcheck="false" aria-label="Sprout source code"></textarea></div>
   <section class="side" aria-label="Results">
     <div class="tabs" role="tablist">
+      <button role="tab" data-t="page" aria-selected="false" hidden>Page</button>
       <button role="tab" data-t="out" aria-selected="true">Output</button>
       <button role="tab" data-t="js" aria-selected="false">JavaScript</button>
       <button role="tab" data-t="ir" aria-selected="false">LLVM IR</button>
     </div>
     <pre class="pane" id="pane"><span class="dim">Press Run to compile and execute.</span></pre>
-    <div class="status"><span class="pill" id="native"><i></i><span>native: unchecked</span></span><span id="timing"></span></div>
+    <div class="stage" id="stage" hidden></div>
+    <div class="status"><span class="pill" id="native"><i></i><span>native: unchecked</span></span><span id="timing"></span><button id="copy" type="button" hidden>Copy as HTML</button></div>
   </section>
 </main>
 
@@ -6221,7 +6228,7 @@ function load(i) { src.value = EXAMPLES[i].code; lines(); store.set('vela.ex', S
 const saved = store.get('vela.src');
 if (saved) { src.value = saved; $('ex').value = store.get('vela.ex') || '0'; lines(); } else load(0);
 
-$('ex').addEventListener('change', (e) => { load(+e.target.value); run(); });
+$('ex').addEventListener('change', (e) => { load(+e.target.value); run(false, true); });
 src.addEventListener('input', () => { lines(); store.set('vela.src', src.value); });
 src.addEventListener('scroll', () => { gut.scrollTop = src.scrollTop; });
 src.addEventListener('keydown', (e) => {
@@ -6229,18 +6236,65 @@ src.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); run(); }
 });
 document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click', () => {
-  tab = b.dataset.t; document.querySelectorAll('.tabs button').forEach(x => x.setAttribute('aria-selected', x === b)); show();
+  pick(b.dataset.t); show();
 }));
+function pick(t) { tab = t; document.querySelectorAll('.tabs button').forEach(x => x.setAttribute('aria-selected', x.dataset.t === t)); }
 $('fmt').addEventListener('click', () => { try { src.value = Sprout.format(src.value); lines(); store.set('vela.src', src.value); } catch (e) {} });
-$('run').addEventListener('click', () => run());
+$('run').addEventListener('click', () => run(false, true));
 
 function show() {
-  if (!last) return;
+  $('stage').hidden = tab !== 'page'; pane.hidden = tab === 'page';
+  document.querySelector('.work').classList.toggle('live', tab === 'page');   // on a phone: both fit on one screen
+  if (!last || tab === 'page') return;
   pane.classList.toggle('code', tab !== 'out');
   if (tab === 'out') pane.innerHTML = last.out;
   else if (tab === 'js') pane.textContent = last.js || '// fix the errors to see generated JavaScript';
   else pane.textContent = last.ir;
 }
+// A program that imports page is shown running, as the file `sprout build --page` would make, in a frame that
+// can't reach this page. While you type, a version that compiles takes over; until then the last one stays.
+const page = { frame: null, next: null, html: '', out: [], timer: 0 };
+const usesPage = (ast) => ast.body.some((s) => s.kind === 'Import' && s.name === 'page');
+const theme = () => document.documentElement.dataset.theme || '';
+const outHTML = () => page.out.map((l) => l.bad ? '<span class="err">' + esc(l.s) + '</span>' : esc(l.s)).join('\n') || '<span class="dim">(nothing printed)</span>';
+function pageOff() {
+  clearTimeout(page.timer); $('stage').replaceChildren(); page.frame = page.next = null; page.html = '';
+  document.querySelector('.tabs [data-t=page]').hidden = $('copy').hidden = true; if (tab === 'page') pick('out');
+}
+function pageOn(code) {
+  const w = Sprout.webPage(code, { official: true, readFile: (p) => freshFS().read(p), preview: { theme: theme() } });
+  if (page.next) page.next.remove();
+  const f = document.createElement('iframe'); f.className = 'next'; f.title = 'The page this program makes';
+  f.setAttribute('sandbox', 'allow-scripts allow-forms'); f.srcdoc = w.text;
+  page.next = f; page.html = code; page.out = [];
+  $('stage').append(f); clearTimeout(page.timer); page.timer = setTimeout(() => pageReady(f, true), 2500);
+  document.querySelector('.tabs [data-t=page]').hidden = $('copy').hidden = false;
+}
+function pageReady(f, late) {
+  if (page.next !== f) return;
+  clearTimeout(page.timer); page.next = null; if (page.frame) page.frame.remove();
+  page.frame = f; f.className = ''; store.set('vela.busy', '');
+  if (late && !page.out.length) $('timing').textContent = 'the page is still empty';
+}
+addEventListener('message', (e) => {
+  const f = [page.next, page.frame].find((x) => x && x.contentWindow === e.source), m = e.data;
+  if (!f || !m || m.sprout !== 'page') return;
+  if (m.ready || m.error !== undefined) pageReady(f);
+  if (m.link !== undefined) { $('timing').textContent = 'the link goes to ' + String(m.link).slice(0, 200); return; }
+  if (m.out === undefined && m.error === undefined) return;
+  if (page.next && f !== page.next) return;                    // the one being replaced has nothing more to say
+  page.out.push(m.error === undefined ? { s: String(m.out) } : { s: 'runtime error: ' + m.error, bad: true }); if (page.out.length > 500) page.out.shift();
+  if (m.error !== undefined) $('timing').textContent = 'the page stopped: ' + String(m.error).slice(0, 200);
+  if (last) { last.out = outHTML(); if (tab === 'out') show(); }
+});
+let liveTimer = 0;
+src.addEventListener('input', () => { if (tab === 'page') { clearTimeout(liveTimer); liveTimer = setTimeout(() => { if (tab === 'page' && src.value !== page.html) run(true); }, 600); } });
+$('copy').addEventListener('click', async () => {
+  const w = Sprout.webPage(src.value, { official: true, readFile: (p) => freshFS().read(p) });
+  let said = 'fix the errors first';
+  if (!w.errors.length) try { await navigator.clipboard.writeText(w.text); said = `copied: one HTML file, ${Math.round(new Blob([w.text]).size / 1024)} KB`; } catch (e) { said = "this browser didn't allow copying"; }
+  $('timing').textContent = said;
+});
 let wasmFns = [];
 let pyodideP = null;
 async function pyHostFor(code, note) {
@@ -6272,12 +6326,16 @@ function setNative(rep) {
   p.lastElementChild.textContent = rep.ok ? 'compiles to native via LLVM' + (wasmFns.length ? ' · WebAssembly here' : '') : `${wasmFns.length ? `JS + WebAssembly (${wasmFns.length} fn)` : 'JS only'} · LLVM: line ${rep.line}: ${rep.reason}`;
 }
 
-async function run() {
+// live: it's being typed, so a mistake leaves the page that's there alone. asked: someone pressed something to run it
+async function run(live, asked) {
   const code = src.value; const out = [];
-  last = { out: '', js: '', ir: '' };
+  clearTimeout(liveTimer);
   const t0 = performance.now();
   const r = Sprout.compile(code, { readFile: (p) => freshFS().read(p), official: true });
+  if (r.errors.length && live) { const e = r.errors[0]; $('timing').textContent = `line ${e.line}: ${e.message}`; return; }
+  last = { out: '', js: '', ir: '' };
   if (r.errors.length) {
+    pageOff();
     last.out = r.errors.map(e => `<span class="err">${esc(Sprout.report(code, e))}</span>`).join('\n\n');
     last.ir = '; fix the errors first'; setNative(null); $('timing').textContent = `${r.errors.length} error(s)`; show(); return;
   }
@@ -6290,6 +6348,15 @@ async function run() {
   last.ir = rep.ok ? rep.ir : `; this program runs on the JS backend.\n; native (LLVM) needs fully typed code.\n; blocked at line ${rep.line}: ${rep.reason}`;
   const warns = Sprout.lint ? Sprout.lint(r.ast, code) : [];
   const flush = () => { last.out = (out.map(esc).join('\n') || '<span class="dim">(no output)</span>') + (warns.length ? '\n\n' + warns.map(w => '<span class="dim">' + esc(Sprout.formatError(code, w).replace(/^error:/, 'warning:')) + '</span>').join('\n\n') : ''); if (tab === 'out') show(); };
+  store.set('vela.busy', '1');                                  // until it gives the browser a turn: see the end
+  if (usesPage(r.ast)) {
+    $('native').className = 'pill on'; $('native').lastElementChild.textContent = 'a web page' + (wasmFns.length ? ` · ${wasmFns.length} function${wasmFns.length > 1 ? 's' : ''} as WebAssembly` : '');
+    pageOn(code); last.out = outHTML(); if (tab === 'out' && !live) pick('page');
+    $('timing').textContent = 'live: change the program and the page follows'; show();
+    if (asked && tab === 'page' && innerWidth <= 860) document.querySelector('.work').scrollIntoView();
+    return;
+  }
+  pageOff(); setTimeout(() => store.set('vela.busy', ''), 0);
   pane.innerHTML = '<span class="dim">running…</span>';
   try {
     const host = await pyHostFor(code, (s) => { pane.innerHTML = '<span class="dim">' + esc(s) + '</span>'; });
@@ -6304,7 +6371,8 @@ async function run() {
   }
   show();
 }
-run();
+// If the last program never gave the browser a turn, starting it again would lock the page for good.
+if (store.get('vela.busy')) { store.set('vela.busy', ''); pane.innerHTML = '<span class="dim">This program never finished last time, so it wasn\'t started again. Change it, or press Run.</span>'; } else run();
 }
 </script>
 </body>

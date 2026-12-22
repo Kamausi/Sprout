@@ -766,10 +766,10 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
   }
 
   // Compile a whole program to a standalone JS function body.
-  // steps: loop turns and calls it may take before $host.$tooLong() (0: any number)
+  // steps: loop turns and calls it may take before $host.$tooLong(), which throws or gives the count to go on from (0: any number)
   function toJS(prog, steps = 0) {
     const { runtime, body } = genJS(prog, { budget: !!steps });
-    const limit = steps ? `let $steps = 0; const $tick = () => { if (++$steps > ${steps}) $host.$tooLong(); };\n` : '';
+    const limit = steps ? `let $steps = 0; const $tick = () => { if (++$steps > ${steps}) $steps = $host.$tooLong(); };\n` : '';
     const hasW = prog.wasm && prog.wasm.bytes;
     const w = hasW ? `${V.WASM_RUNTIME}\n${V.wasmLayouts(prog.wasm.types)}\n` : '';
     const init = hasW ? `  const $W = await $wasmInit(${prog.forWeb ? `$chars("${V.wasmChars(prog.wasm.bytes)}")` : `$b64(${JSON.stringify(V.wasmB64(prog.wasm.bytes))})`}, ${JSON.stringify(prog.wasm.strs || [])});\n` : '';

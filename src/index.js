@@ -90,7 +90,7 @@
     if (errors.length || opts.checkOnly) return { ast, errors };   // checkOnly: an editor wants the types, not the code
     // Mixed mode: typed numeric functions also compile to WebAssembly (opts.wasm === false turns it off).
     if (opts.wasm !== false && V.genWasm) { try { ast.wasm = V.genWasm(ast, { always: opts.wasm === 'always', noChunk: !!opts.wasmNoChunk, simd: opts.simd }); } catch (e) { ast.wasm = { bytes: null, fns: [], skipped: [], error: String(e && e.message || e) }; } }
-    return { ast, errors, js: V.toJS(ast, opts.comptimeDepth ? CT_STEPS : 0), wasm: ast.wasm };
+    return { ast, errors, js: V.toJS(ast, opts.comptimeDepth ? CT_STEPS : opts.steps || 0), wasm: ast.wasm };
   }
   // comptime: evaluate each `comptime <expr>` while compiling, by compiling and running a small
   // program made of this file's declarations plus that expression, then bake the value in as a
@@ -242,9 +242,10 @@
     return r.errors.length ? { errors: r.errors } : { errors: [], text: V.webText(r.ast, name), skipped: (r.ast.wasm.skipped || []).filter((s) => r.ast.body.some((f) => f.kind === 'Fn' && f.name === s.name)) };
   }
   // One HTML file with the program in it, for one that uses std/page: { errors, text }.
-  function webPage(src, { title = 'Sprout', ...opts } = {}) {
-    const r = compile(src, { ...opts, forWeb: true });
-    return r.errors.length ? { errors: r.errors } : { errors: [], text: V.pageText(V.shrink(r.js, (r.wasm && r.wasm.imports) || []), title) };
+  // preview: for showing it in a frame inside another page, as the playground does (see V.pageText).
+  function webPage(src, { title = 'Sprout', preview = null, ...opts } = {}) {
+    const r = compile(src, { ...opts, forWeb: true, steps: preview ? 10000 : 0 });
+    return r.errors.length ? { errors: r.errors } : { errors: [], text: V.pageText(V.shrink(r.js, (r.wasm && r.wasm.imports) || []), title, preview) };
   }
   // Format an error against the right source: the user's file or the std module it came from.
   function report(src, e, file = 'main.sp', modules = {}) {
