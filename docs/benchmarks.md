@@ -99,6 +99,34 @@ needs a licence and is faster), Delphi through Free Pascal, SQL through SQLite, 
 writes here; by hand it could be faster than anything in these tables. Scratch programs aren't text and run on a page made
 for lessons. Shell and PowerShell start other programs, so they would measure those.
 
+### Blood
+
+[Blood](https://github.com/anomalyco/blood) (0.0.19) is a new compiled language that also makes WebAssembly. These were timed
+together, taking turns (6 rounds, the best of each, all answers right), so compare within this table only. *Tuned* is Blood built
+for this processor with `--opt 3 --lto full`; Sprout and C are always built for it. The web columns run in Node:
+the best call, then the first call.
+
+| program | Sprout | Blood | Blood, tuned | C | Sprout, web | Blood, web |
+|---|---:|---:|---:|---:|---:|---:|
+| fib | **7** | 11 | 11 | 7 | **15** (17) | **15** (15) |
+| sieve | **121** | **117** | 124 | 124 | **119** (176) | **122** (216) |
+| mandelbrot | **47** | 144 | 151 | 153 | **123** (125) | 140 (192) |
+| nbody | **138** | **132** | **138** | 143 | 132 (133) | **115** (201) |
+| quicksort | **329** | **333** | 348 | 295 | **367** (403) | **366** (375) |
+| sort | 107 | 77 | **72** | 478 | 143 (166) | **77** (109) |
+| words | **106** | **108** | **111** | 134 | 201 (204) | **172** (188) |
+
+Bold: the fastest of the two languages, or within 5% of it. `words` in Sprout's web column is partly JavaScript: lists of strings
+don't stay in WebAssembly yet.
+
+**Size.** The smallest web program, fib, is 15.5 KB of Sprout after gzip and 1.3 KB of Blood. Sprout's file has the JavaScript that moves lists and
+structs in and out, used or not; Blood's is WebAssembly alone. Native `words`: Sprout 90 KB, Blood 139, C 16.
+
+**Bugs.** Blood's compiler accepts all four of the bugs below. When run, it stops the overflow, the bad index and the
+division with a message and a line number, and the endless loop hangs. Its contracts are checked as the program runs, not proven.
+It has things Sprout doesn't: ownership checks with no reference counting, property tests and model checking in the
+language, and libraries for desktop windows. `python3 benchmarks/blood.py` runs this comparison.
+
 ### Found and fixed while running these
 
 The first run of this comparison found Sprout far slower than it should be. Each cause was fixed in the

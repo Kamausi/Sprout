@@ -1,0 +1,18 @@
+namespace bugs.loop
+
+fn walk(n: i64, step: i64) -> i64 {
+    let i: i64 = 0
+    let steps: i64 = 0
+    while i < n {
+        i += step
+        steps += 1
+    }
+    steps
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    // 1 without arguments, which the compiler cannot see
+    let args = std.os.args().len().to_i64() + 1
+    let r = walk(10, args - 1)
+    std.sys.Stdio.write_out("${r}\n")?
+}

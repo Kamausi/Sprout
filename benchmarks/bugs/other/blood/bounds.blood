@@ -1,0 +1,8 @@
+namespace bugs.bounds
+
+fn last(xs: [i64]) -> i64 { xs[xs.len()] }
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let r = last([1i64, 2, 3])
+    std.sys.Stdio.write_out("${r}\n")?
+}

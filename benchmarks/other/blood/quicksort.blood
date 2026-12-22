@@ -1,0 +1,61 @@
+namespace bench.quicksort
+
+fn qs(mut a: [i64], lo: i64, hi: i64) {
+    let l = lo
+    let h = hi
+    while l < h {
+        let p = a[((l + h) / 2).to_u64()]
+        let i = l
+        let j = h
+        while i <= j {
+            while a[i.to_u64()] < p { i += 1 }
+            while a[j.to_u64()] > p { j -= 1 }
+            if i <= j {
+                let t = a[i.to_u64()]
+                a[i.to_u64()] = a[j.to_u64()]
+                a[j.to_u64()] = t
+                i += 1
+                j -= 1
+            }
+        }
+        if j - l < h - i {
+            qs(mut a, l, j)
+            l = i
+        } else {
+            qs(mut a, i, h)
+            h = j
+        }
+    }
+}
+
+/// The numbers both sorting programs sort.
+pub fn numbers(n: u64) -> Vec<i64> {
+    let a = Vec.filled<i64>(n, 0)
+    let seed: i64 = 42
+    for i in 0..n {
+        seed = (seed * 16807) % 2147483647
+        a[i] = seed
+    }
+    a
+}
+
+pub fn check(a: [i64]) -> i64 {
+    let sum: i64 = 0
+    for i in 0..a.len() {
+        if i % 1000 == 0 { sum = (sum + a[i]) % 1000000007 }
+    }
+    for i in 1..a.len() {
+        if a[i - 1] > a[i] { return -1 }
+    }
+    sum
+}
+
+pub fn run() -> i64 {
+    let a = numbers(3000000)
+    qs(mut a, 0, 2999999)
+    check(a)
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${run()}\n")?
+}

@@ -1,0 +1,28 @@
+namespace bench.mandelbrot
+
+fn mandel(size: i64, iters: i64) -> i64 {
+    let inside: i64 = 0
+    for py in 0..size {
+        for px in 0..size {
+            let cx = px.to_f64() * 3.0 / size.to_f64() - 2.0
+            let cy = py.to_f64() * 2.0 / size.to_f64() - 1.0
+            let x: f64 = 0.0
+            let y: f64 = 0.0
+            let k: i64 = 0
+            while k < iters && x * x + y * y <= 4.0 {
+                let t = x * x - y * y + cx
+                y = 2.0 * x * y + cy
+                x = t
+                k += 1
+            }
+            if k == iters { inside += 1 }
+        }
+    }
+    inside
+}
+
+pub fn run() -> i64 { mandel(1000, 200) }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${run()}\n")?
+}

@@ -186,10 +186,10 @@
     }
     return { error: `comptime made a ${v instanceof Map ? 'map' : v instanceof Uint8Array ? 'bytes value' : typeof v}, which can't be baked into the program yet` };
   }
-  const defaultHost = () => {
+  const defaultHost = (out) => {
     const h = Object.create(null);
     for (const k of Object.getOwnPropertyNames(Math)) if (typeof Math[k] === 'function') h[k] = Math[k];
-    return h;
+    return Object.assign(h, V.pageHost(null, out));   // without a page, std/page prints its HTML
   };
   // An in-memory file system (used by the playground, and as the default host).
   function memoryFS(files = {}) {
@@ -211,7 +211,7 @@
     const r = compile(src, { readFile: readFile || ((p) => fs.read(p)), modules, wasm, official, checkStd, wasmNoChunk, simd });
     if (r.errors.length) return r;
     const fn = new Function('$out', '$host', '$fs', r.js);
-    await fn(out, Object.assign(defaultHost(), host), fs);
+    await fn(out, Object.assign(defaultHost(out), host), fs);
     return r;
   }
   // Embed Sprout in a host: compile, run the top level, and hand back the program's functions.
@@ -224,7 +224,7 @@
     if (r.errors.length) return r;
     let ex = null;
     const fn = new Function('$out', '$host', '$fs', r.js);
-    await fn(out, Object.assign(defaultHost(), host, { $exports: (x) => { ex = x; } }), fs);
+    await fn(out, Object.assign(defaultHost(out), host, { $exports: (x) => { ex = x; } }), fs);
     r.fns = ex.fns; r.FAIL = ex.fail; r.wasmStats = ex.stats;
     return r;
   }
@@ -234,12 +234,17 @@
   async function open(src, { out = (s) => console.log(s), host = {}, readFile = () => null, modules, official, simd, slack } = {}) {
     const r = compile(src, { readFile, modules, official, simd, wasm: 'always', exports: true });
     if (r.errors.length) return r;
-    return Object.assign(await new Function('$out', '$host', '$fs', V.liveJS(r.ast, { slack }))(out, Object.assign(defaultHost(), host), memoryFS()), { errors: [] });
+    return Object.assign(await new Function('$out', '$host', '$fs', V.liveJS(r.ast, { slack }))(out, Object.assign(defaultHost(out), host), memoryFS()), { errors: [] });
   }
   // The same as a JavaScript module for a web page, with no compiler in it: { errors, text, skipped }.
   function webModule(src, { name = 'main.sp', ...opts } = {}) {
     const r = compile(src, { ...opts, wasm: 'always', exports: true });
     return r.errors.length ? { errors: r.errors } : { errors: [], text: V.webText(r.ast, name), skipped: (r.ast.wasm.skipped || []).filter((s) => r.ast.body.some((f) => f.kind === 'Fn' && f.name === s.name)) };
+  }
+  // One HTML file with the program in it, for one that uses std/page: { errors, text }.
+  function webPage(src, { title = 'Sprout', ...opts } = {}) {
+    const r = compile(src, opts);
+    return r.errors.length ? { errors: r.errors } : { errors: [], text: V.pageText(r.js, title) };
   }
   // Format an error against the right source: the user's file or the std module it came from.
   function report(src, e, file = 'main.sp', modules = {}) {
@@ -250,5 +255,5 @@
     return V.formatError(src, e, file);
   }
   V.report = report;
-  V.compile = compile; V.run = run; V.load = load; V.open = open; V.webModule = webModule; V.memoryFS = memoryFS; V.version = '0.5.0';
+  V.compile = compile; V.run = run; V.load = load; V.open = open; V.webModule = webModule; V.webPage = webPage; V.memoryFS = memoryFS; V.version = '0.5.0';
 })(globalThis.Sprout = globalThis.Sprout || {});

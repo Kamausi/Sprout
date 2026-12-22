@@ -17,7 +17,7 @@
   const ANY = T('any'), INT = T('int'), FLOAT = T('float'), BOOL = T('bool'), STR = T('str'), VOID = T('void');
   const show = (t) => !t ? '?' : t.k === 'arr' ? `[${show(t.of)}]` : t.k === 'struct' || t.k === 'enum' ? V.fullName(t.name)
     : t.k === 'map' && t.of && t.of.k !== 'any' ? `map[${show(t.of)}]`
-    : t.k === 'fn' ? `fn(${t.params.map(show).join(', ')}) -> ${show(t.ret)}` : t.k;
+    : t.k === 'fn' ? `fn(${t.params.map(show).join(', ')})${t.ret && t.ret.k !== 'void' ? ` -> ${show(t.ret)}` : ''}${(t.effects || []).length ? ` <${t.effects.join(', ')}>` : ''}` : t.k;
   const isNum = (t) => t.k === 'int' || t.k === 'float';
   const KNOWN_EFFECTS = new Set(['fails', 'suspends', 'pure', 'unsafe']);
 
@@ -116,7 +116,19 @@
     // a list of ints isn't a list of floats: they're held differently, and both names would share it
     if (want.k === 'arr' || want.k === 'map') { const w = want.of, g = got.of; return compatible(w, g) && !(w && g && w.k === 'float' && g.k === 'int'); }
     if (want.k === 'struct' || want.k === 'enum') return want.name === got.name;
+    if (want.k === 'fn') return fnFits(want, got);
     return true;
+  }
+  // Whoever holds the function calls it as `want` says: with those arguments, and ready for those effects only.
+  function fnFits(want, got) {
+    if (got.variadic || want.variadic) return true;
+    const we = want.effects || [], ge = got.effects || [], known = (t) => t && t.k !== 'any' && t.k !== 'void';
+    if (ge.some(x => x !== 'pure' && !we.includes(x)) || (we.includes('pure') && !ge.includes('pure'))) return false;
+    if (!want.params || !got.params) return true;
+    // no int for a float here: nothing would turn one into the other when it's called
+    const same = (a, b) => !known(a) || !known(b) || ((a.k === 'float') === (b.k === 'float') && compatible(a, b));
+    if (want.params.length !== got.params.length || !want.params.every((p, i) => same(got.params[i], p))) return false;
+    return !known(want.ret) || (!(got.ret && got.ret.k === 'void') && same(want.ret, got.ret));
   }
   // An int where a float is wanted becomes `float(...)` right here, so that no backend has to remember.
   // Lists written out on the spot, `array(n, 0)` and the ends of blocks change inside.
@@ -326,6 +338,7 @@
       }
       f.bodyChecked = true;
       f.fnId = ctx.id;
+      if (isLambda && saved) for (const r of ctx.refs) saved.refs.add(r);   // it isn't called by name, so what it needs is needed here
       ctx = saved;
     }
     const asTail = (b, ty) => { const l = b.stmts[b.stmts.length - 1]; return l && l.kind === 'ExprStmt' && !b.voidTail ? l.expr : { ty }; };

@@ -2,7 +2,7 @@
 
 Written 22 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 244 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 250 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -22,6 +22,12 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Done most recently
 
+- **Web pages written in Sprout** (`std/checked/page.sp`, `src/page.js`, [docs/pages.md](docs/pages.md)): `while page.next() { ... }` describes the page each turn, and only what differs is changed. `sprout build app.sp --page` makes one HTML file. It covers elements, inputs, keys, fetching and 2D drawing. `tests/page.js` runs 33 checks in Chromium. Not there yet: a preview in the playground, WebGPU, sound, storage, addresses within a page, and pages in more than one `.sp` file haven't been tried.
+- **Compared with Blood 0.0.19** (`benchmarks/blood.py`, `docs/benchmarks.md`). Its compiler is public now, but nothing in its repository is `navcat.blood`. Its installer needs `--version 0.0.19` where GitHub's API is blocked, and its WebAssembly output needs clang 20, though its README says 16.
+- **Sorting is about 2.5 times faster in WebAssembly** (`$wa.radix` in `src/wasm.js`): 3 million numbers went from 350 to 125-140 ms. Blood takes 75. Other digit sizes gained nothing natively.
+- **A library function used only inside `fn() { ... }` was left out of the program**, which then stopped (`examples/53.sp`).
+- **Functions handed over are now checked** (`fnFits` in `src/checker.js`, `examples/54.sp`): argument count, types, result and effects. Before, a function that fails, waits or prints could go where one that doesn't was expected.
+- A tester that calls WebAssembly should pass `wasm: 'always'`; otherwise calls that copy a lot move to JavaScript, depending on the time they take, and nothing is tested.
 - **A VS Code extension** (`editors/vscode/`, packed by `python3 tools/vscode.py` into `sprout.vsix`). It has no dependencies: `extension.js` is its own small client for `sprout lsp`, and the whole compiler is inside, run by VS Code's own Node. Tried in a real VS Code 1.105 in the browser (`code-server` from npm; `kerberos` won't build here, so install with `--ignore-scripts` and rebuild only `argon2`, `node-pty`, `@vscode/spdlog` and `@parcel/watcher`). The desktop app hasn't been tried. It isn't in the marketplace: that needs Blake's account, and a `publisher` name in `package.json` to match.
 - **A language server**, `sprout lsp` ([docs/editors.md](docs/editors.md)): `src/editor.js` knows the answers, `src/lsp.js` speaks the protocol. Names are looked up in the plain parse, so it works in code with mistakes in it; types come from the checker (`checkOnly`). `rename` is done on a copy first, and refused if any name would then mean something else. Checked in Neovim 0.9.5; mistakes appear in about 0.1 s for the 1,639 lines of `navmesh.sp`. Every edit checks the whole file again, which is the thing to improve if that becomes slow.
 - `comptime f()` had no step limit, so an endless loop hung the compiler. It now stops after 50 million steps, like `comptime { }`.
@@ -40,7 +46,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 - `tests/prover_fuzz.js` checks every float fact on random numbers, and runs what the prover claims about random programs.
 - **Sixteen more languages** in the comparison (`benchmarks/more/`, `benchmarks/bugs/more/`): the rest of the 20 most used, and a few others.
 - **Structs and whole numbers got cheaper** everywhere: a struct that's never changed isn't copied. Building a 60 by 60 map went from about 200 to 118 ms in WebAssembly and from 600 to 110 natively, measured side by side.
-- **Walking maps and crowds**, asked for by Blake after seeing Blood's `navcat.blood` (no source for it could be found; Blood's own compiler isn't public yet either). `std/checked/navmesh.sp` and `std/checked/crowd.sp` follow Recast and Detour. Compared with navcat (JavaScript): the same polygons on 400 random levels, and the same routes on 1,800 random trips. A 60 by 60 level took about 168 ms in WebAssembly then (118 now), navcat 160, Recast's C++ in WebAssembly 40. One step of a 400-person crowd takes about 7 ms, navcat 11.
+- **Walking maps and crowds**, asked for by Blake after seeing Blood's `navcat.blood` (no source for it could be found). `std/checked/navmesh.sp` and `std/checked/crowd.sp` follow Recast and Detour. Compared with navcat (JavaScript): the same polygons on 400 random levels, and the same routes on 1,800 random trips. A 60 by 60 level took about 168 ms in WebAssembly then (118 now), navcat 160, Recast's C++ in WebAssembly 40. One step of a 400-person crowd takes about 7 ms, navcat 11.
 - **Data can stay in WebAssembly between calls** (`src/live.js`: `Sprout.open`, `sprout build --web`). `examples/web/` is a page made with it: town, map, crowd and a small WebGPU renderer, with a plain canvas where there's no WebGPU.
 - In headless Chromium a WebGPU canvas is lost at once unless it's started with `--enable-unsafe-webgpu --use-webgpu-adapter=swiftshader --enable-features=Vulkan --use-vulkan=swiftshader --use-angle=vulkan`. Even then screenshots can come out white; read the texture back.
 - WebAssembly no longer records writes to memory made since the current `try` or failing call began: undoing drops that memory anyway. Building a map got 4 times faster. Each condition was broken on purpose and a tester caught it.
@@ -76,7 +82,8 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Next, in order
 
-0. **Browser features from Sprout.** Pages still need hand-written JavaScript to touch the page, draw or fetch. Design it first: what a program says, how it checks, and how it crosses from WebAssembly cheaply. After that: a debugger, and the package commands.
+0. **More of the page library:** a preview in the playground, then storage and WebGPU. After that: a debugger, and the package commands.
+0. **Where Blood is ahead:** the smallest `--web` module is 15.5 KB zipped against 1.3 (leave out the JavaScript a program doesn't use), lists of strings can't be in a `--web` build at all, and sorting on the web. Its property tests with shrinking are worth having too.
 1. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
 2. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
 3. **More library:** FFT, primes.
@@ -98,7 +105,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 - With `Sprout.open`, a contract that breaks or an int past 2^53 stops the call without saying which line; `Sprout.load` does say.
 - Native can't build: untyped code, `<suspends>` functions (`sync`, `race`, `spawn`), closures, `open`. It says why, and `sprout run` still works.
 - A contract that uses `old(...)`, `forall`, `exists` or reads an array blocks a native build until it's proven. WebAssembly now runs them, so the same could be done natively.
-- `stats.quantile` and `stats.median` now run in WebAssembly but take the same time as on JavaScript: the sort is nearly all of it, and it's the same sort.
+- `stats.quantile` and `stats.median` now run in WebAssembly but took the same time as on JavaScript when last measured; the sort is nearly all of it, and it has since got faster.
 - A call that passes `&ps[i]` along with a list that could hold the same struct stays on JavaScript, and so does a `for &x in ps` that replaces elements of `ps`'s type.
 - `old(xs[i])` inside a `forall` keeps a function on JavaScript.
 - Not in this repo: the package commands (`sprout add`, test, bench), sources for the bundled packages.

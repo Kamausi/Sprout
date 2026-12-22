@@ -1,0 +1,1 @@
+ERRORS: argument 1 should be fn(), but this is fn() <fails> | argument 1 should be fn(), but this is fn() <suspends> | argument 1 should be fn(), but this is fn(int) | argument 1 should be fn(int) -> float, but this is fn(int) -> int | argument 1 should be fn(int) -> float, but this is fn(str) -> float | argument 1 should be fn() -> int <pure>, but this is fn() -> int

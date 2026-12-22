@@ -121,6 +121,28 @@ w('**Not measured, and why:** TypeScript runs as the JavaScript above, with the 
 w('writes here; by hand it could be faster than anything in these tables. Scratch programs aren\'t text and run on a page made')
 w('for lessons. Shell and PowerShell start other programs, so they would measure those.\n')
 
+# ---- Blood
+bl = json.load(open(os.path.join(B, 'blood.json'))); BN, BW = bl['native'], bl['web']
+w('### Blood\n')
+w(f"[Blood](https://github.com/anomalyco/blood) ({bl['versions']['blood'].split()[-1]}) is a new compiled language that also makes WebAssembly. These were timed")
+w(f"together, taking turns ({bl['rounds']} rounds, the best of each, all answers right), so compare within this table only. *Tuned* is Blood built")
+w('for this processor with `--opt 3 --lto full`; Sprout and C are always built for it. The web columns run in Node:')
+w('the best call, then the first call.\n')
+w('| program | Sprout | Blood | Blood, tuned | C | Sprout, web | Blood, web |'); w('|---|---:|---:|---:|---:|---:|---:|')
+for p in PROGS:
+    v = BN[p]; lo = min(v['sprout'], v['blood'], v['tuned']); c = lambda k: f"**{v[k]:.0f}**" if v[k] <= lo * 1.05 else f'{v[k]:.0f}'
+    x = BW[p]; wl = min(x['sprout']['best'], x['blood']['best']); d = lambda k: (f"**{x[k]['best']:.0f}**" if x[k]['best'] <= wl * 1.05 else f"{x[k]['best']:.0f}") + f" ({x[k]['first']:.0f})"
+    w(f"| {p} | {c('sprout')} | {c('blood')} | {c('tuned')} | {v['c']:.0f} | {d('sprout')} | {d('blood')} |")
+w('\nBold: the fastest of the two languages, or within 5% of it. `words` in Sprout\'s web column is partly JavaScript: lists of strings')
+w("don't stay in WebAssembly yet.\n")
+z = bl['fib_gzip']; e = bl['exe_bytes']
+w(f"**Size.** The smallest web program, fib, is {z['sprout'] / 1000:.1f} KB of Sprout after gzip and {z['blood'] / 1000:.1f} KB of Blood. Sprout's file has the JavaScript that moves lists and")
+w(f"structs in and out, used or not; Blood's is WebAssembly alone. Native `words`: Sprout {e['sprout'] / 1000:.0f} KB, Blood {e['blood'] / 1000:.0f}, C {e['c'] / 1000:.0f}.\n")
+w('**Bugs.** Blood\'s compiler accepts all four of the bugs below. When run, it stops the overflow, the bad index and the')
+w('division with a message and a line number, and the endless loop hangs. Its contracts are checked as the program runs, not proven.')
+w('It has things Sprout doesn\'t: ownership checks with no reference counting, property tests and model checking in the')
+w('language, and libraries for desktop windows. `python3 benchmarks/blood.py` runs this comparison.\n')
+
 w('### Found and fixed while running these\n')
 w('The first run of this comparison found Sprout far slower than it should be. Each cause was fixed in the')
 w('compiler, with tests, not by changing the benchmark programs:\n')

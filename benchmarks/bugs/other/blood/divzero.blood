@@ -1,0 +1,10 @@
+namespace bugs.divzero
+
+fn mean(total: i64, count: i64) -> i64 { total / count }
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    // 1 without arguments, which the compiler cannot see
+    let args = std.os.args().len().to_i64() + 1
+    let r = mean(10, args - 1)
+    std.sys.Stdio.write_out("${r}\n")?
+}

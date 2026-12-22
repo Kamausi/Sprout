@@ -85,6 +85,8 @@ Three more aren't proven completely, so their contracts are checked as they run:
 | `navmesh` | `build` turns a level's triangles into a map of where someone can walk; `path`, `nearest`, `slide` and `sight` use it. Recast's and Detour's methods |
 | `crowd` | `start`, `add`, `send`, `step`, `place`: many people finding their way at once, round walls and each other |
 
+For web pages, `page` changes the page, draws and fetches, all from Sprout: [docs/pages.md](docs/pages.md).
+
 The compiled standard library also includes `bin`, `csv`, `json` and `zlib`.
 
 ## How it compares
@@ -101,6 +103,9 @@ each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/
 - **Against 16 more languages** (C++, C#, Swift, Kotlin, Dart, Fortran, PHP, Ruby, R, SQL and others), native Sprout is
   beaten by more than 5% only by C++ (nbody, quicksort) and Fortran (fib, nbody). As WebAssembly it's behind compiled
   languages on several programs; [the page](docs/benchmarks.md) lists each one.
+- **Against Blood**, a new language with the same aims: natively Sprout is far ahead on mandelbrot and ahead on fib, Blood
+  is ahead on sort, and the rest are about even. On the web Blood is ahead on sort, words and nbody, and its
+  smallest modules are much smaller.
 - **Bugs:** out-of-bounds indexing and division by zero don't compile until the code says what
   happens. Overflow and a never-ending loop get a counterexample from the prover, and without
   it they stop the program with a line number. The others crash, hang, print a wrong answer or
@@ -125,7 +130,18 @@ bin/sprout verify examples/verify/arrays.sp
 bin/sprout verify benchmarks/bugs/overflow.sp --all   # check every function, contracts or not
 ```
 
-- **In a web page:** `sprout build world.sp --web` writes a JavaScript module with the program inside it as
+- **A whole web page in Sprout:** `sprout build app.sp --page` makes one HTML file ([docs/pages.md](docs/pages.md)):
+
+```
+import page
+var count = 0
+while page.next() {
+  page.put("h1", "Clicked " + str(count) + " times")
+  if page.button("Add") { count += 1 }
+}
+```
+
+- **Inside a page you already have:** `sprout build world.sp --web` writes a JavaScript module with the program inside it as
   WebAssembly. Its functions keep their lists and structs in WebAssembly memory between calls, so nothing is
   copied each frame, and `view()` hands a list's numbers straight to WebGPU:
 
@@ -149,15 +165,15 @@ gpu.queue.writeBuffer(buffer, 0, Float32Array.from(world.positions.view()))
 | `src/` | The compiler: lexer, parser, checker, JS / WebAssembly / LLVM backends, comptime, formatter, linter, verifier (`verify.js`) and solver (`smt.js`) |
 | `src/stdlib_bundle.js` | The compiled standard library and official packages, with sample files |
 | `std/` | Standard modules written as Sprout files, all proven |
-| `std/checked/` | `matrix`, `navmesh` and `crowd`: not proven completely, so their contracts are checked as they run |
+| `std/checked/` | `matrix`, `navmesh`, `crowd` and `page`: not proven completely, so their contracts are checked as they run |
 | `bin/sprout` | The command line: `run`, `build`, `check`, `verify`, `fmt` |
 | `bin/sprout-verify` | The prover on its own (`sprout verify` calls it) |
 | `examples/` | Example programs; `examples/verify/` are the contract examples, `examples/web/` a web page with a crowd in it |
 | `playground/` | `build.py` makes `index.html` from `template.html` and the sources |
 | [`docs/algorithms.md`](docs/algorithms.md) | The published methods Sprout uses, and the ones worth adding next |
-| `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript, Python and 16 more languages; `report.py` writes `docs/benchmarks.md` |
+| `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript, Python, Blood and 16 more languages; `report.py` writes `docs/benchmarks.md` |
 | `tools/` | Helpers for working on Sprout: compare a program across backends, time builds, check the playground |
-| `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked; `loops_fuzz.js` checks that no loop that would end is ever stopped; `fastloops_fuzz.js` checks the unchecked loop copies (native and WebAssembly) against JavaScript, `lanes_fuzz.js` its side-by-side float loops, `order_fuzz.js` the order things happen in, `contracts_fuzz.js` contracts checked as they run, `nested_fuzz.js` arrays inside structs, enums and other arrays, `fails_fuzz.js` failures that are caught and undone, `maps_fuzz.js` maps, `numbers_fuzz.js` ints mixed with floats, `floats.js` how floats print; `prover_fuzz.js` looks for anything the prover claims that isn't true; `library.js` checks `rand`, `stats` and `matrix` against independent answers |
+| `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked; `loops_fuzz.js` checks that no loop that would end is ever stopped; `fastloops_fuzz.js` checks the unchecked loop copies (native and WebAssembly) against JavaScript, `lanes_fuzz.js` its side-by-side float loops, `order_fuzz.js` the order things happen in, `contracts_fuzz.js` contracts checked as they run, `nested_fuzz.js` arrays inside structs, enums and other arrays, `fails_fuzz.js` failures that are caught and undone, `maps_fuzz.js` maps, `numbers_fuzz.js` ints mixed with floats, `floats.js` how floats print, `sort.js` long sorts, `page.js` web pages in a real browser; `prover_fuzz.js` looks for anything the prover claims that isn't true; `library.js` checks `rand`, `stats` and `matrix` against independent answers |
 
 ## Tests
 

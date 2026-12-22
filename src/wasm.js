@@ -266,14 +266,14 @@
     const n = list.length, base = IMPORTS.length;
     const index = new Map(list.map((f, i) => [f, base + i]));
     const H = {}; // helper functions, after the shims
-    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'top', 'guard', 'floats'];
+    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'top', 'guard'];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
     const env = { T, index, H, typeOf, sigOf, strs, outlined: [], outlinedBase: base + 2 * n + HELPERS.length };
     const imports = IMPORTS.map(([nm, ps, r]) => [...str('m'), ...str(nm), 0x00, ...uleb(typeOf(ps, r ? [r] : []))]);
     const helperTypes = {
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
-      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], top: [[], [I32]], guard: [[], []], floats: [[I32, I32], []],
+      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], top: [[], [I32]], guard: [[], []],
     };
     const fbodies = [...list.map(f => body(f, env, { noChunk: !!opts.noChunk, noSimd: opts.simd === false })), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
     const funcs = [
@@ -284,7 +284,7 @@
     ];
     const exports = [
       ...list.map((f, i) => [...str(f.wasmName), 0x00, ...uleb(base + n + i)]),
-      [...str('mem'), 0x02, 0], [...str('enter'), 0x00, ...uleb(H.enter)], [...str('chk'), 0x00, ...uleb(H.chk)], [...str('floats'), 0x00, ...uleb(H.floats)], [...str('alloc'), 0x00, ...uleb(H.alloc)],
+      [...str('mem'), 0x02, 0], [...str('enter'), 0x00, ...uleb(H.enter)], [...str('chk'), 0x00, ...uleb(H.chk)], [...str('alloc'), 0x00, ...uleb(H.alloc)],
       [...str('top'), 0x00, ...uleb(H.top)], [...str('guard'), 0x00, ...uleb(H.guard)], [...str('unwind'), 0x00, ...uleb(H.unwind)],   // for live.js
     ];
     const bodies = [...fbodies, ...env.outlined.map(o => o.bytes)].map(b => [...uleb(b.length), ...b]);
@@ -1803,14 +1803,6 @@
       }
       case 'top': gget(G_HEAP); break;            // where the heap ends now
       case 'guard': i32(1); gset(G_D); gget(G_HEAP); gset(G_NEW); break;     // after `enter`: record writes, so JavaScript can undo a call that fails
-      case 'floats': {  // (data, count): the ints there become floats, in place
-        locals = [I32];
-        get(0); get(1); i32(8); op(0x6c, 0x6a); set(2);
-        op(0x02, EMPTY, 0x03, EMPTY);
-        get(0); get(2); op(0x4f, 0x0d, 1);
-        get(0); get(0); op(0x29, 3, 0, 0xb9, 0x39, 3, 0);
-        get(0); i32(8); op(0x6a); set(0); op(0x0c, 0, 0x0b, 0x0b); break;
-      }
       case 'chk': {     // (data, count) -> 1 if every float there is a whole number JavaScript keeps exact; they become ints, in place
         locals = [I32, F64];
         get(0); get(1); i32(8); op(0x6c, 0x6a); set(2);
@@ -2046,17 +2038,40 @@ const $wasmInit = async (b64, strs) => {
     m_setn: (x, k, v) => $set(x, k, v), m_setb: (x, k, v) => $set(x, k, v !== 0), m_sets: (x, k, v) => $set(x, k, v),
     m_has: (x, k) => x.has(k) ? 1 : 0, m_del: (x, k) => $b.remove(x, k), m_len: (x) => x.size,
     sort: (p, n, k) => { $wa.view(); if (k === 2) { $wa.U.subarray(p, p + n).sort(); return; }
-      if (k === 0) $wa.x.floats(p, n);
-      const f = $wa.F.subarray(p / 8, p / 8 + n);
-      if (k === 1 && f.some((x) => Object.is(x, -0))) { const z = f.filter((x) => x === 0); f.sort(); f.set(z, f.indexOf(0)); }   // 0.0 and -0.0 are equal, so they keep their order
-      else f.sort();
-      if (k === 0) $wa.x.chk(p, n); },
+      const f = k ? $wa.F.subarray(p / 8, p / 8 + n) : new BigInt64Array($wa.mem.buffer, p, n), z = k && $wa.zeros(p >> 2, n);
+      if (n >= 3000 && !z) $wa.radix(p >> 2, n, k);                     // comparing takes longer than counting digits from about here
+      else if (z & 1) { const z = f.filter((x) => x === 0); f.sort(); f.set(z, f.indexOf(0)); }   // 0.0 and -0.0 are equal, so they keep their order
+      else f.sort(); },
     full: (end) => $wa.full(end),
     tx_enter: () => $enter(), tx_ok: () => $ok(), tx_undo: (mk) => $undo(mk) };
   try { const x = (await WebAssembly.instantiate($b64(b64), { m })).instance.exports; $wa.x = x; $wa.mem = x.mem; $wa.view(); return x; } catch (e) { return null; }
 };
 // Arrays cross into WebAssembly memory as {len, cap, data} + 8 bytes per number, or 1 per bool.
 const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { calls: 0, bails: 0 }, buf: null, F: null, I: null, U: null, strs: [], bad: 0,
+  // Sorting numbers without comparing them: 11 bits at a time from the lowest, into a copy and back,
+  // skipping digits that are the same in every number. Numbers here are pairs of 32-bit halves, starting at I[at].
+  zeros: (at, n) => { let r = 0; const I = $wa.I; for (let q = at, e = at + 2 * n; q < e; q += 2) { const h = I[q + 1], u = h & 0x7fffffff; if (h < 0 && u === 0 && I[q] === 0) r |= 1; else if (u > 0x7ff00000 || (u === 0x7ff00000 && I[q] !== 0)) r |= 2; } return r; },   // 1: has -0.0, 2: has NaN
+  radix: (at, n, fl) => {
+    const c = new Int32Array(6 * 2048), e = at + 2 * n, I = $wa.I;
+    for (let q = at; q < e; q += 2) {
+      let l = I[q], h = I[q + 1]; if (fl && h < 0) { l = ~l; h = ~h; } else h ^= 0x80000000;   // so that negative ones come first
+      c[l & 2047]++; c[2048 + (l >>> 11 & 2047)]++; c[4096 + (l >>> 22)]++; c[6144 + (h & 2047)]++; c[8192 + (h >>> 11 & 2047)]++; c[10240 + (h >>> 22)]++;
+    }
+    let from = I, a = at, to = new Int32Array(2 * n), b = 0;
+    for (let d = 0; d < 6; d++) {
+      const g = d * 2048; let t = 0, same = false;
+      for (let x = g; x < g + 2048; x++) { const m = c[x]; if (m === n) { same = true; break; } c[x] = t; t += m; }
+      if (same) continue;
+      $wa.deal(from, a, to, b, n, c, g, d % 3 * 11, d > 2, fl); [from, a, to, b] = [to, b, from, a];
+    }
+    if (from !== I) I.set(from, at);
+  },
+  deal: (from, a, to, b, n, c, g, s, top, fl) => {
+    for (let q = a, e = a + 2 * n; q < e; q += 2) {
+      const l = from[q], h = from[q + 1]; let v = top ? h ^ 0x80000000 : l; if (fl && h < 0) v = top ? ~h : ~l;
+      const o = b + 2 * c[g + (v >>> s & 2047)]++; to[o] = l; to[o + 1] = h;
+    }
+  },
   // Seconds spent copying and working, from one call in 8 (reading the clock costs something too). When
   // copying takes over 4 times as long (compiled code is about that much faster), the next calls run on
   // JavaScript: 64 of them, or 16 for each one tried here if that's more; then another try, then 256, ...

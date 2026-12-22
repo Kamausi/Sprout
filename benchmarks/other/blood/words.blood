@@ -1,0 +1,22 @@
+namespace bench.words
+
+pub fn run() -> i64 {
+    let vocab = std.text.split("time person year way day thing man world life hand part child eye woman place work week case point government company number group problem fact", " ")
+    let counts: Map<str, i64> = Map.new()
+    let seed: i64 = 7
+    for _ in 0..2000000u64 {
+        seed = (seed * 16807) % 2147483647
+        let w = "${vocab[seed.to_u64() % vocab.len()]}${seed % 97}"
+        let at = counts.ensure_str(w, 0)
+        counts.with_value_mut(at) { mut n => n += 1 }
+    }
+    let best: i64 = 0
+    for c in counts.values_view() {
+        if c > best { best = c }
+    }
+    counts.len().to_i64() * 100000 + best
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${run()}\n")?
+}

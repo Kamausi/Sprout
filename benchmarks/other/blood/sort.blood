@@ -1,0 +1,11 @@
+namespace bench.sort
+
+pub fn run() -> i64 {
+    let a = bench.quicksort.numbers(3000000)
+    a.sort_unstable()
+    bench.quicksort.check(a)
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${run()}\n")?
+}

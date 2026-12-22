@@ -1,0 +1,10 @@
+namespace bugs.overflow
+
+fn average(a: i64, b: i64) -> i64 { (a + b) / 2 }
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    // 1 without arguments, which the compiler cannot see
+    let args = std.os.args().len().to_i64() + 1
+    let r = average(args * 9000000000000000000, args * 9000000000000000000)
+    std.sys.Stdio.write_out("${r}\n")?
+}

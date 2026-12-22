@@ -792,6 +792,7 @@
 
     function externCall(e, rec) {
       const f = rec.fn; if (f.lib) libs.add(f.lib);
+      if (!f.lib && /^page_/.test(f.name) && (V.STDLIB.page || '').includes(`extern fn ${f.name}(`)) no('std/page needs a browser: build it with --page', e);
       const cty = (vt, n) => (vt.c ? C_TYPES[vt.c] : ty(vt, n));
       const ps = f.params.map(p => cty(p.type, p));
       const rt = f.sig.ret && f.sig.ret.k !== 'void' ? cty(f.sig.ret, f) : 'void';

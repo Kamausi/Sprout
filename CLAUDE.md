@@ -21,6 +21,7 @@ One source file goes lexer → parser → names → checker, then to a backend. 
 | `src/jsgen.js` | JavaScript backend. Handles every program, and is the reference for the others (but it has had bugs of its own) |
 | `src/wasm.js` | WebAssembly for typed functions. Unsupported functions stay on JavaScript (`Skip`); an int beyond 2^53, or a contract that doesn't hold, reruns the call on JavaScript (`bail`), which reports it |
 | `src/live.js` | `Sprout.open` and `sprout build --web`: lists and structs that stay in WebAssembly memory between calls, and the clean-up of what's no longer used |
+| `src/page.js`, `std/checked/page.sp` | Web pages written in Sprout (`sprout build --page`): the outside half and the library. `pageHost` is copied as text into every page, so it can use nothing from outside itself |
 | `src/llvm.js` | Native backend: LLVM IR, plus the C runtime in `C_RUNTIME`. Unsupported code gives a reason (`no(...)`) |
 | `src/lanes.js` | Which float loops can run eight rounds side by side; shared by `llvm.js` and `wasm.js` |
 | `src/fastloops.js` | Which array indexes can be checked once before a loop, so a copy of it runs unchecked; shared by `llvm.js` and `wasm.js` |
@@ -67,6 +68,8 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/numbers_fuzz.js` | int and float conversions, `min`, `max`, `floor`, `round` |
 | `tests/loops_fuzz.js` | the never-ending-loop check |
 | `tests/live.js` | `live.js`, or how WebAssembly lays out memory (`node --expose-gc tests/live.js` also checks that memory is let go) |
+| `tests/sort.js` | `sort` in WebAssembly |
+| `tests/page.js` | `page.js` or `page.sp` (needs Playwright) |
 | `tests/lsp.js` | `editor.js`, `lsp.js`, or the syntax (new syntax needs a case in `index` in `editor.js`) |
 | `tests/vscode.js` | `editors/vscode/`, `tools/vscode.py`, or what `lsp.js` answers |
 | `tests/floats.js` | how floats print |
@@ -82,7 +85,7 @@ What has worked, and what has gone wrong without it:
 
 ## Benchmarks
 
-`python3 benchmarks/run.py` takes about 9 minutes and needs clang, rustc, go, java and python3. Then `python3 benchmarks/report.py` and `python3 tools/readme_numbers.py`. `benchmarks/more/run.py 7` times 16 more languages (about 10 minutes; `--check` only checks their answers). Never edit `docs/benchmarks.md` by hand. Timings here swing by 30% or more, so compare with interleaved runs: `tools/time.py` for executables, `tools/time_wasm.js` for WebAssembly.
+`python3 benchmarks/run.py` takes about 9 minutes and needs clang, rustc, go, java and python3. Then `python3 benchmarks/report.py` and `python3 tools/readme_numbers.py`. `benchmarks/blood.py` compares with Blood, if it's installed (about a minute). `benchmarks/more/run.py 7` times 16 more languages (about 10 minutes; `--check` only checks their answers). Never edit `docs/benchmarks.md` by hand. Timings here swing by 30% or more, so compare with interleaved runs: `tools/time.py` for executables, `tools/time_wasm.js` for WebAssembly.
 
 ## Shipping
 

@@ -12,12 +12,13 @@ def edit(s, old, new):
     return s.replace(old, new)
 
 # 1. compiler bundle: 0.4's modules in order, plus verify and the solver
-order = ['lexer', 'parser', 'names', 'checker', 'jsgen', 'comptime', 'lanes', 'fastloops', 'wasm', 'live', 'llvm', 'floatfacts', 'verify', 'smt', 'fmt', 'lint', 'index']
+order = ['lexer', 'parser', 'names', 'checker', 'jsgen', 'comptime', 'lanes', 'fastloops', 'wasm', 'live', 'page', 'llvm', 'floatfacts', 'verify', 'smt', 'fmt', 'lint', 'index']
 mods = '\n'.join(open(f'src/{m}.js').read().rstrip('\n') for m in order)
 import glob
 std = ''.join(f"Sprout.STDLIB[{json.dumps(os.path.basename(f)[:-3])}] = {json.dumps(open(f).read())};\n" for f in sorted(glob.glob('std/*.sp') + glob.glob('std/checked/*.sp')))
 std += 'Sprout.PROVEN_STD = new Set([' + ', '.join(json.dumps(os.path.basename(f)[:-3]) for f in sorted(glob.glob('std/*.sp'))) + ']);\n'
 comp = (mods + '\n' + open('src/stdlib_bundle.js').read() + '\n' + std).replace('</script', '<\\/script')
+assert '<!--' not in comp, 'an opening HTML comment in the compiler would swallow the end of its script'
 for m in ['comptime', 'fmt', 'lint']:  # untouched modules match the live page byte for byte
     assert open(f'src/{m}.js').read().rstrip('\n') in comp_old, m
 
