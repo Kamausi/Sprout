@@ -288,8 +288,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         ind = 1;
         tick();
         // A parameter aliases the caller's struct; copy it if this body could change that struct.
-        if (params.some(p => !p.inout && V.mayHoldStruct(p.type)) && V.mayMutate(body))
-          params.forEach((p, i) => { if (!p.inout && V.mayHoldStruct(p.type)) emit(`${ps[i + (isAsync ? 1 : 0)]} = $cp(${ps[i + (isAsync ? 1 : 0)]});`); });
+        params.forEach((p, i) => { if (!p.inout && V.mayChange(body, p.type, prog.structs || new Map())) emit(`${ps[i + (isAsync ? 1 : 0)]} = $cp(${ps[i + (isAsync ? 1 : 0)]});`); });
         genBody(body, retType);
       });
       used.clear(); savedUsed.forEach((v, k) => used.set(k, v));
@@ -410,7 +409,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             if (held) { emit('$wa.held++; try {'); ind++; }
             const it = s.iter.ty && s.iter.ty.k;
             const src = it === 'arr' || it === 'str' || it === 'bytes' ? expr(s.iter) : `$iter(${expr(s.iter)})`;
-            const copy = !s.byRef && V.mayHoldStruct(s.rec.type) && V.mayMutate(s.body);
+            const copy = !s.byRef && V.mayChange(s.body, s.rec.type, prog.structs || new Map());
             emit(`for (${copy ? 'let' : 'const'} ${declare(s.rec)} of ${src}) {`);
             if (copy) emit(`  ${s.rec.js} = $cp(${s.rec.js});`);
           }

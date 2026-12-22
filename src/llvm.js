@@ -1290,7 +1290,7 @@
             const p = elt(t()), x = t(); emit(`${p} = getelementptr i64, ptr ${adata(iter.v)}, i64 ${a}`); emit(`${x} = load i64, ptr ${p}`);
             let ev = fromBits(x, et);
             let own = false;
-            if (!s.byRef && s.rec.type.k === 'struct' && V.mayMutate(s.body)) { ev = clone(ev, s.rec.type); own = true; }   // the loop variable is a snapshot
+            if (!s.byRef && s.rec.type.k === 'struct' && V.mayChange(s.body, s.rec.type, structDefs)) { ev = clone(ev, s.rec.type); own = true; }   // the loop variable is a snapshot
             if (cnt(s.rec.type)) setSlot(vs, { v: ev, own }, s.rec.type, false); else emit(`store ${et} ${ev}, ptr ${vs}`);
           }
           for (const iv of s.invariants || []) checkClause(iv, 'invariant');
@@ -1553,8 +1553,8 @@
       });
       for (const c of f.requires || []) checkClause(c, 'requires', f.name);
       // A parameter aliases the caller's struct; copy it if this body could change that struct.
-      if (V.mayMutate(f.body)) ps.forEach(({ p }) => {
-        if (p.inout || p.type.k !== 'struct') return;
+      ps.forEach(({ p }) => {
+        if (p.inout || p.type.k !== 'struct' || !V.mayChange(f.body, p.type, structDefs)) return;
         const sl = slot(p.rec, 'ptr'); const v = t(); emit(`${v} = load ptr, ptr ${sl}`); setSlot(sl, { v: clone(v, p.type), own: true }, p.type, false);
       });
       const stmts = f.body.stmts;

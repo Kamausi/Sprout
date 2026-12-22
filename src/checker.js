@@ -877,6 +877,49 @@
     })(node);
     return hit;
   };
+  // The same question for a value of one type: could running this code write to a field of such a struct,
+  // or of one stored inside it? Follows the calls it makes; code it can't see counts as writing to all.
+  // (Lists inside a struct are shared by its copies anyway, so writes to those don't matter here.)
+  const written = new WeakMap(), HIDDEN = new Set(['Sync', 'Race', 'Rush', 'Branch', 'Spawn', 'Unsafe']);
+  function structsWritten(node) {
+    if (written.has(node)) return written.get(node);
+    const out = new Set(), seen = new Set(), todo = [node]; let all = false;
+    const hits = (t) => { if (!t || t.k === 'any') all = true; else if (t.k === 'struct') out.add(t.name); };
+    const walk = (n) => {
+      if (all || !n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(walk); return; }
+      if (HIDDEN.has(n.kind)) { all = true; return; }
+      if (n.kind === 'Assign') {
+        const g = n.target;
+        if (g.kind === 'Ident') hits(g.rec && g.rec.type); else { hits(g.obj && g.obj.ty); if (g.kind === 'Index') hits(g.ty); }
+      } else if (n.kind === 'Call') {
+        const c = n.callee, r = c.kind === 'Ident' ? c.rec : c.modRec;
+        if (((c.ty && c.ty.effects) || []).includes('suspends')) all = true;
+        else if (!c.builtin) {
+          if (!r || r.kind !== 'fn' || !r.fn || !r.fn.body) all = true;
+          else if (!seen.has(r.fn)) { seen.add(r.fn); todo.push(r.fn.body); }
+        }
+      }
+      for (const k in n) if (!['rec', 'ty', 'scope', 'module', 'sig', 'modRec', 'refs', 'fn', 'stuck'].includes(k)) walk(n[k]);
+    };
+    while (todo.length && !all) walk(todo.pop());
+    written.set(node, all ? null : out);
+    return all ? null : out;
+  }
+  V.mayChange = (node, type, structs) => {
+    if (!mayHoldStruct(type)) return false;
+    const w = structsWritten(node);
+    if (!w || type.k === 'any') return !w || w.size > 0;
+    const seen = new Set();
+    const has = (t) => {
+      if (!t || t.k === 'any') return w.size > 0;
+      if (t.k !== 'struct' || seen.has(t.name)) return false;
+      seen.add(t.name);
+      const st = structs.get(t.name);
+      return w.has(t.name) || !st || st.fields.some(f => has(f.type));
+    };
+    return has(type);
+  };
   // ---- loops that can never end ----
   // For a `while` loop: the outer variables that decide what a round does and whether another one
   // follows. If a whole round leaves every one of them as it was, the next round must be identical,

@@ -262,14 +262,14 @@
     const n = list.length, base = IMPORTS.length;
     const index = new Map(list.map((f, i) => [f, base + i]));
     const H = {}; // helper functions, after the shims
-    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'top', 'guard'];
+    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'top', 'guard', 'floats'];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
     const env = { T, index, H, typeOf, sigOf, strs, outlined: [], outlinedBase: base + 2 * n + HELPERS.length };
     const imports = IMPORTS.map(([nm, ps, r]) => [...str('m'), ...str(nm), 0x00, ...uleb(typeOf(ps, r ? [r] : []))]);
     const helperTypes = {
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
-      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], top: [[], [I32]], guard: [[], []],
+      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], top: [[], [I32]], guard: [[], []], floats: [[I32, I32], []],
     };
     const fbodies = [...list.map(f => body(f, env, { noChunk: !!opts.noChunk, noSimd: opts.simd === false })), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
     const funcs = [
@@ -280,7 +280,7 @@
     ];
     const exports = [
       ...list.map((f, i) => [...str(f.wasmName), 0x00, ...uleb(base + n + i)]),
-      [...str('mem'), 0x02, 0], [...str('enter'), 0x00, ...uleb(H.enter)], [...str('chk'), 0x00, ...uleb(H.chk)], [...str('alloc'), 0x00, ...uleb(H.alloc)],
+      [...str('mem'), 0x02, 0], [...str('enter'), 0x00, ...uleb(H.enter)], [...str('chk'), 0x00, ...uleb(H.chk)], [...str('floats'), 0x00, ...uleb(H.floats)], [...str('alloc'), 0x00, ...uleb(H.alloc)],
       [...str('top'), 0x00, ...uleb(H.top)], [...str('guard'), 0x00, ...uleb(H.guard)], [...str('unwind'), 0x00, ...uleb(H.unwind)],   // for live.js
     ];
     const bodies = [...fbodies, ...env.outlined.map(o => o.bytes)].map(b => [...uleb(b.length), ...b]);
@@ -662,21 +662,24 @@
     // A call's type comes from the callee (a recursive call can be typed 'any' before the checker
     // has seen the function's end).
     const tyOf = (e) => e.wasmTy || (e.kind === 'Call' && !e.callee.builtin && crec(e.callee) && crec(e.callee).fn ? crec(e.callee).fn.sig.ret : e.ty);
-    // ---- memory: leaves are 8 bytes; int and float as f64, bool as 0.0 / 1.0. The elements of a
+    // ---- memory: leaves are 8 bytes; int as i64, float as f64, bool as 0.0 / 1.0, a list's address as f64. The elements of a
     // [bool] are the exception: one byte each (leaf kind 'bit') ----
     const BIT = [{ k: 'bit', path: [] }];
     const elemLeaves = (at) => at.of.k === 'bool' ? BIT : T.flat(at.of);
     const MA = (off) => [3, ...uleb(off)];
     const loadLeaf = (addr, off, k) => {
       if (k === 'bit') { get(addr); op(0x2d, 0, ...uleb(off)); return; }
+      if (k === 'int') { get(addr); op(0x29, ...MA(off)); return; }
       get(addr); op(0x2b, ...MA(off));
-      if (k === 'int') op(0xb0); else if (k === 'bool') op(0x44, ...f64(0), 0x62); else if (k === 'arr') op(0xab);
+      if (k === 'bool') op(0x44, ...f64(0), 0x62); else if (k === 'arr') op(0xab);
     };
-    const toMem = (k) => { if (k === 'int') op(0xb9); else if (k === 'bool' || k === 'arr') op(0xb8); };
-    const storeLeaf = (addr, off, k, val, log) => {      // val: a local holding the value
+        const storeLeaf = (addr, off, k, val, log) => {      // val: a local holding the value
       if (log) { get(addr); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(addr); if (off) op(0x41, ...sleb(off), 0x6a); call(k === 'bit' ? H.log8 : H.log64); end(); }
       if (k === 'bit') { get(addr); get(val); op(0x3a, 0, ...uleb(off)); return; }
-      get(addr); get(val); toMem(k); op(0x39, ...MA(off));
+      get(addr); get(val);
+      if (k === 'int') { op(0x37, ...MA(off)); return; }
+      if (k === 'bool' || k === 'arr') op(0xb8);
+      op(0x39, ...MA(off));
     };
     const arrStride = (t) => t.of.k === 'bool' ? 1 : T.flat(t.of).length * 8;
     // element address of a[i]: fails when i is out of range
@@ -1533,7 +1536,7 @@
       const keep = new Set([...retLocals, ...Object.values(ctx).filter(x => typeof x === 'number')]);
       for (const v of slot.values()) { (v.locals || []).forEach(l => keep.add(l)); if (v.ref) { keep.add(v.ref.arr); keep.add(v.ref.idx); } }
       keep.delete(B); keep.delete(S);
-      const state = [...keep].sort((x, y) => x - y);
+      const state = [...keep].sort((x, y) => x - y), before = nlocal;
       block([], 'chunk.done');
       // 1. inline, for the first INLINE_ROUNDS back-edges: most loops end here
       const more = {};
@@ -1547,7 +1550,7 @@
       const oi = outline(s, ctx, { B, S, jsAt, ret: retLocals, outerFails, state });
       op(0x03, EMPTY); labels.push(null);
       op(0x41, ...sleb(CHUNK_ROUNDS)); set(B);
-      code.push({ pushAll: true }); call(oi); code.push({ popAll: S, state });
+      code.push({ pushAll: before }); call(oi); code.push({ popAll: S, state });
       get(S); op(0x41, ST_YIELD, 0x46, 0x0d, 0);
       get(S); op(0x45, 0x0d, ...uleb(depthTo('chunk.done')));
       get(S); op(0x41, ST_BAIL, 0x46, 0x0d, ...uleb(depthTo('bail')));
@@ -1599,7 +1602,9 @@
     const all = [...ptypes, ...locals], L = all.length;
     if (mine.length && L > MAX_SHARED_LOCALS) throw new TooManyLocals();
     const expand = (cs) => cs.flatMap(x => typeof x === 'number' ? [x]
-      : x.pushAll ? all.flatMap((_, i) => [0x20, ...uleb(i)])
+      // a local made while emitting the loop is one of those temporaries: hand over a zero, since reading
+      // it here would keep every one of them alive through every round (that made such loops half as fast)
+      : x.pushAll !== undefined ? all.flatMap((t, i) => i < x.pushAll ? [0x20, ...uleb(i)] : t === I32 ? [0x41, 0] : t === I64 ? [0x42, 0] : t === F64 ? [0x44, ...f64(0)] : t === EXT ? [0xd0, EXT] : [0x20, ...uleb(i)])
       : [0x21, ...uleb(x.popAll), ...x.state.slice().reverse().flatMap(l => [0x21, ...uleb(l)])]);
     for (const o of mine) { o.type = typeOf(all, [...o.state.map(localType), I32]); o.bytes = [0, ...expand(o.code), 0x0b]; }
     // locals list: group consecutive equal types
@@ -1722,7 +1727,15 @@
       }
       case 'top': gget(G_HEAP); break;            // where the heap ends now
       case 'guard': i32(1); gset(G_D); gget(G_HEAP); gset(G_NEW); break;     // after `enter`: record writes, so JavaScript can undo a call that fails
-      case 'chk': {     // (data, count) -> 1 if every f64 there is a whole number JavaScript keeps exact
+      case 'floats': {  // (data, count): the ints there become floats, in place
+        locals = [I32];
+        get(0); get(1); i32(8); op(0x6c, 0x6a); set(2);
+        op(0x02, EMPTY, 0x03, EMPTY);
+        get(0); get(2); op(0x4f, 0x0d, 1);
+        get(0); get(0); op(0x29, 3, 0, 0xb9, 0x39, 3, 0);
+        get(0); i32(8); op(0x6a); set(0); op(0x0c, 0, 0x0b, 0x0b); break;
+      }
+      case 'chk': {     // (data, count) -> 1 if every float there is a whole number JavaScript keeps exact; they become ints, in place
         locals = [I32, F64];
         get(0); get(1); i32(8); op(0x6c, 0x6a); set(2);
         op(0x02, EMPTY, 0x03, EMPTY);
@@ -1730,6 +1743,7 @@
         get(0); op(0x2b, 3, 0); tee(3); get(3); op(0x9d, 0x62);          // not whole (or NaN)
         get(3); op(0x99); op(0x44, ...f64(SAFE), 0x64, 0x72);             // or too big
         op(0x04, EMPTY); i32(0); op(0x0f, 0x0b);
+        get(0); get(3); op(0xb0, 0x37, 3, 0);
         get(0); i32(8); op(0x6a); set(0); op(0x0c, 0, 0x0b, 0x0b);
         i32(1); break;
       }
@@ -1826,13 +1840,13 @@
   }
   // A JS value of type t from its leaves, leafAt(j0), leafAt(j0 + 1), ...: numbers, structs, enums.
   function buildVal(t, T, leafAt, j0) {
-    if (sc(t)) return t.k === 'bool' ? `${leafAt(j0)} !== 0` : leafAt(j0);
+    if (sc(t)) return t.k === 'bool' ? `${leafAt(j0)} !== 0` : leafAt(j0, t.k);
     if (t.k === 'arr') return `$wa.get(${leafAt(j0)}, ${layoutJS(t.of, T)})`;
     if (t.k === 'struct') {
       let j = j0;
       return `$new({ $s: ${JSON.stringify(t.name)}, ${T.decls.get(t.name).fields.map(fl => { const v = buildVal(fl.type, T, leafAt, j); j += T.flat(fl.type).length; return `${fl.name}: ${v}`; }).join(', ')} })`;
     }
-    const en = T.edecls.get(t.name), tag = leafAt(j0);
+    const en = T.edecls.get(t.name), tag = leafAt(j0, 'int');
     const one = (vi) => {
       const { start, fields } = T.caseRange(t.name, vi); let j = j0 + start;
       return `$new({ $s: ${JSON.stringify(t.name)}, $v: ${JSON.stringify(en.variants[vi].name)}${fields.map(({ f, n }) => { const v = buildVal(f.type, T, leafAt, j); j += n; return `, ${f.name}: ${v}`; }).join('')} })`;
@@ -1880,11 +1894,14 @@
   function buildJS(name, T, leafAt) {
     let j = 0;
     const build = (nm) => `$new({ $s: ${JSON.stringify(nm)}, ${T.decls.get(nm).fields.map(fl => {
-      if (sc(fl.type)) { const v = leafAt(j++); return `${fl.name}: ${fl.type.k === 'bool' ? `${v} !== 0` : v}`; }
+      if (sc(fl.type)) { const v = leafAt(j++, fl.type.k); return `${fl.name}: ${fl.type.k === 'bool' ? `${v} !== 0` : v}`; }
       return `${fl.name}: ${build(fl.type.name)}`;
     }).join(', ')} })`;
     return build(name);
   }
+  // Leaf j of an element in memory, read or written by JavaScript.
+  const inMem = (j, k) => k === 'int' ? `$geti($wa.I, o + ${j})` : `F[o + ${j}]`;
+  const toMem = (j, k, v) => k === 'int' ? `$seti($wa.I, o + ${j}, ${v});` : `F[o + ${j}] = ${v};`;
   // How an element looks in memory, for the copy helpers: {n, k} for numbers, or struct readers/writers.
   function layoutJS(et, T) {
     if (sc(et)) return `$wa.L.${et.k}`;
@@ -1893,10 +1910,10 @@
       const ty = V.showType(et); if (T.deepKeys.has(ty)) return T.deepKeys.get(ty);
       const key = `$wa.L.d_${T.deepKeys.size}`; T.deepKeys.set(ty, key);
       const n = T.flat(et).length, set = [];
-      if (et.k === 'struct') writeBack(et, 'v', T, (j) => `F[o + ${j}]`, 0, set, false);
-      const get = buildVal(et, T, (j) => `F[o + ${j}]`, 0);
+      if (et.k === 'struct') writeBack(et, 'v', T, inMem, 0, set, false);
+      const get = buildVal(et, T, inMem, 0);
       T.layouts.set('d ' + ty, `${key} = { deep: true, n: ${n}, put: ${et.k === 'arr' ? `(o, v) => { const q = $wa.put(v, ${layoutJS(et.of, T)}); if (q < 0) return false; $wa.F[o] = q; return true; }`
-        : `(o, v) => { const t = []; if (!${flatFn(et, T)}(v, t)) return false; const F = $wa.F; for (let i = 0; i < ${n}; i++) F[o + i] = t[i]; return true; }`},
+        : `(o, v) => { const t = []; if (!${flatFn(et, T)}(v, t)) return false; const F = $wa.F; ${T.flat(et).map((l, i) => toMem(i, l.k, `t[${i}]`)).join(' ')} return true; }`},
   get: (F, o) => ${get}${et.k === 'struct' ? `, set: (v, F, o) => { ${set.join(' ')} }` : ''} };`);
       return key;
     }
@@ -1906,10 +1923,10 @@
       if (!T.layouts.has('e_' + et.name)) {
         const n = T.flat(et).length, f = flatFn(et, T);
         const set = [];
-        if (et.k === 'struct') writeBack(et, 'v', T, (j) => `F[o + ${j}]`, 0, set, false);
+        if (et.k === 'struct') writeBack(et, 'v', T, inMem, 0, set, false);
         T.layouts.set('e_' + et.name, `${key} = { n: ${n},
-  put: (F, o, v) => { const t = []; if (!${f}(v, t)) return false; for (let i = 0; i < ${n}; i++) F[o + i] = t[i]; return true; },
-  get: (F, o) => ${buildVal(et, T, (j) => `F[o + ${j}]`, 0)}${et.k === 'struct' ? `,
+  put: (F, o, v) => { const t = []; if (!${f}(v, t)) return false; ${T.flat(et).map((l, i) => toMem(i, l.k, `t[${i}]`)).join(' ')} return true; },
+  get: (F, o) => ${buildVal(et, T, inMem, 0)}${et.k === 'struct' ? `,
   set: (v, F, o) => { ${set.join(' ')} }` : ''} };`);
       }
       return key;
@@ -1921,15 +1938,18 @@
       const x = (l, v) => v + l.path.map(p => '.' + p).join('');
       const chk = (l, v) => l.k === 'bool' ? `typeof ${x(l, v)} === 'boolean'` : l.k === 'int' ? `Number.isSafeInteger(${x(l, v)})` : `typeof ${x(l, v)} === 'number'`;
       T.layouts.set(et.name, `$wa.L.s_${et.name} = { n: ${ls.length},
-  put: (F, o, v) => { if (v === null || typeof v !== 'object' || v.$s !== ${JSON.stringify(et.name)}${ls.map(l => ' || !(' + chk(l, 'v') + ')').join('')}) return false; ${ls.map((l, i) => `F[o + ${i}] = ${l.k === 'bool' ? `${x(l, 'v')} ? 1 : 0` : x(l, 'v')};`).join(' ')} return true; },
-  get: (F, o) => ${buildJS(et.name, T, (j) => `F[o + ${j}]`)},
-  set: (v, F, o) => { ${ls.map((l, i) => `${x(l, 'v')} = ${l.k === 'bool' ? `F[o + ${i}] !== 0` : `F[o + ${i}]`};`).join(' ')} } };`);
+  put: (F, o, v) => { if (v === null || typeof v !== 'object' || v.$s !== ${JSON.stringify(et.name)}${ls.map(l => ' || !(' + chk(l, 'v') + ')').join('')}) return false; ${ls.map((l, i) => toMem(i, l.k, l.k === 'bool' ? `${x(l, 'v')} ? 1 : 0` : x(l, 'v'))).join(' ')} return true; },
+  get: (F, o) => ${buildJS(et.name, T, inMem)},
+  set: (v, F, o) => { ${ls.map((l, i) => `${x(l, 'v')} = ${l.k === 'bool' ? `F[o + ${i}] !== 0` : inMem(i, l.k)};`).join(' ')} } };`);
     }
     return key;
   }
 
   // JavaScript glue: instantiate once at program start, using the JS backend's own Math.
   const WASM_RUNTIME = `
+// An int in memory takes 8 bytes, as two halves here. o counts 8-byte slots.
+const $geti = (I, o) => I[2 * o + 1] * 4294967296 + (I[2 * o] >>> 0);
+const $seti = (I, o, v) => { I[2 * o] = v; I[2 * o + 1] = Math.floor(v / 4294967296); };
 const $BAIL = { bail: true };   // an int left the range JavaScript keeps exact: rerun on JS
 const $wasmInit = async (b64, strs) => {
   if (typeof WebAssembly === 'undefined') return null;
@@ -1950,9 +1970,11 @@ const $wasmInit = async (b64, strs) => {
     m_setn: (x, k, v) => $set(x, k, v), m_setb: (x, k, v) => $set(x, k, v !== 0), m_sets: (x, k, v) => $set(x, k, v),
     m_has: (x, k) => x.has(k) ? 1 : 0, m_del: (x, k) => $b.remove(x, k), m_len: (x) => x.size,
     sort: (p, n, k) => { $wa.view(); if (k === 2) { $wa.U.subarray(p, p + n).sort(); return; }
+      if (k === 0) $wa.x.floats(p, n);
       const f = $wa.F.subarray(p / 8, p / 8 + n);
       if (k === 1 && f.some((x) => Object.is(x, -0))) { const z = f.filter((x) => x === 0); f.sort(); f.set(z, f.indexOf(0)); }   // 0.0 and -0.0 are equal, so they keep their order
-      else f.sort(); },
+      else f.sort();
+      if (k === 0) $wa.x.chk(p, n); },
     full: (end) => $wa.full(end),
     tx_enter: () => $enter(), tx_ok: () => $ok(), tx_undo: (mk) => $undo(mk) };
   try { const x = (await WebAssembly.instantiate($b64(b64), { m })).instance.exports; $wa.x = x; $wa.mem = x.mem; $wa.view(); return x; } catch (e) { return null; }
@@ -2029,6 +2051,7 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
     if (L.set) { for (let i = 0; i < keep; i++) L.set(a[i], F, o + i * L.n); for (let i = keep; i < n; i++) a[i] = L.get(F, o + i * L.n); }
     else if (L.get) for (let i = 0; i < n; i++) a[i] = L.get(F, o + i * L.n);
     else if (L.bool) { const U = this.U, d = I[p / 4 + 2]; for (let i = 0; i < n; i++) a[i] = U[d + i] !== 0; }
+    else if (L.int) for (let i = 0; i < n; i++) a[i] = $geti(I, o + i);
     else for (let i = 0; i < n; i++) a[i] = F[o + i];
     a.length = n;
   },
@@ -2037,6 +2060,7 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
     const I = this.I, F = this.F, n = I[p / 4], o = I[p / 4 + 2] / 8;
     if (L.get) for (let i = 0; i < n; i++) a[i] = L.get(F, o + i * L.n);
     else if (L.bool) { const U = this.U, d = I[p / 4 + 2]; for (let i = 0; i < n; i++) a[i] = U[d + i] !== 0; }
+    else if (L.int) for (let i = 0; i < n; i++) a[i] = $geti(I, o + i);
     else for (let i = 0; i < n; i++) a[i] = F[o + i];
     return $new(a);
   },

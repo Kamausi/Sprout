@@ -6,7 +6,7 @@
 //   const p = await Sprout.open(src)            // or: sprout build file.sp --web, then import it
 //   const world = p.fns.make(1000)              // a kept struct
 //   p.fns.step(world, 0.016)                    // changed in place
-//   world.positions.view()                      // Float64Array over WebAssembly memory
+//   world.positions.view()                      // Float64Array over WebAssembly memory (ints: BigInt64Array)
 //
 // Only functions that compile to WebAssembly can be called this way, and the file's top level doesn't run.
 (function (V) {
@@ -46,6 +46,10 @@ const $live = (D, x) => {
   const size = (t) => t.k === 'bool' ? 1 : t.n * 8;      // bytes an element of a list takes
   // Where the lists are among a type's slots (for an enum, in every case: an unused slot holds 0).
   const refs = (t) => t.refs || (t.refs = t.k === 'arr' ? [[0, t]] : (t.fields || (t.cases || []).flatMap((c) => c[1])).flatMap(([, f, at]) => refs(f).map(([o, a]) => [at + o, a])));
+  // Which of a type's slots are ints: those are stored as such, every other slot as a float.
+  const ints = (t) => t.ints || (t.ints = t.k === 'int' ? [0] : t.k === 'enum' ? [0, ...t.cases.flatMap((c) => c[1]).flatMap(([, f, at]) => ints(f).map((o) => at + o))] : (t.fields || []).flatMap(([, f, at]) => ints(f).map((o) => at + o)));
+  // The slots of the element of type t at slot o in memory, as JavaScript numbers.
+  const slots = (t, o) => { const s = Array.from(G.F.subarray(o, o + t.n)); for (const i of ints(t)) s[i] = $geti(G.I, o + i); return s; };
   const bad = (t, v, what) => { throw new TypeError(\`\${what} takes \${t.show}, not \${v === null ? 'null' : v instanceof Kept ? v.$t.show : Array.isArray(v) ? 'this list' : typeof v === 'object' ? 'this object' : typeof v === 'number' ? v : typeof v}\`); };
 
   // Kept values. $v holds the slots: for a list, its address. Weakly held here, so one JavaScript no
@@ -63,12 +67,13 @@ const $live = (D, x) => {
     // The numbers themselves, not a copy: valid until the next call, so ask again each frame.
     view() {
       G.view(); const p = this.$v[0] / 4, n = G.I[p], at = G.I[p + 2], e = this.$t.of;
-      return e.k === 'bool' ? new Uint8Array(G.buf, at, n) : new Float64Array(G.buf, at, n * e.n);
+      if (e.k !== 'int' && ints(e).length) throw new TypeError(\`view() needs a list of numbers, or of structs of floats: \${e.show} has ints in it. Use at(i) or read()\`);
+      return e.k === 'bool' ? new Uint8Array(G.buf, at, n) : e.k === 'int' ? new BigInt64Array(G.buf, at, n) : new Float64Array(G.buf, at, n * e.n);
     }
     at(i) {
       const n = this.length; if (!Number.isInteger(i) || i < 0 || i >= n) return undefined;
       const e = this.$t.of, d = G.I[this.$v[0] / 4 + 2];
-      return wrap(e, e.k === 'bool' ? [G.U[d + i]] : G.F.subarray(d / 8 + i * e.n, d / 8 + (i + 1) * e.n), 0);
+      return wrap(e, e.k === 'bool' ? [G.U[d + i]] : slots(e, d / 8 + i * e.n), 0);
     }
   }
   const classOf = (t) => {
@@ -90,6 +95,8 @@ const $live = (D, x) => {
     const p = S[at]; let a = seen.get(p); if (a) return a;
     const n = G.I[p / 4], d = G.I[p / 4 + 2], e = t.of; a = new Array(n); seen.set(p, a);
     if (e.k === 'bool') for (let i = 0; i < n; i++) a[i] = G.U[d + i] !== 0;
+    else if (e.k === 'int') for (let i = 0; i < n; i++) a[i] = $geti(G.I, d / 8 + i);
+    else if (ints(e).length) for (let i = 0; i < n; i++) a[i] = out(e, slots(e, d / 8 + i * e.n), 0, seen);
     else for (let i = 0; i < n; i++) a[i] = out(e, G.F, d / 8 + i * e.n, seen);
     return a;
   };
@@ -114,10 +121,11 @@ const $live = (D, x) => {
     const n = v.length, step = size(e), p = x.alloc(16), d = x.alloc(n * step);
     seen.set(v, { p, t }); G.view(); G.I[p / 4] = n; G.I[p / 4 + 1] = n; G.I[p / 4 + 2] = d; s.push(p);
     if (e.k === 'float' && flat) { G.F.set(v, d / 8); return; }
-    const one = [];
+    if (e.k === 'int') { for (let i = 0; i < n; i++) { if (!Number.isSafeInteger(v[i])) bad(e, v[i], what); G.F[d / 8 + i] = v[i]; } x.chk(d, n); return; }
+    const one = [], whole = new Set(ints(e));
     for (let i = 0; i < n; i++) {
       one.length = 0; into(e, v[i], one, seen, what);
-      if (e.k === 'bool') G.U[d + i] = one[0]; else { if (G.buf !== G.mem.buffer) G.view(); for (let k = 0; k < one.length; k++) G.F[d / 8 + i * e.n + k] = one[k]; }
+      if (e.k === 'bool') G.U[d + i] = one[0]; else { if (G.buf !== G.mem.buffer) G.view(); for (let k = 0; k < one.length; k++) if (whole.has(k)) $seti(G.I, d / 8 + i * e.n + k, one[k]); else G.F[d / 8 + i * e.n + k] = one[k]; }
     }
   };
 

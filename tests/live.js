@@ -77,6 +77,15 @@ const fails = (what, f, re) => { done++; try { f(); } catch (e) { if (!re.test(e
     fails('a fraction for an int', () => f.make(1.5), /takes int/); fails('the wrong kind', () => f.add([], 1, 2), /takes W/); fails('too few', () => f.make(), /takes 1 value/);
     fails('a plain object changed', () => f.bump({ a: 1, xs: [] }, 1), /takes a kept P/); f.add(w, 0, 1); const one = f.one(w, 0); fails('one struct for two', () => f.two(one, one), /can't be the same/);
     fails('past 2^53', () => { for (let i = 0; i < 2; i++) f.bump(one, 2 ** 53 - 2); }, /2\^53/); same('nothing changed', one.a < 2 ** 53, true); }
+  // ints of every size: in and out, read in place, and as part of structs
+  { const f = (await S.open(`struct Q { a: int, f: float }
+fn ints(xs: [int]) -> [int] { let r: [int] = []; for x in xs { push(r, x); push(r, 0 - x) }; r }
+fn qs(xs: [int]) -> [Q] { let r: [Q] = []; for x in xs { push(r, Q { a: x, f: 0.5 }) }; r }
+fn sum(qs: [Q]) -> int { var t = 0; for q in qs { t += q.a }; t }`)).fns;
+    const xs = [0, 1, 7, 2 ** 31, 2 ** 32, 2 ** 32 * 3 + 5, 2 ** 53 - 1], both = xs.flatMap((x) => [x, 0 - x]), r = f.ints(xs), q = f.qs(both);
+    same('ints out', plain(r.read()), plain(both)); same('ints in place', plain([...r.view()].map(Number)), plain(both)); same('int at', plain(both.map((_, i) => r.at(i))), plain(both));
+    same('ints in structs', plain(q.read()), plain(both.map((x) => ({ $s: 'Q', a: x, f: 0.5 })))); same('one struct', plain(both.map((_, i) => q.at(i).a)), plain(both)); same('structs in', f.sum(q.read()), 0);
+    same('typed ints in', plain(f.ints(new Int32Array([-5, 6])).read()), plain([-5, 5, 6, -6])); fails('view of a mix', () => q.view(), /has ints in it/); fails('not whole', () => f.ints([1, 2.5]), /takes int/); }
   // the same thing as a file for a web page
   { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'live-')), file = path.join(d, 'm.mjs'); fs.writeFileSync(file, S.webModule(src, { name: 'm.sp' }).text);
     const m = await (await import(require('url').pathToFileURL(file).href)).default(); same('web module', plain(m.fns.make(4).read()), plain(js.make(4))); fs.rmSync(d, { recursive: true, force: true }); }
