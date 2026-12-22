@@ -2,7 +2,7 @@
 
 Written 22 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 159 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 163 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 
 ## Speed today
@@ -21,6 +21,11 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 
 ## Done most recently
 
+- WebAssembly now handles arrays inside structs, enums and other arrays, and `sort()` of numbers and bools. An array held in two places is copied in once, so it stays one array. A test doing `matrix.det` and `matrix.mul` on a 150 by 150 matrix went from 1050 ms on JavaScript to about 125.
+- Copying arrays in for each call could cost far more than the call: reading one row of a big grid in a loop was up to 80 times slower than plain JavaScript for a flat array, and thousands of times for a nested one. Each function now times one call in 8 (`meter` in `src/wasm.js`) and leaves the next calls to JavaScript when copying dominates.
+- Passing the same array twice no longer sends the call to JavaScript.
+- `tests/nested_fuzz.js`: random programs that share, nest, sort and undo arrays.
+- The benchmark table above is from before this change; `sort` in WebAssembly is about 25% faster now (513 to 376 ms side by side).
 - Contracts that are checked as the program runs now compile to WebAssembly (`requires`, `ensures`, `assert`, `invariant`, `decreases`, `forall`, `exists`, and `old` of numbers and structs). When one doesn't hold, the call reruns on JavaScript, which reports it. In a side-by-side run against JavaScript: `rand.unit` 594 to 77 ms, `rand.normal` 519 to 63, `rand.shuffle` 137 to 34, `stats.variance` 322 to 102. These are not in the benchmark table.
 - Fixed a wrong answer in WebAssembly: inside a `try`, `pop` then `push` writes over the old last element, and a failure didn't bring it back (`examples/38.sp`).
 - Fixed `old(p.x)`, `old(ps[0].x)` and `old(a_global)`: on JavaScript they read the changed value, so correct programs were stopped (`examples/37.sp`).
@@ -37,7 +42,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 
 ## Next, in order
 
-1. **Structs that hold arrays, in WebAssembly.** That's what still keeps most of `matrix` on JavaScript (`node tools/compare.js examples/35.sp` lists what stays). `sort()` isn't compiled there either, which keeps `stats.quantile` and `stats.median` back.
+1. **A failing call handled on the spot, in WebAssembly.** `f(x) or 0`, or `f(x)` inside `try`, keeps the whole function on JavaScript when `f` can fail. It's very common in Sprout code, and still holds back `matrix.mul` and `matrix.det` (their inner loops are compiled).
 2. **words in WebAssembly (1.2×), now the only one slower than hand-written JavaScript.** `run` stays on JavaScript because arrays of strings aren't supported there.
 3. **Prove more.** Floats and structs can't be verified yet, so three library modules check their contracts at runtime.
 4. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
@@ -53,6 +58,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 
 - Native can't build: untyped code, `<suspends>` functions (`sync`, `race`, `spawn`), closures, `open`. It says why, and `sprout run` still works.
 - A contract that uses `old(...)`, `forall`, `exists` or reads an array blocks a native build until it's proven. WebAssembly now runs them, so the same could be done natively.
+- `stats.quantile` and `stats.median` now run in WebAssembly but take the same time as on JavaScript: the sort is nearly all of it, and it's the same sort.
 - `old(xs[i])` inside a `forall` keeps a function on JavaScript.
 - Not in this repo: the package commands (`sprout add`, test, bench), the VS Code extension, sources for the bundled packages.
 - The Verse comparison (`benchmarks/verse/`) has never been compiled: it needs Fortnite's editor.

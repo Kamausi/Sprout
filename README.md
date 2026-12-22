@@ -132,7 +132,7 @@ bin/sprout verify benchmarks/bugs/overflow.sp --all   # check every function, co
 | [`docs/algorithms.md`](docs/algorithms.md) | The published methods Sprout uses, and the ones worth adding next |
 | `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript and Python; `report.py` writes `docs/benchmarks.md` |
 | `tools/` | Helpers for working on Sprout: compare a program across backends, time builds, check the playground |
-| `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked; `loops_fuzz.js` checks that no loop that would end is ever stopped; `fastloops_fuzz.js` checks the unchecked loop copies (native and WebAssembly) against JavaScript, `lanes_fuzz.js` its side-by-side float loops, `order_fuzz.js` the order things happen in, `contracts_fuzz.js` contracts checked as they run, `floats.js` how floats print; `library.js` checks `rand`, `stats` and `matrix` against independent answers |
+| `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked; `loops_fuzz.js` checks that no loop that would end is ever stopped; `fastloops_fuzz.js` checks the unchecked loop copies (native and WebAssembly) against JavaScript, `lanes_fuzz.js` its side-by-side float loops, `order_fuzz.js` the order things happen in, `contracts_fuzz.js` contracts checked as they run, `nested_fuzz.js` arrays inside structs, enums and other arrays, `floats.js` how floats print; `library.js` checks `rand`, `stats` and `matrix` against independent answers |
 
 ## Tests
 
