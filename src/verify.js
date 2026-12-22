@@ -725,6 +725,7 @@
       const params = isMain ? [] : f.params;
       const init = new Map();
       const st0 = { env: new Map(), pc: [], init, heap: snapHeap(heap0), allocs: [] };
+      try {
       for (const p of params) {
         if (isArr(p.rec.type)) {
           const r = declare(sym(p.name), 'Int');
@@ -738,6 +739,10 @@
         const s0 = declare(sym(p.name), p.rec.type.k === 'bool' ? 'Bool' : 'Int');
         st0.env.set(p.rec, s0); init.set(p.rec, s0);
         if (p.rec.type.k === 'int') st0.pc.push(inRange(s0));
+      }
+      } catch (e) {      // a contract about a parameter that can't be verified yet
+        if (!(e instanceof Unsupported)) throw e;
+        report.status = 'unsupported'; report.reason = e.message; report.reasonLine = e.line; report.obligations = []; return report;
       }
       try {
         for (const c of (isMain ? [] : f.requires || [])) st0.pc.push(spec(c.expr, st0, c));

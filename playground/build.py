@@ -15,7 +15,7 @@ def edit(s, old, new):
 order = ['lexer', 'parser', 'checker', 'jsgen', 'comptime', 'lanes', 'wasm', 'llvm', 'verify', 'smt', 'fmt', 'lint', 'index']
 mods = '\n'.join(open(f'src/{m}.js').read().rstrip('\n') for m in order)
 import glob
-std = ''.join(f"Sprout.STDLIB[{json.dumps(os.path.basename(f)[:-3])}] = {json.dumps(open(f).read())};\n" for f in sorted(glob.glob('std/*.sp')))
+std = ''.join(f"Sprout.STDLIB[{json.dumps(os.path.basename(f)[:-3])}] = {json.dumps(open(f).read())};\n" for f in sorted(glob.glob('std/*.sp') + glob.glob('std/checked/*.sp')))
 std += 'Sprout.PROVEN_STD = new Set([' + ', '.join(json.dumps(os.path.basename(f)[:-3]) for f in sorted(glob.glob('std/*.sp'))) + ']);\n'
 comp = (mods + '\n' + open('src/stdlib_bundle.js').read() + '\n' + std).replace('</script', '<\\/script')
 for m in ['comptime', 'fmt', 'lint']:  # untouched modules match the live page byte for byte

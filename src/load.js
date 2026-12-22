@@ -13,4 +13,7 @@ for (const f of fs.existsSync(stdDir) ? fs.readdirSync(stdDir).filter((f) => f.e
   S.STDLIB[name] = fs.readFileSync(path.join(stdDir, f), 'utf8');
   S.PROVEN_STD.add(name);
 }
+// ...and ones that use floats or structs, which the prover can't take yet: their contracts are checked as they run
+const checkedDir = path.join(stdDir, 'checked');
+for (const f of fs.existsSync(checkedDir) ? fs.readdirSync(checkedDir).filter((f) => f.endsWith('.sp')) : []) S.STDLIB[f.slice(0, -3)] = fs.readFileSync(path.join(checkedDir, f), 'utf8');
 module.exports = S;

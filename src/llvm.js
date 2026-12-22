@@ -1664,7 +1664,7 @@
         const fl = t(), chk = L('ens.chk'), done = L('ens.done');
         emit(`${fl} = load i1, ptr @sprout.failed`); emit(`br i1 ${fl}, label %${done}, label %${chk}`);
         label(chk);
-        if (ret !== 'void' && f.resultRec) { const r = t(); emit(`${r} = load ${ret}, ptr %ret.slot`); emit(`store ${ret} ${r}, ptr ${slot(f.resultRec, ret)}`); }
+        if (ret !== 'void' && f.resultRec) { const r = t(); emit(`${r} = load ${ret}, ptr %ret.slot`); const rs = slot(f.resultRec, ret); retainV(r, f.retType || f.sig.ret); emit(`store ${ret} ${r}, ptr ${rs}`); }   // `result` holds its own reference, like any variable
         for (const c of f.ensures) checkClause(c, 'ensures', f.name);
         emit(`br label %${done}`); label(done);
       }

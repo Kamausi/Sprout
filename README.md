@@ -115,13 +115,14 @@ bin/sprout verify benchmarks/bugs/overflow.sp --all   # check every function, co
 | `src/` | The compiler: lexer, parser, checker, JS / WebAssembly / LLVM backends, comptime, formatter, linter, verifier (`verify.js`) and solver (`smt.js`) |
 | `src/stdlib_bundle.js` | The compiled standard library and official packages, with sample files |
 | `std/` | Standard modules written as Sprout files, all proven |
+| `std/checked/` | `rand` (random numbers that replay from a seed), `stats` and `matrix`: they use floats, which the prover can't take yet, so their contracts are checked as they run. The generator's int core is proven |
 | `bin/sprout` | The command line: `run`, `build`, `check`, `verify`, `fmt` |
 | `bin/sprout-verify` | The prover on its own (`sprout verify` calls it) |
 | `examples/` | Example programs; `examples/verify/` are the contract examples |
 | `playground/` | `build.py` makes `index.html` from `template.html` and the sources |
 | [`docs/algorithms.md`](docs/algorithms.md) | The published methods Sprout uses, and the ones worth adding next |
 | `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript and Python; `report.py` writes `docs/benchmarks.md` |
-| `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked; `loops_fuzz.js` checks that no loop that would end is ever stopped; `fastloops_fuzz.js` checks native's unchecked loop copies against JavaScript, `lanes_fuzz.js` its side-by-side float loops, `order_fuzz.js` the order things happen in, `floats.js` how floats print |
+| `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked; `loops_fuzz.js` checks that no loop that would end is ever stopped; `fastloops_fuzz.js` checks native's unchecked loop copies against JavaScript, `lanes_fuzz.js` its side-by-side float loops, `order_fuzz.js` the order things happen in, `floats.js` how floats print; `library.js` checks `rand`, `stats` and `matrix` against independent answers |
 
 ## Tests
 
