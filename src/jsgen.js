@@ -208,6 +208,24 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     }
     const pushLines = (ls) => ls.forEach(l => lines.push('  '.repeat(ind) + l));
 
+    // Several expressions that must run left to right. One that needs statements of its own (an `if`, `or`,
+    // `match`...) puts them before the line being built, so whatever stands to its left is worked out
+    // into a constant first; otherwise it would run after them.
+    const settled = (js) => /^(-?[\d.]+n?|true|false|null|"(?:[^"\\]|\\.)*")$/.test(js);
+    function inOrder(makers) {
+      const out = [];
+      for (const make of makers) {
+        const [pre, js] = capture(make);
+        if (pre.length) {
+          out.forEach((x, i) => { if (!settled(x)) { const c = fresh('k'); emit(`const ${c} = ${x};`); out[i] = c; } });
+          pushLines(pre);
+        }
+        out.push(js);
+      }
+      return out;
+    }
+    const each = (nodes, f) => inOrder(nodes.map((n, i) => () => f(n, i)));
+
     // The transaction pattern used by if/try/or:  run `body`; on failure roll back, run `onFail`.
     // Code that can't write anything has nothing to roll back: a failure in it just jumps to
     // the handler, with no transaction (the same rule as the native backend's light regions).
@@ -391,7 +409,11 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     function assign(s) {
       const t = s.target;
       const intOp = { '+': '$iadd', '-': '$isub', '*': '$imul' }[s.op[0]];
-      const rhs = (cur) => s.op === '=' ? cpVal(s.value) : (intOp && isInt(s.value) && (isInt(s.target) || (s.target.rec && s.target.rec.type && s.target.rec.type.k === 'int')) ? `${intOp}(${cur}, ${expr(s.value)}, ${s.line})` : `(${cur} ${s.op[0]} ${expr(s.value)})`);
+      const rhs = (cur) => {
+        if (s.op === '=') return cpVal(s.value);
+        const [c, v] = inOrder([() => cur, () => expr(s.value)]);     // what it was, read before the value's code runs
+        return intOp && isInt(s.value) && (isInt(s.target) || (s.target.rec && s.target.rec.type && s.target.rec.type.k === 'int')) ? `${intOp}(${c}, ${v}, ${s.line})` : `(${c} ${s.op[0]} ${v})`;
+      };
       if (t.kind === 'Ident' && s.op === '=' && (t.rec.inout || t.rec.byRef)) { emit(`$setall(${t.rec.js}, ${cpVal(s.value)});`); return; }
       if (t.kind === 'Ident') {
         const n = t.rec.js;
@@ -399,13 +421,17 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         emit(`${n} = ${rhs(n)};`);
       } else if (t.kind === 'Index') {
         const a = fresh('a'), i = fresh('i');
-        emit(`const ${a} = ${expr(t.obj)}, ${i} = ${expr(t.idx)};`);
+        const [ao, ai] = each([t.obj, t.idx], expr);
+        emit(`const ${a} = ${ao}, ${i} = ${ai};`);
         if (dense(t)) {
           // same order as $set: a plain `=` evaluates its value first, `+=` reads the element first
           const v = fresh('v');
           if (s.op === '=') emit(`const ${v} = ${rhs(null)};`);
           emit(`if (!(${i} >= 0 && ${i} < ${a}.length)) throw $FAIL;`);
-          if (s.op !== '=') emit(`const ${v} = ${rhs(`${a}[${i}]`)};`);
+          if (s.op !== '=') {
+            emit(`const ${v} = ${rhs(`${a}[${i}]`)};`);
+            if (!readOnly(s.value)) emit(`if (!(${i} < ${a}.length)) throw $FAIL;`);   // the value's code may have popped it
+          }
           emit(`if ($D && ${a}.$tx !== $TX) $lg(${a}, ${i});`);
           emit(`${a}[${i}] = ${v};`);
         } else emit(`$set(${a}, ${i}, ${rhs(`$idx(${a}, ${i})`)});`);
@@ -516,8 +542,8 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
       return `${fn}(${v})`;
     }
     function callArgs(e) {
-      if (!e.checks) return e.args.map(expr);
-      return e.args.map((a, i) => {
+      if (!e.checks) return each(e.args, expr);
+      return each(e.args, (a, i) => {
         const c = e.checks.find(x => x.i === i);
         if (!c) return expr(a);
         return `$ck(${expr(a)}, ${checker(c.t)}, ${JSON.stringify(e.checkFn)}, ${i + 1}, ${JSON.stringify(c.name || 'arg')}, ${JSON.stringify(article(V.showType(c.t)))}, ${JSON.stringify(e.file ? `${e.line} of ${e.file}` : String(e.line))})`;
@@ -548,17 +574,23 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         case 'Null': return 'null';
         case 'Ident': return e.constInt ? (e.constInt[0] === '-' ? '(-9223372036854775808n)' : '9223372036854775807n') : e.constPI ? 'Math.PI' : e.builtin ? `$b.${e.name}`
           : e.rec.kind === 'extern' ? (e.rec.fn.lib ? `$native(${JSON.stringify(e.name)}, ${JSON.stringify(e.rec.fn.lib)})` : `$host.${e.name}`) : e.rec.js;
-        case 'Array': return `$new([${e.items.map(cpVal).join(', ')}])`;
+        case 'Array': return `$new([${each(e.items, cpVal).join(', ')}])`;
         case 'StructLit': {
           // Fields keep the declared order (as printing and native code do) but are evaluated in the order written.
           const inOrder = !e.order || e.fields.every((f, i) => f.name === e.order[i]);
-          if (inOrder) return `$new({ $s: ${JSON.stringify(e.name)}, ${e.fields.map(f => `${f.name}: ${cpVal(f.value)}`).join(', ')} })`;
-          return `((${e.fields.map(f => '$' + f.name).join(', ')}) => $new({ $s: ${JSON.stringify(e.name)}, ${e.order.filter(n => e.fields.some(f => f.name === n)).map(n => `${n}: $${n}`).join(', ')} }))(${e.fields.map(f => cpVal(f.value)).join(', ')})`;
+          if (inOrder) return `$new({ $s: ${JSON.stringify(e.name)}, ${each(e.fields, f => cpVal(f.value)).map((v, i) => `${e.fields[i].name}: ${v}`).join(', ')} })`;
+          return `((${e.fields.map(f => '$' + f.name).join(', ')}) => $new({ $s: ${JSON.stringify(e.name)}, ${e.order.filter(n => e.fields.some(f => f.name === n)).map(n => `${n}: $${n}`).join(', ')} }))(${each(e.fields, f => cpVal(f.value)).join(', ')})`;
         }
         case 'Ref': return expr(e.e);   // inout: the callee works on the caller's struct itself
         case 'Unary': return e.op === '-' && isInt(e.e) && isInt(e) ? `${specMode ? '$sneg' : '$ineg'}(${expr(e.e)}${specMode ? '' : `, ${e.line}`})` : `(${e.op}${expr(e.e)})`;
         case 'Bin': {
-          const a = expr(e.l), b = expr(e.r);
+          if ((e.op === '&&' || e.op === '||') && !specMode) {   // the right side runs only if the left doesn't settle it
+            const l = expr(e.l), [pre, r] = capture(() => expr(e.r));
+            if (!pre.length) return `(${l} ${e.op} ${r})`;
+            const v = fresh('r'); emit(`let ${v} = ${l};`); emit(`if (${e.op === '&&' ? v : '!' + v}) {`); ind++; pushLines(pre); emit(`${v} = ${r};`); ind--; emit('}');
+            return v;
+          }
+          const [a, b] = each([e.l, e.r], expr);
           const P = specMode ? '$s' : '$i', at = specMode ? '' : `, ${e.line}`;
           if (e.idiv) return e.op === '/' ? `${P}div(${a}, ${b}${at})` : `$imod(${a}, ${b})`;
           if (isInt(e.l) && isInt(e.r)) {
@@ -575,7 +607,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           }
           return `(${a} ${e.op} ${b})`;
         }
-        case 'Index': return `${dense(e) ? '$ia' : '$idx'}(${expr(e.obj)}, ${expr(e.idx)})`;
+        case 'Index': return `${dense(e) ? '$ia' : '$idx'}(${each([e.obj, e.idx], expr).join(', ')})`;
         case 'Quant': {
           const v = declare(e.rec), lo = fresh('lo'), hi = fresh('hi');
           const body = expr(e.body);
@@ -593,11 +625,15 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           const ft = e.callee.ty;
           if (e.callee.builtin) {
             const n = e.callee.name;
-            if (n === 'print') return `$b.print(${e.args.map(a => (a.ty && a.ty.k === 'float') ? `$showf(${expr(a)})` : (a.ty && a.ty.k === 'str') ? expr(a) : `$show(${expr(a)})`).join(', ')})`;
+            if (n === 'print') {       // every argument first, left to right, and only then their text
+              let vals = each(e.args, expr);
+              if (e.args.length > 1 && e.args.slice(1).some(a => !readOnly(a))) vals = vals.map(x => { if (settled(x)) return x; const c = fresh('k'); emit(`const ${c} = ${x};`); return c; });
+              return `$b.print(${vals.map((x, i) => { const k = e.args[i].ty && e.args[i].ty.k; return k === 'float' ? `$showf(${x})` : k === 'str' ? x : `$show(${x})`; }).join(', ')})`;
+            }
             if (n === 'str' && e.args[0] && e.args[0].ty && e.args[0].ty.k === 'float') return `$showf(${expr(e.args[0])})`;
             if (n === 'embed') return JSON.stringify(e.embedded);
             if (n === 'embed_bytes') return `$b64(${JSON.stringify(e.embedded)})`;
-            if (n === 'push') return `$b.push(${expr(e.args[0])}, ${cpVal(e.args[1])})`;
+            if (n === 'push') return `$b.push(${each(e.args, (a, i) => (i ? cpVal(a) : expr(a))).join(', ')})`;
             if (suspends(ft)) return `(await $b.${n}($t, ${callArgs(e).join(', ')}))`;
             return `$b.${n}(${callArgs(e).join(', ')})`;
           }
@@ -617,7 +653,8 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           const l = e.l;
           if (l.kind === 'Index' && dense(l) && readOnly(l.obj) && readOnly(l.idx)) {
             const o = fresh('o'), i = fresh('i');
-            emit(`const ${o} = ${expr(l.obj)}, ${i} = ${expr(l.idx)};`);
+            const [lo, li] = each([l.obj, l.idx], expr);
+            emit(`const ${o} = ${lo}, ${i} = ${li};`);
             emit(`if (${i} >= 0 && ${i} < ${o}.length) ${r} = ${o}[${i}]; else {`); ind++;
             emit(`${r} = ${expr(e.r)};`); ind--; emit('}');
             return r;
@@ -628,7 +665,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         case 'If': case 'Try': case 'Block': case 'Unsafe': case 'Arena': case 'Match': return exprOrValue(e);
         case 'EnumLit': {
           const en = prog.enums && prog.enums.get(e.en), v = en.variants[e.idx];
-          return `$new({ $s: ${JSON.stringify(e.en)}, $v: ${JSON.stringify(e.tag)}${v.fields.map((f, i) => `, ${f.name}: ${cpVal(e.args[i])}`).join('')} })`;
+          return `$new({ $s: ${JSON.stringify(e.en)}, $v: ${JSON.stringify(e.tag)}${each(v.fields, (f, i) => cpVal(e.args[i])).map((x, i) => `, ${v.fields[i].name}: ${x}`).join('')} })`;
         }
         case 'Sync': case 'Race': {
           const thunks = e.branches.map(b => {

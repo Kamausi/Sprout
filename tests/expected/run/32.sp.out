@@ -1,0 +1,47 @@
+say 0
+say 5
+-77
+say 0
+-77
+say 7
+-77
+say 5
+-77
+say 9
+say 5
+-77
+say 9
+say 5
+-77
+42
+44
+false
+42
+42
+-77 [1, 2, 3]
+-77 [1, 2, 3]
+14 [14]
+1 [0] gone 1
+1 [[8]]
+1 2
+1 y2tail
+1 2
+1 ["a1tail", "b2"]
+one1!
+one1!!two2
+two2.7
+three7/!
+["two2", "!", "two2"]
+two2 ! two2
+true true
+1
+9 6
+y2
+1 {"new1": "w1"}
+1 {"new1": "w1"}
+1 {"new1": "w1"}
+1 x1tail 1101
+6 902
+[3, 9, 9, 9] two2 2
+not
+false -1 say {t1} {lines()} {t1}

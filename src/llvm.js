@@ -80,7 +80,7 @@
     // A loop none of whose deciding variables moved in a whole round will never end (see V.stuckVars).
     // resetL runs before the loop is entered, check at the top of each round.
     function stuckCheck(s) {
-      const vars = V.stuckVars(s); if (!vars) return null;
+      const vars = fast && fast.moving.has(s) ? null : V.stuckVars(s); if (!vars) return null;
       const st = alloca('i1'), cells = vars.map((r) => ({ sl: slot(r, ty(r.type, s)), t: ty(r.type, s) })).map((c) => ({ ...c, old: alloca(c.t) }));
       emit(`store i1 0, ptr ${st}`);
       return () => {
@@ -108,7 +108,7 @@
     let fast = null;                  // while emitting a fast copy: {ok: index nodes, fresh, scopes, nsw}
     const scopeMeta = []; let scopeId = 1000;
     function planFast(s) {
-      const NO = {}, assigned = new Set(), loops = new Map(), lets = new Map(), acc = [], writes = new Set(), used = new Set();
+      const NO = {}, assigned = new Set(), sets = new Map(), whiles = [], counters = new Map(), loops = new Map(), lets = new Map(), acc = [], writes = new Set(), used = new Set();
       let size = 0, logs = true;
       const scan = (n, inner) => {
         if (!n || typeof n !== 'object') return;
@@ -127,17 +127,33 @@
           case 'For': if (n.byRef) throw NO; if (n.iter.kind === 'Range') loops.set(n.rec, n.iter); else assigned.add(n.rec); break;
           case 'Assign': {
             const g = n.target;
-            if (g.kind === 'Ident') assigned.add(g.rec);
+            if (g.kind === 'Ident') { assigned.add(g.rec); if (!sets.has(g.rec)) sets.set(g.rec, []); sets.get(g.rec).push(n); }
             else if (g.kind === 'Index' && g.obj.ty && g.obj.ty.k === 'arr' && !cnt(g.obj.ty.of)) { if (g.obj.kind === 'Ident') writes.add(g.obj.rec); else logs = false; }
             else throw NO;
             break;
           }
           case 'Index': if (n.obj.kind === 'Ident' && n.obj.ty && n.obj.ty.k === 'arr') acc.push(n); break;
+          case 'While': whiles.push(n); break;
         }
         for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee', 'stuck'].includes(k) && n[k] && typeof n[k] === 'object') scan(n[k]);
       };
       try { scan(s); } catch (e) { if (e !== NO) throw e; return null; }
       if (!acc.length || size > 1500) return null;
+      // A while loop that counts: `while v < b { ...; v += step }` (or down, with > and -=), where that
+      // last statement is the only thing in the nest that changes v. Inside the body v lies between
+      // where it started and b. Uses of v anywhere else have no known range.
+      for (const w of whiles) {
+        const last = w.body.stmts[w.body.stmts.length - 1];
+        if (!last || last.kind !== 'Assign' || last.target.kind !== 'Ident' || !['+=', '-='].includes(last.op)) continue;
+        const rec = last.target.rec, up = last.op === '+=';
+        if (!rec || !rec.type || rec.type.k !== 'int' || rec.inout || sets.get(rec).length !== 1) continue;
+        const find = (c) => (c.kind !== 'Bin' ? null : c.op === '&&' ? find(c.l) || find(c.r)
+          : (up ? ['<', '<='] : ['>', '>=']).includes(c.op) && c.l.kind === 'Ident' && c.l.rec === rec && c.r.ty && c.r.ty.k === 'int' ? c : null);
+        const c = find(w.cond); if (!c) continue;
+        const inside = new Set(); let skips = false;
+        walkNodes(w.body.stmts.slice(0, -1), (n) => { if (n.kind === 'Ident' && n.rec === rec) inside.add(n); if (n.kind === 'Continue') skips = true; });
+        counters.set(rec, { w, last, up, bound: c.r, open: c.op.length === 1, inside, skips });
+      }
       const steady = (rec) => !assigned.has(rec) && !loops.has(rec) && !lets.has(rec);
       // Range analysis: build the smallest / largest value of an int expression as arithmetic on values
       // that don't change in the loop. Returns {lo, hi}: functions that emit it. Null: not known.
@@ -149,19 +165,36 @@
         if (memo.has(e)) return memo.get(e);
         memo.set(e, null); const r = rangeOf(e); memo.set(e, r); return r;
       }
-      const recRange = (rec) => {
+      const recRange = (rec, at) => {
+        const k = counters.get(rec);
+        if (k) {
+          if (!k.inside.has(at)) return null;
+          if (k.range === undefined) {
+            k.range = null;                                     // (while it's being worked out)
+            const from = lets.has(rec) ? range(lets.get(rec)) : startOf(rec), b = range(k.bound), step = range(k.last.value);
+            if (from && b && step) {
+              const moves = (w) => w.atLeast1(step.lo(w));      // always the same way, by at least 1
+              const end = once((w) => { moves(w); const x = k.up ? b.hi(w) : b.lo(w); return k.open ? w.op(k.up ? '-' : '+', x, '1') : x; });
+              const begin = once((w) => { moves(w); return k.up ? from.lo(w) : from.hi(w); });
+              k.range = k.up ? { lo: begin, hi: end } : { lo: end, hi: begin };
+              // the last step past the bound must fit too: then stepping needs no overflow check
+              k.steps = (w) => { moves(w); w.op(k.up ? '+' : '-', end(w), step.hi(w)); };
+            }
+          }
+          return k.range;
+        }
         if (assigned.has(rec)) return null;
         if (loops.has(rec)) { const it = loops.get(rec), a = range(it.lo), b = range(it.hi); return a && b && { lo: a.lo, hi: once((w) => w.op('-', b.hi(w), '1')) }; }
         if (lets.has(rec)) return rec.type && rec.type.k === 'int' ? range(lets.get(rec)) : null;
         return null;
       };
+      const startOf = (rec) => { const v = once(() => { const r = t(); emit(`${r} = load i64, ptr ${slot(rec, 'i64')}`); return r; }); return { lo: v, hi: v }; };   // its value as the nest is entered
       function rangeOf(e) {
         if (!e) return null;
         if (e.kind === 'Num') { if (e.isFloat || !Number.isSafeInteger(Number(e.value))) return null; const c = String(e.value); return { lo: () => c, hi: () => c }; }
         if (e.kind === 'Ident') {
           if (!e.rec || !e.rec.type || e.rec.type.k !== 'int') return null;
-          if (!steady(e.rec)) return recRange(e.rec);
-          const v = once(() => { const r = t(); emit(`${r} = load i64, ptr ${slot(e.rec, 'i64')}`); return r; }); return { lo: v, hi: v };
+          return steady(e.rec) ? startOf(e.rec) : recRange(e.rec, e);
         }
         if (e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args[0].kind === 'Ident' && e.args[0].ty && e.args[0].ty.k === 'arr' && steady(e.args[0].rec)) {
           const v = once(() => alen(arrOf(e.args[0].rec))); return { lo: v, hi: v };
@@ -192,6 +225,7 @@
               emit(`${r} = extractvalue { i64, i1 } ${p2}, 0`); emit(`${f} = extractvalue { i64, i1 } ${p2}, 1`); emit(`${g} = xor i1 ${f}, true`); and(g);
               return r;
             },
+            atLeast1(v) { if (/^[1-9]\d*$/.test(v)) return; need('q' + v, () => cmp('sge', v, '1')); },
             atLeast0(v) { if (/^\d+$/.test(v)) return; need('p' + v, () => cmp('sge', v, '0')); },
           };
           const lens = new Map(), len = (rec) => { if (!lens.has(rec)) lens.set(rec, alen(arrOf(rec))); return lens.get(rec); };
@@ -200,6 +234,8 @@
             need(`${hi}<${len(n.obj.rec)}`, () => cmp('slt', hi, len(n.obj.rec)));
             used.add(n.obj.rec);
           }
+          const moving = new Set();
+          for (const k of counters.values()) if (k.steps) { k.steps(w); nsw.add(k.last); if (!k.skips) moving.add(k.w); }   // a continue can skip the step: then it may stand still
           const W = [...writes].filter(steady);
           if (logs && W.length) {
             const d = t(), dz = t(), inn = t(); emit(`${d} = load i64, ptr @sprout_tx_depth`); emit(`${dz} = icmp eq i64 ${d}, 0`); emit(`${inn} = load i64, ptr @sprout_tx_inner`);
@@ -216,7 +252,7 @@
             lists.set(r, `, !alias.scope !${mine}` + (rest.length ? `, !noalias !${others}` : ''));
           }
           // `all` may hold two names of one array when neither is written: harmless, reads don't conflict
-          this.info = { ok: new Set(known.map((k) => k.n.idx)), fresh: new Set(logs ? W : []), scopes: W.length ? lists : new Map(), nsw };
+          this.info = { ok: new Set(known.map((k) => k.n.idx)), fresh: new Set(logs ? W : []), scopes: W.length ? lists : new Map(), nsw, moving };
           return ok;
         },
       };
@@ -327,6 +363,7 @@
     const regions = new Map();
     // A region whose code can't write anything (no assignment, no call that might write) has
     // nothing to undo: it fails straight to its handler with no runtime transaction.
+    const COMPUTES = new Set(['Ident', 'Num', 'Bool', 'Str', 'Null', 'Bin', 'Unary', 'Index', 'Field', 'Or', 'Range', 'Array', 'Fail', 'If', 'Block', 'ExprStmt', 'StructLit', 'EnumLit']);
     const PURE_KINDS = new Set(['Ident', 'Num', 'Bool', 'Str', 'Null', 'Bin', 'Unary', 'Index', 'Field', 'Or', 'Range', 'Array', 'Fail']);
     function readOnly(n) {
       if (!n || typeof n !== 'object') return true;
@@ -439,20 +476,22 @@
     // xs[i] on a named array of plain values, where neither part can itself fail
     const cantFail = (e) => e.kind === 'Num' || (e.kind === 'Ident' && e.ty && e.ty.k === 'int') || (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && cantFail(e.l) && cantFail(e.r));
     const plainIndex = (e) => e.kind === 'Index' && e.obj.kind === 'Ident' && e.obj.ty && e.obj.ty.k === 'arr' && ['int', 'float', 'bool'].includes(e.obj.ty.of && e.obj.ty.of.k) && cantFail(e.idx);
-    function elemPtr(objNode, idxNode) {
-      const o = expr(objNode), i = expr(idxNode); const k = objNode.ty.k;
+    const elemPtr = (objNode, idxNode) => { const o = expr(objNode); return elemAt(objNode, idxNode, o, expr(idxNode)); };
+    // the bounds check and the address: any code run after this may move the elements
+    function elemAt(objNode, idxNode, o, i) {
+      const k = objNode.ty.k;
       if (k === 'bytes') { checkBounds(i.v, blen(o.v), idxNode); const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${bdata(o.v)}, i64 ${i.v}`); return { p, kind: 'bytes', vb: o.v }; }
       if (k === 'arr' && boolArr(objNode.ty)) { inBounds(i.v, o.v, idxNode); const p = scoped(elt(t()), objNode); emit(`${p} = getelementptr i8, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'bools', arr: o.v, i: i.v }; }
       if (k === 'arr') { inBounds(i.v, o.v, idxNode); const p = scoped(elt(t()), objNode); emit(`${p} = getelementptr i64, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'arr', elt: ty(objNode.ty.of, objNode), arr: o.v, i: i.v }; }
       return no(`indexing ${V.showType(objNode.ty)} isn't native yet`, objNode);
     }
 
-    function fieldPtr(objNode, name, n) {
+    function fieldPtr(objNode, name, n, held) {
       const ot = objNode.ty;
       if (!ot || ot.k !== 'struct') no(`fields of ${ot ? V.showType(ot) : '?'} aren't native`, n);
       const st = structDefs.get(ot.name); const k = st.fields.findIndex(f => f.name === name);
       if (k < 0) no(`${ot.name} has no field '${name}'`, n);
-      const o = expr(objNode); const p = t();
+      const o = held || expr(objNode); const p = t();
       emit(`${p} = getelementptr i64, ptr ${o.v}, i64 ${k}`);
       return { p, ft: ty(st.fields[k].type, n) };
     }
@@ -522,7 +561,23 @@
     }
 
     // ---------------- expressions -> { v, t }
+    // `t + reset()`: t's text is read first, then reset() may drop the last reference to it. So a
+    // reference read before a sibling that does more than compute is held until this runs again.
+    const holds = new Set(), SPLIT = new Set(['Bin', 'Call', 'Index', 'Array', 'StructLit', 'EnumLit', 'Range']);
+    function markHolds(e) {
+      const parts = [], add = (x) => { if (!x || typeof x !== 'object') return; if (Array.isArray(x)) x.forEach(add); else if (x.kind) parts.push(x); else for (const k in x) if (!SKIP.has(k)) add(x[k]); };
+      for (const k in e) if (!SKIP.has(k)) add(e[k]);
+      let risky = false;
+      for (let i = parts.length - 1; i >= 0; i--) { if (risky && parts[i].ty && cnt(parts[i].ty)) holds.add(parts[i]); if (!onlyComputes(parts[i])) risky = true; }
+    }
+    function held(v, type) { const h = countedSlot(type); call('void', '@sprout_set', `ptr ${h}, ptr ${v}, i8 ${cc(type)}, i1 0`); return v; }
     function exprRaw(e) {
+      if (SPLIT.has(e.kind)) markHolds(e);
+      const x = exprOf(e);
+      if (holds.has(e) && !x.own && x.t === 'ptr') held(x.v, e.ty);
+      return x;
+    }
+    function exprOf(e) {
       switch (e.kind) {
         case 'Num': return e.isFloat || (e.ty && e.ty.k === 'float') ? { v: fmtF(e.value), t: 'double' } : { v: e.raw || String(e.value), t: 'i64' };
         case 'Bool': return { v: e.value ? '1' : '0', t: 'i1' };
@@ -1115,6 +1170,18 @@
     }
     function block(b) { for (const s of b.stmts) stmt(s); }
 
+    // Emit a loop nest as a fast and a slow copy, if planFast finds a test for it.
+    function checkedOnce(s) {
+      if (fast || planned || F.arenas.length) return false;
+      const plan = planFast(s); if (!plan) return false;
+      const f = L('loop.fast'), g = L('loop.slow'), done = L('loop.done');
+      const ok = plan.test(); emit(`br i1 ${ok}, label %${f}, label %${g}`);
+      label(f); fast = plan.info; try { stmt(s); } finally { fast = null; }
+      if (!F.term) emit(`br label %${done}`);
+      label(g); planned = true; try { stmt(s); } finally { planned = false; }
+      if (!F.term) emit(`br label %${done}`);
+      label(done); return true;
+    }
     function stmt(s) {
       switch (s.kind) {
         case 'Fn': case 'Extern': case 'Struct': case 'Enum': return;
@@ -1147,6 +1214,7 @@
           emit(`br label %${s.kind === 'Break' ? lp.end : lp.next}`); return;
         }
         case 'While': {
+          if (checkedOnce(s)) return;
           const head = L('while.head'), body = L('while.body'), end = L('while.end');
           const dec = (s.decreases || []).find(x => !x.proven), prev = dec && alloca('i64'), has = dec && alloca('i1');
           if (dec) emit(`store i1 0, ptr ${has}`);   // each time the loop is entered, not once per call
@@ -1162,18 +1230,7 @@
         }
         case 'For': {
           const range = s.iter.kind === 'Range';
-          if (range && !fast && !planned && !F.arenas.length) {
-            const plan = planFast(s);
-            if (plan) {
-              const f = L('loop.fast'), g = L('loop.slow'), done = L('loop.done');
-              const ok = plan.test(); emit(`br i1 ${ok}, label %${f}, label %${g}`);
-              label(f); fast = plan.info; try { stmt(s); } finally { fast = null; }
-              if (!F.term) emit(`br label %${done}`);
-              label(g); planned = true; try { stmt(s); } finally { planned = false; }
-              if (!F.term) emit(`br label %${done}`);
-              label(done); return;
-            }
-          }
+          if (range && checkedOnce(s)) return;
           const iter = range ? null : expr(s.iter);
           if (iter && cnt(s.iter.ty) && s.iter.ty.k !== 'str') { const hold = countedSlot(s.iter.ty); call('void', '@sprout_set', `ptr ${hold}, ptr ${iter.v}, i8 ${cc(s.iter.ty)}, i1 0`); }   // the loop keeps it alive
           const ik = range ? 'range' : s.iter.ty.k;
@@ -1257,11 +1314,26 @@
     }
 
     // `x = x + a + b` (or x += a) on a str variable: the parts after x, if x can append in place.
+    // Could running this expression assign variable `rec`? Only through a call, or by handing it out with &.
+    function mayReassign(node, rec) {
+      const seen = new Set(), todo = [node]; let hit = false;
+      const mine = (g) => g.kind === 'Ident' && (g.rec === rec || (rec.inout && (!g.rec || g.rec.global || g.rec.inout)) || (rec.global && g.rec && g.rec.inout));
+      while (!hit && todo.length) walkNodes(todo.pop(), (n) => {
+        if (n.kind === 'Assign' && mine(n.target)) hit = true;
+        else if (n.kind === 'Ref' || n.kind === 'Lambda') hit = true;
+        else if (n.kind === 'Call' && !n.callee.builtin) {
+          const c = n.callee, r = c.kind === 'Ident' ? c.rec : c.modRec;
+          if (r && (r.kind === 'struct' || r.kind === 'enum')) return;
+          if (!r || r.kind !== 'fn' || !r.fn) { if (rec.global || rec.inout) hit = true; } else if (!seen.has(r.fn)) { seen.add(r.fn); todo.push(r.fn.body); }
+        }
+      });
+      return hit;
+    }
     function appendParts(s) {
       const tg = s.target;
       if (tg.kind !== 'Ident' || !tg.rec || !tg.rec.type || tg.rec.type.k !== 'str') return null;
       const ok = (n) => ['str', 'int', 'float', 'bool'].includes(n.ty && n.ty.k);
-      if (s.op === '+=') return ok(s.value) ? [s.value] : null;
+      if (s.op === '+=') return ok(s.value) && !mayReassign(s.value, tg.rec) ? [s.value] : null;
       if (s.op !== '=') return null;
       const parts = [];
       let e = s.value;
@@ -1272,14 +1344,31 @@
       (function walk(n) {
         if (bad || !n || typeof n !== 'object') return;
         if (Array.isArray(n)) { n.forEach(walk); return; }
-        if ((n.kind === 'Ident' && n.rec === tg.rec) || (n.kind === 'Call' && tg.rec.global && !n.callee.builtin)) { bad = true; return; }
+        if ((n.kind === 'Ident' && n.rec === tg.rec) || (n.kind === 'Call' && mayReassign(n, tg.rec))) { bad = true; return; }
         for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn'].includes(k)) walk(n[k]);
       })(parts);
       return bad ? null : parts;
     }
 
+    // An expression that only computes: running it can't resize, replace or free anything.
+    const computesMemo = new Map();
+    const onlyComputes = (n) => { if (!computesMemo.has(n)) computesMemo.set(n, computes(n)); return computesMemo.get(n); };
+    const SKIP = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'stuck']);
+    const calm = (c) => { const r = c.kind === 'Ident' ? c.rec : c.modRec; return !c.builtin && !!r && r.kind === 'fn' && !!r.fn && freesNothing(r.fn); };
+    const computes = (n) => { let ok = true; walkNodes(n, (x) => { if (!COMPUTES.has(x.kind) && !(x.kind === 'Call' && x.callee.builtin && Object.hasOwn(V.BUILTINS, x.callee.name) && (V.BUILTINS[x.callee.name][2] || []).includes('pure')) && !(x.kind === 'Call' && calm(x.callee))) ok = false; }); return ok; };
+    // Assigning to an element or field: the array (or struct) and index first, then the value, then the
+    // bounds check and the store, as on the other backends. The value's code may push to the array (its
+    // elements move), pop it (the index is gone) or drop it: so nothing about it is assumed until the
+    // value is there, and the array itself is held meanwhile.
     function assign(s) {
       const tg = s.target;
+      if (tg.kind !== 'Index' && tg.kind !== 'Field' || onlyComputes(s.value)) return assignTo(s, null);
+      const hold = countedSlot(tg.obj.ty);
+      assignTo(s, (o) => { call('void', '@sprout_set', `ptr ${hold}, ptr ${o.v}, i8 ${cc(tg.obj.ty)}, i1 0`); return o; });
+      if (!F.term) call('void', '@sprout_set', `ptr ${hold}, ptr null, i8 ${cc(tg.obj.ty)}, i1 1`);
+    }
+    function assignTo(s, keep) {
+      const tg = s.target, busy = !!keep; keep = keep || ((o) => o);
       const parts = appendParts(s);
       if (parts) {
         const sl = slot(tg.rec, 'ptr');
@@ -1295,11 +1384,11 @@
         if (s.op === '=') return v;
         const r = t(); const op = { '+=': ['add', 'fadd'], '-=': ['sub', 'fsub'], '*=': ['mul', 'fmul'] }[s.op];
         if (type === 'ptr') { if (s.op !== '+=') no('only += works on text', s); return call('ptr', '@sprout_str_concat', `ptr ${cur}, ptr ${v}`); }
-        if (type === 'i64') return intOp(s.op[0], cur, v, s.line);
+        if (type === 'i64') return intOp(s.op[0], cur, v, s.line, s);
         emit(`${r} = ${type === 'double' ? op[1] : op[0]} ${type} ${cur}, ${v}`); return r;
       };
       // s += x on a string that isn't a plain append: the new string replaces the old reference
-      const strPlus = (cur) => ({ v: call('ptr', '@sprout_str_concat', `ptr ${cur}, ptr ${toStr(s.value, false)}`), own: true });
+      const strPlus = (cur) => (onlyComputes(s.value) || held(cur, tgt), { v: call('ptr', '@sprout_str_concat', `ptr ${cur}, ptr ${toStr(s.value, false)}`), own: true });
       const tgt = tg.kind === 'Ident' ? tg.rec && tg.rec.type : tg.ty, plusStr = s.op === '+=' && tgt && tgt.k === 'str';
       if (tg.kind === 'Ident' && s.op === '=' && (tg.rec.inout || tg.rec.byRef)) {
         // overwrite the caller's (or the array's) struct in place, field by field, logged for rollback
@@ -1313,12 +1402,13 @@
         setVar(tg.rec, sl, x); return;
       }
       if (tg.kind === 'Index' && tg.obj.ty && tg.obj.ty.k === 'arr' && cnt(tg.obj.ty.of)) {
-        const ep = elemPtr(tg.obj, tg.idx); let x;
-        if (plusStr) { const cur = t(); emit(`${cur} = load ptr, ptr ${ep.p}`); x = strPlus(cur); } else x = storable(s.value);
-        call('void', '@sprout_set_elem', `ptr ${ep.arr}, i64 ${ep.i}, ptr ${x.v}, i8 ${cc(tg.obj.ty.of)}, i1 ${x.own ? 1 : 0}`); return;
+        const o = keep(expr(tg.obj)), i = expr(tg.idx); let x;
+        if (plusStr) { const ep = elemAt(tg.obj, tg.idx, o, i), cur = t(); emit(`${cur} = load ptr, ptr ${ep.p}`); x = strPlus(cur); } else x = storable(s.value);
+        if (busy || !plusStr) { if (x.own) x = { ...x, v: fresh(x.v, tg.obj.ty.of), own: false }; elemAt(tg.obj, tg.idx, o, i); }   // parked: the check may fail
+        call('void', '@sprout_set_elem', `ptr ${o.v}, i64 ${i.v}, ptr ${x.v}, i8 ${cc(tg.obj.ty.of)}, i1 ${x.own ? 1 : 0}`); return;
       }
       if (tg.kind === 'Field' && cnt(tg.ty)) {
-        const fp = fieldPtr(tg.obj, tg.name, s); let x;
+        const fp = fieldPtr(tg.obj, tg.name, s, keep(expr(tg.obj))); let x;
         if (plusStr) { const cur = t(); emit(`${cur} = load ptr, ptr ${fp.p}`); x = strPlus(cur); } else x = storable(s.value);
         call('void', '@sprout_set_logged', `ptr ${fp.p}, ptr ${x.v}, i8 ${cc(tg.ty)}, i1 ${x.own ? 1 : 0}`); return;
       }
@@ -1329,7 +1419,7 @@
         emit(`store ${type} ${rhs(cur, type)}, ptr ${sl}`); return;
       }
       if (tg.kind === 'Index' && tg.obj.ty && tg.obj.ty.k === 'map') {
-        const vt = tg.obj.ty.of, et = ty(vt, s); ty(tg.obj.ty, s); const m = expr(tg.obj), k = expr(tg.idx);
+        const vt = tg.obj.ty.of, et = ty(vt, s); ty(tg.obj.ty, s); const m = keep(expr(tg.obj)), k = expr(tg.idx); if (busy && tg.idx.ty.k === 'str') held(k.v, tg.idx.ty);
         const d = strConst(desc(vt, s));
         if (s.op === '=') {      // the value first, then the slot, as on the JS backend
           if (cnt(vt)) {
@@ -1346,27 +1436,32 @@
         else { call('void', '@sprout_fail_die', `ptr ${strConst(`'${s.op}' on a missing map key (line ${s.line})`)}`); emit('unreachable'); }
         label(ok);
         const x = t(); emit(`${x} = load i64, ptr ${p}`); const cur = fromBits(x, et);
-        if (plusStr) { call('void', '@sprout_set_logged', `ptr ${p}, ptr ${strPlus(cur).v}, i8 115, i1 1`); return; }
-        call('void', '@sprout_map_put', `ptr ${p}, i64 ${toBits(rhs(cur, et), et)}`); return;
+        const again = () => (busy ? call('ptr', '@sprout_map_slot', `ptr ${m.v}, ptr ${k.v}, ptr ${d}`) : p);   // the value's code may have grown the table
+        if (plusStr) { const nv = strPlus(cur).v; call('void', '@sprout_set_logged', `ptr ${again()}, ptr ${nv}, i8 115, i1 1`); return; }
+        { const nv = toBits(rhs(cur, et), et); call('void', '@sprout_map_put', `ptr ${again()}, i64 ${nv}`); return; }
       }
       if (tg.kind === 'Index') {
-        const ep = elemPtr(tg.obj, tg.idx);
+        const o = keep(expr(tg.obj)), i = expr(tg.idx), at = () => elemAt(tg.obj, tg.idx, o, i);
+        let early = null;             // a plain `=` works its value out first; `+=` reads the element first
+        if (s.op === '=') { const vt = tg.obj.ty.k === 'bytes' ? 'i64' : boolArr(tg.obj.ty) ? 'i1' : ty(tg.obj.ty.of, tg.obj); early = rhs(null, vt); }
+        let ep = at();
+        const value = (cur, type) => { if (early !== null) return early; const v = rhs(cur, type); if (busy) ep = at(); return v; };
         if (ep.kind === 'bytes') {
           let cur = null; if (s.op !== '=') { const x = t(); cur = t(); emit(`${x} = load i8, ptr ${ep.p}`); emit(`${cur} = zext i8 ${x} to i64`); }
-          const v = rhs(cur, 'i64'); const tr = t(); emit(`${tr} = trunc i64 ${v} to i8`);
+          const v = value(cur, 'i64'); const tr = t(); emit(`${tr} = trunc i64 ${v} to i8`);
           txLog(1, ep.p, 0, 0, ep.vb); emit(`store i8 ${tr}, ptr ${ep.p}`); return;
         }
         if (ep.kind === 'bools') {
           const cur = s.op !== '=' ? loadBool(ep.p) : null;
-          const v = rhs(cur, 'i1'), z = t(); emit(`${z} = zext i1 ${v} to i8`);
+          const v = value(cur, 'i1'), z = t(); emit(`${z} = zext i1 ${v} to i8`);
           if (!(fast && tg.obj.kind === 'Ident' && fast.fresh.has(tg.obj.rec))) txLog(2, ep.arr, ep.i); emit(`store i8 ${z}, ptr ${ep.p}`); return;
         }
         let cur = null; if (s.op !== '=') { const x = t(); emit(`${x} = load i64, ptr ${ep.p}`); cur = fromBits(x, ep.elt); }
-        const nv = toBits(rhs(cur, ep.elt), ep.elt);
+        const nv = toBits(value(cur, ep.elt), ep.elt);
         if (!(fast && tg.obj.kind === 'Ident' && fast.fresh.has(tg.obj.rec))) txLog(2, ep.arr, ep.i); emit(`store i64 ${nv}, ptr ${ep.p}`); return;
       }
       if (tg.kind === 'Field') {
-        const fp = fieldPtr(tg.obj, tg.name, s);
+        const fp = fieldPtr(tg.obj, tg.name, s, keep(expr(tg.obj)));
         let cur = null; if (s.op !== '=') { const x = t(); emit(`${x} = load i64, ptr ${fp.p}`); cur = fromBits(x, fp.ft); }
         const nv = toBits(rhs(cur, fp.ft), fp.ft);
         txLog(0, fp.p, 0); emit(`store i64 ${nv}, ptr ${fp.p}`); return;
@@ -1519,6 +1614,14 @@
   }
 
   // The C runtime linked into native binaries (C ABI, libc only).
+  // 10^(-292) ... 10^324, each as 128 bits [high, low] with the top bit set, rounded up (see `shortest`)
+  const POW10 = Array.from({ length: 617 }, (_, i) => {
+    const e = i - 292, p = 10n ** BigInt(Math.abs(e)); let n;
+    const len = p.toString(2).length;
+    if (e >= 0) n = len <= 128 ? p << BigInt(128 - len) : -(-p >> BigInt(len - 128));
+    else { const top = 1n << BigInt(len + 127); n = (top + p - 1n) / p; }          // 10^-e isn't a power of two, so this has exactly 128 bits
+    return `{0x${(n >> 64n).toString(16)}ULL,0x${(n & 0xffffffffffffffffn).toString(16)}ULL}`;
+  }).join(',');
   const C_RUNTIME = String.raw`#include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -1539,21 +1642,44 @@ static inline void va_put(VA *a, int64_t i, int64_t v){ if (a->w == 1) ((uint8_t
 void sprout_emit(const char *p, int64_t n);
 static void print_quoted(const char *s);
 struct sprout_map; static void print_map(struct sprout_map *m, const char *d);
-void sprout_print_i(int64_t x){ char b[24]; sprout_emit(b, snprintf(b, sizeof b, "%lld", (long long)x)); }
+static int digits_u(char *o, uint64_t v){ char b[20]; int n = 0; do { b[n++] = '0' + v % 10; v /= 10; } while (v); for (int i = 0; i < n; i++) o[i] = b[n - 1 - i]; return n; }
+static int fmt_i(char *o, int64_t v){ int m = v < 0; if (m) *o = '-'; return m + digits_u(o + m, m ? 0 - (uint64_t)v : (uint64_t)v); }
+void sprout_print_i(int64_t x){ char b[24]; sprout_emit(b, fmt_i(b, x)); }
 void sprout_print_b(_Bool b){ sprout_emit(b ? "true" : "false", b ? 4 : 5); }
 void sprout_sp(void){ sprout_emit(" ", 1); }
 void sprout_nl(void){ sprout_emit("\n", 1); }
+/* The shortest decimal that reads back as exactly x (x > 0, finite): digits * 10^*e10, the closest one if
+   there are several. This is Raffaello Giulietti's Schubfach method ("The Schubfach way to render
+   doubles"): scale x and the two ends of its rounding interval by a power of ten in 128 bits, then try
+   one digit fewer before settling. pow10_128[i] is 10^(i-292) scaled to 128 bits, rounded up. */
+static const uint64_t pow10_128[617][2] = { ${POW10} };
+static inline uint64_t round_odd(const uint64_t *g, uint64_t c){
+  unsigned __int128 y = (unsigned __int128)g[0] * c + (uint64_t)(((unsigned __int128)g[1] * c) >> 64);
+  return (uint64_t)(y >> 64) | ((uint64_t)y > 1);
+}
+static uint64_t shortest(double x, int *e10){
+  uint64_t bits; memcpy(&bits, &x, 8);
+  uint64_t frac = bits & 0xfffffffffffffULL; int be = (int)(bits >> 52) & 0x7ff;
+  uint64_t c = be ? frac | (1ULL << 52) : frac; int q = (be ? be : 1) - 1075;
+  int odd = c & 1, near = frac == 0 && be > 1;                      /* the gap below a power of two is half as wide */
+  int k = (q * 1262611 - (near ? 524031 : 0)) >> 22, h = q + ((-k * 1741647) >> 19) + 1;
+  const uint64_t *g = pow10_128[292 - k];
+  uint64_t lo = round_odd(g, (4 * c - 2 + near) << h) + odd, v = round_odd(g, (4 * c) << h), hi = round_odd(g, (4 * c + 2) << h) - odd;
+  uint64_t s = v / 4;
+  if (s >= 10) { uint64_t t = s / 10; int a = lo <= 40 * t, b = 40 * t + 40 <= hi; if (a != b) { *e10 = k + 1; return t + b; } }
+  *e10 = k;
+  int a = lo <= 4 * s, b = 4 * s + 4 <= hi;
+  if (a != b) return s + b;
+  uint64_t mid = 4 * s + 2; return s + (v > mid || (v == mid && (s & 1)));
+}
 /* Numbers print exactly like JavaScript's String(x): shortest round-trip digits. */
 static void fmt_js(char *out, size_t n, double x){
   if (x != x) { snprintf(out, n, "NaN"); return; }
   if (isinf(x)) { snprintf(out, n, x > 0 ? "Infinity" : "-Infinity"); return; }
   if (x == 0) { snprintf(out, n, "0"); return; }
-  char buf[64], dg[32], *o = out; int nd = 0, p;
-  for (p = 1; p <= 17; p++) { snprintf(buf, sizeof buf, "%.*e", p - 1, x); if (strtod(buf, 0) == x) break; }
-  int neg = buf[0] == '-'; char *q = buf + neg;
-  for (; *q && *q != 'e'; q++) if (*q != '.') dg[nd++] = *q;
-  int ex = atoi(q + 1);
-  while (nd > 1 && dg[nd - 1] == '0') nd--;
+  char dg[24], *o = out; int neg = x < 0, e10; uint64_t d = shortest(neg ? -x : x, &e10);
+  while (d % 10 == 0) { d /= 10; e10++; }
+  int nd = digits_u(dg, d), ex = nd - 1 + e10;
   if (neg) *o++ = '-';
   if (ex >= 21 || ex < -6) {
     *o++ = dg[0]; if (nd > 1) { *o++ = '.'; memcpy(o, dg + 1, nd - 1); o += nd - 1; }
@@ -1567,7 +1693,8 @@ static void fmt_js(char *out, size_t n, double x){
 }
 /* A float on its own keeps ".0" on whole numbers, like the JS backend's print and str(). */
 static void fmt_f(char *buf, size_t n, double x){
-  if (x == floor(x) && fabs(x) < 1e21) { snprintf(buf, n, "%.1f", x == 0 ? 0.0 : x); return; }
+  if (x == floor(x) && fabs(x) < 9007199254740992.0) { memcpy(buf + fmt_i(buf, (int64_t)x), ".0", 3); return; }
+  if (x == floor(x) && fabs(x) < 1e21) { snprintf(buf, n, "%.1f", x); return; }
   fmt_js(buf, n, x);
 }
 void sprout_print_f(double x){ char b[64]; fmt_f(b, sizeof b, x); sprout_emit(b, (int64_t)strlen(b)); }

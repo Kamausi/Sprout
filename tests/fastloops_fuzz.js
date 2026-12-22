@@ -31,7 +31,14 @@ function stmts(vars, d) {
     return loop(vars, d - 1);
   }).join('\n    ');
 }
-function loop(vars, d) { const v = 'i' + id++; return `for ${v} in ${start(vars)}..${bound(vars)} {\n    ${stmts([...vars, v], d)}\n  }`; }
+function loop(vars, d) {
+  const v = 'i' + id++;
+  if (rnd(5) < 2) {                // a counting while loop, up or down; sometimes something else moves v too
+    const up = rnd(3) > 0, step = pick(['1', '1', '2', 'w', ...(vars.length ? [vars[0]] : [])]), odd = rnd(12) === 0 ? `; ${v} ${pick(['+=', '='])} ${rnd(3)}` : '';
+    const from = up ? start(vars) : `${bound(vars)}${rnd(8) ? ' - 1' : ''}`, cond = up ? `${v} ${pick(['<', '<', '<='])} ${bound(vars)}${rnd(4) ? '' : ' - 1'}` : `${v} ${pick(['>=', '>=', '>'])} ${pick(['0', '0', '1'])}`;
+    const body = stmts([...vars, v], d);   // capped, since a random step can be 0 or go the wrong way
+    return `var ${v} = ${from}\n    var g${v} = 0\n    while ${cond}${rnd(3) ? '' : ' && t < 900000'} {\n    g${v} += 1; if g${v} > 40 { break }\n    ${body}${odd}\n    ${v} ${up ? '+=' : '-='} ${step}\n  }`;
+  } return `for ${v} in ${start(vars)}..${bound(vars)} {\n    ${stmts([...vars, v], d)}\n  }`; }
 function program() {
   const out = [];
   for (let k = 0; k < 30; k++) {
@@ -39,6 +46,9 @@ function program() {
     out.push(`fn f${k}(a: [int], b: [int], c: [int], n: int, w: int, k0: int) -> int <fails> {\n  var t = 0\n  var f = true\n  ${loop([], 2)}\n  t + (if f { 0 } else { 1 })\n}`);
     const A = ['p', 'q', 'r'], args = rnd(3) ? A : [pick(A), pick(A), pick(A)], n = tame ? pick([6, 6, 5, 1, 7]) : pick([0, 1, 5, 6, 6, 7]);
     const run = `f${k}(${args.join(', ')}, ${n}, ${1 + rnd(3)}, ${pick([0, 0, 1, 2, -1, '9223372036854775807'])})`;
+    if (rnd(2)) {     // arrays made inside the attempt need no undo log: loops that write them may run unchecked
+      out.push(`fn go${k}() -> int <fails> {\n  var p = [1, 2, 3, 4, 5, 6]\n  var q = [9, 8, 7, 6, 5, 4]\n  var r = array(${tame ? pick([6, 6, 6, 20, 5]) : pick([6, 6, 20, 3])}, 2)\n  let x = ${run}\n  print(${k}, x)\n  print(p, q, r)\n  x\n}\nprint(go${k}() or -77)`); continue;
+    }
     out.push(`fn go${k}() {\n  var p = [1, 2, 3, 4, 5, 6]\n  var q = [9, 8, 7, 6, 5, 4]\n  var r = array(${tame ? pick([6, 6, 6, 20, 5]) : pick([6, 6, 20, 3])}, 2)\n  ${rnd(2) ? `print(${k}, ${run} or -77)` : `try { let x = ${run}; print(${k}, x)${rnd(2) ? '; if x % 2 == 0 { fail }' : ''} } else { print(${k}, "undone") }`}\n  print(p, q, r)\n}\ngo${k}()`);
   }
   return out.join('\n');

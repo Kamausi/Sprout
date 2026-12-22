@@ -26,7 +26,7 @@ function native(code) {
   const d = fs.mkdtempSync('/tmp/sprout-');
   fs.writeFileSync(d + '/p.ll', rep.ir); fs.writeFileSync(d + '/rt.c', S.C_RUNTIME);
   const b = cp.spawnSync('clang', ['-O2', '-w', '-Wno-override-module', '-o', d + '/a.out', d + '/p.ll', d + '/rt.c', '-lm', ...(rep.libs || []).map((l) => '-l' + l)], { encoding: 'utf8' });
-  if (b.status) return null;   // a C library the machine doesn't have
+  if (b.status) { if ((rep.libs || []).length) return null; return 'clang refused it: ' + b.stderr.slice(0, 400); }   // null: a C library the machine doesn't have
   const o = cp.spawnSync(d + '/a.out', { encoding: 'utf8', cwd: d, timeout: 60000 });
   return norm((o.stdout + o.stderr).trim()) + `\n[exit ${o.status}]\n`;
 }
