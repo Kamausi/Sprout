@@ -3242,6 +3242,9 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
   // failure context that writes memory began in it.
   const LOG_AT = 16, LOG_TO = 20, LOG_MARK = 24, LOG_MAX = 2 ** 27;
   const HELD = 28, HELD_LEN = 32;   // a stretch of memory the innermost context has recorded in full: writes there need no log
+  // A whole array is recorded as a block: an entry of kind BLOCK (address, kind, bytes), the bytes, rounded up to 16,
+  // and the same entry again, so that it can be read from either end. LOG_NEED: how much room a block wants.
+  const LOG_NEED = 36, BLOCK = 3;
   // G_NEW: where the heap ended when the innermost failure context that writes memory began (0 outside one).
   // A call only ever adds memory, so whatever lies past it is new: undoing needn't put it back.
   const G_HEAP = 0, G_D = 1, G_LOG = 2, G_FAIL = 3, G_NEW = 4;
@@ -3776,6 +3779,24 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     return r;
   }
 
+  // Can calls to g be replaced by its body? Only for a short one with no loops, contracts to check, inout
+  // parameters or failures it handles itself.
+  const SMALL = 48, NOT_SMALL = new Set(['While', 'For', 'Try', 'Or', 'Old', 'Quant', 'Match', 'Assert', 'Ref', 'Str']);
+  function smallFn(g) {
+    if (g.wasmSmall !== undefined) return g.wasmSmall;
+    let n = 0;
+    const ok = (x) => {
+      if (!x || typeof x !== 'object') return true;
+      if (Array.isArray(x)) return x.every(ok);
+      if (x.kind && (NOT_SMALL.has(x.kind) || x.bind || x.condFails || ++n > SMALL)) return false;
+      for (const k in x) if (!NOT_CODE.has(k) && !ok(x[k])) return false;
+      return true;
+    };
+    const fits = !live(g.requires).length && !live(g.ensures).length && !g.params.some(p => p.inout || p.byRef) && ok(g.body);
+    Object.defineProperty(g, 'wasmSmall', { value: fits, enumerable: false });
+    return g.wasmSmall;
+  }
+
   // ---- 2. code generation for one function ----
   // V8 runs new WebAssembly in its baseline compiler and moves a function to the optimizing one only
   // for its next call: a call that's already running never speeds up. So a long loop that's still
@@ -3789,8 +3810,8 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     try { return bodyOnce(f, env, bopts); }
     catch (e) {
       if (!(e instanceof TooManyLocals)) throw e;
-      env.outlined.length = outlinedAt;   // too many locals to pass around: compile without unchecked copies of loops, then without outlining
-      return body(f, env, bopts.noFast ? { ...bopts, noChunk: true } : { ...bopts, noFast: true });
+      env.outlined.length = outlinedAt;   // too many locals to pass around: compile without small functions put in place, then without unchecked copies of loops, then without outlining
+      return body(f, env, !bopts.noInline ? { ...bopts, noInline: true } : bopts.noFast ? { ...bopts, noChunk: true } : { ...bopts, noFast: true });
     }
   }
   class TooManyLocals extends Error {}
@@ -3816,7 +3837,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     let fails = [], outl = null;
     const failNow = () => {
       if (fails.length) op(0x0c, ...uleb(depthTo(fails[fails.length - 1])));
-      else if (!f.wasmInfo.soft) call(IMP.fail);
+      else if (!f.wasmInfo.soft) { call(IMP.fail); op(0x00); }   // it never comes back: said so, or V8 keeps every register ready for that
       else if (outl) { op(0x41, ST_SOFT); set(outl.S); op(0x0c, ...uleb(depthTo(outl.exit))); }   // the call site does the rest
       else {
         op(0x41, 1); gset(G_FAIL);
@@ -3866,6 +3887,22 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       op(0x45, 0x04, EMPTY); labels.push(null); failNow(); end();
       get(arrLocal); op(0x28, 2, 8); get(idxLocal); op(0xa7, 0x41, ...sleb(stride), 0x6c, 0x6a); set(a);
     };
+    // Ints held in locals and memory are within 2^53, so a few steps of arithmetic can't leave 64 bits: an
+    // index or a comparison can use the exact answer as it is, and longer sums need one check at the end.
+    // most(e): how big e can get if no step in it is checked, or SAFE if it has to be.
+    const FITS = 2 ** 62, intBin = (e, ops) => e.kind === 'Bin' && ops.includes(e.op) && !oldAt.has(e) && T.tys(e.l.ty)[0] === I64 && T.tys(e.r.ty)[0] === I64;
+    const step = (o, a, b) => o === '*' ? a * b : a + b;
+    function most(e) {
+      if (e.kind === 'Num') return Math.abs(e.value);
+      if (e.kind === 'Ident' && e.rec && e.rec.wasmConst) return Math.abs(e.rec.wasmConst.value);
+      if (!intBin(e, ['+', '-', '*']) || (nest && nest.nsw.has(e))) return SAFE;
+      const m = step(e.op, most(e.l), most(e.r)); return m <= FITS ? m : SAFE;
+    }
+    const unchecked = (e) => intBin(e, ['+', '-', '*']) && !(nest && nest.nsw.has(e)) && step(e.op, most(e.l), most(e.r)) <= FITS;
+    function exact(e) {   // an int, exact in 64 bits, but maybe past 2^53
+      if (!unchecked(e)) { expr(e); return; }
+      exact(e.l); exact(e.r); op({ '+': 0x7c, '-': 0x7d, '*': 0x7e }[e.op]);
+    }
 
     // ---- places: {locals: [...], leaves} or {base, off, leaves} for memory, where base.resolve()
     // emits the element's address into base.addr (bounds-checked for a[i]). Resolving late, right
@@ -3886,14 +3923,14 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       if (e.kind === 'Index') {
         const hd = e.obj.kind === 'Ident' && nest && nest.arrays.get(e.obj.rec);
         if (hd) {   // the array stays where it is for the whole nest
-          const il = newLocal(I64), addr = newLocal(I32), stride = arrStride(e.obj.ty), sure = nest.ok.has(e); expr(e.idx); set(il);
+          const il = newLocal(I64), addr = newLocal(I32), stride = arrStride(e.obj.ty), sure = nest.ok.has(e); if (sure) expr(e.idx); else exact(e.idx); set(il);
           return { base: { addr, resolve() {
             if (!sure) { get(il); get(hd.len); op(0x54, 0x45, 0x04, EMPTY); labels.push(null); failNow(); end(); }
             get(hd.data); get(il); op(0xa7, 0x41, ...sleb(stride), 0x6c, 0x6a); set(addr);
           } }, off: 0, leaves: elemLeaves(e.obj.ty) };
         }
         const al = newLocal(I32), il = newLocal(I64), addr = newLocal(I32), stride = arrStride(e.obj.ty);
-        expr(e.obj); set(al); expr(e.idx); set(il);
+        expr(e.obj); set(al); exact(e.idx); set(il);
         return { base: { addr, resolve() { elemAddr(al, il, stride, addr); } }, off: 0, leaves: elemLeaves(e.obj.ty) };
       }
       throw new Error('wasm: place ' + e.kind);
@@ -4179,11 +4216,11 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       const ints = lt === I64 && rt === I64;
       if (o === '==' || o === '!=') {
         if (lt === I32 && rt === I32) { expr(e.l); expr(e.r); op(o === '==' ? 0x46 : 0x47); return; }
-        if (ints) { expr(e.l); expr(e.r); op(o === '==' ? 0x51 : 0x52); return; }
+        if (ints) { exact(e.l); exact(e.r); op(o === '==' ? 0x51 : 0x52); return; }
         as(e.l, F64); as(e.r, F64); op(o === '==' ? 0x61 : 0x62); return;
       }
       const cmp = { '<': [0x53, 0x63], '>': [0x55, 0x64], '<=': [0x57, 0x65], '>=': [0x59, 0x66] }[o];
-      if (cmp) { if (ints) { expr(e.l); expr(e.r); op(cmp[0]); } else { as(e.l, F64); as(e.r, F64); op(cmp[1]); } return; }
+      if (cmp) { if (ints) { exact(e.l); exact(e.r); op(cmp[0]); } else { as(e.l, F64); as(e.r, F64); op(cmp[1]); } return; }
       const bits = { '&': 0x71, '|': 0x72, '^': 0x73, '<<': 0x74, '>>': 0x75 }[o];
       if (bits) { expr(e.l); op(0xa7); expr(e.r); op(0xa7, bits, 0xac); return; }   // JavaScript's 32-bit ops
       if (t === I64) {
@@ -4194,20 +4231,43 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
           else { const b = newLocal(I64); expr(e.r); tee(b); op(0x50, 0x04, EMPTY); labels.push(null); failNow(); end(); get(b); }
           op(o === '/' ? 0x7f : 0x81); return;
         }
-        const exact = nest && nest.nsw.has(node);   // its whole range was tested before the loop
-        if (exact) { expr(e.l); expr(e.r); op({ '+': 0x7c, '-': 0x7d, '*': 0x7e }[o]); return; }
+        const tested = nest && nest.nsw.has(node);   // its whole range was tested before the loop
+        if (tested) { expr(e.l); expr(e.r); op({ '+': 0x7c, '-': 0x7d, '*': 0x7e }[o]); return; }
+        const x = most(e.l), y = most(e.r), fits = step(o, x, y) <= FITS, side = fits ? exact : expr;   // one check for all of it
+        if (o === '*' && fits) { exact(e.l); exact(e.r); op(0x7e); checkSafe(null); return; }
         if (o === '*') {
           const a = newLocal(I64), b = newLocal(I64);
           expr(e.l); set(a); expr(e.r); set(b);
-          get(a); op(0xb9); get(b); op(0xb9, 0xa2, 0x99, 0x44, ...f64(SAFE), 0x64); bailIf();
+          get(a); get(b); op(0x84, 0x42, 31, 0x88, 0x50, 0x45, 0x04, EMPTY); labels.push(null);   // both from 0 to 2^31: nothing to check
+          get(a); op(0xb9); get(b); op(0xb9, 0xa2, 0x99, 0x44, ...f64(SAFE), 0x64); bailIf(); end();
           get(a); get(b); op(0x7e); return;
         }
-        const k = e.r.kind === 'Num' && Math.abs(e.r.value) < 2 ** 31 ? (o === '+' ? e.r.value : -e.r.value) : null;
-        expr(e.l); expr(e.r); op(o === '+' ? 0x7c : 0x7d); checkSafe(k); return;
+        const k = !unchecked(e.l) && e.r.kind === 'Num' && Math.abs(e.r.value) < 2 ** 31 ? (o === '+' ? e.r.value : -e.r.value) : null;
+        side(e.l); side(e.r); op(o === '+' ? 0x7c : 0x7d); checkSafe(k); return;
       }
       as(e.l, F64); as(e.r, F64);
       if (o === '%') { call(IMP.fmod); return; }
       op({ '+': 0xa0, '-': 0xa1, '*': 0xa2, '/': 0xa3 }[o]);
+    }
+    // ---- small functions in place of their calls: V8 doesn't do this for WebAssembly by itself ----
+    // The arguments go into locals, `return` jumps to the end, and a failure is the caller's own failure.
+    let placed = [];   // the functions being emitted in place, outermost first: { fn, end }
+    const canPlace = (g) => !bopts.noInline && g !== f && placed.length < 4 && !placed.some(p => p.fn === g) && smallFn(g);
+    function inPlace(g, args) {
+      const still = (a) => a.kind === 'Num' || a.kind === 'Bool' || a.kind === 'Ident' || (a.kind === 'Bin' && still(a.l) && still(a.r)) || (a.kind === 'Unary' && still(a.e)) || (a.kind === 'Field' && still(a.obj));
+      const own = new Map(), quiet = args.every(still);
+      args.forEach((a, i) => {
+        const pr = g.params[i], ts = T.tys(pr.type), at = a.kind === 'Ident' && !a.$local && !a.constPI && a.rec && !a.rec.wasmConst && slot.get(a.rec);
+        // a variable is used where it is, if nothing can change it meanwhile
+        if (quiet && at && at.locals && !oldAt.has(a) && T.tys(a.rec.type).join() === ts.join()) { own.set(pr.rec, { locals: at.locals }); return; }
+        const ls = temps(ts); as(a, ts); popTo(ls); own.set(pr.rec, { locals: ls });
+      });
+      const had = new Set(slot.keys()), outerNest = nest, ts = T.tys(g.sig.ret), here = { fn: g, end: {} };
+      for (const [rec, sl] of own) slot.set(rec, sl);
+      nest = null; placed.push(here); block(ts, here.end);
+      try { if (ts.length) valueBlockBody(g.body, ts); else stmts(g.body); } finally { placed.pop(); nest = outerNest; }
+      end();
+      for (const rec of [...slot.keys()]) if (!had.has(rec)) slot.delete(rec);
     }
     function callExpr(e, ts) {
       const c = e.callee, t = ts.length === 1 ? ts[0] : null;
@@ -4219,9 +4279,17 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
           const at = args[0].ty, stride = arrStride(at), leaves = elemLeaves(at);
           const a = newLocal(I32), vals = temps(T.tys(at.of));
           expr(args[0]); set(a); as(args[1], T.tys(at.of)); popTo(vals);
-          const p = newLocal(I32);
+          const p = newLocal(I32), quick = leaves.length <= 3;
+          if (quick) {   // there's room, and the list is newer than the last thing a failure could undo
+            const len = newLocal(I32);
+            get(a); op(0x28, 2, 0); tee(len); get(a); op(0x28, 2, 4, 0x49); get(a); gget(G_NEW); op(0x4f, 0x71, 0x04, EMPTY); labels.push(null);
+            get(a); get(len); op(0x41, 1, 0x6a, 0x36, 2, 0);
+            get(a); op(0x28, 2, 8); get(len); op(0x41, ...sleb(stride), 0x6c, 0x6a); set(p);
+            leaves.forEach((l, k) => storeLeaf(p, 8 * k, l.k, vals[k], false)); op(0x05);
+          }
           get(a); op(0x41, ...sleb(stride)); call(H.grow); set(p);       // room for one more; len += 1 (logged)
           leaves.forEach((l, k) => storeLeaf(p, 8 * k, l.k, vals[k], true));   // logged: after a pop, the old last element is still there
+          if (quick) end();
           return;
         }
         if (n === 'sort') {   // JavaScript's own number sort, on this memory
@@ -4276,6 +4344,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         return;
       }
       const g = crec(c).fn, refs = [];
+      if (canPlace(g)) { inPlace(g, e.args); const rt = T.tys(g.sig.ret); if (rt.length === 1 && rt[0] === I64 && t === F64) op(0xb9); return; }
       e.args.forEach((a, i) => {
         const pts = T.tys(g.params[i].type);
         if (a.kind === 'Ref') { const p = place(a.e); refs.push(p); readPlace(p); }
@@ -4373,6 +4442,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
           popTo(vals); writePlace(p, vals); return;
         }
         case 'Return': {
+          if (placed.length) { const p = placed[placed.length - 1]; if (s.value) as(s.value, T.tys(p.fn.sig.ret)); op(0x0c, ...uleb(depthTo(p.end))); return; }
           if (outl) {   // leave the outlined loop; the function returns from the call site
             if (s.value) { as(s.value, T.tys(f.sig.ret)); popTo(outl.ret); }
             leave(outl.jsAt, 0);   // the call site closes the JavaScript ones around the loop
@@ -4469,7 +4539,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         if (whole) {
           whole.forEach(({ lo, hi }, i) => { put(hi(w)); op(0xb9); put(lo(w)); op(0xb9, 0xa1, 0x44, ...f64(0), 0xa5); if (i) op(0xa2); });
           plan.writes.forEach((rec, i) => { get(at(rec).len); op(0xb9, 0x44, ...f64(elemLeaves(rec.type).length), 0xa2); if (i) op(0xa0); });
-          op(0x66, 0x72);
+          op(0x44, ...f64(0.125), 0xa2, 0x66, 0x72);   // recording an array is a plain copy: 8 numbers for the price of a round
         }
         and();
       }
@@ -4868,22 +4938,25 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         gget(G_LOG); i32(16); op(0x6a); gset(G_LOG);
         break;
       }
-      case 'logall': {  // (header, stride): remember a whole array
-        locals = [I32, I32];
-        get(0); op(0x28, 2, 8); tee(2); get(0); op(0x28, 2, 0); get(1); op(0x6c, 0x6a); set(3);
-        op(0x02, EMPTY, 0x03, EMPTY);
-        get(2); get(3); op(0x4f, 0x0d, 1);
-        get(1); i32(1); op(0x46, 0x04, EMPTY); get(2); call(H.log8); op(0x05); get(2); call(H.log64); op(0x0b);
-        get(2); get(1); i32(8); get(1); i32(8); op(0x49, 0x1b); op(0x6a); set(2);
-        op(0x0c, 0, 0x0b, 0x0b);
+      case 'logall': {  // (header, stride): remember a whole array, as one block
+        locals = [I32, I32, I32];   // 2: data, 3: bytes, 4: bytes rounded up to whole entries
+        get(0); op(0x28, 2, 8); set(2); get(0); op(0x28, 2, 0); get(1); op(0x6c); tee(3); op(0x45, 0x04, EMPTY, 0x0f, 0x0b);
+        get(3); i32(15); op(0x6a); i32(-16); op(0x71); set(4);
+        i32(0); op(0x28, 2, LOG_TO); gget(G_LOG); op(0x6b); get(4); i32(32); op(0x6a); op(0x49, 0x04, EMPTY);
+        i32(0); get(4); i32(32); op(0x6a); op(0x36, 2, LOG_NEED); gget(G_LOG); call(IMP.full); gset(G_LOG); op(0x0b);
+        const mark = () => { gget(G_LOG); get(2); op(0x36, 2, 0); gget(G_LOG); i32(BLOCK); op(0x36, 2, 4); gget(G_LOG); get(3); op(0x36, 2, 8); gget(G_LOG); i32(16); op(0x6a); gset(G_LOG); };
+        mark(); gget(G_LOG); get(2); get(3); op(0xfc, 10, 0, 0); gget(G_LOG); get(4); op(0x6a); gset(G_LOG); mark();
         break;
       }
       case 'unwind': {  // (mark, counted from the log's start): undo logged writes back to it
-        locals = [I32];
+        locals = [I32, I32, I32];
         get(0); i32(0); op(0x28, 2, LOG_AT, 0x6a); set(0);
         op(0x02, EMPTY, 0x03, EMPTY);
         gget(G_LOG); get(0); op(0x4d, 0x0d, 1);
         gget(G_LOG); i32(16); op(0x6b); tee(1); gset(G_LOG);
+        get(1); op(0x28, 2, 4); i32(BLOCK); op(0x46, 0x04, EMPTY);   // a block: from its second mark back to its first
+        get(1); get(1); op(0x28, 2, 8); tee(2); i32(15); op(0x6a); i32(-16); op(0x71, 0x6b); set(3);
+        get(1); op(0x28, 2, 0); get(3); get(2); op(0xfc, 10, 0, 0); get(3); i32(16); op(0x6b); gset(G_LOG); op(0x0c, 1, 0x0b);
         get(1); op(0x28, 2, 4);
         op(0x04, EMPTY);
         get(1); op(0x28, 2, 4); i32(2); op(0x46, 0x04, EMPTY);
@@ -5178,9 +5251,15 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
     let size = 1024; while (size < (end - from) / 8) size *= 2;
     if (this.seen.length < size) this.seen = new Int32Array(size); else this.seen.fill(0, 0, size);
     const seen = this.seen, find = (a) => { let h = Math.imul(a, 0x9E3779B1) >>> 7 & size - 1; while (seen[h] !== 0 && seen[h] !== a) h = h + 1 & size - 1; return h; };
-    let q = from, lo = 2 ** 31, hi = 0, part = false;
+    let q = from, lo = 2 ** 31, hi = 0, part = false; const need = I[${LOG_NEED / 4}], blocks = new Map(); I[${LOG_NEED / 4}] = 0;
     for (let p = from; p < end; p += 16) {
-      const a = I[p / 4], h = find(a);
+      const a = I[p / 4];
+      if (I[p / 4 + 1] === ${BLOCK}) {   // kept whole, unless the same array was recorded before
+        const n = I[p / 4 + 2], all = (n + 15 & ~15) + 32;
+        if (!(blocks.get(a) >= n)) { blocks.set(a, n); if (q !== p) this.U.copyWithin(q, p, p + all); q += all; }
+        p += all - 16; continue;
+      }
+      const h = find(a);
       if (seen[h] === a) continue;
       seen[h] = a; if (a < lo) lo = a; if (a > hi) hi = a; if (I[p / 4 + 1] !== 0) part = true;
       if (q !== p) for (let k = 0; k < 4; k++) I[q / 4 + k] = I[p / 4 + k];
@@ -5189,8 +5268,8 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
     lo &= ~7; hi = (hi & ~7) + 8;
     const kept = (q - from) / 16, words = (hi - lo) / 8;
     let more = kept * 2 < (end - from) / 16 && words < 8 * kept ? words : 0;   // (if the log lies in that stretch, it's too small for this and moves out of it below)
-    let room = to - at; while (q - at + more * 16 > room / 2) room *= 2;
-    if (room > ${LOG_MAX} && more) { more = 0; room = to - at; while (q - at > room / 2) room *= 2; }
+    let room = to - at; while (q - at + more * 16 + need > room / 2) room *= 2;
+    if (room > ${LOG_MAX} && more) { more = 0; room = to - at; while (q - at + need > room / 2) room *= 2; }
     if (room > ${LOG_MAX}) throw $BAIL;
     if (room > to - at) {
       const n = this.x.alloc(room); this.view(); I = this.I;
