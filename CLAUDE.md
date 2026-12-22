@@ -21,6 +21,7 @@ One source file goes lexer → parser → names → checker, then to a backend. 
 | `src/jsgen.js` | JavaScript backend. Handles every program, and is the reference for the others (but it has had bugs of its own) |
 | `src/wasm.js` | WebAssembly for typed functions. Unsupported functions stay on JavaScript (`Skip`); an int beyond 2^53, or a contract that doesn't hold, reruns the call on JavaScript (`bail`), which reports it |
 | `src/live.js` | `Sprout.open` and `sprout build --web`: lists and structs that stay in WebAssembly memory between calls, and the clean-up of what's no longer used |
+| `src/shrink.js` | Leaves out of a built web file the parts of the runtime the program doesn't use. Reads only JavaScript the compiler wrote. In `live.js`, a line ending in `//@list` (or `any`, `struct`, ...) is kept only for programs with that kind of data |
 | `src/page.js`, `std/checked/page.sp` | Web pages written in Sprout (`sprout build --page`): the outside half and the library. `pageHost` is copied as text into every page, so it can use nothing from outside itself |
 | `src/llvm.js` | Native backend: LLVM IR, plus the C runtime in `C_RUNTIME`. Unsupported code gives a reason (`no(...)`) |
 | `src/lanes.js` | Which float loops can run eight rounds side by side; shared by `llvm.js` and `wasm.js` |
@@ -68,6 +69,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/numbers_fuzz.js` | int and float conversions, `min`, `max`, `floor`, `round` |
 | `tests/loops_fuzz.js` | the never-ending-loop check |
 | `tests/live.js` | `live.js`, or how WebAssembly lays out memory (`node --expose-gc tests/live.js` also checks that memory is let go) |
+| `tests/shrink.js` | `shrink.js`, `live.js`, or the runtimes in `jsgen.js` and `wasm.js` (four at once: `0 4`, `1 4`, `2 4`, `3 4`) |
 | `tests/sort.js` | `sort` in WebAssembly |
 | `tests/page.js` | `page.js` or `page.sp` (needs Playwright) |
 | `tests/lsp.js` | `editor.js`, `lsp.js`, or the syntax (new syntax needs a case in `index` in `editor.js`) |

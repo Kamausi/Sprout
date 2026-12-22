@@ -54,6 +54,6 @@ while page.next() {
   typed functions, and thousands of elements a frame belong on a canvas.
 - A function that waits or can fail can't be handed to `tag`: do the waiting in `spawn`, handle the failure inside.
 - `run` and native builds have no page. `run` prints the first turn's HTML; a native build says to use `--page`.
-- A small page is about 30 KB (11 zipped). A page's own content rules must allow inline
+- A small page is about 13 KB (5.5 zipped): what a program doesn't use is left out. A page's own content rules must allow inline
   scripts and WebAssembly.
 - Drawing is 2D. For WebGPU, use `sprout build --web` and `view()`, as `examples/web/` does.

@@ -84,7 +84,7 @@
     if (staged.length) return { ast, errors: staged };
     // an unrolled loop can repeat one mistake per field; report it once
     const seen = new Set();
-    ast.exportFns = !!opts.exports;
+    ast.exportFns = !!opts.exports; ast.forWeb = !!opts.forWeb;
     ast.retHints = opts.retHints || null;
     const errors = V.check(ast).filter(e => { const k = `${e.file}:${e.line}:${e.col}:${e.message}`; return !seen.has(k) && seen.add(k); });
     if (errors.length || opts.checkOnly) return { ast, errors };   // checkOnly: an editor wants the types, not the code
@@ -243,8 +243,8 @@
   }
   // One HTML file with the program in it, for one that uses std/page: { errors, text }.
   function webPage(src, { title = 'Sprout', ...opts } = {}) {
-    const r = compile(src, opts);
-    return r.errors.length ? { errors: r.errors } : { errors: [], text: V.pageText(r.js, title) };
+    const r = compile(src, { ...opts, forWeb: true });
+    return r.errors.length ? { errors: r.errors } : { errors: [], text: V.pageText(V.shrink(r.js, (r.wasm && r.wasm.imports) || []), title) };
   }
   // Format an error against the right source: the user's file or the std module it came from.
   function report(src, e, file = 'main.sp', modules = {}) {

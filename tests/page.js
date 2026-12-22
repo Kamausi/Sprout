@@ -6,6 +6,10 @@ let pw; try { pw = require('playwright'); } catch { console.log('page: skipped, 
 let wrong = 0, n = 0;
 const same = (what, got, want) => { n++; if (JSON.stringify(got) !== JSON.stringify(want)) { wrong++; console.log(`WRONG ${what}\n  got  ${JSON.stringify(got)}\n  want ${JSON.stringify(want)}`); } };
 const pages = {
+  sums: `import page
+fn total(n: int) -> int { var t = 0; for i in 0..n { t += i % 7 }; t }
+var n = 1000
+while page.next() { page.put("p", str(total(n)) + " " + str(total(2 * n))); if page.button("More") { n *= 10 } }`,
   todo: `import page
 struct Task { id: int, what: str, done: bool }
 fn without(ts: [Task], id: int) -> [Task] { var kept: [Task] = []; for t in ts { if t.id != id { push(kept, t) } }; kept }
@@ -115,7 +119,8 @@ const stops = {
   const go = async (k) => { const p = await browser.newPage(); p.setDefaultTimeout(5000); p.said = []; p.on('console', (m) => { if (!/404|willReadFrequently/.test(m.text())) p.said.push(m.text()); }); p.on('pageerror', (e) => p.said.push('ERROR ' + e.message)); await p.goto(`${at}/${k}`); await p.waitForSelector('#page > *'); return p; };
   const settle = (p) => p.evaluate(() => new Promise((ok) => setTimeout(ok, 60)));
   try {
-    let p = await go('todo');
+    let p = await go('sums'); same('compiled functions', [await p.textContent('p'), files['/sums'].includes('$chars(')], ['2997 5995', true]); await p.click('text=More'); await settle(p); same('and again', [await p.textContent('p'), p.said], ['29994 59997', []]);
+    p = await go('todo');
     const items = () => p.$$eval('li label', (l) => l.map((x) => x.textContent.trim()));
     same('title', await p.title(), '2 tasks'); same('text is only text', await items(), ['one', 'a <b> & c']);
     await p.fill('[placeholder="What?"]', 'three'); await p.press('[placeholder="What?"]', 'Enter'); await settle(p);

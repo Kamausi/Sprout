@@ -71,6 +71,9 @@
   // A call only ever adds memory, so whatever lies past it is new: undoing needn't put it back.
   const G_HEAP = 0, G_D = 1, G_LOG = 2, G_FAIL = 3, G_NEW = 4;
 
+  // A call in emitted code, before functions have their final numbers: `pack` leaves out those nobody calls.
+  const callTo = (fi) => -1 - fi;
+
   // ---- binary encoding helpers ----
   const uleb = (n) => { const o = []; do { let b = n & 0x7f; n = Math.floor(n / 128); if (n) b |= 0x80; o.push(b); } while (n); return o; };
   const sleb = (n) => { const o = []; for (;;) { const b = n & 0x7f; n >>= 7; if ((n === 0 && !(b & 0x40)) || (n === -1 && (b & 0x40))) { o.push(b); return o; } o.push(b | 0x80); } };
@@ -270,35 +273,44 @@
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
     const env = { T, index, H, typeOf, sigOf, strs, outlined: [], outlinedBase: base + 2 * n + HELPERS.length };
-    const imports = IMPORTS.map(([nm, ps, r]) => [...str('m'), ...str(nm), 0x00, ...uleb(typeOf(ps, r ? [r] : []))]);
     const helperTypes = {
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
       unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], top: [[], [I32]], guard: [[], []],
     };
     const fbodies = [...list.map(f => body(f, env, { noChunk: !!opts.noChunk, noSimd: opts.simd === false })), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
-    const funcs = [
-      ...list.map(f => { const s = sigOf(f); return uleb(typeOf(s.params, s.results)); }),
-      ...list.map(f => { const s = sigOf(f); return uleb(typeOf(s.params.map(abi), s.results.map(abi))); }),
-      ...HELPERS.map(h => uleb(typeOf(...helperTypes[h]))),
-      ...env.outlined.map(o => uleb(o.type)),
+    const sigs = [
+      ...list.map(f => { const s = sigOf(f); return typeOf(s.params, s.results); }),
+      ...list.map(f => { const s = sigOf(f); return typeOf(s.params.map(abi), s.results.map(abi)); }),
+      ...HELPERS.map(h => typeOf(...helperTypes[h])),
+      ...env.outlined.map(o => o.type),
     ];
-    const exports = [
-      ...list.map((f, i) => [...str(f.wasmName), 0x00, ...uleb(base + n + i)]),
-      [...str('mem'), 0x02, 0], [...str('enter'), 0x00, ...uleb(H.enter)], [...str('chk'), 0x00, ...uleb(H.chk)], [...str('alloc'), 0x00, ...uleb(H.alloc)],
-      [...str('top'), 0x00, ...uleb(H.top)], [...str('guard'), 0x00, ...uleb(H.guard)], [...str('unwind'), 0x00, ...uleb(H.unwind)],   // for live.js
-    ];
-    const bodies = [...fbodies, ...env.outlined.map(o => o.bytes)].map(b => [...uleb(b.length), ...b]);
+    const bodies = [...fbodies, ...env.outlined.map(o => o.bytes)];
     const globals = [[I32, 1, 0x41, ...sleb(HEAP0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, ...sleb(LOG0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 0, 0x0b]];
     const pages = Math.ceil((HEAP0 + 65536) / 65536);
-    const bytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-      ...section(1, vec(types)), ...section(2, vec(imports)), ...section(3, vec(funcs)),
-      ...section(5, vec([[0x00, ...uleb(pages)]])), ...section(6, vec(globals)),
-      ...section(7, vec(exports)), ...section(10, vec(bodies))]);
+    // The module with these functions exported ([name, number]), and with them only what they call.
+    const pack = (names) => {
+      const used = new Set(), todo = names.map(([, fi]) => fi);
+      while (todo.length) { const fi = todo.pop(); if (used.has(fi)) continue; used.add(fi); if (fi >= base) for (const b of bodies[fi - base]) if (b < 0) todo.push(-1 - b); }
+      const order = [...used].sort((a, b) => a - b), at = new Map(order.map((fi, i) => [fi, i]));
+      const ins = order.filter(fi => fi < base), own = order.filter(fi => fi >= base);
+      const num = (fi) => uleb(at.get(fi)), typeFor = (fi) => typeOf(IMPORTS[fi][1], IMPORTS[fi][2] ? [IMPORTS[fi][2]] : []);
+      const imports = ins.map(fi => [...str('m'), ...str(IMPORTS[fi][0]), 0x00, ...uleb(typeFor(fi))]);
+      const code = own.map(fi => { const o = []; for (const b of bodies[fi - base]) if (b < 0) o.push(0x10, ...num(-1 - b)); else o.push(b); return [...uleb(o.length), ...o]; });
+      const bytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...section(1, vec(types)), ...section(2, vec(imports)), ...section(3, vec(own.map(fi => uleb(sigs[fi - base])))),
+        ...section(5, vec([[0x00, ...uleb(pages)]])), ...section(6, vec(globals)),
+        ...section(7, vec([[...str('mem'), 0x02, 0], ...names.map(([nm, fi]) => [...str(nm), 0x00, ...num(fi)])])), ...section(10, vec(code))]);
+      return { bytes, imports: ins.map(fi => IMPORTS[fi][0]) };
+    };
+    const glue = ['enter', 'chk', 'alloc', 'top', 'guard', 'unwind'].map(h => [h, H[h]]), shims = list.map((f, i) => [f.wasmName, base + n + i]);
+    const { bytes, imports } = pack([...shims, ...glue]);
     if (typeof WebAssembly !== 'undefined' && !WebAssembly.validate(bytes)) {
       let why = 'invalid module'; try { new WebAssembly.Module(bytes); } catch (e) { why = e.message; }
       throw new Error('internal: the WebAssembly module did not validate: ' + why);
     }
-    return { bytes, fns: list.map(f => f.name), skipped, swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), types: T, strs: [...strs.keys()], wide: env.wide || 0, fast: env.fast || 0, nests: env.nests || 0 };
+    return { bytes, imports, skipped, fns: list.map(f => f.name),
+      only: (names) => pack([...shims, ...glue].filter(([nm]) => names.has(nm))),   // a smaller one: these exports and no others
+      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), types: T, strs: [...strs.keys()], wide: env.wide || 0, fast: env.fast || 0, nests: env.nests || 0 };
   }
 
   // Is this top-level name ever assigned? (A `let` can't be, but check anyway: a constant must stay one.)
@@ -652,7 +664,7 @@
     const op = (...b) => code.push(...b);
     const get = (i) => op(0x20, ...uleb(i)), set = (i) => op(0x21, ...uleb(i)), tee = (i) => op(0x22, ...uleb(i));
     const gget = (g) => op(0x23, ...uleb(g)), gset = (g) => op(0x24, ...uleb(g));
-    const call = (fi) => op(0x10, ...uleb(fi));
+    const call = (fi) => op(callTo(fi));
     let labels = [];
     const depthTo = (kind) => { for (let i = labels.length - 1, d = 0; i >= 0; i--, d++) if (labels[i] === kind) return d; throw new Error('wasm: no label'); };
     const end = () => { op(0x0b); labels.pop(); };
@@ -1691,8 +1703,8 @@
     const { T, index, sigOf } = env;
     const s = sigOf(f), code = [], locals = [];
     s.params.forEach((t, i) => { code.push(0x20, ...uleb(i)); if (t === I64) code.push(0xb0); });
-    code.push(0x10, ...uleb(index.get(f)));
-    if (f.wasmInfo.soft) code.push(0x23, G_FAIL, 0x04, EMPTY, 0x10, ...uleb(IMP.fail), 0x0b);
+    code.push(callTo(index.get(f)));
+    if (f.wasmInfo.soft) code.push(0x23, G_FAIL, 0x04, EMPTY, callTo(IMP.fail), 0x0b);
     if (s.results.length === 1) { if (s.results[0] === I64) code.push(0xb9); }
     else if (s.results.length > 1) {
       const base = s.params.length;
@@ -1711,7 +1723,7 @@
     const get = (i) => op(0x20, ...uleb(i)), set = (i) => op(0x21, ...uleb(i)), tee = (i) => op(0x22, ...uleb(i));
     const gget = (g) => op(0x23, ...uleb(g)), gset = (g) => op(0x24, ...uleb(g));
     const i32 = (v) => op(0x41, ...sleb(v));
-    const call = (fi) => op(0x10, ...uleb(fi));
+    const call = (fi) => op(callTo(fi));
     let locals = [];
     switch (name) {
       case 'alloc': {   // (bytes) -> address, 8-aligned; grows memory, or reruns on JavaScript when it can't
@@ -2019,18 +2031,16 @@
 const $geti = (I, o) => I[2 * o + 1] * 4294967296 + (I[2 * o] >>> 0);
 const $seti = (I, o, v) => { I[2 * o] = v; I[2 * o + 1] = Math.floor(v / 4294967296); };
 const $BAIL = { bail: true };   // an int left the range JavaScript keeps exact: rerun on JS
-const $wasmInit = async (b64, strs) => {
-  if (typeof WebAssembly === 'undefined') return null;
-  $wa.strs = strs || [];
-  const fl = (f) => (...a) => { try { return f(...a); } catch (e) { if (e !== $FAIL) throw e; $wa.bad = 1; return 0; } };
-  const m = { fail: () => { throw $FAIL; }, bail: () => { throw $BAIL; }, fmod: (a, b) => a % b, round: Math.round, sin: Math.sin, cos: Math.cos, tan: Math.tan,
+const $fl = (f) => (...a) => { try { return f(...a); } catch (e) { if (e !== $FAIL) throw e; $wa.bad = 1; return 0; } };
+// What a module can import. (src/shrink.js leaves out what a program's module doesn't.)
+const $imp = { fail: () => { throw $FAIL; }, bail: () => { throw $BAIL; }, fmod: (a, b) => a % b, round: Math.round, sin: Math.sin, cos: Math.cos, tan: Math.tan,
     atan2: Math.atan2, pow: Math.pow, exp: Math.exp, log: Math.log, now: $b.now, random: Math.random,
     sconst: (i) => $wa.strs[i], scat: (a, b) => a + b, sfrom_n: (x) => String(x), sfrom_b: (b) => String(b !== 0), sshowf: (x) => $showf(x),
     slen: (s) => s.length, sat: (s, i) => Number.isInteger(i) && i >= 0 && i < s.length ? s[i] : null,
     seq: (a, b) => a === b ? 1 : 0, scmp: (a, b) => a < b ? -1 : a > b ? 1 : 0,
     s_trim: (s) => s.trim(), s_lower: (s) => s.toLowerCase(), s_upper: (s) => s.toUpperCase(), s_replace: $b.replace,
     s_starts: (s, p) => s.startsWith(p) ? 1 : 0, s_ends: (s, p) => s.endsWith(p) ? 1 : 0, s_repeat: $b.repeat, s_char: $b.char,
-    s_code: fl($b.code), s_find: fl($b.find), s_toint: fl($b.to_int), s_tofloat: fl($b.to_float),
+    s_code: $fl($b.code), s_find: $fl($b.find), s_toint: $fl($b.to_int), s_tofloat: $fl($b.to_float),
     s_slice: (s, a, b) => { try { return $b.slice(s, a, b); } catch (e) { if (e !== $FAIL) throw e; return null; } },
     bad: () => { const b = $wa.bad; $wa.bad = 0; return b; },
     m_new: () => $b.dict(), m_getn: (x, k) => { if (x.has(k)) return x.get(k); $wa.bad = 1; return 0; },
@@ -2044,7 +2054,11 @@ const $wasmInit = async (b64, strs) => {
       else f.sort(); },
     full: (end) => $wa.full(end),
     tx_enter: () => $enter(), tx_ok: () => $ok(), tx_undo: (mk) => $undo(mk) };
-  try { const x = (await WebAssembly.instantiate($b64(b64), { m })).instance.exports; $wa.x = x; $wa.mem = x.mem; $wa.view(); return x; } catch (e) { return null; }
+const $chars = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));   // see wasmChars
+const $wasmInit = async (bytes, strs) => {
+  if (typeof WebAssembly === 'undefined') return null;
+  $wa.strs = strs || [];
+  try { const x = (await WebAssembly.instantiate(bytes, { m: $imp })).instance.exports; $wa.x = x; $wa.mem = x.mem; $wa.view(); return x; } catch (e) { return null; }
 };
 // Arrays cross into WebAssembly memory as {len, cap, data} + 8 bytes per number, or 1 per bool.
 const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { calls: 0, bails: 0 }, buf: null, F: null, I: null, U: null, strs: [], bad: 0,
@@ -2179,8 +2193,12 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
   back(changed) { const l = this.list; for (let i = 0; i < l.length; i += 3) this.from.set(l[i + 1], l[i]); if (changed) for (let i = 0; i < l.length; i += 3) this.copyBack(l[i], l[i + 1], l[i + 2]); },
   get(p, L) { let a = this.from.get(p); if (a === undefined) { a = new Array(this.I[p / 4]); this.from.set(p, a); this.build(p, a, L); } return a; } };`;
   const toB64 = (u8) => { let s = ''; for (const b of u8) s += String.fromCharCode(b); return btoa(s); };
+  // The same bytes for a file on the web, as a character each: a plain one where there is one, or the letter
+  // 256 further on, which is the same number once it's put in a byte. Unlike base64 it leaves repeats where
+  // zip can find them: up to a fifth less to download, for a tenth more on disk.
+  const toChars = (u8) => { let s = ''; for (const b of u8) s += String.fromCharCode(b > 31 && b < 127 && b !== 34 && b !== 60 && b !== 92 ? b : b + 256); return s; };
   const layoutsJS = (T) => T && T.layouts ? [...T.layouts.values()].join('\n') : '';
 
-  V.genWasm = genWasm; V.WASM_RUNTIME = WASM_RUNTIME; V.wasmB64 = toB64; V.wasmType = vt;
+  V.genWasm = genWasm; V.WASM_RUNTIME = WASM_RUNTIME; V.wasmB64 = toB64; V.wasmChars = toChars; V.wasmType = vt;
   V.wasmWrapper = wrapper; V.wasmLayouts = layoutsJS;
 })(globalThis.Sprout = globalThis.Sprout || {});

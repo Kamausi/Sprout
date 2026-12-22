@@ -772,7 +772,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     const limit = steps ? `let $steps = 0; const $tick = () => { if (++$steps > ${steps}) $host.$tooLong(); };\n` : '';
     const hasW = prog.wasm && prog.wasm.bytes;
     const w = hasW ? `${V.WASM_RUNTIME}\n${V.wasmLayouts(prog.wasm.types)}\n` : '';
-    const init = hasW ? `  const $W = await $wasmInit(${JSON.stringify(V.wasmB64(prog.wasm.bytes))}, ${JSON.stringify(prog.wasm.strs || [])});\n` : '';
+    const init = hasW ? `  const $W = await $wasmInit(${prog.forWeb ? `$chars("${V.wasmChars(prog.wasm.bytes)}")` : `$b64(${JSON.stringify(V.wasmB64(prog.wasm.bytes))})`}, ${JSON.stringify(prog.wasm.strs || [])});\n` : '';
     return `${runtime}\n${limit}${w}async function $main($t) {\n${init}${body}\n}\nreturn $main({ c: false, p: null }).then(() => Promise.all($tasks)).catch(e => { throw e === $FAIL ? new Error('unhandled failure' + ($why ? ': ' + $why : '')) : e; });`;
   }
 

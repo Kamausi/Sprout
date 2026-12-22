@@ -136,8 +136,8 @@ for p in PROGS:
 w('\nBold: the fastest of the two languages, or within 5% of it. `words` in Sprout\'s web column is partly JavaScript: lists of strings')
 w("don't stay in WebAssembly yet.\n")
 z = bl['fib_gzip']; e = bl['exe_bytes']
-w(f"**Size.** The smallest web program, fib, is {z['sprout'] / 1000:.1f} KB of Sprout after gzip and {z['blood'] / 1000:.1f} KB of Blood. Sprout's file has the JavaScript that moves lists and")
-w(f"structs in and out, used or not; Blood's is WebAssembly alone. Native `words`: Sprout {e['sprout'] / 1000:.0f} KB, Blood {e['blood'] / 1000:.0f}, C {e['c'] / 1000:.0f}.\n")
+w(f"**Size.** The smallest web program, fib, is {z['sprout'] / 1000:.1f} KB of Sprout after gzip and {z['blood'] / 1000:.1f} KB of Blood. Sprout's file holds the JavaScript that loads it and checks")
+w(f"what it's given; Blood's is WebAssembly alone, and needs some JavaScript to load it. Native `words`: Sprout {e['sprout'] / 1000:.0f} KB, Blood {e['blood'] / 1000:.0f}, C {e['c'] / 1000:.0f}.\n")
 w('**Bugs.** Blood\'s compiler accepts all four of the bugs below. When run, it stops the overflow, the bad index and the')
 w('division with a message and a line number, and the endless loop hangs. Its contracts are checked as the program runs, not proven.')
 w('It has things Sprout doesn\'t: ownership checks with no reference counting, property tests and model checking in the')
