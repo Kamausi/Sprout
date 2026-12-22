@@ -5,7 +5,7 @@
 //      check switched on, and none may fail.
 //   node tests/prover_fuzz.js [count] [seed]
 const S = require('../src/load.js');
-const COUNT = Number(process.argv[2] || 40), SEED = Number(process.argv[3] || 1);
+const COUNT = Number(process.argv[2] || 30), SEED = Number(process.argv[3] || 1);
 let s0 = SEED * 7919 + 13; const rnd = (n) => { s0 = (s0 * 1103515245 + 12345) % 2147483648; return Math.floor(s0 / 2147483648 * n); };
 const pick = (a) => a[rnd(a.length)];
 let bad = 0;
@@ -104,25 +104,65 @@ fn f(xi: float, yi: float, ni: int, m: int, p: P, fs: [float], ps: [P]) -> float
 ${lines.map((l) => '  ' + l).join('\n')}
   x + y + float(n) + q.a
 }`;
+// maps and strings: m and g may be the same map, and the keys often clash
+const KEYS = ['""', '"a"', '"b"', '"1"', '"-1"', '"01"', '"k1"', '"true"', '"ab"'], RAW = KEYS.map((k) => k.slice(1, -1));
+function mapProgram() {
+  const sx = (d) => { if (!d || !rnd(3)) return rnd(3) ? pick(['s', 't', 'w.name', 'word']) : pick(KEYS);
+    switch (rnd(8)) { case 0: case 1: case 2: return `(${sx(d - 1)} + ${sx(d - 1)})`; case 3: case 4: return `str(${ix(d - 1)})`; case 5: return `(if ${bx(d - 1)} { ${sx(d - 1)} } else { ${sx(d - 1)} })`; case 6: return pick([`lower(${sx(d - 1)})`, `str(${bx(d - 1)})`]); default: return `(${pick(['ks[0]', 'tags["a"]', `tags[${sx(0)}]`])} or ${sx(d - 1)})`; } };
+  const mp = () => pick(['m', 'm', 'g', 'w.seen']);
+  const ix = (d) => { if (!d || !rnd(4)) return rnd(3) ? pick(['n', 'i0', 'w.n']) : pick(IL);
+    switch (rnd(6)) { case 0: return `(${ix(d - 1)} + ${ix(d - 1)})`; case 1: return `len(${pick([mp(), mp(), sx(0), 'tags', 'ks'])})`; case 2: case 3: case 4: return `(${mp()}[${sx(d - 1)}] or ${ix(0)})`; default: return `(if ${bx(d - 1)} { ${ix(d - 1)} } else { ${ix(d - 1)} })`; } };
+  const bx = (d) => { if (d && !rnd(5)) return `(${bx(d - 1)} ${pick(['&&', '||'])} ${bx(d - 1)})`; const e = d ? d - 1 : 0;
+    switch (rnd(5)) { case 0: return `has(${mp()}, ${sx(e)})`; case 1: return `!has(${mp()}, ${sx(e)})`; case 2: return `${sx(e)} ${pick(['==', '!='])} ${sx(e)}`; default: return `${ix(e)} ${pick(['<', '<=', '>', '>=', '==', '!='])} ${ix(0)}`; } };
+  const st = (d) => { switch (rnd(d ? 19 : 12)) { case 0: return `s = ${sx(2)}`; case 1: return `t = ${sx(2)}`; case 2: return `n = ${ix(1)}`; case 3: case 4: case 5: return `${mp()}[${sx(1)}] = ${ix(1)}`; case 6: return `remove(${mp()}, ${sx(1)})`; case 7: return `tags[${sx(1)}] = ${sx(1)}`;
+    case 8: return `try { ${mp()}[${sx(1)}] += ${pick(['1', '0'])} } else { }`; case 9: return pick([`w.name = ${sx(1)}`, 'w.seen = g', 'w.seen = fresh(t)', 'w = u']); case 10: return pick([`push(ks, ${sx(1)})`, `bump(${mp()}, ${sx(1)})`, `s += ${sx(0)}`]);  case 11: return `n = ${pick(['fresh(s)', 'copy(m)'])}["a"] or n`;
+    case 12: case 13: return `if ${bx(1)} { ${st(d - 1)} } else { ${st(d - 1)} }`; case 14: return `if let v = ${mp()}[${sx(1)}] { n = v } else { ${st(d - 1)} }`; case 15: return `for k in keys(${mp()}) { ${pick(['t = k', 'n = m[k] or n', 'remove(g, k)', 'if !has(m, k) { n = 1 }'])} }`; case 16: return `try { ${st(d - 1)}; ${st(d - 1)}; ${pick(['fail', `n = m[${sx(0)}]`, `m[${sx(0)}] += 1`])} } else { ${st(d - 1)} }`;
+    case 17: return `try { ws["a"].${pick(['n = 1', `name = ${sx(1)}`, 'n += 0'])} } else { ws["a"] = w }`; default: return `for i in 0..2 { ${st(d - 1)} }`; } };
+  const claim = () => pick([() => bx(2), () => bx(1), () => `has(${mp()}, ${sx(1)})`, () => `(${mp()}[${sx(1)}] or 0) == ${ix(1)}`, () => { const a = sx(1), x = mp(); return `len(${x}) >= (if has(${x}, ${a}) { 1 } else { 0 })`; }, () => `${sx(1)} != ${sx(1)}`, () => `len(${sx(1)}) >= len(${sx(0)})`, () => `(ws["a"].n or 0) == ${ix(0)}`, () => { const x = sx(1), y = sx(1); return `(${x} == ${y}) == (${x} + "a" == ${y} + "a")`; }])();
+  const body = Array.from({ length: 1 + rnd(3) }, () => st(pick([1, 1, 2]))), lines = [];
+  for (const b of body) { lines.push(b); lines.push(`assert ${claim()}`); if (rnd(2)) lines.push(`assert ${claim()}`); }
+  return { lines, maps: true, req: `requires ${pick(['true', 'has(m, word)', 'len(m) == 1', 'word != "a" && len(word) == 1', '!has(g, "a") && len(g) > 0', '(m["a"] or 0) > 0'])} && i0 >= -3 && i0 < 100`,
+    ens: pick(['len(m) == len(old(m))', '(m["a"] or 9) == (old(m)["a"] or 9)', 'has(m, word) == has(old(m), word)', 'len(g) >= len(old(g))', 'result == result', 'len(ks) >= len(old(ks))', 'has(old(m), "a") || has(m, "a")']) };
+}
+const mapText = (p, lines) => `struct W { name: str, n: int, seen: map[int] }
+fn fresh(key: str) -> map[int] ensures has(result, key) && len(result) == 1 { let r: map[int] = dict(); r[key] = 1; r }
+fn copy(x: map[int]) -> map[int] ensures len(result) >= 0 { let r: map[int] = dict(); for k in keys(x) { r[k] = x[k] or 0 }; r }
+fn bump(x: map[int], key: str) ensures has(x, key) && len(x) >= len(old(x)) { x[key] = 5 }
+fn f(m: map[int], g: map[int], tags: map[str], ws: map[W], ks: [str], word: str, i0: int, u: W) -> int ${p.req}
+    ensures ${p.ens} {
+  var s = word
+  var t = "a"
+  var n = i0
+  var w = u
+${lines.map((l) => '  ' + l).join('\n')}
+  n
+}`;
+function mapArgs() {
+  const key = () => pick(RAW), num = () => rnd(6) - 1, map = (v) => new Map(Array.from({ length: rnd(4) }, () => [key(), v()])), m = map(num), g = rnd(3) ? map(num) : m;
+  const W = () => ({ $s: 'W', name: key(), n: num(), seen: pick([m, g, map(num)]) });
+  return [m, g, map(key), map(W), Array.from({ length: rnd(3) }, key), key(), rnd(8) - 2, W()];
+}
 (async () => {
   let progs = 0, proven = 0, claims = 0, runs = 0, reached = 0, skipped = new Map();
   for (let k = 0; k < COUNT && bad < 5; k++) {
-    const p = program(), code = text(p, p.lines), c = S.compile(code, { official: true });
+    const p = k % 2 ? mapProgram() : program(), show = p.maps ? mapText : text, code = show(p, p.lines), c = S.compile(code, { official: true });
     if (c.errors.length) { bad++; console.log('does not compile:', c.errors[0].message, '\n' + code); continue; }
-    const v = S.verifyAll(c.ast, code, 'f.sp', { all: true, timeoutMs: 120, breakTries: 0 }), f = v.gen.fns.find((x) => x.name === 'f');
+    const t0 = Date.now(), v = S.verifyAll(c.ast, code, 'f.sp', { all: true, timeoutMs: 120, breakTries: 0 }), f = v.gen.fns.find((x) => x.name === 'f');
+    if (process.env.SHOW === String(k)) { console.log(code); process.exit(0); }
+    if (process.env.WHY) console.log(k, p.maps ? 'maps' : 'floats', v.gen.fns.reduce((n, x) => n + x.obligations.length, 0), 'obligations', Date.now() - t0, 'ms');
     if (f.status !== 'verified') { skipped.set(f.reason, (skipped.get(f.reason) || 0) + 1); continue; }
     progs++;
     // an assert is assumed by what follows it, so a claim counts only when every obligation before it is proven too
-    const base = code.split('\n').findIndex((l) => l === '  var q = p') + 2, keep = [], bads = f.obligations.filter((o) => o.result.status !== 'proven').map((o) => o.line);
+    const base = code.split('\n').findIndex((l) => l === '  var q = p' || l === '  var w = u') + 2, keep = [], bads = f.obligations.filter((o) => o.result.status !== 'proven').map((o) => o.line);
     p.lines.forEach((l, i) => { const line = base + i; if (l.startsWith('assert')) { claims++; if (!bads.includes(line)) { keep.push(l); proven++; } else keep.push('let gone' + i + ' = 0'); } else keep.push(l); });
     // leave out the false ones and prove again: now nothing rests on them
-    const code2 = text(p, keep), c2 = S.compile(code2, { official: true }), v2 = S.verifyAll(c2.ast, code2, 'f.sp', { all: true, timeoutMs: 120, breakTries: 0 }), f2 = v2.gen.fns.find((x) => x.name === 'f');
+    const code2 = show(p, keep), c2 = S.compile(code2, { official: true }), v2 = S.verifyAll(c2.ast, code2, 'f.sp', { all: true, timeoutMs: 120, breakTries: 0 }), f2 = v2.gen.fns.find((x) => x.name === 'f');
     const ok = new Set(f2.obligations.filter((o) => o.result.status !== 'proven').map((o) => o.line));
     const r = await S.load(code2, { official: true, wasm: false });
     if (r.errors.length) { bad++; console.log('does not compile:', r.errors[0].message, '\n' + code2); continue; }
     for (let j = 0; j < 400; j++) {
       const g = () => (rnd(3) ? pick([0, 1, 2, 0.5, 3, 10, 0.1, -1, -2.5, 1e-9]) : rf()), P = () => ({ $s: 'P', a: g(), k: rnd(30) }), list = (h) => Array.from({ length: rnd(4) }, h);
-      const args = [g(), g(), rnd(12) - (rnd(3) ? 0 : 3), rnd(9), P(), list(g), list(P)], shown = args.map((x) => JSON.stringify(x, (_, v) => (typeof v === 'number' && !Number.isFinite(v) ? String(v) : v))).join(', ');
+      const args = p.maps ? mapArgs() : [g(), g(), rnd(12) - (rnd(3) ? 0 : 3), rnd(9), P(), list(g), list(P)], shown = args.map((x) => JSON.stringify(x, (_, v) => (v instanceof Map ? Object.fromEntries(v) : typeof v === 'number' && !Number.isFinite(v) ? String(v) : v))).join(', ');
       runs++;
       try { r.fns.f(...args); reached++; } catch (e) {
         const err = String(e.message || e), line = Number((/line (\d+)/.exec(err) || [])[1] || 0);

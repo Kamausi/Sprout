@@ -1,0 +1,181 @@
+  ✓  count: 4 obligations proven, and it always terminates
+  ✓  put: 3 obligations proven, and it always terminates
+  ✓  drop: 1 obligation proven, and it always terminates
+  ✓  pair: 3 obligations proven, and it always terminates
+  ✓  missing: 7 obligations proven, and it always terminates
+  ✓  cells: 3 obligations proven, and it always terminates
+  ✓  total_is_free: 1 obligation proven, and it always terminates
+  ✓  lookup: 4 obligations proven, and it always terminates
+  ✓  birthday: 12 obligations proven, and it always terminates
+  ✓  greet: 1 obligation proven, and it always terminates
+error: can't prove `ensures m[a] == 1` of 'overwrites'
+  --> maps.sp:60:52
+   |
+59 | # These are false.
+60 | fn overwrites(m: map[int], a: str, b: str) ensures m[a] == 1 { m[a] = 1; m[b] = 2 }
+   |                                                    ^
+   = help: counterexample: m = {}, a = "a", b = "a"
+error: can't prove this key is in the map (contracts may only read keys that are there)
+  --> maps.sp:61:45
+   |
+60 | fn overwrites(m: map[int], a: str, b: str) ensures m[a] == 1 { m[a] = 1; m[b] = 2 }
+61 | fn shared(a: map[int], b: map[int]) ensures a["x"] == 1 { a["x"] = 1; remove(b, "x") }
+   |                                             ^
+   = help: counterexample: a = {}, b = {}
+error: can't prove `ensures len(m) > len(old(m))` of 'grows'
+  --> maps.sp:62:41
+   |
+61 | fn shared(a: map[int], b: map[int]) ensures a["x"] == 1 { a["x"] = 1; remove(b, "x") }
+62 | fn grows(m: map[int], key: str) ensures len(m) > len(old(m)) { m[key] = 0 }
+   |                                         ^^^
+   = help: counterexample: m = {"": 0}, key = ""
+error: can't prove this key is in the map (contracts may only read keys that are there)
+  --> maps.sp:63:50
+   |
+62 | fn grows(m: map[int], key: str) ensures len(m) > len(old(m)) { m[key] = 0 }
+63 | fn absent(m: map[int], key: str) -> int requires m[key] > 0 { m[key] or 0 }
+   |                                                  ^
+   = help: counterexample: m = {}, key = ""
+error: can't prove `ensures len(m) == len(old(m))` of 'after_loop'
+  --> maps.sp:64:36
+   |
+63 | fn absent(m: map[int], key: str) -> int requires m[key] > 0 { m[key] or 0 }
+64 | fn after_loop(m: map[int]) ensures len(m) == len(old(m)) { for i in 0..3 { m[str(i)] = i } }
+   |                                    ^^^
+   = help: counterexample: m = {… (1 key)}
+error: can't prove `ensures len(m) == len(old(m))` of 'after_keys'
+  --> maps.sp:65:36
+   |
+64 | fn after_loop(m: map[int]) ensures len(m) == len(old(m)) { for i in 0..3 { m[str(i)] = i } }
+65 | fn after_keys(m: map[int]) ensures len(m) == len(old(m)) { for k in keys(m) { remove(m, k) } }
+   |                                    ^^^
+   = help: possible counterexample (forall/exists make this one hard to confirm): m = {… (1 key)}
+error: can't prove `assert has(m, k)`
+  --> maps.sp:66:85
+   |
+65 | fn after_keys(m: map[int]) ensures len(m) == len(old(m)) { for k in keys(m) { remove(m, k) } }
+66 | fn still_there(m: map[int], gone: str) { for k in keys(m) { remove(m, gone); assert has(m, k) } }
+   |                                                                                     ^^^
+   = help: possible counterexample (forall/exists make this one hard to confirm): m = {… (1 key)}, gone = ""
+error: this addition can overflow: its result might not fit in a 64-bit int
+  --> maps.sp:67:62
+   |
+66 | fn still_there(m: map[int], gone: str) { for k in keys(m) { remove(m, gone); assert has(m, k) } }
+67 | fn added(m: map[int], key: str) requires len(m) == 1 { try { m[key] += 1 } else { }; assert (m[key] or 0) != 0 }
+   |                                                              ^
+   = help: counterexample: m = {"": 9223372036854775807}, key = ""
+error: can't prove `assert (m[key] or 0) != 0`
+  --> maps.sp:67:93
+   |
+66 | fn still_there(m: map[int], gone: str) { for k in keys(m) { remove(m, gone); assert has(m, k) } }
+67 | fn added(m: map[int], key: str) requires len(m) == 1 { try { m[key] += 1 } else { }; assert (m[key] or 0) != 0 }
+   |                                                                                             ^
+   = help: counterexample: m = {"": -1}, key = ""
+error: can't prove `assert (m[key] or 0) != 0`
+  --> maps.sp:67:93
+   |
+66 | fn still_there(m: map[int], gone: str) { for k in keys(m) { remove(m, gone); assert has(m, k) } }
+67 | fn added(m: map[int], key: str) requires len(m) == 1 { try { m[key] += 1 } else { }; assert (m[key] or 0) != 0 }
+   |                                                                                             ^
+   = help: counterexample: m = {… (1 key)}, key = ""
+error: can't prove `ensures len(m) == len(old(m)) - 1` of 'removed'
+  --> maps.sp:68:43
+   |
+67 | fn added(m: map[int], key: str) requires len(m) == 1 { try { m[key] += 1 } else { }; assert (m[key] or 0) != 0 }
+68 | fn removed(m: map[int], key: str) ensures len(m) == len(old(m)) - 1 { remove(m, key) }
+   |                                           ^^^
+   = help: counterexample: m = {}, key = ""
+error: can't prove `ensures (m[key] or 0) == (old(m)[key] or 0)` of 'unchanged'
+  --> maps.sp:69:45
+   |
+68 | fn removed(m: map[int], key: str) ensures len(m) == len(old(m)) - 1 { remove(m, key) }
+69 | fn unchanged(m: map[int], key: str) ensures (m[key] or 0) == (old(m)[key] or 0) { m[key] = 3 }
+   |                                             ^
+   = help: counterexample: m = {}, key = ""
+error: can't prove `ensures str(i) != "7"` of 'seven'
+  --> maps.sp:70:26
+   |
+69 | fn unchanged(m: map[int], key: str) ensures (m[key] or 0) == (old(m)[key] or 0) { m[key] = 3 }
+70 | fn seven(i: int) ensures str(i) != "7" { }
+   |                          ^^^
+   = help: possible counterexample (strings and maps can make one hard to confirm): i = 7
+error: can't prove `ensures str(x) == str(y)` of 'same_text'
+  --> maps.sp:71:58
+   |
+70 | fn seven(i: int) ensures str(i) != "7" { }
+71 | fn same_text(x: float, y: float) requires x == y ensures str(x) == str(y) { }
+   |                                                          ^^^
+   = help: possible counterexample (strings and maps can make one hard to confirm): x = 1e-323, y = 1e-323
+error: can't prove `ensures a == c` of 'joined'
+  --> maps.sp:72:75
+   |
+71 | fn same_text(x: float, y: float) requires x == y ensures str(x) == str(y) { }
+72 | fn joined(a: str, b: str, c: str, d: str) requires a + b == c + d ensures a == c { }
+   |                                                                           ^
+   = help: possible counterexample (strings and maps can make one hard to confirm): a = "", b = "", c = "a", d = "a"
+  ✓  itself: 1 obligation proven, and it always terminates
+error: can't prove `assert len(m) == 0`
+  --> maps.sp:74:86
+   |
+73 | fn itself(m: map[int]) -> map[int] ensures len(result) == len(m) { m }
+74 | fn aliased(m: map[int]) requires len(m) == 0 { let n = itself(m); n["a"] = 1; assert len(m) == 0 }
+   |                                                                                      ^^^
+   = help: counterexample: m = {}
+error: can't prove `assert len(m["a"]) == 0`
+  --> maps.sp:78:10
+   |
+77 |   push(xs, 1)
+78 |   assert len(m["a"]) == 0
+   |          ^^^
+   = help: counterexample: m = {"a": ?}
+error: this addition can overflow: its result might not fit in a 64-bit int
+  --> maps.sp:81:59
+   |
+80 | fn risky(m: map[int]) -> int <fails> { if len(m) > 3 { fail }; 1 }
+81 | fn not_missing(m: map[int], key: str) { if let v = m[key] + risky(m) { } else { assert !has(m, key) } }
+   |                                                           ^
+   = help: counterexample: m = {"": -1}, key = ""
+error: can't prove `assert !has(m, key)`
+  --> maps.sp:81:88
+   |
+80 | fn risky(m: map[int]) -> int <fails> { if len(m) > 3 { fail }; 1 }
+81 | fn not_missing(m: map[int], key: str) { if let v = m[key] + risky(m) { } else { assert !has(m, key) } }
+   |                                                                                        ^
+   = help: counterexample: m = {"": 0}, key = ""
+     note: calls 'risky', which has no ensures, so the prover knows nothing about its result
+error: can't prove `assert has(m, "a")`
+  --> maps.sp:83:48
+   |
+82 | var title = "a"
+83 | fn retitle(m: map[int]) { m[title] = 1; assert has(m, "a") }
+   |                                                ^^^
+   = help: possible counterexample (strings and maps can make one hard to confirm): m = {}
+error: can't prove `assert len(ks) == 0 || has(m, ks[0] or "")`
+  --> maps.sp:84:86
+   |
+83 | fn retitle(m: map[int]) { m[title] = 1; assert has(m, "a") }
+84 | fn listed_before(m: map[int], gone: str) { let ks = keys(m); remove(m, gone); assert len(ks) == 0 || has(m, ks[0] or "") }
+   |                                                                                      ^^^
+   = help: possible counterexample (forall/exists make this one hard to confirm): m = {"a": 0}, gone = "a"
+error: can't prove `assert len(m) == 0`
+  --> maps.sp:86:70
+   |
+85 | fn add_one(m: map[int]) { m["new"] = 1 }
+86 | fn after_call(m: map[int]) requires len(m) == 0 { add_one(m); assert len(m) == 0 }
+   |                                                                      ^^^
+   = help: counterexample: m = {}
+error: can't prove `assert s != "a"`
+  --> maps.sp:87:53
+   |
+86 | fn after_call(m: map[int]) requires len(m) == 0 { add_one(m); assert len(m) == 0 }
+87 | fn ending(s: str) requires s + "b" == "ab" { assert s != "a" }
+   |                                                     ^
+   = help: possible counterexample (strings and maps can make one hard to confirm): s = "a"
+error: can't prove `assert str(i) != "1" || "01" == "1"`
+  --> maps.sp:88:44
+   |
+87 | fn ending(s: str) requires s + "b" == "ab" { assert s != "a" }
+88 | fn padded(i: int) requires i == 1 { assert str(i) != "1" || "01" == "1" }
+   |                                            ^^^
+   = help: possible counterexample (strings and maps can make one hard to confirm): i = 1
+46 proven, 15 with counterexamples, 9 unknown. 32 of 32 checked always terminate. 13 contract clauses proven for every caller, so `--verify` builds skip their runtime checks.

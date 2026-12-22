@@ -16,13 +16,18 @@
 // <fails> function) carry no obligations, since ensures describes successful returns.
 // Proofs are partial correctness: they don't show that loops terminate.
 //
-// The verifiable fragment is ints, bools, floats, structs of those, and arrays of any of them:
+// The verifiable fragment is ints, bools, floats, strings, structs of those, and arrays and maps of any of them:
 // arithmetic, comparisons, if/else, while/for loops, calls, inout, asserts, `xs[i]`, `len`,
 // `push`, `pop`, `sort`, `array(n, v)`, `for x in xs`, `or` and `try`. Specs can say
 // `forall i in lo..hi: ...`, `exists i in lo..hi: ...` and `old(e)` (e as it was when the
-// function started). Anything else (maps, enums, function values) makes the function "not
-// verified yet", and its contracts stay runtime checks. Strings are passed over when nothing
-// can go wrong in them. Nothing is ever skipped that could write, fail or break a contract.
+// function started). Anything else (enums, function values) makes the function "not
+// verified yet", and its contracts stay runtime checks. Nothing is ever skipped that could
+// write, fail or break a contract.
+//
+// A string is a number too: equal strings have equal numbers, and each string written in the
+// program has one of its own. What `+`, `str` and `len` mean is told by facts (see `axioms`).
+// A map is kept like an array whose index is a string, with one more element per key: whether
+// it's there.
 //
 // Floats are in src/floatfacts.js. A struct is a value: { s: name, f: { field: term or struct } },
 // with null for a field the prover can't follow. An array of structs is one array per field.
@@ -79,8 +84,11 @@
       const isStruct = (t) => !!t && t.k === 'struct' && structs.has(t.name);
       const isScalar = (t) => isIntLike(t) || (!!t && t.k === 'float');
       const isArr = (t) => !!t && t.k === 'arr' && isVal(t.of);
-      const isVal = (t) => isScalar(t) || isArr(t) || isStruct(t);
-      const notArr = (t, n, what) => no(`${what} is ${V.showType(t)}; only int, bool, float, structs and arrays of them are verifiable yet`, n);
+      const isStr = (t) => !!t && t.k === 'str';
+      const isMap = (t) => !!t && t.k === 'map' && isVal(t.of);
+      const isRef = (t) => isArr(t) || isMap(t);
+      const isVal = (t) => isScalar(t) || isStr(t) || isRef(t) || isStruct(t);
+      const notArr = (t, n, what) => no(`${what} is ${V.showType(t)}; only int, bool, float, str, structs, and arrays and maps of them are verifiable yet`, n);
       const fieldsOf = (t) => structs.get(t.name).fields;
 
       // ---- floats: the numbers this function and the contracts it relies on mention
@@ -113,7 +121,7 @@
         if (isStruct(t)) return { s: t.name, f: Object.fromEntries(fieldsOf(t).map((fl) => [fl.name, unknown(fl.type, name + '.' + fl.name, st, start)])) };
         if (t.k === 'float') return F.fresh(name);
         const v = declare(sym(name), t.k === 'bool' ? 'Bool' : 'Int');
-        if (t.k === 'int') st.pc.push(inRange(v)); else if (start && t.k === 'arr') st.pc.push(`(<= ${v} 0)`);   // any of the caller's arrays may be the same one
+        if (t.k === 'int') st.pc.push(inRange(v)); else if (start && isRef(t)) st.pc.push(`(<= ${v} 0)`);   // any of the caller's arrays may be the same one
         return v;
       }
       const hidden = (v, t) => (v === null ? holdsArrays(t) : isObj(v) ? fieldsOf(t).some((fl) => hidden(v.f[fl.name], fl.type)) : false);
@@ -127,6 +135,68 @@
       let curClause = null, instDepth = 0;
       const heap0 = { e: 0, w: [], l: [] };
       const epoch = (x) => { x.apps = []; x.lapps = []; epochs.push(x); return { e: epochs.length - 1, w: [], l: [] }; };
+      // ---- strings
+      const lits = new Map([['', '0']]);
+      const lit = (x) => { if (!lits.has(x)) lits.set(x, String(lits.size)); return lits.get(x); };
+      const litOf = (t) => { for (const [x, n] of lits) if (n === t) return x; return null; };
+      const strs = { kind: 'strs', apps: [], lapps: [] }; epochs.push(strs);     // len(s) and str(n), one value per string or number
+      const joins = [], strMemo = new Map(), strSyms = new Set();
+      const strSym = (name) => { const v = declare(sym('s:' + name), 'Int'); strSyms.add(v); return v; };
+      const strApp = (tag, i, fact) => app(strs.apps, tag + i, () => { const s = strSym(tag); if (fact) divDefs.push({ q: s, r: s, fact: fact(s) }); return { r: '0', i, tag, s }; }).s;
+      function strLen(t) {
+        const x = litOf(t); if (x !== null) return String(x.length);
+        const j = joins.find((y) => y.r === t);
+        return strApp('slen', t, j && ((s) => `(= ${s} (+ ${strLen(j.a)} ${strLen(j.b)}))`));
+      }
+      function strJoin(a, b) {
+        const x = litOf(a), y = litOf(b);
+        if (x !== null && y !== null) return lit(x + y);
+        if (x === '') return b; if (y === '') return a;
+        let j = joins.find((z) => z.a === a && z.b === b);
+        if (!j) joins.push(j = { r: strSym('join'), a, b });
+        return j.r;
+      }
+      const strInt = (t) => (isNum(t) ? lit(t.replace(/[() ]/g, '')) : strApp('strof', t));
+      // a pure function of strings and ints, known only to give the same answer each time
+      const strFn = (n, args, bool) => { const key = [n, ...args].join(' '); if (!strMemo.has(key)) { const v = strSym(n); if (bool) decls.set(v, 'Bool'); strMemo.set(key, v); } return strMemo.get(key); };
+      function strFacts(has, add) {
+        for (let grew = true, seen = new Set(); grew;) {
+          grew = false;
+          for (const j of joins) if (!seen.has(j) && has(j.r)) {
+            seen.add(j); grew = true;
+            const xa = litOf(j.a), xb = litOf(j.b);
+            for (const [x, n] of [...lits]) {      // equal to a string in the program: then the rest of it is known too
+              if (xa !== null) add(x.startsWith(xa) ? `(= (= ${j.r} ${n}) (= ${j.b} ${lit(x.slice(xa.length))}))` : `(distinct ${j.r} ${n})`);
+              if (xb !== null) add(x.endsWith(xb) ? `(= (= ${j.r} ${n}) (= ${j.a} ${lit(x.slice(0, x.length - xb.length))}))` : `(distinct ${j.r} ${n})`);
+            }
+            for (const k of seen) if (k !== j) {
+              const a = eq(j.a, k.a), b = eq(j.b, k.b), both = `(= ${j.r} ${k.r})`;
+              add(`(=> (and ${a} ${b}) ${both})`); add(`(=> (and ${both} ${a}) ${b})`); add(`(=> (and ${both} ${b}) ${a})`);
+            }
+          }
+        }
+        for (const a of strs.apps) if (has(a.s)) {
+          if (a.tag === 'slen') { add(`(and (<= 0 ${a.s}) (<= ${a.s} ${MAX_LEN}))`); for (const [x, n] of lits) add(x === '' ? `(= (= ${a.i} 0) (= ${a.s} 0))` : `(=> (= ${a.i} ${n}) (= ${a.s} ${x.length}))`); }
+          else {      // str of an int: a different one for each
+            for (const [x, n] of lits) add(/^(0|-?[1-9]\d*)$/.test(x) ? `(= (= ${a.s} ${n}) (= ${a.i} ${bv(x)}))` : `(distinct ${a.s} ${n})`);
+            for (const b of strs.apps) if (b !== a && b.tag === a.tag && has(b.s)) add(`(=> (= ${a.s} ${b.s}) ${eq(a.i, b.i)})`);
+          }
+        }
+      }
+      // ---- maps: the value at a key, and whether the key is there
+      const HAS = 'map.has:bool';
+      const hasKey = (h, r, k) => read(h, r, k, HAS);
+      const keyRead = (h, r, k, t) => readEl(h, r, k, t, 'map' + (isStruct(t) ? '.' + t.name : ''));
+      function keyWrite(h, r, k, t, v) {
+        const n = lenRead(h, r), had = hasKey(h, r, k);
+        writeEl(h, r, k, t, v, 'map' + (isStruct(t) ? '.' + t.name : ''));
+        h.w.push([r, k, 'true', HAS]);
+        if (had !== 'true') h.l.push([r, `(ite ${had} ${n} (+ ${n} 1))`]);
+      }
+      // an element of either: is it there, and what is it
+      const there = (h, t, r, i) => (isMap(t) ? hasKey(h, r, i) : inBounds(h, r, i));
+      const elRead = (h, t, r, i) => (isMap(t) ? keyRead : readEl)(h, r, i, t.of);
+      const elWrite = (h, t, r, i, v) => (isMap(t) ? keyWrite : writeEl)(h, r, i, t.of, v);
       const isNum = (t) => /^(\(- )?\d+\)?$/.test(t);
       const apart = new Set();   // pairs of references known to differ (a new array and what existed)
       const eq = (a, b) => (a === b ? 'true' : isNum(a) && isNum(b) ? 'false' : apart.has(a + ' ' + b) ? 'false' : `(= ${a} ${b})`);
@@ -162,7 +232,7 @@
         const E = epochs[e];
         if (E.kind === 'choice') return `(ite ${E.cond} ${read(E.a, r, i, tag)} ${read(E.b, r, i, tag)})`;
         if (E.kind === 'fill') { const v = E.values.get(tag), old = read(E.prev, r, i, tag); return v === undefined ? old : `(ite (= ${r} ${E.ref}) ${v} ${old})`; }
-        if (!watching) indexTerms.add(i);
+        if (!watching && !tag.startsWith('map')) indexTerms.add(i);
         const a = app(E.apps, r + '|' + i + '|' + tag, () => ({ r, i, tag, s: tag.endsWith(':float') ? F.fresh('h') : declare(sym('h'), tag.endsWith(':bool') ? 'Bool' : 'Int') }));
         if (E.kind === 'start') return a.s;
         const changed = E.W === null ? 'true' : anyEq(r, E.W);
@@ -222,6 +292,9 @@
             }
           }
         }
+        strFacts(has, (x) => { out.push(x); text += x; });
+        for (const d of divDefs) if (!out.includes(d.fact) && has(d.q)) { out.push(d.fact); text += d.fact; }
+        strFacts(has, (x) => { if (!out.includes(x)) { out.push(x); text += x; } });
         pull();
         const n0 = out.length;
         for (const E of epochs) {
@@ -230,7 +303,7 @@
             const a = apps[x];
             if (a.tag.endsWith(':int')) out.push(inRange(a.s));
             // an array found inside one of the caller's arrays, before any change, is the caller's too
-            if (a.tag.endsWith(':arr') && E.kind === 'start') out.push(`(=> (<= ${a.r} 0) (<= ${a.s} 0))`);
+            if (/:(arr|map)$/.test(a.tag) && E.kind === 'start') out.push(`(=> (<= ${a.r} 0) (<= ${a.s} 0))`);
             for (let y = 0; y < x; y++) {
               const b = apps[y]; if (a.tag !== b.tag) continue;
               const c1 = eq(a.r, b.r), c2 = eq(a.i, b.i);
@@ -238,6 +311,13 @@
               out.push(`(=> (and ${c1} ${c2}) (= ${a.s} ${b.s}))`);
             }
           }
+          // a map with a key in it isn't empty, and one with two different keys has at least two
+          const keys = apps.filter((a) => a.tag === HAS);
+          for (const l of lapps) keys.forEach((a, x) => {
+            const same = eq(a.r, l.r); if (same === 'false') return;
+            out.push(`(=> (and ${same} ${a.s}) (>= ${l.s} 1))`);
+            for (const b of keys.slice(0, x)) { const c = eq(b.r, l.r), d = eq(a.i, b.i); if (c !== 'false' && d !== 'true') out.push(`(=> (and ${same} ${c} ${a.s} ${b.s} (not ${d})) (>= ${l.s} 2))`); }
+          });
           for (let x = 0; x < lapps.length; x++) {
             const a = lapps[x]; out.push(`(and (<= 0 ${a.s}) (<= ${a.s} ${MAX_LEN}))`);
             for (let y = 0; y < x; y++) { const b = lapps[y], c = eq(a.r, b.r); if (c !== 'false') out.push(`(=> ${c} (= ${a.s} ${b.s}))`); }
@@ -257,18 +337,32 @@
           kind, clause: clause || extra.clause || null, line: extra.line || (clause && clause.line), col: extra.col || (clause && clause.col),
           text: extra.text || (clause && clause.text), callee: extra.callee,
           pc: [...ax, ...st.pc], phi, decls: new Map(decls), watch, quantified: quants.some((q) => ax.join(' ').includes(q.q) || phi.includes(q.q)), plain: [...ax.plain, ...st.pc], calc: F.calc, landmarks: F.landmarks,
+          strings: new Map([...lits].map(([x, n]) => [n, x])), loose: looseness([phi, ...ax, ...st.pc]),
           rounded: [phi, ...ax, ...st.pc].some((x) => /\|fl:(float|sum|product|quotient|rest|sqrt|log|exp|sin|cos|tan|atan2|pow|floor|round|int)\./.test(x)),
         });
       }
+      // What a counterexample may get wrong here: 'strings', since only some facts about them are known, or
+      // 'sizes', when a map may have been given more keys than its length (see `fits` in smt.js).
+      function looseness(all) {
+        const used = new Set(all.flatMap(symsOf)), keyed = (E) => E.apps.some((a) => a.tag === HAS && used.has(a.s));
+        if ([...used].some((x) => strSyms.has(x))) return 'strings';
+        if (epochs.some((E) => E.kind === 'havoc' && keyed(E))) return 'strings';
+        return epochs.some(keyed) ? 'sizes' : null;
+      }
       function watchList(st, result) {
         const w = [];
-        const show = (name, v, t) => { for (const [n, x, lt] of leaves(v, t, name)) if (isScalar(lt)) w.push([(lt.k === 'float' ? '~' : '') + n, x, lt.k]); };
+        const show = (name, v, t) => { for (const [n, x, lt] of leaves(v, t, name)) if (isScalar(lt) || isStr(lt)) w.push([(lt.k === 'float' ? '~' : lt.k === 'str' ? '$' : '') + n, x, lt.k]); };
         for (const p of params) if (st.init.has(p.rec)) for (const [n, r, t] of leaves(st.init.get(p.rec), p.rec.type, p.name)) {
+          if (isMap(t)) {      // its size and the keys something was asked about
+            watching = true; w.push([n + '%len', lenRead(heap0, r), 'int']);
+            epochs[0].apps.filter((a) => a.tag === HAS && a.r === r).slice(0, 6).forEach((a, k) => { w.push([`$${n}%${k}.key`, a.i, 'str'], [`${n}%${k}.has`, a.s, 'bool']); if (isScalar(t.of) || isStr(t.of)) show(`${n}%${k}.val`, keyRead(heap0, r, a.i, t.of), t.of); });
+            watching = false; continue;
+          }
           if (!isArr(t)) { show(n, r, t); continue; }
           // the array as it was passed in: its length and first few elements
           watching = true;
           w.push([n + '.len', lenRead(heap0, r), 'int']);
-          if (isScalar(t.of)) for (let k = 0; k < 6; k++) show(`${n}.${k}`, readEl(heap0, r, String(k), t.of), t.of);
+          if (isScalar(t.of) || isStr(t.of)) for (let k = 0; k < 6; k++) show(`${n}.${k}`, readEl(heap0, r, String(k), t.of), t.of);
           watching = false;
         }
         if (result && f.sig && f.sig.ret && isVal(f.sig.ret)) show('result', result, f.sig.ret);
@@ -288,12 +382,14 @@
         switch (e.kind) {
           case 'Num': return e.isFloat || (e.ty && e.ty.k === 'float') ? F.lit(Number(e.value)) : bv(e.raw || e.value);
           case 'Bool': return e.value ? 'true' : 'false';
+          case 'Str': return lit(e.value);
           case 'Ident': {
             if (e.constPI) return F.lit(Math.PI);
             if (e.constInt) return bv(e.constInt);
             const rec = e.rec;
             if (!rec || rec.kind) no(`'${e.name}' as a value isn't verifiable`, e);
             if (!isVal(rec.type)) notArr(rec.type, e, `'${e.name}'`);
+            if (!st.env.has(rec) && isStr(rec.type)) return strSym(e.name);     // a global string: any string at all
             if (!st.env.has(rec)) no(rec.global ? `'${e.name}' is a global; only locals and parameters are verifiable yet` : `'${e.name}' isn't something the prover can follow yet`, e);
             return st.env.get(rec);
           }
@@ -327,6 +423,7 @@
               if ('+-*/%'.includes(e.op)) return F.bin(e.op, a, b);
               no(`'${e.op}' on floats isn't verifiable yet`, e);
             }
+            if (isStr(lt) && isStr(rt) && ['+', '==', '!='].includes(e.op)) { const a = ev(e.l, st), b = ev(e.r, st); return e.op === '+' ? strJoin(a, b) : e.op === '==' ? eq(a, b) : `(not ${eq(a, b)})`; }
             if (!isIntLike(lt) || !isIntLike(rt)) no(`'${e.op}' on ${V.showType(isIntLike(lt) ? rt : lt)} isn't verifiable yet`, e);
             const a = ev(e.l, st), b = ev(e.r, st);
             switch (e.op) {
@@ -347,12 +444,12 @@
           }
           case 'Call': return call(e, st);
           case 'Index': {
-            if (!isArr(e.obj.ty)) notArr(e.obj.ty, e.obj, 'indexing');
-            const r = held(e.obj, st), i = ev(e.idx, st), h = heapOf(e.obj, st), ok = inBounds(h, r, i);
-            if (st.spec && !st.inOr) oblige('spec-index', null, st, `(=> (and ${(st.guards || []).join(' ')} true) ${ok})`, { line: e.line, col: e.col, text: 'this index', clause: curClause });
+            if (!isRef(e.obj.ty)) notArr(e.obj.ty, e.obj, 'indexing');
+            const r = held(e.obj, st), i = ev(e.idx, st), h = heapOf(e.obj, st), ok = there(h, e.obj.ty, r, i);
+            if (st.spec && !st.inOr) oblige('spec-index', null, st, `(=> (and ${(st.guards || []).join(' ')} true) ${ok})`, { line: e.line, col: e.col, text: isMap(e.obj.ty) ? 'this key' : 'this index', clause: curClause });
             else if (!st.spec || st.inOr) { tryFail(st, `(not ${ok})`); st.pc.push(ok); if (st.failConds) st.failConds.push(ok); }   // the success path continues in bounds
-            indexTerms.add(i);
-            return readEl(h, r, i, e.obj.ty.of);
+            if (isArr(e.obj.ty)) indexTerms.add(i);
+            return elRead(h, e.obj.ty, r, i);
           }
           case 'Array': {
             if (st.spec) no('array literals in contracts aren\'t verifiable yet', e);
@@ -430,7 +527,7 @@
             return ite(c, a, b);
           }
         }
-        return no(`${e.kind === 'Str' ? 'strings' : e.kind === 'Index' ? 'indexing' : e.kind === 'Or' ? "'or'" : e.kind} isn't verifiable yet`, e);
+        return no(`${e.kind === 'Index' ? 'indexing' : e.kind === 'Or' ? "'or'" : e.kind} isn't verifiable yet`, e);
       }
       // old(xs)[i] and len(old(xs)) read the list as it was. A list is known by its name here, so one that
       // comes out of old(...) must be read right there: anywhere else it would be read as it is now.
@@ -455,11 +552,12 @@
       // An expression of a type the prover can't hold, such as a string. Its value isn't needed; all
       // that matters is that it can't write, fail or break a contract. Anything else is refused.
       function pass(e, st) {
-        if (isVal(e.ty)) { ev(e, st); return; }
+        if (isVal(e.ty) && !isStr(e.ty)) { ev(e, st); return; }
         if (e.kind === 'Str' || (e.kind === 'Ident' && e.rec && !e.rec.kind)) return;
         if (e.kind === 'Bin' && ['+', '==', '!='].includes(e.op)) { pass(e.l, st); pass(e.r, st); return; }
         if (e.kind === 'Field' && e.obj.ty && isStruct(e.obj.ty)) { ev(e.obj, st); return; }
         if (e.kind === 'Call' && e.callee.builtin && ['str', 'trim', 'lower', 'upper', 'replace', 'char'].includes(e.callee.name)) { for (const a of e.args) pass(a, st); return; }
+        if (isVal(e.ty)) { ev(e, st); return; }
         no(`this ${V.showType(e.ty)} isn't verifiable yet`, e);
       }
       // a place to store to: a local and the fields after it, or an element and the fields after it
@@ -488,20 +586,21 @@
       function alloc(st) {
         const a = declare(sym('arr'), 'Int');
         st.pc.push(`(> ${a} 0)`);
-        const others = new Set([...[...st.env].flatMap(([rec, v]) => leaves(v, rec.type)).filter((x) => isArr(x[2])).map((x) => x[1]), ...(st.allocs || [])]);
+        const others = new Set([...[...st.env].flatMap(([rec, v]) => leaves(v, rec.type)).filter((x) => isRef(x[2])).map((x) => x[1]), ...(st.allocs || [])]);
         for (const t of others) { st.pc.push(`(distinct ${a} ${t})`); apart.add(a + ' ' + t); apart.add(t + ' ' + a); }
         (st.allocs = st.allocs || []).push(a);
         return a;
       }
       // whether every value a function returns is an array it made itself (then the caller gets
       // a new array, unlike any it holds)
+      const NEW = ['array', 'dict', 'keys'];      // builtins that make a new array or map
       const freshMemo = new Map();
       function returnsFresh(g) {
         if (freshMemo.has(g)) return freshMemo.get(g);
         freshMemo.set(g, false);
         const fresh = new Set(), spoiled = new Set(); let ok = true;
-        if (isStruct(g.sig.ret) && (leaves(unknown(g.sig.ret, 'x', { pc: [] }), g.sig.ret).filter((x) => isArr(x[2])).length > 1)) return false;   // two fields could be one array
-        const isFreshExpr = (x) => !!x && (x.kind === 'Array' || (x.kind === 'Call' && ((x.callee.builtin && x.callee.name === 'array') || (!!calleeOf(x) && returnsFresh(calleeOf(x))))) ||
+        if (isStruct(g.sig.ret) && (leaves(unknown(g.sig.ret, 'x', { pc: [] }), g.sig.ret).filter((x) => isRef(x[2])).length > 1)) return false;   // two fields could be one array
+        const isFreshExpr = (x) => !!x && (x.kind === 'Array' || (x.kind === 'Call' && ((x.callee.builtin && NEW.includes(x.callee.name)) || (!!calleeOf(x) && returnsFresh(calleeOf(x))))) ||
           (x.kind === 'StructLit' && x.fields.every((y) => !holdsArrays(y.value.ty) || good(y.value))));
         const good = (x) => isFreshExpr(x) || (!!x && x.kind === 'Ident' && !!x.rec && fresh.has(x.rec) && !spoiled.has(x.rec));
         (function walk(x) {
@@ -535,7 +634,7 @@
         const params = new Set(g.params.map((p) => p.rec));
         const spoiled = new Set();
         const target = (n) => { const r = rootOf(n); if (!r || spoiled.has(r)) return 'all'; if (params.has(r)) return 'args'; if (fresh.has(r)) return 'none'; return 'all'; };
-        const isNew = (v) => !!v && (v.kind === 'Array' || (v.kind === 'Call' && ((v.callee.builtin && v.callee.name === 'array') || (!!calleeOf(v) && returnsFresh(calleeOf(v))))));
+        const isNew = (v) => !!v && (v.kind === 'Array' || (v.kind === 'Call' && ((v.callee.builtin && NEW.includes(v.callee.name)) || (!!calleeOf(v) && returnsFresh(calleeOf(v))))));
         const join = (x) => { if (x === 'all' || w === 'all') w = 'all'; else if (x === 'args') w = 'args'; };
         // a local or an inout parameter that's given some other array stands for that one from then on
         (function walk(x) {
@@ -592,6 +691,36 @@
             return 'true';
           }
           if (n === 'len' && isArr(e.args[0].ty)) { const r = held(e.args[0], st); return lenRead(heapOf(e.args[0], st), r); }
+          if (n === 'len' && isStr(e.args[0].ty)) return strLen(ev(e.args[0], st));
+          if (n === 'len' && isMap(e.args[0].ty)) { const r = held(e.args[0], st); return lenRead(heapOf(e.args[0], st), r); }
+          if (n === 'has' && isMap(e.args[0].ty)) { const r = held(e.args[0], st), k = ev(e.args[1], st); return hasKey(heapOf(e.args[0], st), r, k); }
+          if (n === 'str' && isVal(e.args[0].ty) && !isRef(e.args[0].ty) && !isStruct(e.args[0].ty)) {
+            const t = e.args[0].ty, x = ev(e.args[0], st);
+            return isStr(t) ? x : t.k === 'int' ? strInt(x) : t.k === 'bool' ? `(ite ${x} ${lit('true')} ${lit('false')})` : strSym('str');      // (0.0 and -0.0 are one number here, but two strings)
+          }
+          if (['trim', 'lower', 'upper', 'replace', 'char', 'starts_with', 'ends_with'].includes(n) && e.args.every((a) => isStr(a.ty) || (a.ty && a.ty.k === 'int'))) return strFn(n, e.args.map((a) => ev(a, st)), n.endsWith('_with'));
+          if (n === 'str') { pass(e.args[0], st); return strSym('str'); }
+          if (n === 'dict' && !st.spec) {
+            const a = alloc(st);
+            st.heap = epoch({ kind: 'fill', prev: st.heap, ref: a, values: new Map([[HAS, 'false']]) }); st.heap.l.push([a, '0']);
+            return a;
+          }
+          if (n === 'remove' && isMap(e.args[0].ty)) {
+            if (st.spec) no('remove in a contract', e);
+            const r = ev(e.args[0], st), k = ev(e.args[1], st), was = lenRead(st.heap, r), had = hasKey(st.heap, r, k);
+            st.heap.w.push([r, k, 'false', HAS]);
+            if (had !== 'false') st.heap.l.push([r, `(ite ${had} (- ${was} 1) ${was})`]);
+            return 'true';
+          }
+          if (n === 'keys' && isMap(e.args[0].ty)) {      // a new list; everything in it is a key of the map as it is now
+            if (st.spec) no('keys in a contract', e);
+            const m = ev(e.args[0], st), size = lenRead(st.heap, m), a = alloc(st);
+            st.heap.l.push([a, size]);
+            const then = snapHeap(st.heap), bodyAt = (t) => hasKey(then, m, read(then, a, t, ':str'));
+            const q = declare(sym('keys'), 'Bool'), w = declare(sym('k'), 'Int');
+            quants.push({ q, kind: 'forall', lo: '0', hi: size, w, bw: bodyAt(w), bodyAt, cache: new Map(), inst: false }); st.pc.push(q);
+            return a;
+          }
           if (n === 'push' && isArr(e.args[0].ty)) {
             if (st.spec) no('push in a contract', e);
             const el = e.args[0].ty.of, r = ev(e.args[0], st), v = evAs(e.args[1], st, el), k = lenRead(st.heap, r);
@@ -650,7 +779,7 @@
         // the callee may change the arrays it was given (or, for 'all', any array)
         const wk = st.spec ? 'none' : writes(g);
         if (wk !== 'none') {
-          const W = wk === 'all' || g.params.some((p, i) => hidden(args[i], p.type)) ? null : g.params.flatMap((p, i) => leaves(args[i], p.type)).filter((x) => isArr(x[2])).map((x) => x[1]);
+          const W = wk === 'all' || g.params.some((p, i) => hidden(args[i], p.type)) ? null : g.params.flatMap((p, i) => leaves(args[i], p.type)).filter((x) => isRef(x[2])).map((x) => x[1]);
           st.heap = epoch({ kind: 'havoc', prev: st.heap, W, guard: 'true' });
         }
         const post = { ...sub, heap: st.heap, old: { env: sub.env, heap: pre } };
@@ -660,7 +789,7 @@
         }
         if (g.sig.ret.k === 'void') { for (const c of g.ensures || []) st.pc.push(ev(c.expr, post)); return 'true'; }
         let r = unknown(g.sig.ret, `${g.name}.result`, st);
-        if (!st.spec && holdsArrays(g.sig.ret) && returnsFresh(g)) { const own = (v, t) => (v === null ? null : isObj(v) ? { s: v.s, f: Object.fromEntries(fieldsOf(t).map((x) => [x.name, own(v.f[x.name], x.type)])) } : isArr(t) ? alloc(st) : v); r = own(r, g.sig.ret); }
+        if (!st.spec && holdsArrays(g.sig.ret) && returnsFresh(g)) { const own = (v, t) => (v === null ? null : isObj(v) ? { s: v.s, f: Object.fromEntries(fieldsOf(t).map((x) => [x.name, own(v.f[x.name], x.type)])) } : isRef(t) ? alloc(st) : v); r = own(r, g.sig.ret); }
         if (g.resultRec) post.env = new Map(post.env).set(g.resultRec, r);
         for (const c of g.ensures || []) st.pc.push(ev(c.expr, post));
         if (!(g.ensures || []).length && !report.notes.some(x => x.includes(`'${g.name}'`)))
@@ -674,7 +803,7 @@
       const named = (v, t, name, st) => {
         if (v === null) return null;
         if (isObj(v)) return { s: v.s, f: Object.fromEntries(fieldsOf(t).map((x) => [x.name, named(v.f[x.name], x.type, name + '.' + x.name, st)])) };
-        if (t.k === 'arr' || /^\|[^|]+\|$/.test(v) || /^(\(- )?\d+\)?$/.test(v) || v === 'true' || v === 'false') return v;
+        if (isRef(t) || /^\|[^|]+\|$/.test(v) || /^(\(- )?\d+\)?$/.test(v) || v === 'true' || v === 'false') return v;
         // (a float's symbol would lose what's known about how it was made)
         if (t.k === 'float') return v;
         const n = declare(sym(name), t.k === 'bool' ? 'Bool' : 'Int'); st.pc.push(`(= ${n} ${v})`); return n;
@@ -695,7 +824,7 @@
             // the target and index first, then the value, then the bounds check and the store
             const to = place(s.target), at = to.base.kind === 'Index' ? to.base : null;
             if (!at && !to.root) no('this assignment isn\'t verifiable yet', s);
-            if (at && !isArr(at.obj.ty)) notArr(at.obj.ty, at.obj, 'this write');
+            if (at && !isRef(at.obj.ty)) notArr(at.obj.ty, at.obj, 'this write');
             if (!at && !st.env.has(to.root)) {
               if (isVal(to.root.type) || to.root.global) no(`'${to.root.name}' is a global; only locals are verifiable yet`, s);
               if (to.path.length) no('this assignment isn\'t verifiable yet', s);
@@ -703,17 +832,19 @@
             }
             const whole = at ? at.obj.ty.of : to.root.type, t = typeAt(whole, to.path);
             const r = at ? ev(at.obj, st) : null, i = at ? ev(at.idx, st) : null;
-            if (!isVal(t)) { pass(s.value, st); if (at) { const ok = inBounds(st.heap, r, i); tryFail(st, `(not ${ok})`); st.pc.push(ok); } return rest(st); }
+            if (!isVal(t)) { pass(s.value, st); if (at) { const ok = there(st.heap, at.obj.ty, r, i); tryFail(st, `(not ${ok})`); st.pc.push(ok); } return rest(st); }
             const heapWas = st.heap, writesWas = st.heap.w.length + st.heap.l.length, envWas = new Map(st.env);
             const v = evAs(s.value, st, t);
             if (s.op !== '=' && (st.heap !== heapWas || st.heap.w.length + st.heap.l.length !== writesWas || [...envWas].some(([k, x]) => !same(x, st.env.get(k))))) no('a value that changes things while it is being added isn\'t verifiable yet', s);
-            if (at) { const ok = inBounds(st.heap, r, i); tryFail(st, `(not ${ok})`); st.pc.push(ok); indexTerms.add(i); }      // writing out of bounds fails
-            const old = at ? readEl(st.heap, r, i, whole) : st.env.get(to.root), cur = getAt(old, to.path);
+            const adds = at && isMap(at.obj.ty) && s.op === '=' && !to.path.length;      // storing under a new key can't fail; writing out of bounds does
+            if (at && !adds) { const ok = there(st.heap, at.obj.ty, r, i); tryFail(st, `(not ${ok})`); st.pc.push(ok); if (isArr(at.obj.ty)) indexTerms.add(i); }
+            const old = adds ? null : at ? elRead(st.heap, at.obj.ty, r, i) : st.env.get(to.root), cur = adds ? null : getAt(old, to.path);
             const sign = s.op[0], what = { '+': 'this addition', '-': 'this subtraction', '*': 'this multiplication' }[sign];
+            if (s.op === '+=' && isStr(t)) { const next = setAt(old, to.path, strJoin(cur, v)); if (at) elWrite(st.heap, at.obj.ty, r, i, next); else st.env.set(to.root, next); return rest(st); }
             if (s.op !== '=' && !(isScalar(t) && t.k !== 'bool' && (what || (t.k === 'float' && sign === '/')))) no(`'${s.op}' isn't verifiable yet`, s);
             const nv = s.op === '=' ? v : t.k === 'float' ? F.bin(sign, cur, v) : checked(`(${sign} ${cur} ${v})`, s, st, what);
             const next = setAt(old, to.path, nv);
-            if (at) writeEl(st.heap, r, i, whole, next); else st.env.set(to.root, next);
+            if (at) elWrite(st.heap, at.obj.ty, r, i, next); else st.env.set(to.root, next);
             return rest(st);
           }
           case 'Return': {
@@ -733,12 +864,14 @@
 
       function exprStmt(e, st, rest) {
         if (e.kind === 'If' && (e.bind || e.condFails)) {
-          // the then-branch knows the condition succeeded (and was true); the else-branch knows nothing
-          const a = clone(st);
+          // the then-branch knows the condition succeeded (and was true); the else-branch knows it didn't,
+          // when every way it can fail is known
+          const a = clone(st); a.failConds = []; a.undetermined = false;
           const c = ev(e.cond, a);
+          const worked = a.undetermined ? null : `(and ${a.failConds.join(' ')} ${e.bind ? 'true' : c})`;
           if (e.bind) { if (!isVal(e.rec.type)) no(`'if let' on ${V.showType(e.rec.type)} isn't verifiable yet`, e); a.env.set(e.rec, c); } else a.pc.push(c);
           block(e.then.stmts, 0, a, cont(rest));
-          const b = clone(st);
+          const b = clone(st); if (worked) b.pc.push(`(not ${worked})`);
           if (e.else) block(e.else.stmts, 0, b, cont(rest)); else rest(b);
           return;
         }
@@ -802,15 +935,15 @@
           if (!rec || !st.env.has(rec) || reassigned.has(rec)) { all = true; if (len) allLen = true; return; }
           const t = typeAt(rec.type, place(x).path), v = getAt(st.env.get(rec), place(x).path);
           if (hidden(v, t)) { all = true; if (len) allLen = true; }
-          for (const [, ref, lt] of leaves(v, t)) if (isArr(lt)) { W.add(ref); if (len) WL.add(ref); }
+          for (const [, ref, lt] of leaves(v, t)) if (isRef(lt)) { W.add(ref); if (len) WL.add(ref); }
         };
         let any = false;
         (function walk(x) {
           if (!x || typeof x !== 'object') return;
           if (Array.isArray(x)) { x.forEach(walk); return; }
           if (x.kind === 'Fn' || x.kind === 'Lambda') return;
-          if (x.kind === 'Assign' && place(x.target).base.kind === 'Index') { any = true; target(place(x.target).base.obj, false); }
-          if (x.kind === 'Array' || (x.kind === 'Call' && x.callee.builtin && x.callee.name === 'array')) any = true;
+          if (x.kind === 'Assign' && place(x.target).base.kind === 'Index') { any = true; const o = place(x.target).base.obj; target(o, !isArr(o.ty)); }     // a map grows when it's written to
+          if (x.kind === 'Array' || (x.kind === 'Call' && x.callee.builtin && NEW.includes(x.callee.name))) any = true;
           if (x.kind === 'Call') {
             if (x.callee.builtin) { const b = V.BUILTINS[x.callee.name]; if (b && b[2].includes('mut')) { any = true; target(x.args[0], x.callee.name !== 'sort'); } }
             else {

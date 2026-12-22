@@ -790,7 +790,7 @@
     overflow: (o) => `${o.text} can overflow: its result might not fit in a 64-bit int`,
     'decreases-bound': (o) => `can't prove \`decreases ${o.text}\` stays at 0 or above while the loop runs`,
     decreases: (o) => `can't prove \`decreases ${o.text}\` goes down on every iteration`,
-    'spec-index': (o) => `can't prove this index is inside the array (contracts may only read elements that exist)`,
+    'spec-index': (o) => (o.text === 'this key' ? 'can\'t prove this key is in the map (contracts may only read keys that are there)' : 'can\'t prove this index is inside the array (contracts may only read elements that exist)'),
     'decreases-call': (o) => `can't prove \`decreases ${o.text}\` goes down (and stays at 0 or above) at this recursive call`,
   };
 
@@ -844,9 +844,37 @@
     return ends;
   }
   // values for a report: arrays come as name.len plus name.0 .. name.5; show them as lists
-  function showValues(values) {
+  // could these maps be real? Each must have room for every key asked about.
+  function fits(values) {
+    const has = values.filter(([n, v]) => /%\d+\.has$/.test(n) && String(v) === 'true').length;
+    return !values.some(([n]) => n.endsWith('%5.has')) && values.every(([n, v]) => !n.endsWith('%len') || Number(v) >= has || (has <= 2 && !values.some(([k, x]) => k.startsWith(n.slice(0, -3)) && k.endsWith('.has') && String(x) === 'true')));
+  }
+  // a string is solved for as a number: the ones in the program are known, and any other gets a letter
+  function showStrings(values, strings) {
+    const names = new Map(strings), taken = new Set(names.values());
+    const name = (n) => {
+      if (!names.has(n)) { let k = 0, x; do { x = String.fromCharCode(97 + k % 26) + (k > 25 ? Math.floor(k / 26) : ''); k++; } while (taken.has(x)); taken.add(x); names.set(n, x); }
+      return JSON.stringify(names.get(n));
+    };
+    values = values.map(([n, v]) => (n[0] === '$' ? [n.slice(1), name(String(v))] : [n, v]));
+    // maps: name%len, and for each key asked about name%0.key, name%0.has, name%0.val
+    const maps = new Map(), out = [];
+    for (const [n0, v] of values) {
+      const n = n0[0] === '~' ? n0.slice(1) : n0, m = /^(.*)%(len|(\d+)\.(key|has|val.*))$/.exec(n);
+      if (!m) { out.push([n0, v]); continue; }
+      if (!maps.has(m[1])) { maps.set(m[1], { at: out.length, len: 0, els: [] }); out.push([m[1], '']); }
+      const q = maps.get(m[1]);
+      if (m[2] === 'len') q.len = Number(v); else (q.els[m[3]] = q.els[m[3]] || {})[m[4]] = n0[0] === '~' ? V.showFloat(V.floatOfKey(v)) : v;
+    }
+    for (const q of maps.values()) {
+      const seen = new Map(); for (const x of q.els) if (String(x.has) === 'true') seen.set(x.key, x.val === undefined ? '?' : x.val);
+      out[q.at][1] = `{${[...seen].map(([k, v]) => `${k}: ${v}`).join(', ')}${q.len > seen.size ? `${seen.size ? ', ' : ''}… (${q.len} key${q.len === 1 ? '' : 's'})` : ''}}`;
+    }
+    return out;
+  }
+  function showValues(values, strings) {
     if (!values.length) return 'any input';
-    values = values.map(([n, v]) => (n[0] === '~' ? [n.slice(1), V.showFloat(V.floatOfKey(v))] : [n, v]));   // floats are solved for as keys: see floatfacts.js
+    values = showStrings(values, strings).map(([n, v]) => (n[0] === '~' ? [n.slice(1), V.showFloat(V.floatOfKey(v))] : [n, v]));   // floats are solved for as keys: see floatfacts.js
     const out = []; const arrays = new Map();
     for (const [n, v] of values) {
       const m = /^(.*)\.(len|\d+)$/.exec(n);
@@ -892,13 +920,13 @@
       if (!bad.length) lines.push({ kind: 'ok', text: `  ✓  ${f.name}: ${total} obligation${total === 1 ? '' : 's'} proven${f.endsWhy === null ? ', and it always terminates' : ''}` });
       for (const o of bad) {
         // a counterexample that leans on forall/exists may miss a fact the solver didn't instantiate
-        const ce = o.result.status === 'counterexample' && !o.quantified;
+        const ce = o.result.status === 'counterexample' && !o.quantified && (!o.loose || (o.loose === 'sizes' && fits(o.result.values)));
         const maybe = o.result.status === 'counterexample' && !ce;
         if (ce) broken++; else unknown++;
         const msg = (KIND_MSG[o.kind] || (() => `can't prove ${o.text}`))(o, f.name);
-        const shown = o.result.status === 'counterexample' ? showValues(o.result.values) : '';
+        const shown = o.result.status === 'counterexample' ? showValues(o.result.values, o.strings) : '';
         const hint = ce ? 'counterexample: ' + shown
-          : maybe ? 'possible counterexample (forall/exists make this one hard to confirm): ' + shown
+          : maybe ? `possible counterexample (${o.quantified ? 'forall/exists make this one' : 'strings and maps can make one'} hard to confirm): ` + shown
           : o.result.reason === 'rounding' ? 'no input that breaks it was found either; the prover knows only some facts about how floats round, so try a simpler claim or a wider margin'
           : 'the solver gave up on this one; try a stronger invariant or a simpler expression';
         lines.push({ kind: 'error', text: V.report(src, new V.SproutError(msg, o.line || f.line, o.col || 1, hint), file) });

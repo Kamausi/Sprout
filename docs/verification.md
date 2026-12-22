@@ -86,8 +86,13 @@ A float claim is about the rounded numbers the program really computes, not abou
 - **`x or d`.** When every way `x` can fail is known (bounds, division by zero, `pop` on an
   empty array), `d` is used exactly when one of them happens.
 
-Not verifiable yet: maps, enums, bytes, function values and globals, and what is in a string. (Joining and
-printing strings is fine.) A function that uses them keeps its contracts as runtime checks, and the report says why.
+- **Maps are shared references too.** The prover knows which keys are there, what is stored under them, and how
+  `len` changes. `m[k]` in a contract must be proven to be there; `has(m, k)`, `m[k] or d` and `old(m)[k]` all work.
+  Inside `for k in keys(m)`, `has(m, k)` is known until the loop removes something.
+- **Strings:** `==`, `+`, `len`, and `str` of an int. `"cell" + str(i)` and `"cell" + str(j)` are known to differ when
+  `i` and `j` do. `lower`, `trim`, `replace` and the like are only known to give the same answer for the same input.
+
+Not verifiable yet: enums, bytes, function values and globals, and single characters or the order of strings. A function that uses them keeps its contracts as runtime checks, and the report says why.
 
 ## Reading a report
 
@@ -100,8 +105,8 @@ error: can't prove `ensures result == xs[0]` of 'first_or_zero'
 - **A counterexample** is an input that breaks the clause, and it has been checked against the
   exact formula before being shown. Its values are shrunk to the plainest ones that still
   work.
-- **"Possible counterexample"** means the solver found one but `forall`/`exists` made it
-  impossible to confirm. Treat it as a strong hint.
+- **"Possible counterexample"** means the solver found one but `forall`/`exists`, a string or a
+  map made it impossible to confirm. Treat it as a strong hint.
 - **"Gave up"** means it ran out of time or budget. The clause stays a runtime check. A
   stronger invariant usually helps.
 

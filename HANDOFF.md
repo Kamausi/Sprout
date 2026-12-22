@@ -2,7 +2,7 @@
 
 Written 22 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 195 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 196 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -22,6 +22,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Done most recently
 
+- **The prover handles maps and strings** (`strFacts`, `keyRead` and `keyWrite` in `src/verify.js`; `examples/verify/maps.sp`). A string is a number to the solver, and each literal has its own. Every new rule was broken on purpose and a test notices each one that could make a false proof. The `else` of `if let` now also knows that the value was missing.
 - **The prover handles floats and structs** (`src/floatfacts.js`, and struct values in `src/verify.js`), also `inout`, lists of anything it knows, `sort`, and strings that only get joined or printed. `rand` and `stats` now prove completely and moved to `std/`. Proving `stats` showed that `histogram` could stop the program when `hi - lo` was too large for a float; its `requires` now rules that out.
 - A counterexample with floats is worked out with real float arithmetic before it's shown (`V.breakFloats`).
 - While there, fixed six ways the prover could claim something false (`examples/verify/traps.sp`): `old(xs)[i]` and `len(old(xs))` read the list as it is now, so a function that changed a list could be "proven" not to; a skipped `let` or `print` it didn't understand, facts learned in one side of an `if` expression used in the other, writes made inside `&&` or `or`, the order of an indexed assignment, and a loop whose list is resized under another name.
@@ -64,7 +65,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Next, in order
 
-1. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. Maps, enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
+1. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
 2. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
 3. **More library:** FFT, primes.
 4. **Loops with one guarded index.** `if x > 0 { g[i - 1] }` makes the whole nest take the checked copy, on both backends, because the analysis ignores the `if`. Common in grid code; the gain isn't measured.

@@ -168,7 +168,7 @@ python3 playground/build.py    # rebuild the playground (fails if a script doesn
 
 - The package commands (`sprout add`, test, bench) and the VS Code extension. This repository
   holds the compiler, prover, library and playground.
-- Proofs about maps, enums and what is in a string: functions using them keep their contracts
+- Proofs about enums, globals and single characters of a string: functions using them keep their contracts
   as runtime checks.
 - Termination proofs for mutual recursion.
 - Rust-style ownership checking.
