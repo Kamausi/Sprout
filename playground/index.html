@@ -2755,6 +2755,103 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
 
   V.stage = stage;
 })(globalThis.Sprout = globalThis.Sprout || {});
+// Which loops can run several rounds side by side: shared by the native and WebAssembly backends.
+(function (V) {
+  'use strict';
+  const SKIP = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'stuck', 'callee']);
+  const walk = (n, f) => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { n.forEach((x) => walk(x, f)); return; } if (n.kind) f(n); for (const k in n) if (!SKIP.has(k)) walk(n[k], f); };
+  // ---- several rounds side by side ----
+  // `for px in 0..n { ...float math with its own inner loop...; rest }`: compilers only vectorize the
+  // innermost loop, and here each of its rounds needs the last one. But when the start of the outer
+  // body just computes numbers, rounds of the *outer* loop don't affect each other: run LANES of them
+  // at once, one per vector lane, with a mask saying which lanes are still going. Then run the rest of
+  // the body one round at a time, in order. Every lane does the same IEEE operations, so results are
+  // the same to the last bit. If any lane overflows an int, nothing has happened yet that can be seen:
+  // the ordinary loop takes over from that round and reports it.
+  function planLanes(s) {
+    if (s.iter.kind !== 'Range' || s.byRef || (s.invariants || []).length) return null;
+    const NO = {}, own = new Set([s.rec]), outer = new Set(); let loops = 0, floats = 0, inLoop = 0;
+    const k = (e) => e.ty && e.ty.k, num = (e) => ['int', 'float', 'bool'].includes(k(e));
+    const val = (e) => {
+      if (!e || !num(e)) throw NO;
+      switch (e.kind) {
+        case 'Num': case 'Bool': return;
+        case 'Ident': if (e.constPI || e.constInt) return; if (!e.rec || e.rec.kind || !e.rec.type || e.rec.type.k !== k(e)) throw NO; if (!own.has(e.rec)) { if (e.rec.inout || e.rec.byRef) throw NO; outer.add(e.rec); } return;
+        case 'Unary': if (e.op === '-' ? k(e.e) !== 'float' && e.e.kind !== 'Num' : e.op !== '!') throw NO; val(e.e); return;
+        case 'Bin': {
+          val(e.l); val(e.r); const f = k(e.l) === 'float' || k(e.r) === 'float';
+          if (['&&', '||', '==', '!=', '<', '<=', '>', '>='].includes(e.op)) return;
+          if (f ? !['+', '-', '*', '/'].includes(e.op) || e.idiv || e.dyndiv : !['+', '-'].includes(e.op) && !(e.op === '*' && !inLoop)) throw NO;
+          if (f && inLoop) floats++;
+          return;
+        }
+        case 'Call': { const c = e.callee; if (!c.builtin || e.args.length !== 1 || !(c.name === 'float' || ((c.name === 'sqrt' || c.name === 'abs') && k(e.args[0]) === 'float'))) throw NO; val(e.args[0]); return; }
+        case 'If': if (e.bind || e.condFails || !e.else) throw NO; val(e.cond); val(only(e.then)); val(e.else.kind === 'If' ? e.else : only(e.else)); return;
+      }
+      throw NO;
+    };
+    const only = (b) => { if (b.stmts.length !== 1 || b.stmts[0].kind !== 'ExprStmt') throw NO; return b.stmts[0].expr; };
+    const block = (b) => b.stmts.forEach(st);
+    const st = (n) => {
+      switch (n.kind) {
+        case 'Let': if (!n.rec || !n.rec.type || !['int', 'float', 'bool'].includes(n.rec.type.k) || (k(n.value) !== n.rec.type.k && !(n.rec.type.k === 'float' && k(n.value) === 'int'))) throw NO; val(n.value); own.add(n.rec); return;
+        case 'Assign': {
+          const r = n.target.kind === 'Ident' && n.target.rec; if (!r || !own.has(r) || r === s.rec || r.loopVar || !['=', '+=', '-=', '*='].includes(n.op)) throw NO;
+          if (r.type.k !== k(n.value) && !(r.type.k === 'float' && k(n.value) === 'int')) throw NO;
+          if (r.type.k === 'int' && n.op === '*=') throw NO;
+          if (n.op !== '=' && r.type.k === 'float' && inLoop) floats++;
+          val(n.value); return;
+        }
+        case 'ExprStmt': { const e = n.expr; if (e.kind !== 'If' || e.bind || e.condFails) throw NO; val(e.cond); block(e.then); if (e.else) { if (e.else.kind === 'If') st({ kind: 'ExprStmt', expr: e.else }); else block(e.else); } return; }
+        case 'Break': if (!inLoop) throw NO; return;
+        case 'While': {
+          if ((n.invariants || []).some((c) => !c.proven) || (n.decreases || []).some((c) => !c.proven)) throw NO;
+          // it must be plain that every round moves something: some counter stepped by a constant, always
+          const step = n.body.stmts.find((x) => x.kind === 'Assign' && ['+=', '-='].includes(x.op) && x.target.kind === 'Ident' && x.value.kind === 'Num' && k(x.value) === 'int' && Number(x.value.value) !== 0);
+          if (!step) throw NO; let sets = 0; walk(n.body, (x) => { if (x.kind === 'Assign' && x.target.kind === 'Ident' && x.target.rec === step.target.rec) sets++; }); if (sets !== 1) throw NO;
+          loops++; inLoop++; val(n.cond); block(n.body); inLoop--; return;
+        }
+        case 'For': if (n.iter.kind !== 'Range' || n.byRef || (n.invariants || []).some((c) => !c.proven)) throw NO;
+          if (planLanes(n)) throw NO;                 // the inner loop is the better one to widen
+          val(n.iter.lo); val(n.iter.hi); own.add(n.rec); loops++; inLoop++; block(n.body); inLoop--; return;
+      }
+      throw NO;
+    };
+    let n = 0, size = 0;
+    for (const x of s.body.stmts) {          // the longest start of the body that only computes
+      const o = [...outer], w = [...own], l = loops, f = floats;
+      try { st(x); } catch (e) { if (e !== NO) throw e; outer.clear(); o.forEach((r) => outer.add(r)); own.clear(); w.forEach((r) => own.add(r)); loops = l; floats = f; inLoop = 0; break; }
+      n++;
+    }
+    if (!loops || !floats) return null;
+    const rest = s.body.stmts.slice(n), used = new Set(); let calls = false, ok = true;
+    walk(s.body, () => { size++; });
+    walk(rest, (x) => {
+      if (x.kind === 'Ident' && own.has(x.rec) && x.rec !== s.rec) used.add(x.rec);
+      if (x.kind === 'Assign' && x.target.kind === 'Ident' && (outer.has(x.target.rec) || x.target.rec === s.rec)) ok = false;   // the next round's start would see it
+      if (x.kind === 'Call' && !x.callee.builtin) calls = true;
+      if (['Lambda', 'Fn', 'Ref', 'Sync', 'Race', 'Spawn', 'Unsafe'].includes(x.kind)) ok = false;
+    });
+    const same = (e) => { let eq = true; walk(e, (x) => { if (x.kind === 'Ident' && own.has(x.rec)) eq = false; }); return eq; };   // equal in every lane
+    if (!ok || size > 1500 || (calls && [...outer].some((r) => r.global))) return null;
+    return { start: s.body.stmts.slice(0, n), rest, own, used, same };
+  }
+  // Does this statement hold a `break` of the loop around it?
+  function laneBreaks(n) {
+    if (!n || typeof n !== 'object') return false; if (Array.isArray(n)) return n.some(laneBreaks);
+    if (n.kind === 'Break') return true; if (n.kind === 'While' || n.kind === 'For') return false;
+    for (const k in n) if (!SKIP.has(k) && laneBreaks(n[k])) return true;
+    return false;
+  }
+  // `while k < b ... { ...; k += 1 }`: that step, if it's the only thing that changes k. It can't overflow: k was below b.
+  function laneFreeStep(w) {
+    const lt = (c) => (c.kind !== 'Bin' ? null : c.op === '&&' ? lt(c.l) || lt(c.r) : c.op === '<' && c.l.kind === 'Ident' && c.l.ty.k === 'int' && c.r.ty.k === 'int' ? c.l.rec : null), rec = lt(w.cond);
+    if (!rec) return null;
+    const sets = []; walk(w.body, (x) => { if (x.kind === 'Assign' && x.target.kind === 'Ident' && x.target.rec === rec) sets.push(x); });
+    const x = sets[0]; return sets.length === 1 && x.op === '+=' && x.value.kind === 'Num' && Number(x.value.value) === 1 && w.body.stmts.includes(x) ? x : null;
+  }
+  Object.assign(V, { planLanes, laneBreaks, laneFreeStep, laneWalk: walk });
+})(globalThis.Sprout = globalThis.Sprout || {});
 
 // Sprout -> WebAssembly, emitted directly (no clang, no LLVM): Sprout's "mixed mode".
 // Typed functions are compiled to one wasm module when the program starts. The JS backend keeps
@@ -2778,6 +2875,9 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
 //  - sin, pow, round and friends call JavaScript's Math, so they give identical results.
 // A function outside the subset simply stays on JavaScript; `skipped` says why.
 (function (V) {
+  const V128 = 0x7b, LANES = 8;
+  let simd = null;       // does this device run vector instructions? (every browser since 2023)
+  const hasSimd = () => (simd === null ? (simd = typeof WebAssembly !== 'undefined' && WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]))) : simd);
   const F64 = 0x7c, I32 = 0x7f, I64 = 0x7e, EXT = 0x6f, EMPTY = 0x40, SAFE = 2 ** 53;
   const IMPORTS = [ // [name, params, result]
     ['fail', [], null], ['bail', [], null], ['fmod', [F64, F64], F64], ['round', [F64], F64],
@@ -2987,7 +3087,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
       unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []],
     };
-    const fbodies = [...list.map(f => body(f, env, { noChunk: !!opts.noChunk })), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
+    const fbodies = [...list.map(f => body(f, env, { noChunk: !!opts.noChunk, noSimd: opts.simd === false })), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
     const funcs = [
       ...list.map(f => { const s = sigOf(f); return uleb(typeOf(s.params, s.results)); }),
       ...list.map(f => { const s = sigOf(f); return uleb(typeOf(s.params.map(abi), s.results.map(abi))); }),
@@ -3009,7 +3109,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       let why = 'invalid module'; try { new WebAssembly.Module(bytes); } catch (e) { why = e.message; }
       throw new Error('internal: the WebAssembly module did not validate: ' + why);
     }
-    return { bytes, fns: list.map(f => f.name), skipped, types: T, strs: [...strs.keys()] };
+    return { bytes, fns: list.map(f => f.name), skipped, types: T, strs: [...strs.keys()], wide: env.wide || 0 };
   }
 
   // Is this top-level name ever assigned? (A `let` can't be, but check anyway: a constant must stay one.)
@@ -3263,7 +3363,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     catch (e) {
       if (!(e instanceof TooManyLocals)) throw e;
       env.outlined.length = outlinedAt;   // too many locals to pass around: compile without outlining
-      return bodyOnce(f, env, { noChunk: true });
+      return bodyOnce(f, env, { ...bopts, noChunk: true });
     }
   }
   class TooManyLocals extends Error {}
@@ -3807,7 +3907,16 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       if (s.iter.kind === 'Range') {
         const v = recSlot(s.rec).locals[0], h = newLocal(I64);
         as(s.iter.lo, I64); set(v); as(s.iter.hi, I64); set(h);
-        return { v, h };
+        const ctx = { v, h }, plan = !bopts.noSimd && hasSimd() && V.planLanes(s);
+        if (plan) {
+          let size = 0; V.laneWalk(plan.rest, () => { size++; });       // the ordered part is written out once per lane
+          if (size <= 80) {
+            ctx.lim = newLocal(I64); ctx.skip = newLocal(I64); ctx.credit = newLocal(I32); ctx.tick = newLocal(I32);
+            get(v); set(ctx.lim); op(0x42, 0); set(ctx.skip); op(0x41, ...sleb(192)); set(ctx.credit); op(0x41, 0); set(ctx.tick);
+            ctx.wide = { plan, slots: new Map(), home: new Map(), fixed: new Map(), pool: [], bad: newLocal(V128), last: newLocal(I64) };
+          }
+        }
+        return ctx;
       }
       // over an array: the length and data are read again each round, as JavaScript's for-of does
       const at = s.iter.ty, stride = arrStride(at), leaves = elemLeaves(at);
@@ -3839,8 +3948,10 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         }
         if (s.iter.kind === 'Range') {
           const { v, h } = ctx;
-          block([], 'brk'); op(0x03, EMPTY); labels.push(null);
+          const again = {};
+          block([], 'brk'); op(0x03, EMPTY); labels.push(again);
           get(v); get(h); op(0x59, 0x0d, 1);
+          if (ctx.wide) wideRounds(s, ctx, outer, again);
           block([], 'cont'); loopJs.push(jsDepth); stmts(s.body); loopJs.pop(); end();
           get(v); op(0x42, 1, 0x7c); set(v); backEdge(outer); op(0x0c, 0);
           end(); end(); return;
@@ -3854,6 +3965,136 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         get(i); op(0x41, 1, 0x6a); set(i); backEdge(outer); op(0x0c, 0);
         end(); end();
       } finally { loopNest--; }
+    }
+    // Eight rounds of the loop at once, two to a vector (see lanes.js and wideLoop in llvm.js, which this
+    // mirrors). Falls through to the ordinary round when there are too few rounds left, when the lanes
+    // stop at such different times that it isn't worth it, or when an int leaves the exact range.
+    function wideRounds(s, ctx, outer, again) {
+      const W = LANES, H = W / 2, hs = Array.from({ length: H }, (_, i) => i), { plan, slots, home, fixed, pool, bad, last } = ctx.wide;
+      const sd = (n, ...imm) => op(0xfd, ...uleb(n), ...imm);
+      const AND = 78, ANDNOT = 79, OR = 80, NOT = 77, SELECT = 82, ANY = 83;
+      const tmp = () => (pool.length ? pool.pop() : newLocal(V128)), tmps = () => hs.map(tmp), free = (ls) => { if (ls) pool.push(...ls); };
+      // what is the same in every lane and every round is put in a vector once, before the lanes start
+      const steady = (key, make) => { if (!fixed.has(key)) fixed.set(key, { l: newLocal(V128), make }); get(fixed.get(key).l); };
+      const num = (v, t) => steady(t + ':' + v, t === F64 ? () => { op(0x44, ...f64(v)); sd(20); } : () => { op(0x42, ...sleb64(v)); sd(18); });
+      const typeOfRec = (r) => T.tys(r.type)[0], recKeys = ctx.wide.keys = ctx.wide.keys || new Map(), idOf = (r) => { if (!recKeys.has(r)) recKeys.set(r, recKeys.size); return recKeys.get(r); };
+      const slotOf = (rec, id) => { if (!slots.has(rec)) { slots.set(rec, { l: hs.map(() => newLocal(V128)), t: typeOfRec(rec) }); home.set(rec, id); } return slots.get(rec); };
+      const only = (b) => (b.kind === 'If' ? b : b.stmts[0].expr);
+      let checks = false, uneven = false, ids = 0;
+      const kind = (e) => T.tys(tyOf(e))[0];
+      function vD(e, h, m) {          // as a float
+        if (kind(e) === F64) { ve(e, h, m); return; }
+        if (e.kind === 'Num') { num(Number(e.value), F64); return; }
+        if (e.kind === 'Ident' && !slots.has(e.rec)) { steady('f' + (e.rec ? idOf(e.rec) : e.name), () => { as(e, F64); sd(20); }); return; }
+        const x = tmp(); ve(e, h, m); set(x); get(x); sd(29, 0); op(0xb9); sd(20); get(x); sd(29, 1); op(0xb9); sd(34, 1); pool.push(x);
+      }
+      const checked = (r, m) => { get(r); sd(192); num(SAFE, I64); sd(217); if (m) { get(m); sd(AND); } get(bad); sd(OR); set(bad); checks = true; };
+      function vInt(o, left, right, m) {
+        const a = tmp(), b = tmp(), r = tmp(); left(); set(a); right(); set(b);
+        if (o === '*') { get(a); sd(192); num(2 ** 31, I64); sd(217); get(b); sd(192); num(2 ** 31, I64); sd(217); sd(OR); if (m) { get(m); sd(AND); } get(bad); sd(OR); set(bad); }
+        get(a); get(b); sd({ '+': 206, '-': 209, '*': 213 }[o]); set(r); checked(r, m); get(r); pool.push(a, b, r);
+      }
+      function ve(e, h, m) {           // push half h of the value; m: the mask it matters under (null: every lane)
+        switch (e.kind) {
+          case 'Num': num(Number(e.value), kind(e)); return;
+          case 'Bool': steady('b:' + !!e.value, () => { op(0x42, ...sleb64(e.value ? -1 : 0)); sd(18); }); return;
+          case 'Ident': {
+            const sl = slots.get(e.rec); if (sl) { get(sl.l[h]); return; }
+            const t = kind(e); steady('v' + (e.rec ? idOf(e.rec) : e.name), () => { if (t === I32) op(0x42, 0); expr(e); if (t === I32) { op(0xad, 0x7d); sd(18); } else sd(t === F64 ? 20 : 18); }); return;
+          }
+          case 'Unary': if (e.op === '-' && e.e.kind === 'Num') { num(-Number(e.e.value), kind(e)); return; } ve(e.e, h, m); sd(e.op === '!' ? NOT : 237); return;
+          case 'Call': vD(e.args[0], h, m); if (e.callee.name !== 'float') sd(e.callee.name === 'sqrt' ? 239 : 236); return;
+          case 'If': { const f = kind(e) === F64, v = f ? vD : ve; v(only(e.then), h, m); v(only(e.else), h, m); ve(e.cond, h, m); sd(SELECT); return; }
+        }
+        const o = e.op; if (o === '&&' || o === '||') { ve(e.l, h, m); ve(e.r, h, m); sd(o === '&&' ? AND : OR); return; }
+        const isF = kind(e.l) === F64 || kind(e.r) === F64, cmp = { '==': [214, 71], '!=': [215, 72], '<': [216, 73], '>': [217, 74], '<=': [218, 75], '>=': [219, 76] }[o];
+        if (cmp || isF) { const v = isF ? vD : ve; v(e.l, h, m); v(e.r, h, m); sd(cmp ? cmp[isF ? 1 : 0] : { '+': 240, '-': 241, '*': 242, '/': 243 }[o]); return; }
+        vInt(o, () => ve(e.l, h, m), () => ve(e.r, h, m), m);
+      }
+      const store = (rec, h, m, id) => { const l = slots.get(rec).l[h]; if (m && home.get(rec) !== id) { get(l); get(m[h]); sd(SELECT); } set(l); };   // lanes that are done keep theirs
+      function vb(stmts, m, lp) {
+        const id = ++ids, mine = [];
+        for (const n of stmts) {
+          vs(n, m, lp, id);
+          if (lp && V.laneBreaks(n)) { const m2 = tmps(); hs.forEach((h) => { get(m[h]); get(lp.brk[h]); sd(ANDNOT); set(m2[h]); }); mine.push(m2); m = m2; }
+        }
+        return [m, () => mine.forEach(free)];
+      }
+      const inner = (stmts, m, lp) => vb(stmts, m, lp)[1]();
+      function vs(n, m, lp, id) {
+        switch (n.kind) {
+          case 'Let': { const sl = slotOf(n.rec, id); hs.forEach((h) => { (sl.t === F64 ? vD : ve)(n.value, h, m && m[h]); store(n.rec, h, m, id); }); return; }
+          case 'Assign': {
+            const rec = n.target.rec, sl = slots.get(rec);
+            hs.forEach((h) => {
+              const mh = m && m[h], old = () => get(sl.l[h]);
+              if (lp && lp.free === n) { old(); get(mh); sd(209); set(sl.l[h]); return; }      // a mask is -1 in the lanes still going
+              if (n.op === '=') (sl.t === F64 ? vD : ve)(n.value, h, mh);
+              else if (sl.t === F64) { old(); vD(n.value, h, mh); sd({ '+': 240, '-': 241, '*': 242 }[n.op[0]]); }
+              else vInt(n.op[0], old, () => ve(n.value, h, mh), mh);
+              store(rec, h, m, id);
+            }); return;
+          }
+          case 'Break': hs.forEach((h) => { get(lp.brk[h]); get(m[h]); sd(OR); set(lp.brk[h]); }); return;
+          case 'ExprStmt': {
+            const e = n.expr, c = tmps(), c2 = e.else && tmps();
+            hs.forEach((h) => { ve(e.cond, h, m && m[h]); if (e.else) { tee(c[h]); sd(NOT); if (m) { get(m[h]); sd(AND); } set(c2[h]); if (m) { get(c[h]); get(m[h]); sd(AND); set(c[h]); } } else { if (m) { get(m[h]); sd(AND); } set(c[h]); } });
+            inner(e.then.stmts, c, lp); if (e.else) { if (e.else.kind === 'If') vs({ kind: 'ExprStmt', expr: e.else }, c2, lp, id); else inner(e.else.stmts, c2, lp); }
+            free(c); free(c2); return;
+          }
+          case 'While': case 'For': {
+            const isFor = n.kind === 'For', act = tmps(), leaves = V.laneBreaks(n.body.stmts), brk = leaves && tmps(), l2 = { brk, free: isFor ? null : V.laneFreeStep(n) }; let top, iv;
+            hs.forEach((h) => { if (m) get(m[h]); else steady('b:true', () => { op(0x42, ...sleb64(-1)); sd(18); }); set(act[h]); if (leaves) { get(act[h]); get(act[h]); sd(81); set(brk[h]); } });
+            if (isFor) { top = tmps(); iv = slotOf(n.rec, -1); const lo = tmps(); hs.forEach((h) => { ve(n.iter.lo, h, m && m[h]); set(lo[h]); ve(n.iter.hi, h, m && m[h]); set(top[h]); }); hs.forEach((h) => { get(lo[h]); set(iv.l[h]); }); free(lo); }
+            // Lanes that may stop at different times: every 64 rounds, count how many are busy. The count sits in a
+            // loop around the hot one, because V8 makes much worse code for a loop that has it inside.
+            const count = !isFor || leaves || !plan.same(n.iter.lo) || !plan.same(n.iter.hi), out = {};
+            block([], out); if (count) { uneven = true; op(0x03, EMPTY); labels.push(null); }
+            op(0x03, EMPTY); labels.push(null); const leave = () => op(0x0d, ...uleb(depthTo(out)));
+            hs.forEach((h) => { if (isFor) { get(iv.l[h]); get(top[h]); sd(216); } else ve(n.cond, h, act[h]); get(act[h]); sd(AND); set(act[h]); });
+            hs.forEach((h, i) => { get(act[h]); if (i) sd(OR); }); sd(ANY); op(0x45); leave();
+            const at = code.length, [e2, done] = vb(n.body.stmts, act, l2);
+            if (isFor) hs.forEach((h) => { get(iv.l[h]); get(act[h]); sd(209); set(iv.l[h]); });
+            if (e2 !== act) hs.forEach((h) => { get(e2[h]); set(act[h]); }); done();
+            if (checks) { const rest = code.splice(at); get(bad); sd(ANY); leave(); for (const x of rest) code.push(x); }   // a made-up number: stop, rather than loop on it
+            backEdge(false);
+            if (count) {
+              get(ctx.tick); op(0x41, 1, 0x6a); tee(ctx.tick); op(0x41, ...sleb(63), 0x71, 0x0d, 0); end();
+              hs.forEach((h, i) => { get(act[h]); sd(196); op(0x69); if (i) op(0x6a); });
+              op(0x41, 4, 0x6b, 0x41, 6, 0x74); get(ctx.credit); op(0x6a); tee(ctx.credit); op(0x41, 0, 0x4e, 0x0d, 0);
+              op(0x41, ...sleb(-(2 ** 30))); set(ctx.credit); end();
+            } else { op(0x0c, 0); end(); }
+            end();
+            free(act); free(brk); free(top); return;
+          }
+        }
+      }
+      env.wide = (env.wide || 0) + 1;
+      const skip = {}; block([], skip); const toSkip = () => op(0x0d, ...uleb(depthTo(skip)));
+      get(ctx.v); get(ctx.lim); op(0x53); toSkip();
+      get(ctx.v); op(0x42, ...sleb64(W), 0x7c); tee(last); get(ctx.h); op(0x55, 0x04, EMPTY); labels.push(null); get(ctx.h); set(ctx.lim); op(0x0c, ...uleb(depthTo(skip))); end();
+      const saved = code; code = [];
+      const pv = slotOf(s.rec, 0); hs.forEach((h) => { get(ctx.v); sd(18); sd(12, ...[2 * h, 2 * h + 1].flatMap((x) => [x, 0, 0, 0, 0, 0, 0, 0])); sd(206); set(pv.l[h]); });
+      inner(plan.start, null, null);
+      const wide = code; code = saved;
+      for (const { l, make } of fixed.values()) { make(); set(l); }
+      if (checks) { sd(12, ...Array(16).fill(0)); set(bad); }
+      for (const x of wide) code.push(x);
+      if (checks || uneven) {
+        get(ctx.credit); op(0x41, 0, 0x48); if (checks) { get(bad); sd(ANY); op(0x72); }
+        op(0x04, EMPTY); labels.push(null);
+        op(0x41, ...sleb(64)); set(ctx.credit); get(last); get(ctx.skip); op(0x7c); set(ctx.lim);
+        get(ctx.skip); op(0x42, ...sleb64(2 ** 20), 0x53, 0x04, EMPTY); labels.push(null); get(ctx.skip); op(0x42, 1, 0x86, 0x42, ...sleb64(W), 0x7c); set(ctx.skip); end();
+        op(0x0c, ...uleb(depthTo(skip))); end();
+        if (uneven) { op(0x41, ...sleb(2048)); get(ctx.credit); get(ctx.credit); op(0x41, ...sleb(2048), 0x4a, 0x1b); set(ctx.credit); }
+      }
+      if (plan.rest.length) for (let i = 0; i < W; i++) {      // the rest of each round, in order
+        for (const rec of plan.used) { const sl = slots.get(rec); get(sl.l[i >> 1]); sd(sl.t === F64 ? 33 : 29, i & 1); if (sl.t === I32) op(0xa7, 0x41, 1, 0x71); set(recSlot(rec).locals[0]); }
+        get(last); op(0x42, ...sleb64(W - i), 0x7d); set(ctx.v);
+        block([], 'cont'); loopJs.push(jsDepth); stmts({ stmts: plan.rest }); loopJs.pop(); end();
+      }
+      get(last); set(ctx.v); backEdge(outer); op(0x0c, ...uleb(depthTo(again)));
+      end();
     }
     // Every back-edge inside a chunked loop spends one round of the budget; the outermost loop's
     // back-edge is where a chunk ends (between rounds, so everything is in locals).
@@ -5456,82 +5697,9 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
     }
     function block(b) { for (const s of b.stmts) stmt(s); }
 
-    // ---- several rounds side by side ----
-    // `for px in 0..n { ...float math with its own inner loop...; rest }`: compilers only vectorize the
-    // innermost loop, and here each of its rounds needs the last one. But when the start of the outer
-    // body just computes numbers, rounds of the *outer* loop don't affect each other: run LANES of them
-    // at once, one per vector lane, with a mask saying which lanes are still going. Then run the rest of
-    // the body one round at a time, in order. Every lane does the same IEEE operations, so results are
-    // the same to the last bit. If any lane overflows an int, nothing has happened yet that can be seen:
-    // the ordinary loop takes over from that round and reports it.
+    // ---- several rounds side by side (see lanes.js) ----
     const LANES = 8, VMATH = { sqrt: 'llvm.sqrt', abs: 'llvm.fabs' };
-    function planLanes(s) {
-      if (s.iter.kind !== 'Range' || s.byRef || (s.invariants || []).length) return null;
-      const NO = {}, own = new Set([s.rec]), outer = new Set(); let loops = 0, floats = 0, inLoop = 0;
-      const k = (e) => e.ty && e.ty.k, num = (e) => ['int', 'float', 'bool'].includes(k(e));
-      const val = (e) => {
-        if (!e || !num(e)) throw NO;
-        switch (e.kind) {
-          case 'Num': case 'Bool': return;
-          case 'Ident': if (e.constPI || e.constInt) return; if (!e.rec || e.rec.kind || !e.rec.type || e.rec.type.k !== k(e)) throw NO; if (!own.has(e.rec)) { if (e.rec.inout || e.rec.byRef) throw NO; outer.add(e.rec); } return;
-          case 'Unary': if (e.op === '-' ? k(e.e) !== 'float' && e.e.kind !== 'Num' : e.op !== '!') throw NO; val(e.e); return;
-          case 'Bin': {
-            val(e.l); val(e.r); const f = k(e.l) === 'float' || k(e.r) === 'float';
-            if (['&&', '||', '==', '!=', '<', '<=', '>', '>='].includes(e.op)) return;
-            if (f ? !['+', '-', '*', '/'].includes(e.op) || e.idiv || e.dyndiv : !['+', '-'].includes(e.op) && !(e.op === '*' && !inLoop)) throw NO;
-            if (f && inLoop) floats++;
-            return;
-          }
-          case 'Call': { const c = e.callee; if (!c.builtin || e.args.length !== 1 || !(c.name === 'float' || (Object.hasOwn(VMATH, c.name) && k(e.args[0]) === 'float'))) throw NO; val(e.args[0]); return; }
-          case 'If': if (e.bind || e.condFails || !e.else) throw NO; val(e.cond); val(only(e.then)); val(e.else.kind === 'If' ? e.else : only(e.else)); return;
-        }
-        throw NO;
-      };
-      const only = (b) => { if (b.stmts.length !== 1 || b.stmts[0].kind !== 'ExprStmt') throw NO; return b.stmts[0].expr; };
-      const block = (b) => b.stmts.forEach(st);
-      const st = (n) => {
-        switch (n.kind) {
-          case 'Let': if (!n.rec || !n.rec.type || !['int', 'float', 'bool'].includes(n.rec.type.k) || (k(n.value) !== n.rec.type.k && !(n.rec.type.k === 'float' && k(n.value) === 'int'))) throw NO; val(n.value); own.add(n.rec); return;
-          case 'Assign': {
-            const r = n.target.kind === 'Ident' && n.target.rec; if (!r || !own.has(r) || r === s.rec || r.loopVar || !['=', '+=', '-=', '*='].includes(n.op)) throw NO;
-            if (r.type.k !== k(n.value) && !(r.type.k === 'float' && k(n.value) === 'int')) throw NO;
-            if (r.type.k === 'int' && n.op === '*=') throw NO;
-            if (n.op !== '=' && r.type.k === 'float' && inLoop) floats++;
-            val(n.value); return;
-          }
-          case 'ExprStmt': { const e = n.expr; if (e.kind !== 'If' || e.bind || e.condFails) throw NO; val(e.cond); block(e.then); if (e.else) { if (e.else.kind === 'If') st({ kind: 'ExprStmt', expr: e.else }); else block(e.else); } return; }
-          case 'Break': if (!inLoop) throw NO; return;
-          case 'While': {
-            if ((n.invariants || []).some((c) => !c.proven) || (n.decreases || []).some((c) => !c.proven)) throw NO;
-            // it must be plain that every round moves something: some counter stepped by a constant, always
-            const step = n.body.stmts.find((x) => x.kind === 'Assign' && ['+=', '-='].includes(x.op) && x.target.kind === 'Ident' && x.value.kind === 'Num' && k(x.value) === 'int' && Number(x.value.value) !== 0);
-            if (!step) throw NO; let sets = 0; walkNodes(n.body, (x) => { if (x.kind === 'Assign' && x.target.kind === 'Ident' && x.target.rec === step.target.rec) sets++; }); if (sets !== 1) throw NO;
-            loops++; inLoop++; val(n.cond); block(n.body); inLoop--; return;
-          }
-          case 'For': if (n.iter.kind !== 'Range' || n.byRef || (n.invariants || []).some((c) => !c.proven)) throw NO;
-            if (planLanes(n)) throw NO;                 // the inner loop is the better one to widen
-            val(n.iter.lo); val(n.iter.hi); own.add(n.rec); loops++; inLoop++; block(n.body); inLoop--; return;
-        }
-        throw NO;
-      };
-      let n = 0, size = 0;
-      for (const x of s.body.stmts) {          // the longest start of the body that only computes
-        const o = [...outer], w = [...own], l = loops, f = floats;
-        try { st(x); } catch (e) { if (e !== NO) throw e; outer.clear(); o.forEach((r) => outer.add(r)); own.clear(); w.forEach((r) => own.add(r)); loops = l; floats = f; inLoop = 0; break; }
-        n++;
-      }
-      if (!loops || !floats) return null;
-      const rest = s.body.stmts.slice(n), used = new Set(); let calls = false, ok = true;
-      walkNodes(s.body, () => { size++; });
-      walkNodes(rest, (x) => {
-        if (x.kind === 'Ident' && own.has(x.rec) && x.rec !== s.rec) used.add(x.rec);
-        if (x.kind === 'Assign' && x.target.kind === 'Ident' && (outer.has(x.target.rec) || x.target.rec === s.rec)) ok = false;   // the next round's start would see it
-        if (x.kind === 'Call' && !x.callee.builtin) calls = true;
-        if (['Lambda', 'Fn', 'Ref', 'Sync', 'Race', 'Spawn', 'Unsafe'].includes(x.kind)) ok = false;
-      });
-      if (!ok || size > 1500 || (calls && [...outer].some((r) => r.global))) return null;
-      return { start: s.body.stmts.slice(0, n), rest, own, used };
-    }
+    const planLanes = V.planLanes, breaks = V.laneBreaks;
     // Emit the wide loop: takes rounds from `iv` while at least LANES are left, leaving `iv` at the first round not done.
     function wideLoop(s, plan, iv, hi, lim, end) {
       const W = LANES, vt = (t0) => `<${W} x ${t0}>`, I1 = vt('i1'), slots = new Map(), home = new Map();
@@ -5546,7 +5714,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
       // starts with some credit and earns more (up to a limit) while more are; when it's used up, that group's
       // rounds run in the ordinary loop, and so do the next 8, 24, 56...
       const budget = alloca('i64'), skip = alloca('i64'); let uneven = false; emit(`store i64 0, ptr ${skip}`); emit(`store i64 192, ptr ${budget}`);
-      const same = (e) => { let ok = true; walkNodes(e, (x) => { if (x.kind === 'Ident' && plan.own.has(x.rec)) ok = false; }); return ok; };   // the same in every lane
+      const same = plan.same;
 
       const toD = (x) => { if (x.t === 'double') return x; const r = t(); emit(`${r} = sitofp ${vt('i64')} ${x.v} to ${vt('double')}`); return { v: r, t: 'double' }; };
       const iop = (o, a, b, m) => {
@@ -5579,7 +5747,6 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
         if (m !== ALL && home.get(rec) !== blockId) { w = t(); emit(`${w} = select ${I1} ${m}, ${vt(sl.t)} ${v}, ${vt(sl.t)} ${vload(vt(sl.t), sl.p)}`); }   // lanes that are done keep theirs
         emit(`store ${vt(sl.t)} ${w}, ptr ${sl.p}`);
       };
-      const breaks = (n) => { let hit = false; (function go(x) { if (hit || !x || typeof x !== 'object') return; if (Array.isArray(x)) { x.forEach(go); return; } if (x.kind === 'Break') { hit = true; return; } if (x.kind === 'While' || x.kind === 'For') return; for (const q in x) if (!SKIP.has(q)) go(x[q]); })(n); return hit; };
       function vb(stmts, m, lp) { const id = ++blockIds; for (const n of stmts) { vs(n, m, lp, id); if (lp && breaks(n)) m = andM(m, notM(vload(I1, lp.brk))); } return m; }
       function vs(n, m, lp, id) {
         switch (n.kind) {
@@ -5597,10 +5764,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
             const act = alloca(I1), brk = alloca(I1), head = L('wide.head'), body = L('wide.body'), out = L('wide.end'), l2 = { brk, free: null }; let iv2, top;
             emit(`store ${I1} ${m}, ptr ${act}`); emit(`store ${I1} zeroinitializer, ptr ${brk}`);
             if (n.kind === 'For') { const lo = ve(n.iter.lo, m), h = ve(n.iter.hi, m); top = h.v; iv2 = slotOf(n.rec, -1); emit(`store ${vt('i64')} ${lo.v}, ptr ${iv2.p}`); }
-            else {          // `while k < b ... { ...; k += 1 }`: k + 1 can't overflow, k was just below b
-              const lt = (c) => (c.kind !== 'Bin' ? null : c.op === '&&' ? lt(c.l) || lt(c.r) : c.op === '<' && c.l.kind === 'Ident' && c.l.ty.k === 'int' && c.r.ty.k === 'int' ? c.l.rec : null), kr = lt(n.cond);
-              if (kr) { const sets = []; walkNodes(n.body, (x) => { if (x.kind === 'Assign' && x.target.kind === 'Ident' && x.target.rec === kr) sets.push(x); }); if (sets.length === 1 && sets[0].op === '+=' && sets[0].value.kind === 'Num' && Number(sets[0].value.value) === 1 && n.body.stmts.includes(sets[0])) l2.free = sets[0]; }
-            }
+            else l2.free = V.laneFreeStep(n);
             emit(`br label %${head}`); label(head);
             const a = vload(I1, act);
             const c = n.kind === 'For' ? op2('icmp slt', vt('i64'), vload(vt('i64'), iv2.p), top) : ve(n.cond, a).v;
@@ -6026,7 +6190,7 @@ const $wa = { base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { 
         const fl = t(), chk = L('ens.chk'), done = L('ens.done');
         emit(`${fl} = load i1, ptr @sprout.failed`); emit(`br i1 ${fl}, label %${done}, label %${chk}`);
         label(chk);
-        if (ret !== 'void' && f.resultRec) { const r = t(); emit(`${r} = load ${ret}, ptr %ret.slot`); emit(`store ${ret} ${r}, ptr ${slot(f.resultRec, ret)}`); }
+        if (ret !== 'void' && f.resultRec) { const r = t(); emit(`${r} = load ${ret}, ptr %ret.slot`); const rs = slot(f.resultRec, ret); retainV(r, f.retType || f.sig.ret); emit(`store ${ret} ${r}, ptr ${rs}`); }   // `result` holds its own reference, like any variable
         for (const c of f.ensures) checkClause(c, 'ensures', f.name);
         emit(`br label %${done}`); label(done);
       }
@@ -7936,6 +8100,7 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
       const params = isMain ? [] : f.params;
       const init = new Map();
       const st0 = { env: new Map(), pc: [], init, heap: snapHeap(heap0), allocs: [] };
+      try {
       for (const p of params) {
         if (isArr(p.rec.type)) {
           const r = declare(sym(p.name), 'Int');
@@ -7949,6 +8114,10 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
         const s0 = declare(sym(p.name), p.rec.type.k === 'bool' ? 'Bool' : 'Int');
         st0.env.set(p.rec, s0); init.set(p.rec, s0);
         if (p.rec.type.k === 'int') st0.pc.push(inRange(s0));
+      }
+      } catch (e) {      // a contract about a parameter that can't be verified yet
+        if (!(e instanceof Unsupported)) throw e;
+        report.status = 'unsupported'; report.reason = e.message; report.reasonLine = e.line; report.obligations = []; return report;
       }
       try {
         for (const c of (isMain ? [] : f.requires || [])) st0.pc.push(spec(c.expr, st0, c));
@@ -9264,7 +9433,7 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
     const errors = V.check(ast).filter(e => { const k = `${e.file}:${e.line}:${e.col}:${e.message}`; return !seen.has(k) && seen.add(k); });
     if (errors.length) return { ast, errors };
     // Mixed mode: typed numeric functions also compile to WebAssembly (opts.wasm === false turns it off).
-    if (opts.wasm !== false && V.genWasm) { try { ast.wasm = V.genWasm(ast, { always: opts.wasm === 'always', noChunk: !!opts.wasmNoChunk }); } catch (e) { ast.wasm = { bytes: null, fns: [], skipped: [], error: String(e && e.message || e) }; } }
+    if (opts.wasm !== false && V.genWasm) { try { ast.wasm = V.genWasm(ast, { always: opts.wasm === 'always', noChunk: !!opts.wasmNoChunk, simd: opts.simd }); } catch (e) { ast.wasm = { bytes: null, fns: [], skipped: [], error: String(e && e.message || e) }; } }
     return { ast, errors, js: V.toJS(ast), wasm: ast.wasm };
   }
   // comptime: evaluate each `comptime <expr>` while compiling, by compiling and running a small
@@ -9381,8 +9550,8 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
       },
     };
   }
-  async function run(src, { out = (s) => console.log(s), host = {}, fs = memoryFS(), readFile, modules, wasm, official, checkStd, wasmNoChunk } = {}) {
-    const r = compile(src, { readFile: readFile || ((p) => fs.read(p)), modules, wasm, official, checkStd, wasmNoChunk });
+  async function run(src, { out = (s) => console.log(s), host = {}, fs = memoryFS(), readFile, modules, wasm, official, checkStd, wasmNoChunk, simd } = {}) {
+    const r = compile(src, { readFile: readFile || ((p) => fs.read(p)), modules, wasm, official, checkStd, wasmNoChunk, simd });
     if (r.errors.length) return r;
     const fn = new Function('$out', '$host', '$fs', r.js);
     await fn(out, Object.assign(defaultHost(), host), fs);
@@ -9420,6 +9589,9 @@ Sprout.OFFICIAL = {"detect":{"version":"0.4.0","deps":["zip"],"source":"# detect
 Sprout.SAMPLE_FILES = {"data/anim.gif":"R0lGODlhCQAGAIUAAAAAAA4oAA6gABwAAABQABx4AADIADgAADhQADh4ADjIAFQoAFRQAFSgAFTIAHAAAHAoAHB4AHCgAIwAAIxQAIx4AIzIAKgoAKhQAKigAKjIAMQAAMQoAMR4AMSgAOAAAOBQAOB4AODIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQJCgAAACwAAAAACQAGAAAIPwABDDgA4MEEABs+BAgAYAEEABc4ACAAAAEDABQwAAABoEACABEqAOgQQoAAAA0kAMjgAYABAAocALCgAYCIgAAh+QQJFAAAACwAAAAACQAGAIUAAAAOPFoOtFocBFoAZFocjFoA3Fo4BFo4ZFo4jFo43FpUPFpUZFpUtFpU3FpwBFpwPFpwjFpwtFqMBFqMZFqMjFqM3FqoPFqoZFqotFqo3FrEBFrEPFrEjFrEtFrgBFrgZFrgjFrg3FoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIPwADBACwAAKACxwAEACAgAEAChgAgABQIAGACBUAdAghQACABhIAZPAAwAAABQ4AWNAAQASAAQcAPJgAYMOHgAAh+QQJHgAAACwAAAAACQAGAIUAAAAOQLQOyLQcGLQAeLQcoLQA8LQ4GLQ4eLQ4oLQ48LRUQLRUeLRUyLRU8LRwGLRwQLRwoLRwyLSMGLSMeLSMoLSM8LSoQLSoeLSoyLSo8LTEGLTEQLTEoLTEyLTgGLTgeLTgoLTg8LQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIPwAJAEDAAAAFDABAACiQAECECgA6hBAgAEADCQAyeABgAIACBwAsaAAgAsCAAwAeTACw4UOAAAAWQABwgQOAgAA7","data/assets.zip":"UEsDBBQAAAAIAC9zil0RqUc6GQAAAKAAAAAKAAAAcmVhZG1lLnR4dHMsLk4tKVZIyy9SyEktS81RMNZTcBxEYgBQSwMEFAAAAAgAL3OKXVlaDZpoAAAAfQAAAAoAAABsZXZlbC5qc29uq1bKS8xNVbJSUHLOyU/OVgjJL08tUtJRUCpILFKyUrA01VFQKi5ILM9TslKINtFRMDSK1VFQSs1Lzc1MLQaJVStlZ+algAxIT00E68woULJSMDao1VFAyGXnZaZnlMBlDY0MamNruQBQSwECFAMUAAAACAAvc4pdEalHOhkAAACgAAAACgAAAAAAAAAAAAAAgAEAAAAAcmVhZG1lLnR4dFBLAQIUAxQAAAAIAC9zil1ZWg2aaAAAAH0AAAAKAAAAAAAAAAAAAACAAUEAAABsZXZlbC5qc29uUEsFBgAAAAACAAIAcAAAANEAAAAAAA==","data/banner.txt":"U1BST1VUIH4gZmFzdCB3aGVuIHR5cGVkLCBlYXN5IHdoZW4gbm90","data/blip.wav":"UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YSADAAAAACoXJSiELqooLxhzAXTqN9k80kjX+eYm/fMTaSX6LLcozhk2BKHt+tvb01nXeuV7+tEQoSJGK4goLhvIBrjwxt6i1abXOeQC+McN0h9sKR8oUBwmCbPzl+GN1yrYN+O+9doKAB1yJ4AnMx1PC5D2aOSV2eTYcuKx8w4IMRpcJa0m2h1CDUv5NOe4287Z6uHa8WYFahcvI6slRB78DuD79unu3efanOE88OUCrhTwIH0kdh5+EEz+qew14Cnch+HX7o4AAxKjHigjbx7GEYsAS++H4pHdqOGr7WX+bQ9OHK4hNB7WEp4C1fHe5Brf/eG37Gr88Az1GRYgxh2uE4EERfQ458Dgg+L865/6jwqdF2MeKB1NFDMGlvaO6X/iN+N36wf5TQhKFZocXxy3FLMHxvjc61LkFuQo66H3LwYBE78abRvrFP8I0voe7jTmG+UO62/2NwTHENcYVhrtFBcKtvxQ8CDoQ+Yl63H1ZwKfDucWHhm9FPsKcf5t8hPqieds66f0wgCNDPIUyRdgFKsLAABz9Ajs6+jg6xD0Sv+VCv8SWxbWEygMYgFc9vntZOp+7Kzz//26CBAR2RQkE3QMlQIn+OTv7utD7Xnz4/wABysPRxNNEo4MmQPR+cPxh+0r7nbz9/toBVMNqRFUEXoMbgRV+5PzKe8076LzO/v3A40LBBA9EDgMEQWz/E/10PBZ8Pnzr/qtAtwJXA4LD8wLhQXo/fT2ePKW8Xr0U/qOAUQItQzEDTcLyQXy/n74HPTn8iH1JvqaAMgGFAtqDH0K3wXQ/+v5ufVI9O31KPrT/2sFfgkCC6EJxgWAADf7Sfe29dn2Vvo4/zAE9QeRCaYIggUEAV/8yfgq9+L3sPrM/hsDfgYaCJAHFAVZAWL9Nvqj+AT5MvuN/iwCHQWiBmIGfgSBAT3+i/sa+j363Pt9/mYB1QMtBSAFwgN7Ae7+xfyL+4f7qfyZ/soAqQK/A88D4wJIAXT/4f3z/N/8mP3h/loAngFdAnIC5QHqAM7/2/5O/kD+pf5V/xYAtQALAQ0BygBiAPv/sv+X/6f/zf/y/w==","data/cube.obj":"IyBjdWJlCm8gQ3ViZQp2IC0xIC0xIC0xCnYgMSAtMSAtMQp2IDEgMSAtMQp2IC0xIDEgLTEKdiAtMSAtMSAxCnYgMSAtMSAxCnYgMSAxIDEKdiAtMSAxIDEKdnQgMCAwCnZ0IDEgMAp2dCAxIDEKdm4gMCAwIC0xCnVzZW10bCBTdG9uZQpmIDEvMS8xIDIvMi8xIDMvMy8xIDQvMS8xCmYgNSA2IDcgOApmIDEgMiA2IDUKZiAtMSAtMiAtMwo=","data/enemy.yaml":"bmFtZTogQ2xvY2t3b3JrIEtuaWdodApocDogMTIwCndlYWtfdG86IFtydXN0LCB3YXRlcl0KYXR0YWNrczoKICAtIG5hbWU6IFNsYXNoCiAgICBkYW1hZ2U6IDEyCiAgLSBuYW1lOiBHZWFyIFRvc3MKICAgIGRhbWFnZTogMjAKbG9yZTogfAogIEJ1aWx0IGluIHRoZSAxOTMwcy4KICBTdGlsbCB0aWNraW5nLgo=","data/gradient.png":"iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABKUlEQVR42hXMwYBFIQAAwIfwEUIIIYQQQgghhBBCCCGEEELIYHc6zHW+72t/PwKRRKZQaXQGk8XmcPm+n4BAJJEpVBqdwWSxOdzfC4KAQCSRKVQancFksTnc8IIoIBBJZAqVRmcwWWwON74gCQhEEplCpdEZTBabw00vyAICkUSmUGl0BpPF5nDzC4qAQCSRKVQancFksTnc8oIqIBBJZAqVRmcwWWwOt76gCQhEEplCpdEZTBabw20v6AICkUSmUGl0BpPF5nD7C4aAQCSRKVQancFksTnc8YIpIBBJZAqVRmcwWWwOd75gCQhEEplCpdEZTBabw10v2AICkUSmUGl0BpPF5nD3C46AQCSRKVQancFksTnc84IrIBBJZAqVRmcwWWwO97a/f05Lbx9qHP7OAAAAAElFTkSuQmCC","data/level.json":"eyJuYW1lIjogIkNsb2NrIFRvd2VyIiwgInBhciI6IDk1LCAic3Bhd24iOiBbNCwgMTJdLCAiZW5lbWllcyI6IFt7ImtpbmQiOiAiZ2VhciIsICJocCI6IDMwfSwgeyJraW5kIjogImtuaWdodCIsICJocCI6IDEyMH1dfQo=","data/logo.png":"iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGO44SAPRww4OQAlKA6Vqq4ungAAAABJRU5ErkJggg==","data/photo.jpg":"/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAlADUDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD6Z0LXLcBfnFddbeILYRj5xXyxovxBIC/vv1rp4viLhP8AXfrXTX4ReDWx7vDXBteVFaHu2peI7YI3ziuC8QeJrf5v3grzPVPiQdjfv/1rz/xB8SCd37/9a+bxeCqU/diebxZwRWdJ6Ho+r+Jbfc37wVhjxHbl/wDWCvE9V+IpLn99+tZcfxBJf/XfrXg1sjxGLdkfzpmHBVWOI2Ppmy1+3MX3xRXg9h4+Jh/1v60Vzf6iYiWtj6PD8H1fZR0MrSdauAo+c/nW+uu3Oz75/OqumeFZsD92fyrcTwrPs/1Z/Kv3vijiXCU24xaP714VxGDdBbHL6prlyVPzn864PXdauTu+Y/nXqWo+Epyp/dn8q4vWfB853fuj+VfmtPNqOLq2TOTi/FYKNJ7HlGo6tclz8zfnVS31O5Lj5j+ddjfeC5ix/dH8qhtvBc28fuj+VfpuQYDD1kpNH8xZrmGCWJexDp+pXPk9T+dFdVYeDJvJ/wBWfyor7yOW4NJKyPYw+Y4P2Udj6z0vw1YYHH6VvR+GdP2dP0oor+IeI8biHVd5s+s4Vxdf2C95lS+8L6cVOR+lcnq/hTTeeP0ooo4crVJVVdnkcZ4yv7J+8zk73wnpu48fpUEHhTTg44/Siiv6R4dqTVJan8r5tjK/1l++9zfsvC+nCL7v6UUUV9BLE1b/ABHu4bF1/ZR95n//2Q==","data/scores.csv":"cGxheWVyLHNjb3JlLGxldmVsCkF2YSwxMjAwLDcKIkthaSwgdGhlIFN3aWZ0Iiw5ODAsNgpNbywxNTMwLDkK","data/settings.toml":"IyBnYW1lIHNldHRpbmdzCnRpdGxlID0gIlNrdWxsIFRvc3MiCmZ1bGxzY3JlZW4gPSBmYWxzZQoKW2F1ZGlvXQp2b2x1bWUgPSAwLjgKCltbY29udHJvbHNdXQphY3Rpb24gPSAianVtcCIKa2V5ID0gInNwYWNlIgo=","data/tri.glb":"Z2xURgIAAAAgAgAA2AEAAEpTT057ImFzc2V0IjogeyJ2ZXJzaW9uIjogIjIuMCJ9LCAiYnVmZmVycyI6IFt7ImJ5dGVMZW5ndGgiOiA0NH1dLCAiYnVmZmVyVmlld3MiOiBbeyJidWZmZXIiOiAwLCAiYnl0ZU9mZnNldCI6IDAsICJieXRlTGVuZ3RoIjogMzZ9LCB7ImJ1ZmZlciI6IDAsICJieXRlT2Zmc2V0IjogMzYsICJieXRlTGVuZ3RoIjogNn1dLCAiYWNjZXNzb3JzIjogW3siYnVmZmVyVmlldyI6IDAsICJjb21wb25lbnRUeXBlIjogNTEyNiwgImNvdW50IjogMywgInR5cGUiOiAiVkVDMyIsICJtaW4iOiBbMCwgMCwgMF0sICJtYXgiOiBbMSwgMSwgMF19LCB7ImJ1ZmZlclZpZXciOiAxLCAiY29tcG9uZW50VHlwZSI6IDUxMjMsICJjb3VudCI6IDMsICJ0eXBlIjogIlNDQUxBUiJ9XSwgIm1lc2hlcyI6IFt7Im5hbWUiOiAiVHJpYW5nbGUiLCAicHJpbWl0aXZlcyI6IFt7ImF0dHJpYnV0ZXMiOiB7IlBPU0lUSU9OIjogMH0sICJpbmRpY2VzIjogMX1dfV19ICAgLAAAAEJJTgAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAEAAgAAAA=="};
 
 Sprout.STDLIB["arrays"] = "# arrays: everyday functions on [int], each one proven by `sprout verify`.\n#\n# Every ensures, invariant and assert here is proven for every input, so none of them costs\n# anything at runtime. The requires are your side of the deal: they are checked when you call,\n# unless your own code is verified, in which case the prover checks each call site instead.\n#\n#   import arrays\n#   let xs = [3, 1, 4, 1, 5]\n#   print(arrays.largest(xs), arrays.contains(xs, 4), arrays.count(xs, 1))\n\n# The largest element: it is in the array, and nothing is bigger.\nfn largest(xs: [int]) -> int <pure> requires len(xs) > 0\n    ensures forall i in 0..len(xs): xs[i] <= result\n    ensures exists i in 0..len(xs): xs[i] == result {\n  var best = xs[0] or 0\n  var i = 1\n  while i < len(xs)\n      invariant 1 <= i && i <= len(xs)\n      invariant forall j in 0..i: xs[j] <= best\n      invariant exists j in 0..i: xs[j] == best\n      decreases len(xs) - i {\n    let x = xs[i] or 0\n    if x > best { best = x }\n    i += 1\n  }\n  best\n}\n\n# The smallest element: it is in the array, and nothing is smaller.\nfn smallest(xs: [int]) -> int <pure> requires len(xs) > 0\n    ensures forall i in 0..len(xs): xs[i] >= result\n    ensures exists i in 0..len(xs): xs[i] == result {\n  var best = xs[0] or 0\n  var i = 1\n  while i < len(xs)\n      invariant 1 <= i && i <= len(xs)\n      invariant forall j in 0..i: xs[j] >= best\n      invariant exists j in 0..i: xs[j] == best\n      decreases len(xs) - i {\n    let x = xs[i] or 0\n    if x < best { best = x }\n    i += 1\n  }\n  best\n}\n\n# Where x first is, or -1 when it isn't there at all.\nfn index_of(xs: [int], x: int) -> int <pure>\n    ensures -1 <= result && result < len(xs)\n    ensures result >= 0 || (forall i in 0..len(xs): xs[i] != x)\n    ensures result < 0 || (xs[result] == x && (forall i in 0..result: xs[i] != x)) {\n  var i = 0\n  while i < len(xs)\n      invariant 0 <= i && i <= len(xs)\n      invariant forall j in 0..i: xs[j] != x\n      decreases len(xs) - i {\n    if (xs[i] or 0) == x && i < len(xs) { return i }\n    i += 1\n  }\n  -1\n}\n\n# Whether x is in the array.\nfn contains(xs: [int], x: int) -> bool <pure>\n    ensures result == (exists i in 0..len(xs): xs[i] == x) {\n  index_of(xs, x) >= 0\n}\n\n# How many elements equal x.\nfn count(xs: [int], x: int) -> int <pure>\n    ensures 0 <= result && result <= len(xs)\n    ensures result == 0 || (exists i in 0..len(xs): xs[i] == x) {\n  var n = 0\n  for i in 0..len(xs) invariant 0 <= n && n <= i && (n == 0 || (exists j in 0..i: xs[j] == x)) {\n    if (xs[i] or 0) == x && i < len(xs) { n += 1 }\n  }\n  n\n}\n\n# The sum. Each element must be within a billion either way, so no total can overflow.\nfn sum(xs: [int]) -> int <pure>\n    requires len(xs) <= 1000000000\n    requires forall i in 0..len(xs): -1000000000 <= xs[i] && xs[i] <= 1000000000\n    ensures -1000000000 * len(xs) <= result && result <= 1000000000 * len(xs) {\n  var s = 0\n  for i in 0..len(xs) invariant -1000000000 * i <= s && s <= 1000000000 * i {\n    s += xs[i] or 0\n  }\n  s\n}\n\n# Whether every element is at most the next one.\nfn is_sorted(xs: [int]) -> bool <pure>\n    ensures result == (forall i in 0..len(xs) - 1: xs[i] <= xs[i + 1]) {\n  var i = 0\n  while i + 1 < len(xs)\n      invariant 0 <= i && (i == 0 || i < len(xs))\n      invariant forall j in 0..i: xs[j] <= xs[j + 1]\n      decreases len(xs) - i {\n    if (xs[i] or 0) > (xs[i + 1] or 0) && i + 1 < len(xs) { return false }\n    i += 1\n  }\n  true\n}\n\n# Binary search in a sorted array: an index where x is, or -1.\nfn binary_search(xs: [int], x: int) -> int <pure>\n    requires forall i in 0..len(xs) - 1: xs[i] <= xs[i + 1]\n    ensures -1 <= result && result < len(xs)\n    ensures result < 0 || xs[result] == x {\n  var lo = 0\n  var hi = len(xs)\n  while lo < hi\n      invariant 0 <= lo && lo <= hi && hi <= len(xs)\n      decreases hi - lo {\n    let mid = lo + (hi - lo) / 2\n    let v = xs[mid] or 0\n    if v == x && mid < len(xs) { return mid }\n    if v < x { lo = mid + 1 } else { hi = mid }\n  }\n  -1\n}\n\n# A new array with the same elements.\nfn copy(xs: [int]) -> [int]\n    ensures len(result) == len(xs)\n    ensures forall i in 0..len(xs): result[i] == xs[i] {\n  var out: [int] = []\n  for i in 0..len(xs) invariant len(out) == i && (forall k in 0..i: out[k] == xs[k]) {\n    push(out, xs[i] or 0)\n  }\n  out\n}\n\n# A new array with the elements in the opposite order.\nfn reversed(xs: [int]) -> [int]\n    ensures len(result) == len(xs)\n    ensures forall i in 0..len(xs): result[i] == xs[len(xs) - 1 - i] {\n  var out: [int] = []\n  for i in 0..len(xs) invariant len(out) == i && (forall k in 0..i: out[k] == xs[len(xs) - 1 - k]) {\n    push(out, xs[len(xs) - 1 - i] or 0)\n  }\n  out\n}\n\n# Set every element to v, in place. The length stays the same.\nfn fill(xs: [int], v: int)\n    ensures len(xs) == len(old(xs))\n    ensures forall i in 0..len(xs): xs[i] == v {\n  for i in 0..len(xs) invariant forall j in 0..i: xs[j] == v {\n    try { xs[i] = v } else { }\n  }\n}\n\n# Swap two elements in place; everything else stays where it was.\nfn swap(xs: [int], i: int, j: int)\n    requires 0 <= i && i < len(xs) && 0 <= j && j < len(xs)\n    ensures len(xs) == len(old(xs))\n    ensures xs[i] == old(xs[j]) && xs[j] == old(xs[i])\n    ensures forall k in 0..len(xs): k == i || k == j || xs[k] == old(xs[k]) {\n  try {\n    let a = xs[i]\n    let b = xs[j]\n    xs[i] = b\n    xs[j] = a\n  } else { }\n}\n";
+Sprout.STDLIB["matrix"] = "# matrix: small matrices and linear equations.\n#\n#   import matrix\n#   let a = matrix.of([[2.0, 1.0], [1.0, 3.0]]) or matrix.identity(2)\n#   print(matrix.solve(a, [3.0, 5.0]) or [])        # 2x + y = 3, x + 3y = 5  ->  [0.8, 1.4]\n\n# rows * cols numbers, one row after the other.\nstruct Matrix { rows: int, cols: int, data: [float] }\n\nfn zeros(rows: int, cols: int) -> Matrix requires rows >= 0 && cols >= 0 { Matrix { rows: rows, cols: cols, data: array(rows * cols, 0.0) } }\n\nfn identity(n: int) -> Matrix requires n >= 0 {\n  let m = zeros(n, n)\n  for i in 0..n { try { m.data[i * n + i] = 1.0 } else { } }\n  m\n}\n\n# From a list of rows. Fails if they aren't all the same length.\nfn of(rows: [[float]]) -> Matrix <fails> {\n  let cols = len(rows[0] or [])\n  let data: [float] = []\n  for row in rows {\n    if len(row) != cols { fail }\n    for x in row { push(data, x) }\n  }\n  Matrix { rows: len(rows), cols: cols, data: data }\n}\n\nfn at(m: Matrix, row: int, col: int) -> float <fails> {\n  if col < 0 || col >= m.cols { fail }\n  m.data[row * m.cols + col]\n}\n\nfn transpose(m: Matrix) -> Matrix {\n  let t = zeros(m.cols, m.rows)\n  for r in 0..m.rows { for c in 0..m.cols { try { t.data[c * m.rows + r] = m.data[r * m.cols + c] } else { } } }\n  t\n}\n\nfn add(a: Matrix, b: Matrix) -> Matrix requires a.rows == b.rows && a.cols == b.cols {\n  let out: [float] = []\n  for i in 0..len(a.data) { push(out, (a.data[i] or 0.0) + (b.data[i] or 0.0)) }\n  Matrix { rows: a.rows, cols: a.cols, data: out }\n}\n\nfn scale(m: Matrix, k: float) -> Matrix {\n  let out: [float] = []\n  for x in m.data { push(out, x * k) }\n  Matrix { rows: m.rows, cols: m.cols, data: out }\n}\n\nfn mul(a: Matrix, b: Matrix) -> Matrix requires a.cols == b.rows {\n  let m = zeros(a.rows, b.cols)\n  try { product(a.data, b.data, m.data, a.rows, a.cols, b.cols) } else { }\n  m\n}\nfn product(a: [float], b: [float], out: [float], n: int, k: int, m: int) <fails> {\n  for i in 0..n { for j in 0..k {\n    let x = a[i * k + j]\n    for c in 0..m { out[i * m + c] += x * b[j * m + c] }\n  } }\n}\n\n# The x with a * x = b. Fails when there isn't exactly one. (Gaussian elimination, each time\n# dividing by the largest number left in the column, so small ones don't blow up the rounding.)\nfn solve(a: Matrix, b: [float]) -> [float] <fails> requires a.rows == a.cols && len(b) == a.rows {\n  let m: [float] = []\n  for x in a.data { push(m, x) }\n  let x: [float] = []\n  for v in b { push(x, v) }\n  let d = reduce(m, x, a.rows, 1)\n  if d == 0.0 { fail }\n  x\n}\n\n# The determinant: 0.0 when the rows don't point in different directions.\nfn det(a: Matrix) -> float requires a.rows == a.cols {\n  let m: [float] = []\n  for x in a.data { push(m, x) }\n  let none: [float] = []\n  reduce(m, none, a.rows, 0) or 0.0\n}\n\n# The matrix that undoes a. Fails when there is none.\nfn inverse(a: Matrix) -> Matrix <fails> requires a.rows == a.cols {\n  let m: [float] = []\n  for x in a.data { push(m, x) }\n  let out = identity(a.rows)\n  let d = reduce(m, out.data, a.rows, a.rows)\n  if d == 0.0 { fail }\n  out\n}\n\n# Works a (n by n) down to a triangle, doing the same to the k columns of b, then solves back up\n# into b. Returns the determinant; stops at 0.0.\nfn reduce(a: [float], b: [float], n: int, k: int) -> float <fails> {\n  var d = 1.0\n  for c in 0..n {\n    var best = c\n    for r in c + 1..n { if abs(a[r * n + c]) > abs(a[best * n + c]) { best = r } }\n    let p = a[best * n + c]\n    if p == 0.0 || p != p { return 0.0 }\n    if best != c {\n      d = -d\n      for j in 0..n { let t = a[c * n + j]; a[c * n + j] = a[best * n + j]; a[best * n + j] = t }\n      for j in 0..k { let t = b[c * k + j]; b[c * k + j] = b[best * k + j]; b[best * k + j] = t }\n    }\n    d *= p\n    for r in c + 1..n {\n      let f = a[r * n + c] / p\n      if f != 0.0 {\n        for j in c..n { a[r * n + j] -= f * a[c * n + j] }\n        for j in 0..k { b[r * k + j] -= f * b[c * k + j] }\n      }\n    }\n  }\n  if k > 0 {\n    var r = n - 1\n    while r >= 0 {\n      let p = a[r * n + r]\n      for j in 0..k {\n        var s = b[r * k + j]\n        for c in r + 1..n { s -= a[r * n + c] * b[c * k + j] }\n        b[r * k + j] = s / p\n      }\n      r -= 1\n    }\n  }\n  d\n}\n";
+Sprout.STDLIB["rand"] = "# rand: random numbers you can replay. The same seed gives the same numbers on every device and\n# every backend. (The builtin random() is different every time.)\n#\n# This is MRG32k3a, Pierre L'Ecuyer's generator: two small recurrences combined, with a period of\n# about 2^191. Every step fits in 53 bits, so it's exact in JavaScript too. For games, simulations\n# and tests; not for passwords or keys.\n#\n#   import rand\n#   let r = rand.seeded(42)\n#   print(rand.between(r, 1, 7), rand.unit(r), rand.normal(r, 0.0, 1.0))\n#\n# The int functions are proven by `sprout verify`: no overflow, and always in the range they promise.\n\n# A generator: six ints that each draw moves along.\nfn seeded(seed: int) -> [int]\n    ensures len(result) == 6 {\n  var a = seed % 2147483646            # two numbers below 2^31, from the two halves of the seed\n  if a < 0 { a += 2147483646 }\n  var b = seed / 2147483646 % 2147483646\n  if b < 0 { b += 2147483646 }\n  let c = a * 16807 % 2147483647\n  let d = b * 48271 % 2147483647\n  let r = [a + 1, c + 1, 12345, b + 1, d + 1, 67890]\n  for i in 0..12 invariant len(r) == 6 { let skip = draw(r) }     # so that seeds 1 and 2 have nothing in common\n  r\n}\n\n# The next number, from 0 to 4294967086, each equally likely.\nfn draw(r: [int]) -> int requires len(r) == 6\n    ensures len(r) == 6\n    ensures 0 <= result && result < 4294967087 {\n  let a0 = (r[0] or 0) % 4294967087\n  let a1 = (r[1] or 0) % 4294967087\n  let a2 = r[2] or 0\n  let b0 = (r[3] or 0) % 4294944443\n  let b1 = r[4] or 0\n  let b2 = (r[5] or 0) % 4294944443\n  var x = (1403580 * a1 - 810728 * a0) % 4294967087\n  if x < 0 { x += 4294967087 }\n  var y = (527612 * b2 - 1370589 * b0) % 4294944443\n  if y < 0 { y += 4294944443 }\n  try { r[0] = a1; r[1] = a2; r[2] = x; r[3] = b1; r[4] = b2; r[5] = y } else { }\n  if x > y { x - y - 1 } else { x - y + 4294967086 }\n}\n\n# A whole number from lo up to but not including hi, each equally likely.\nfn between(r: [int], lo: int, hi: int) -> int\n    requires len(r) == 6\n    requires lo < hi && hi - lo <= 4294967087\n    ensures len(r) == 6\n    ensures lo <= result && result < hi {\n  let span = hi - lo\n  let fair = 4294967087 - (4294967087 % span or 0)      # draws past the last whole multiple would favour small numbers\n  var x = draw(r)\n  var tries = 64                                 # each draw is thrown away less than half the time\n  while x >= fair && tries > 0\n      invariant len(r) == 6 && 0 <= x && tries >= 0\n      decreases tries {\n    x = draw(r)\n    tries -= 1\n  }\n  lo + (x % span or 0)\n}\n\n# Puts xs in a random order, every order equally likely (Fisher-Yates).\nfn shuffle(r: [int], xs: [int]) requires len(r) == 6 && len(xs) < 4294967087 {\n  let n = len(xs)\n  var i = n - 1\n  while i > 0\n      invariant len(r) == 6 && len(xs) == n && i < n && i >= -1\n      decreases i {\n    let j = between(r, 0, i + 1)\n    try { let t = xs[i]; xs[i] = xs[j]; xs[j] = t } else { }\n    i -= 1\n  }\n}\n\n# A float from 0.0 up to but not including 1.0, using 53 random bits.\nfn unit(r: [int]) -> float requires len(r) == 6 {\n  let high = between(r, 0, 134217728)            # 27 bits\n  let low = between(r, 0, 67108864)              # 26 bits\n  (float(high) * 67108864.0 + float(low)) / 9007199254740992.0\n}\n\n# True with probability p.\nfn chance(r: [int], p: float) -> bool requires len(r) == 6 { unit(r) < p }\n\n# A float from the bell curve with this mean and standard deviation (Marsaglia's polar method).\nfn normal(r: [int], mean: float, sd: float) -> float requires len(r) == 6 {\n  while true {\n    let x = 2.0 * unit(r) - 1.0\n    let y = 2.0 * unit(r) - 1.0\n    let s = x * x + y * y\n    if s < 1.0 && s > 0.0 { return mean + sd * x * sqrt(-2.0 * log(s) / s) }\n  }\n  mean\n}\n\n# Waiting time until the next event, when they come `rate` times per unit on average.\nfn exponential(r: [int], rate: float) -> float requires len(r) == 6 && rate > 0.0 { -log(1.0 - unit(r)) / rate }\n";
+Sprout.STDLIB["stats"] = "# stats: everyday statistics on [float], written so rounding doesn't build up.\n#\n#   import stats\n#   let xs = [2.0, 4.0, 4.0, 5.0]\n#   print(stats.mean(xs), stats.stdev(xs), stats.median(xs))\n\n# The total, keeping the part each addition rounds away (Neumaier's sum): [1e100, 1.0, -1e100] gives 1.0.\nfn sum(xs: [float]) -> float {\n  var s = 0.0\n  var lost = 0.0\n  for x in xs {\n    let t = s + x\n    if abs(s) >= abs(x) { lost += (s - t) + x } else { lost += (x - t) + s }\n    s = t\n  }\n  if lost == lost { s + lost } else { s }        # an infinity in xs makes `lost` not a number\n}\n\nfn mean(xs: [float]) -> float requires len(xs) > 0 { sum(xs) / float(len(xs)) }\n\n# How spread out xs is, as a sample: the squared distances from the mean, over n - 1. The mean is\n# itself rounded, so what the distances add up to (it should be zero) corrects the result.\nfn variance(xs: [float]) -> float requires len(xs) > 1 {\n  let m = mean(xs)\n  var squares = 0.0\n  var off = 0.0\n  for x in xs {\n    let d = x - m\n    squares += d * d\n    off += d\n  }\n  (squares - off * off / float(len(xs))) / float(len(xs) - 1)\n}\n\nfn stdev(xs: [float]) -> float requires len(xs) > 1 { sqrt(variance(xs)) }\n\n# The value a share q of the way through xs in order: 0.5 is the median, 0.25 the first quartile.\n# Between two values, it's in proportion (as in R, NumPy and Excel).\nfn quantile(xs: [float], q: float) -> float requires len(xs) > 0 && 0.0 <= q && q <= 1.0 {\n  let ys: [float] = []\n  for x in xs { push(ys, x) }\n  sort(ys)\n  let at = q * float(len(ys) - 1)\n  let i = floor(at)\n  let a = ys[i] or 0.0\n  let b = ys[i + 1] or a\n  a + (b - a) * (at - float(i))\n}\n\nfn median(xs: [float]) -> float requires len(xs) > 0 { quantile(xs, 0.5) }\n\nfn lowest(xs: [float]) -> float requires len(xs) > 0 { var m = xs[0] or 0.0; for x in xs { if x < m { m = x } }; m }\nfn highest(xs: [float]) -> float requires len(xs) > 0 { var m = xs[0] or 0.0; for x in xs { if x > m { m = x } }; m }\n\nstruct Line { slope: float, start: float, r: float }\n\n# The straight line closest to the points (least squares): y = slope * x + start. `r` is the\n# correlation, from -1.0 to 1.0. Fails when every x is the same.\nfn fit(xs: [float], ys: [float]) -> Line <fails> requires len(xs) == len(ys) && len(xs) > 1 {\n  let mx = mean(xs)\n  let my = mean(ys)\n  var xx = 0.0\n  var yy = 0.0\n  var xy = 0.0\n  for i in 0..len(xs) {\n    let dx = xs[i] - mx\n    let dy = ys[i] - my\n    xx += dx * dx\n    yy += dy * dy\n    xy += dx * dy\n  }\n  if xx == 0.0 { fail }\n  let slope = xy / xx\n  Line { slope: slope, start: my - slope * mx, r: if yy == 0.0 { 0.0 } else { xy / (sqrt(xx) * sqrt(yy)) } }\n}\n\n# How many of xs fall in each of `bins` equal steps from lo to hi. The last step includes hi;\n# anything outside isn't counted.\nfn histogram(xs: [float], lo: float, hi: float, bins: int) -> [int] requires lo < hi && bins > 0 {\n  let counts = array(bins, 0)\n  for x in xs {\n    if x >= lo && x <= hi {\n      var k = floor((x - lo) / (hi - lo) * float(bins))\n      if k >= bins { k = bins - 1 }\n      try { counts[k] += 1 } else { }\n    }\n  }\n  counts\n}\n";
 Sprout.STDLIB["math"] = "# math: integer functions, each one proven by `sprout verify` for every input it accepts.\n#\n# Plain `+`, `-` and `*` on ints must never overflow, and in verified code the prover makes you\n# show they can't. These help when you can't show it: checked_add and friends fail instead of\n# overflowing, and midpoint, isqrt and the floor functions are right at the 64-bit edges too.\n#\n#   import math\n#   print(math.midpoint(9223372036854775806, 9223372036854775807), math.isqrt(99))\n\nfn abs(x: int) -> int <pure> requires x > INT_MIN\n    ensures result >= 0 && (result == x || result == -x) {\n  if x < 0 { -x } else { x }\n}\n\nfn sign(x: int) -> int <pure>\n    ensures (x > 0 && result == 1) || (x == 0 && result == 0) || (x < 0 && result == -1) {\n  if x > 0 { 1 } else { if x < 0 { -1 } else { 0 } }\n}\n\nfn min(a: int, b: int) -> int <pure>\n    ensures result <= a && result <= b && (result == a || result == b) {\n  if a < b { a } else { b }\n}\n\nfn max(a: int, b: int) -> int <pure>\n    ensures result >= a && result >= b && (result == a || result == b) {\n  if a > b { a } else { b }\n}\n\nfn clamp(x: int, lo: int, hi: int) -> int <pure> requires lo <= hi\n    ensures lo <= result && result <= hi\n    ensures (x < lo && result == lo) || (x > hi && result == hi) || (lo <= x && x <= hi && result == x) {\n  if x < lo { return lo }\n  if x > hi { return hi }\n  x\n}\n\n# The point halfway between a and b, rounded down: exactly floor((a + b) / 2), proven. The\n# obvious (a + b) / 2 overflows, and so does the usual fix a + (b - a) / 2 when a and b have\n# opposite signs; this can't.\nfn midpoint(a: int, b: int) -> int <pure>\n    ensures 2 * result <= a + b && a + b <= 2 * result + 1 {\n  # floor halves of each, then the two leftover bits (each 0 or 1)\n  let ha = if a % 2 < 0 { a / 2 - 1 } else { a / 2 }\n  let hb = if b % 2 < 0 { b / 2 - 1 } else { b / 2 }\n  ha + hb + ((a - 2 * ha) + (b - 2 * hb)) / 2\n}\n\n# The largest r with r * r <= n, for every n >= 0 up to INT_MAX.\nfn isqrt(n: int) -> int <pure> requires n >= 0\n    ensures result >= 0 && result * result <= n && (result + 1) * (result + 1) > n {\n  var lo = 0\n  var hi = 3037000500           # 3037000500 squared is just past INT_MAX\n  if n < hi { hi = n + 1 }\n  while hi - lo > 1\n      invariant 0 <= lo && lo < hi && hi <= 3037000500 && lo * lo <= n && hi * hi > n\n      decreases hi - lo {\n    let mid = lo + (hi - lo) / 2\n    assert lo < mid && mid < hi       # so mid * mid can't overflow\n    if mid * mid <= n { lo = mid } else { hi = mid }\n  }\n  lo\n}\n\n# Division rounding toward minus infinity, and the remainder that goes with it (0 <= r < b).\nfn div_floor(a: int, b: int) -> int <pure> requires b > 0\n    ensures b * result <= a && a < b * result + b {\n  let q = a / b or 0       # b > 0, so this never fails\n  if (a % b or 0) < 0 { q - 1 } else { q }\n}\n\nfn mod_floor(a: int, b: int) -> int <pure> requires b > 0\n    ensures 0 <= result && result < b {\n  let r = a % b or 0\n  if r < 0 { r + b } else { r }\n}\n\n# Greatest common divisor, by Euclid. Only 0 when both are 0.\nfn gcd(a: int, b: int) -> int <pure> requires a >= 0 && b >= 0 decreases b\n    ensures result >= 0 && (result > 0 || (a == 0 && b == 0)) && result <= max(a, b) {\n  if b == 0 { return a }\n  gcd(b, a % b or 0)\n}\n\n# How many decimal digits n has (0 has one).\nfn digits(n: int) -> int <pure> requires n >= 0\n    ensures 1 <= result && result <= 19 {\n  var d = 1\n  var p = 10\n  while d < 19 && p <= n\n      invariant 1 <= d && d <= 19 && 10 <= p && p <= 1000000000000000000\n      decreases 19 - d {\n    d += 1\n    if p > 100000000000000000 { break }\n    p *= 10\n  }\n  d\n}\n\n# Arithmetic that fails instead of overflowing.\nfn checked_add(a: int, b: int) -> int <pure, fails> ensures result == a + b {\n  if (b > 0 && a > INT_MAX - b) || (b < 0 && a < INT_MIN - b) { fail }\n  a + b\n}\n\nfn checked_sub(a: int, b: int) -> int <pure, fails> ensures result == a - b {\n  if (b < 0 && a > INT_MAX + b) || (b > 0 && a < INT_MIN + b) { fail }\n  a - b\n}\n";
 Sprout.PROVEN_STD = new Set(["arrays", "math"]);
 </script>

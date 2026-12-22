@@ -17,13 +17,13 @@ milliseconds, on 2 cores of an x86_64 cloud machine. Lower is better.
 
 | program | Sprout native | Sprout JS | Sprout mixed (Wasm) | C | Rust | Go | Java | JavaScript (Node) | Python |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| fib | **6** | 45 | 28 | 6 | 7 | 11 | 48 | 38 | 237 |
-| sieve | **108** | 607 | 232 | 112 | 116 | 114 | 158 | 176 | 3,081 |
-| mandelbrot | **36** | 149 | 141 | 119 | 116 | 122 | 165 | 154 | 12,241 |
-| nbody | 107 | 330 | 324 | **104** | 110 | 129 | 164 | 187 | 9,687 |
-| quicksort | 265 | 750 | 554 | **228** | 252 | 311 | 341 | 527 | 7,898 |
-| sort | **65** | 413 | 417 | 376 | 70 | 271 | 335 | 1,471 | 1,627 |
-| words | **92** | 211 | 213 | 99 | 108 | 96 | 206 | 173 | 755 |
+| fib | **6** | 45 | 30 | 6 | 7 | 11 | 44 | 40 | 366 |
+| sieve | 111 | 651 | 227 | 109 | **102** | 110 | 164 | 167 | 4,228 |
+| mandelbrot | **40** | 186 | 110 | 120 | 117 | 125 | 181 | 162 | 12,076 |
+| nbody | 107 | 312 | 319 | **103** | 107 | 127 | 155 | 178 | 8,460 |
+| quicksort | 266 | 735 | 535 | **228** | 251 | 271 | 337 | 515 | 7,331 |
+| sort | **66** | 445 | 462 | 395 | 70 | 275 | 313 | 1,521 | 2,282 |
+| words | **92** | 211 | 213 | 101 | 108 | 106 | 224 | 174 | 1,067 |
 
 - **fib**: recursive Fibonacci of 32: calls and int adds
 - **sieve**: primes below 20 million in a `[bool]`: one big array, strided writes
@@ -35,26 +35,26 @@ milliseconds, on 2 cores of an x86_64 cloud machine. Lower is better.
 
 ### What it shows
 
-**Native Sprout is in C's range on 7 of 7 programs** (fib 0.91×, sieve 1.0×, mandelbrot 0.30×, nbody 1.0×, quicksort 1.2×, sort 0.17×, words 0.92× of C's time), while checking every array
+**Native Sprout is in C's range on 7 of 7 programs** (fib 0.88×, sieve 1.0×, mandelbrot 0.33×, nbody 1.0×, quicksort 1.2×, sort 0.17×, words 0.91× of C's time), while checking every array
 index the way Rust, Go and Java do and C does not.
 
-**The JavaScript backend, which needs no install and runs in any browser, is within 0.28×–3.4× of hand-written JavaScript** (fib 1.2×, sieve 3.4×, mandelbrot 1.0×, nbody 1.8×, quicksort 1.4×, sort 0.28×, words 1.2×), and 3.6×–82.1× faster than Python. The gap to plain JavaScript is the price of Sprout's guarantees on a JavaScript engine: exact 64-bit ints (a JS number silently loses precision past 2^53; Sprout switches to BigInt there and stops past 64 bits, like native), bounds checks that turn `xs[i]` past the end into a handled failure instead of `undefined`, and rollback of failed code.
+**The JavaScript backend, which needs no install and runs in any browser, is within 0.29×–3.9× of hand-written JavaScript** (fib 1.1×, sieve 3.9×, mandelbrot 1.1×, nbody 1.8×, quicksort 1.4×, sort 0.29×, words 1.2×), and 5.1×–65.0× faster than Python. The gap to plain JavaScript is the price of Sprout's guarantees on a JavaScript engine: exact 64-bit ints (a JS number silently loses precision past 2^53; Sprout switches to BigInt there and stops past 64 bits, like native), bounds checks that turn `xs[i]` past the end into a handled failure instead of `undefined`, and rollback of failed code.
 
 **Mixed mode compiles typed functions to WebAssembly.** It is within 5% of the JS backend or faster on every program.
 
 | program | Sprout JS | mixed (Wasm) | mixed, V8 optimizer forced | C |
 |---|---:|---:|---:|---:|
-| fib | 45 | 28 | 33 | 6 |
-| sieve | 607 | 232 | 192 | 112 |
-| mandelbrot | 149 | 141 | 145 | 119 |
-| nbody | 330 | 324 | 331 | 104 |
-| quicksort | 750 | 554 | 526 | 228 |
-| sort | 413 | 417 | 432 | 376 |
-| words | 211 | 213 | 213 | 99 |
+| fib | 45 | 30 | 34 | 6 |
+| sieve | 651 | 227 | 197 | 109 |
+| mandelbrot | 186 | 110 | 111 | 120 |
+| nbody | 312 | 319 | 319 | 103 |
+| quicksort | 735 | 535 | 534 | 228 |
+| sort | 445 | 462 | 423 | 395 |
+| words | 211 | 213 | 215 | 101 |
 
 V8 runs new WebAssembly in its baseline compiler and moves a function to the optimizing one only for its next call, so one long call never sped up. (JavaScript loops can switch in the middle.) Sprout now works around it: a loop still going after 16,384 rounds moves to a copy of itself in its own function, called once per 65,536 rounds, so V8 optimizes it within a few calls. The forced column (`node --no-liftoff`, which a browser can't be given) is about the same now, so little is left to gain this way.
 
-**Startup and builds.** Sprout compiles a program in 5–15 ms (excluded above, and shown by `benchmarks/sprout_run.js`). Node starts in 19 ms (included above for Sprout JS/mixed and for Node). A native Sprout build (Sprout to LLVM IR, then clang) took 166 ms for fib, against 75 ms for C, 463 ms for Go and 366 ms for Rust. The first build on a machine also compiles Sprout's C runtime, about 0.7 s, which is then cached.
+**Startup and builds.** Sprout compiles a program in 5–15 ms (excluded above, and shown by `benchmarks/sprout_run.js`). Node starts in 19 ms (included above for Sprout JS/mixed and for Node). A native Sprout build (Sprout to LLVM IR, then clang) took 176 ms for fib, against 73 ms for C, 440 ms for Go and 351 ms for Rust. The first build on a machine also compiles Sprout's C runtime, about 0.7 s, which is then cached.
 
 ### Found and fixed while running these
 
@@ -63,9 +63,9 @@ compiler, with tests, not by changing the benchmark programs:
 
 | program | native before | native now | JS before | JS now |
 |---|---:|---:|---:|---:|
-| sieve | 1,768 | 108 | 1,656 | 607 |
-| nbody | 3,219 | 107 | 4,404 | 330 |
-| quicksort | 1,197 | 265 | 2,453 | 750 |
+| sieve | 1,768 | 111 | 1,656 | 651 |
+| nbody | 3,219 | 107 | 4,404 | 312 |
+| quicksort | 1,197 | 266 | 2,453 | 735 |
 | words | 147 | 92 | 411 | 211 |
 
 - **Undo log on fresh arrays (native).** Code inside `or`/`try` keeps an undo log so a failure can roll
