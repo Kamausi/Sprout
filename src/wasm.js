@@ -159,7 +159,6 @@
     for (const f of fns) {
       try {
         if (f.sig.effects.includes('suspends')) throw new Skip('it waits (<suspends>)', f);
-        if ([...(f.requires || []), ...(f.ensures || [])].some(c => !c.proven)) throw new Skip('it has contracts that are checked at runtime (proven ones compile)', f);
         f.params.forEach(p => {
           if (!T.ok(p.type)) throw new Skip(`parameter '${p.name}' isn't a number, bool, struct of those or array of those`, f);
           if (p.inout && !T.isStruct(p.type)) throw new Skip(`inout parameter '${p.name}' isn't a struct`, f);
@@ -271,6 +270,21 @@
     return hit;
   }
 
+  // Contracts that weren't proven are checked as the code runs. A clause that doesn't hold (or reads
+  // outside an array, or needs an int beyond the exact range) reruns the call on JavaScript, which
+  // reports it, so a clause only has to be true here when it's true there.
+  const live = (cs) => (cs || []).filter(c => !c.proven);
+  const NOT_CODE = new Set(['rec', 'ty', 'scope', 'module', 'sig', 'modRec', 'refs', 'fn', 'resultRec']);
+  // old(e), or len(old(xs)), which is old(len(xs)): the expression to work out at the start, or null
+  const oldExpr = (e) => e.kind === 'Old' ? e.expr : e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args[0].kind === 'Old' ? { ...e, args: [e.args[0].expr] } : null;
+  const olds = (n, out = []) => {
+    if (!n || typeof n !== 'object') return out;
+    if (Array.isArray(n)) { n.forEach(x => olds(x, out)); return out; }
+    if (n.kind && oldExpr(n)) { out.push(n); return out; }
+    for (const k in n) if (!NOT_CODE.has(k)) olds(n[k], out);
+    return out;
+  };
+
   // ---- 1. check that a function body stays inside the subset ----
   function scan(f, T, calls, facts) {
     const local = (rec) => rec && rec.fnId === f.fnId && !rec.global && T.ok(rec.type);
@@ -287,8 +301,16 @@
     const rootIsMem = (e) => (e.kind === 'Index' && !(e.obj.ty && e.obj.ty.k === 'map')) || (e.kind === 'Ident' && e.rec.byRef) || (e.kind === 'Field' && rootIsMem(e.obj));
     // Work on strings and maps crosses into JavaScript for every step; arithmetic doesn't. The counts
     // inside loops decide whether a call from JavaScript should enter WebAssembly at all.
+    const quants = new Set();   // names bound by the forall/exists being scanned
+    const spec = (cs) => live(cs).forEach(c => ex(c.expr));
     const refOp = () => { facts.refs = true; if (loop) facts.loopRef++; };
     const ex = (e) => {
+      const was = oldExpr(e);
+      if (was) {   // worked out once, when the function starts
+        if (!T.flat(e.ty)) throw new Skip('old() of something that isn\'t a number, bool or struct of those', e);
+        if (usesAny(was, new Set([...quants, f.resultRec]))) throw new Skip("old() of something that isn't known when the function starts", e);
+        ex(was); return;
+      }
       if (loop && (e.kind === 'Bin' || e.kind === 'Unary' || e.kind === 'Field') && sc(e.ty)) facts.loopNum++;
       if ((e.kind === 'Str') || ((e.kind === 'Index' || e.kind === 'Bin') && ((e.obj && isRef(e.obj.ty)) || (e.l && (isRef(e.l.ty) || isRef(e.r.ty))))) || (e.kind === 'Call' && e.callee.builtin && (SCALLS[e.callee.name] || e.args.some(a => isRef(a.ty))))) refOp();
       switch (e.kind) {
@@ -385,6 +407,7 @@
           ctx(() => blk(e.body)); blk(e.else); return;
         case 'Or': need(e.ty, "an 'or' value", e); ctx(() => ex(e.l)); ex(e.r); return;
         case 'Block': blk(e); return;
+        case 'Quant': ex(e.lo); ex(e.hi); quants.add(e.rec); loops(() => ex(e.body)); quants.delete(e.rec); return;
       }
       throw new Skip(`${e.kind === 'Lambda' ? 'a function value' : e.kind === 'Unsafe' ? "'unsafe'" : e.kind} isn't compiled yet`, e);
     };
@@ -402,14 +425,14 @@
         }
         case 'Return': if (s.value) ex(s.value); return;
         case 'Fail': case 'Break': case 'Continue': return;
-        case 'Assert': if (!s.clause.proven) throw new Skip('an assert that is checked at runtime', s); return;
-        case 'While': if ((s.invariants || []).some(c => !c.proven)) throw new Skip('a loop invariant that is checked at runtime', s);
-          if ((s.decreases || []).some(c => !c.proven)) throw new Skip('a loop decreases that is checked at runtime', s); loops(() => { ex(s.cond); blk(s.body); }); return;
+        case 'Assert': spec([s.clause]); return;
+        case 'While':
+          if (live(s.decreases).some(c => !c.expr.ty || c.expr.ty.k !== 'int')) throw new Skip("a decreases clause that isn't an int", s);
+          loops(() => { spec(s.invariants); ex(s.cond); spec(s.decreases); blk(s.body); }); return;
         case 'For':
-          if ((s.invariants || []).some(c => !c.proven)) throw new Skip('a loop invariant that is checked at runtime', s);
-          if (s.iter.kind === 'Range') { ex(s.iter.lo); ex(s.iter.hi); loops(() => blk(s.body)); return; }
+          if (s.iter.kind === 'Range') { ex(s.iter.lo); ex(s.iter.hi); loops(() => { spec(s.invariants); blk(s.body); }); return; }
           if (!T.isArr(s.iter.ty)) throw new Skip("'for' over something other than a range or an array of numbers or structs", s);
-          ex(s.iter); loops(() => blk(s.body)); return;
+          ex(s.iter); loops(() => { spec(s.invariants); blk(s.body); }); return;
         case 'ExprStmt': ex(s.expr); return;
       }
       throw new Skip(`${s.kind === 'Fn' ? 'a nested function' : s.kind} isn't compiled yet`, s);
@@ -420,8 +443,11 @@
       if (v.kind === 'Call' && v.callee.builtin && v.callee.name === 'dict' && isRef(t) && t.k === 'map') v.wasmTy = t;   // var m: map[int] = dict()
     };
     const blk = (b) => b.stmts.forEach(st);
+    spec(f.requires); spec(f.ensures);
     blk(f.body);
   }
+  const usesAny = (n, recs) => !!n && typeof n === 'object' && (Array.isArray(n) ? n.some(x => usesAny(x, recs))
+    : (n.kind === 'Ident' && recs.has(n.rec)) || Object.keys(n).some(k => !NOT_CODE.has(k) && usesAny(n[k], recs)));
 
   // What a failure context has to undo: walk its body in the order it runs (loop bodies twice) and
   // note every write that something later in the context could fail after.
@@ -626,8 +652,37 @@
       const have = T.tys(tyOf(e));
       if (have.length === 1 && have[0] === I64 && w[0] === F64) op(0xb9);
     }
+    // ---- contracts ----
+    const oldAt = new Map();   // an old(...) in `ensures` -> locals with its value when the function started
+    function guard(c) {        // go on if the clause holds; if it doesn't, or can't be worked out, rerun on JavaScript
+      fails.push('bail'); try { condFalse(c.expr, 'bail'); } finally { fails.pop(); }
+    }
+    function atStart() {
+      live(f.requires).forEach(guard);
+      fails.push('bail');
+      for (const o of olds(live(f.ensures).map(c => c.expr))) { const e = oldExpr(o), ls = temps(T.tys(tyOf(e))); expr(e); popTo(ls); oldAt.set(o, ls); }
+      fails.pop();
+    }
+    function atReturn() {      // the return value is on the stack, and stays there
+      const cs = live(f.ensures); if (!cs.length) return;
+      const res = temps(T.tys(f.sig.ret)); popTo(res);
+      if (f.resultRec) slot.set(f.resultRec, { locals: res });
+      cs.forEach(guard);
+      if (f.resultRec) slot.delete(f.resultRec);
+      pushFrom(res);
+    }
+    function quant(e) {        // forall: is there no round where it's false; exists: is there one where it's true
+      const all = e.q === 'forall', v = recSlot(e.rec).locals[0], h = newLocal(I64), r = newLocal(I32), out = {};
+      as(e.lo, I64); set(v); as(e.hi, I64); set(h); op(0x41, all ? 1 : 0); set(r);
+      block([], out); op(0x03, EMPTY); labels.push(null);
+      get(v); get(h); op(0x59, 0x0d, ...uleb(depthTo(out)));
+      const next = {}; block([], next); (all ? condTrue : condFalse)(e.body, next);
+      op(0x41, all ? 0 : 1); set(r); op(0x0c, ...uleb(depthTo(out))); end();
+      get(v); op(0x42, 1, 0x7c); set(v); op(0x0c, 0); end(); end(); get(r);
+    }
     function expr(e) {
       if (e.$local !== undefined) { get(e.$local); return; }
+      if (oldAt.has(e)) { pushFrom(oldAt.get(e)); return; }
       const ty = tyOf(e), ts = T.tys(ty) || (() => { throw new Error('wasm: no type for ' + e.kind + ' ' + JSON.stringify(ty)); })(), t = ts.length === 1 ? ts[0] : null;
       switch (e.kind) {
         case 'Num': if (t === I64) op(0x42, ...sleb64(e.value)); else op(0x44, ...f64(e.value)); return;
@@ -658,6 +713,7 @@
           return;
         }
         case 'Match': return matchx(e, ts);
+        case 'Quant': return quant(e);
         case 'StructLit': {
           const st = T.decls.get(e.name), byName = new Map();
           e.fields.forEach(fl => { const ft = st.fields.find(x => x.name === fl.name).type; const tl = temps(T.tys(ft)); as(fl.value, T.tys(ft)); popTo(tl); byName.set(fl.name, tl); });
@@ -704,10 +760,7 @@
       if (r.js) { jmark = newLocal(F64); call(IMP.tx_enter); set(jmark); jsDepth++; }
       fails.push(failLabel); try { run(); } finally { fails.pop(); if (r.js) jsDepth--; if (r.mem) memDepth--; }
       if (r.js) call(IMP.tx_ok);
-      if (r.mem) {   // success: leave the context; the outermost one forgets its log
-        const d = newLocal(I32); gget(G_D); op(0x41, 1, 0x6b); tee(d); gset(G_D);
-        get(d); op(0x45, 0x04, EMPTY); labels.push(null); op(0x41, ...sleb(LOG0)); gset(G_LOG); end();
-      }
+      if (r.mem) memOk(1);
       ok();
       end();   // closes failLabel's block: the failure path continues here
       if (r.mem) { get(mark); call(H.unwind); gget(G_D); op(0x41, 1, 0x6b); gset(G_D); }
@@ -732,7 +785,14 @@
       expr(e); op(0x0d, ...uleb(depthTo(label)));
     }
     // ---- strings and maps: JavaScript values, worked on through imports
-    let jsDepth = 0; const loopJs = [];   // open failure contexts that started a JavaScript transaction (map writes)
+    let jsDepth = 0;   // open failure contexts that started a JavaScript transaction (map writes)
+    const loopCtx = [];   // for each loop around this code: jsDepth and memDepth outside it
+    // `return`, `break` and `continue` out of failure contexts: what they wrote stays
+    const leave = (js, mem) => { for (let i = js; i < jsDepth; i++) call(IMP.tx_ok); if (memDepth > mem) memOk(memDepth - mem); };
+    function memOk(n) {   // close n contexts that log writes; the outermost one forgets its log
+      const d = newLocal(I32); gget(G_D); op(0x41, ...sleb(n), 0x6b); tee(d); gset(G_D);
+      get(d); op(0x45, 0x04, EMPTY); labels.push(null); op(0x41, ...sleb(LOG0)); gset(G_LOG); end();
+    }
     const nullFails = () => { const r = newLocal(EXT); tee(r); op(0xd1, 0x04, EMPTY); labels.push(null); failNow(); end(); get(r); };
     const badFails = () => { call(IMP.bad); op(0x04, EMPTY); labels.push(null); failNow(); end(); };
     const toExt = (x) => {   // a value as JavaScript's String() of it, for '+'
@@ -886,7 +946,7 @@
           expr(args[0]); set(a); as(args[1], T.tys(at.of)); popTo(vals);
           const p = newLocal(I32);
           get(a); op(0x41, ...sleb(stride)); call(H.grow); set(p);       // room for one more; len += 1 (logged)
-          leaves.forEach((l, k) => storeLeaf(p, 8 * k, l.k, vals[k], false));
+          leaves.forEach((l, k) => storeLeaf(p, 8 * k, l.k, vals[k], true));   // logged: after a pop, the old last element is still there
           return;
         }
         if (n === 'pop') {
@@ -1025,17 +1085,17 @@
         case 'Return': {
           if (outl) {   // leave the outlined loop; the function returns from the call site
             if (s.value) { as(s.value, T.tys(f.sig.ret)); popTo(outl.ret); }
-            for (let i = outl.jsAt; i < jsDepth; i++) call(IMP.tx_ok);
+            leave(outl.jsAt, 0);   // the call site closes the JavaScript ones around the loop
             op(0x41, ST_RET); set(outl.S); op(0x0c, ...uleb(depthTo(outl.exit))); return;
           }
           if (s.value) as(s.value, T.tys(f.sig.ret));
-          for (let i = 0; i < jsDepth; i++) call(IMP.tx_ok);
+          atReturn(); leave(0, 0);
           inoutOut(); op(0x0f); return;
         }
         case 'Fail': failNow(); op(0x00); return;
-        case 'Assert': return;   // only proven asserts reach WebAssembly
-        case 'Break': for (let i = loopJs[loopJs.length - 1]; i < jsDepth; i++) call(IMP.tx_ok); op(0x0c, ...uleb(depthTo('brk'))); return;
-        case 'Continue': for (let i = loopJs[loopJs.length - 1]; i < jsDepth; i++) call(IMP.tx_ok); op(0x0c, ...uleb(depthTo('cont'))); return;
+        case 'Assert': live([s.clause]).forEach(guard); return;
+        case 'Break': leave(...loopCtx[loopCtx.length - 1]); op(0x0c, ...uleb(depthTo('brk'))); return;
+        case 'Continue': leave(...loopCtx[loopCtx.length - 1]); op(0x0c, ...uleb(depthTo('cont'))); return;
         case 'While': case 'For': {
           if (checkedOnce(s)) return;
           const ctx = loopInit(s);
@@ -1121,7 +1181,9 @@
     // state between rounds lives in locals, so an outlined copy can pick up where the inline one left)
     function loopInit(s) {
       if (s.kind === 'While') {   // room to remember the variables that decide whether the loop ends
-        const vars = nest && nest.moving.has(s) ? null : V.stuckVars(s), ctx = {}; if (!vars) return ctx;
+        const vars = nest && nest.moving.has(s) ? null : V.stuckVars(s), ctx = {};
+        if (live(s.decreases).length) { ctx.dec = newLocal(I64); op(0x42, ...sleb64(2 ** 62)); set(ctx.dec); }   // above any int that gets this far
+        if (!vars) return ctx;
         ctx.st = newLocal(I32); op(0x41, 0); set(ctx.st);
         vars.forEach((r, k) => { ctx['p' + k] = newLocal(T.tys(r.type)[0]); });
         return ctx;
@@ -1165,9 +1227,15 @@
       try {
         if (s.kind === 'While') {
           block([], 'brk'); op(0x03, EMPTY); labels.push('cont');
+          live(s.invariants).forEach(guard);
           condFalse(s.cond, 'brk');
+          if (ctx.dec !== undefined) {   // at least 0, and less than last round: one comparison without signs is both
+            const m = newLocal(I64);
+            fails.push('bail'); expr(live(s.decreases)[0].expr); fails.pop();
+            tee(m); get(ctx.dec); op(0x5a); bailIf(); get(m); set(ctx.dec);
+          }
           if (ctx.st !== undefined) stuckCheck(s, ctx);
-          loopJs.push(jsDepth); stmts(s.body); loopJs.pop(); backEdge(outer); op(0x0c, 0); end(); end(); return;
+          loopCtx.push([jsDepth, memDepth]); stmts(s.body); loopCtx.pop(); backEdge(outer); op(0x0c, 0); end(); end(); return;
         }
         if (s.iter.kind === 'Range') {
           const { v, h } = ctx;
@@ -1175,7 +1243,8 @@
           block([], 'brk'); op(0x03, EMPTY); labels.push(again);
           get(v); get(h); op(0x59, 0x0d, 1);
           if (ctx.wide) wideRounds(s, ctx, outer, again);
-          block([], 'cont'); loopJs.push(jsDepth); stmts(s.body); loopJs.pop(); end();
+          live(s.invariants).forEach(guard);
+          block([], 'cont'); loopCtx.push([jsDepth, memDepth]); stmts(s.body); loopCtx.pop(); end();
           get(v); op(0x42, 1, 0x7c); set(v); backEdge(outer); op(0x0c, 0);
           end(); end(); return;
         }
@@ -1184,7 +1253,8 @@
         get(i); if (hd) { get(hd.len); op(0xa7); } else { get(a); op(0x28, 2, 0); } op(0x4f, 0x0d, 1);
         if (sl) { if (hd) get(hd.data); else { get(a); op(0x28, 2, 8); } get(i); op(0x41, ...sleb(stride), 0x6c, 0x6a); set(addr); }
         if (sl) { readPlace(memPlace(addr, leaves)); popTo(sl.locals); }
-        block([], 'cont'); loopJs.push(jsDepth); stmts(s.body); loopJs.pop(); end();
+        live(s.invariants).forEach(guard);
+        block([], 'cont'); loopCtx.push([jsDepth, memDepth]); stmts(s.body); loopCtx.pop(); end();
         get(i); op(0x41, 1, 0x6a); set(i); backEdge(outer); op(0x0c, 0);
         end(); end();
       } finally { loopNest--; }
@@ -1314,7 +1384,7 @@
       if (plan.rest.length) for (let i = 0; i < W; i++) {      // the rest of each round, in order
         for (const rec of plan.used) { const sl = slots.get(rec); get(sl.l[i >> 1]); sd(sl.t === F64 ? 33 : 29, i & 1); if (sl.t === I32) op(0xa7, 0x41, 1, 0x71); set(recSlot(rec).locals[0]); }
         get(last); op(0x42, ...sleb64(W - i), 0x7d); set(ctx.v);
-        block([], 'cont'); loopJs.push(jsDepth); stmts({ stmts: plan.rest }); loopJs.pop(); end();
+        block([], 'cont'); loopCtx.push([jsDepth, memDepth]); stmts({ stmts: plan.rest }); loopCtx.pop(); end();
       }
       get(last); set(ctx.v); backEdge(outer); op(0x0c, ...uleb(depthTo(again)));
       end();
@@ -1359,7 +1429,7 @@
       get(S); op(0x41, ST_BAIL, 0x46, 0x0d, ...uleb(depthTo('bail')));
       outerFails.forEach((fl, k) => { get(S); op(0x41, ...sleb(ST_FAIL + k), 0x46, 0x0d, ...uleb(depthTo(fl))); });
       // what's left is a return from inside the loop
-      pushFrom(retLocals); for (let i = 0; i < jsAt; i++) call(IMP.tx_ok); inoutOut(); op(0x0f);
+      pushFrom(retLocals); atReturn(); for (let i = 0; i < jsAt; i++) call(IMP.tx_ok); inoutOut(); op(0x0f);
       end();
       end();
     }
@@ -1396,8 +1466,9 @@
 
     const rt = T.tys(f.sig.ret);
     block([], 'bail');
-    if (rt.length) { valueBlockBody(f.body, rt); inoutOut(); op(0x0f); }
-    else { stmts(f.body); inoutOut(); op(0x0f); }
+    atStart();
+    if (rt.length) valueBlockBody(f.body, rt); else stmts(f.body);
+    atReturn(); inoutOut(); op(0x0f);
     end(); call(IMP.bail); op(0x00);
     // outlined loops take and return every local: now that the count is final, spell that out
     const all = [...ptypes, ...locals], L = all.length;

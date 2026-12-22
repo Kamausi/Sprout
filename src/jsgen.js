@@ -89,7 +89,15 @@ const $nativeOnly = (name) => () => { throw new Error(name + '() works with raw 
 // A broken contract is a bug, not a failure: it stops the program with the clause and the values.
 // a contract that reads outside an array is broken, not failed
 const $cok = (f) => { try { return f(); } catch (e) { if (e === $FAIL) return false; throw e; } };
-const $snap = (v) => (Array.isArray(v) ? v.slice() : v);
+const $snap = (v, seen = new Map()) => {   // a copy that later changes can't reach, for old(...)
+  if (v === null || typeof v !== 'object') return v;
+  if (seen.has(v)) return seen.get(v);
+  if (v instanceof Uint8Array) return v.slice();
+  if (Array.isArray(v)) { const c = []; seen.set(v, c); for (const x of v) c.push($snap(x, seen)); return c; }
+  if (v instanceof Map) { const c = new Map(); seen.set(v, c); for (const [k, x] of v) c.set(k, $snap(x, seen)); return c; }
+  if (!v.$s) return v;
+  const c = {}; seen.set(v, c); for (const k in v) c[k] = $snap(v[k], seen); return c;
+};
 const $contract = (kind, fn, text, line, vals) => {
   const shown = vals ? Object.entries(vals).map(([k, v]) => k + ' = ' + $showIn(v)).join(', ') : '';
   throw new Error('contract broken: ' + kind + ' ' + text + (fn ? " of '" + fn + "'" : '') + ' (line ' + line + ')' + (shown ? ' with ' + shown : ''));
@@ -294,12 +302,11 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     function stmt(s) {
       switch (s.kind) {
         case 'Fn': {
-          const name = s.rec.js || declare(s.rec);
+          let name = s.rec.js || declare(s.rec);
           if (s.wasmName && prog.wasm && prog.wasm.bytes) {
             // Mixed mode: call the WebAssembly version; untyped callers passing other values get the JS one.
             pushLines(V.wasmWrapper(s, name, prog.wasm.types).split('\n'));
-            pushLines(fnText(name + '$js', s.params, s.body, s.sig.ret, false));
-            return;
+            name += '$js';
           }
           const live = (cs) => (cs || []).filter(c => !c.proven);
           if (!live(s.requires).length && !live(s.ensures).length) { pushLines(fnText(name, s.params, s.body, s.sig.ret, suspends(s.sig))); return; }
@@ -312,9 +319,9 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           const [out] = capture(() => {
             ind = 1;
             for (const c of live(s.requires)) emit(`if (!${cond(c)}) $contract('requires', ${JSON.stringify(s.name)}, ${JSON.stringify(c.text)}, ${c.line}, ${vals});`);
-            // old(...) in ensures: copy the parameters (arrays by value) before the body runs
+            // old(...) in ensures: copy the variables it reads (whole, whatever they hold) before the body runs
             oldSnaps = new Map();
-            if (live(s.ensures).some(c => hasOld(c.expr))) for (const p of s.params) { const n = fresh('old_' + p.name); emit(`const ${n} = $snap(${p.rec.js});`); oldSnaps.set(p.rec, n); }
+            for (const rec of oldVars(live(s.ensures).map(c => c.expr))) { const n = fresh('old_' + rec.name); emit(`const ${n} = $snap(${rec.js});`); oldSnaps.set(rec, n); }
             const res = s.resultRec ? declare(s.resultRec) : fresh('r');
             emit(`const ${res} = ${isAsync ? 'await ' : ''}${impl}(${(isAsync ? ['$t', ...ps] : ps).join(', ')});`);
             for (const c of live(s.ensures)) emit(`if (!${cond(c)}) $contract('ensures', ${JSON.stringify(s.name)}, ${JSON.stringify(c.text)}, ${c.line}, Object.assign(${vals}, { result: ${res} }));`);
@@ -555,7 +562,14 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     // a contract clause as a JS condition; clauses that index arrays run guarded, so a read
     // outside the array makes the clause false instead of failing the program
     let oldSnaps = new Map();
-    const hasOld = (e) => JSON.stringify(e, (k, v) => (['rec', 'ty', 'scope', 'sig', 'fn', 'module', 'modRec', 'refs', 'resultRec'].includes(k) ? undefined : v)).includes('"kind":"Old"');
+    const NOT_CODE = new Set(['rec', 'ty', 'scope', 'sig', 'fn', 'module', 'modRec', 'refs', 'resultRec']);
+    // the parameters and globals read inside old(...)
+    const oldVars = (n, inOld = false, out = new Set()) => {
+      if (!n || typeof n !== 'object') return out;
+      if (inOld && n.kind === 'Ident' && n.rec && (n.rec.param || n.rec.global)) out.add(n.rec);
+      for (const k in n) if (!NOT_CODE.has(k)) oldVars(n[k], inOld || n.kind === 'Old', out);
+      return out;
+    };
     const indexes = (e) => JSON.stringify(e, (k, v) => (['rec', 'ty', 'scope', 'sig', 'fn', 'module', 'modRec', 'refs', 'resultRec'].includes(k) ? undefined : v)).includes('"kind":"Index"');
     let specMode = false;
     const cond = (c) => {

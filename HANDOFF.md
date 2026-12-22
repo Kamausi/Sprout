@@ -2,7 +2,7 @@
 
 Written 22 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 152 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 159 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 
 ## Speed today
@@ -21,6 +21,12 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 
 ## Done most recently
 
+- Contracts that are checked as the program runs now compile to WebAssembly (`requires`, `ensures`, `assert`, `invariant`, `decreases`, `forall`, `exists`, and `old` of numbers and structs). When one doesn't hold, the call reruns on JavaScript, which reports it. In a side-by-side run against JavaScript: `rand.unit` 594 to 77 ms, `rand.normal` 519 to 63, `rand.shuffle` 137 to 34, `stats.variance` 322 to 102. These are not in the benchmark table.
+- Fixed a wrong answer in WebAssembly: inside a `try`, `pop` then `push` writes over the old last element, and a failure didn't bring it back (`examples/38.sp`).
+- Fixed `old(p.x)`, `old(ps[0].x)` and `old(a_global)`: on JavaScript they read the changed value, so correct programs were stopped (`examples/37.sp`).
+- Leaving a `try` with `return`, `break` or `continue` many times no longer fills WebAssembly's undo log, which made the whole call start again on JavaScript.
+- `fn f() -> int {}` is now an error; it used to compile and return nothing.
+- `tests/contracts_fuzz.js`: random programs with contracts, plus a small program for each thing that can break.
 - WebAssembly checks a loop's array indexes once, before it starts, and then runs an unchecked copy, as native already did. The analysis is shared (`src/fastloops.js`). Even loops that keep their checks no longer reload each array's address and length. nbody runs about 2.7× faster and sieve 2.2×.
 - Fixed a native crash: an index named by `if let x = ...` was checked against its value from before the loop, so valid programs could read outside an array (`examples/36.sp`).
 - `tests/fastloops_fuzz.js` now covers WebAssembly too, and has one small program for each condition that keeps the unchecked copy safe.
@@ -31,7 +37,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 
 ## Next, in order
 
-1. **Contracts in WebAssembly.** A function whose contracts are checked at runtime stays on JavaScript, so nearly all of `rand`, `stats` and `matrix` gets no WebAssembly speed in the browser (`node tools/compare.js examples/35.sp` lists them). Simple `requires` and `ensures` on numbers could compile as a test that reruns on JavaScript when it fails, the way int overflow already does. The int core of `rand` is proven, so moving it to `std/` as its own module would also free it.
+1. **Structs that hold arrays, in WebAssembly.** That's what still keeps most of `matrix` on JavaScript (`node tools/compare.js examples/35.sp` lists what stays). `sort()` isn't compiled there either, which keeps `stats.quantile` and `stats.median` back.
 2. **words in WebAssembly (1.2×), now the only one slower than hand-written JavaScript.** `run` stays on JavaScript because arrays of strings aren't supported there.
 3. **Prove more.** Floats and structs can't be verified yet, so three library modules check their contracts at runtime.
 4. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
@@ -46,7 +52,8 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 ## Known gaps
 
 - Native can't build: untyped code, `<suspends>` functions (`sync`, `race`, `spawn`), closures, `open`. It says why, and `sprout run` still works.
-- An `ensures` that uses `old(...)`, `forall` or `exists` blocks a native build until it's proven.
+- A contract that uses `old(...)`, `forall`, `exists` or reads an array blocks a native build until it's proven. WebAssembly now runs them, so the same could be done natively.
+- `old(xs[i])` inside a `forall` keeps a function on JavaScript.
 - Not in this repo: the package commands (`sprout add`, test, bench), the VS Code extension, sources for the bundled packages.
 - The Verse comparison (`benchmarks/verse/`) has never been compiled: it needs Fortnite's editor.
 - **Unanswered from Blake:** he wanted his starred GitHub repos checked for anything useful. They couldn't be read from the last environment. `gh api user/starred` works if `gh` is signed in as him.

@@ -1,0 +1,7 @@
+50004
+[P{x: 9}]
+3
+4 [4, 0, 1, 2] 4
+0 19
+4481
+RUNTIME: contract broken: requires n > 0 of 'halve' (line 20) with n = 0

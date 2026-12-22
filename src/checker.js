@@ -280,7 +280,8 @@
       const tail = blockExpr(f.body, s);
       const declared = ctx.ret;
       if (declared) {
-        if (declared.k !== 'void' && f.body.stmts.length && !endsWithReturn(f.body) && !compatible(declared, tail))
+        if (declared.k !== 'void' && !f.body.stmts.length && declared.k !== 'any') error(f, `'${f.name || 'fn'}' should return ${show(declared)} but its body is empty`);
+        else if (declared.k !== 'void' && !endsWithReturn(f.body) && !compatible(declared, tail))
           error(f, `'${f.name || 'fn'}' should return ${show(declared)} but its last expression is ${show(tail)}`);
       } else {
         const all = [...ctx.retTypes, tail].filter(t => t.k !== 'void' || ctx.retTypes.length === 0);
