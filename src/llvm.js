@@ -106,6 +106,7 @@
     // Both do the same thing. Anything the analysis isn't sure of keeps its checks in both copies.
     let planned = false;              // inside a slow copy: don't plan its inner loops again
     let fast = null;                  // while emitting a fast copy: {ok: index nodes, fresh, scopes, nsw}
+    const laneFns = new Set();        // vector intrinsics to declare
     const scopeMeta = []; let scopeId = 1000;
     function planFast(s) {
       const NO = {}, assigned = new Set(), sets = new Map(), whiles = [], counters = new Map(), loops = new Map(), lets = new Map(), acc = [], writes = new Set(), used = new Set();
@@ -1170,6 +1171,206 @@
     }
     function block(b) { for (const s of b.stmts) stmt(s); }
 
+    // ---- several rounds side by side ----
+    // `for px in 0..n { ...float math with its own inner loop...; rest }`: compilers only vectorize the
+    // innermost loop, and here each of its rounds needs the last one. But when the start of the outer
+    // body just computes numbers, rounds of the *outer* loop don't affect each other: run LANES of them
+    // at once, one per vector lane, with a mask saying which lanes are still going. Then run the rest of
+    // the body one round at a time, in order. Every lane does the same IEEE operations, so results are
+    // the same to the last bit. If any lane overflows an int, nothing has happened yet that can be seen:
+    // the ordinary loop takes over from that round and reports it.
+    const LANES = 8, VMATH = { sqrt: 'llvm.sqrt', abs: 'llvm.fabs' };
+    function planLanes(s) {
+      if (s.iter.kind !== 'Range' || s.byRef || (s.invariants || []).length) return null;
+      const NO = {}, own = new Set([s.rec]), outer = new Set(); let loops = 0, floats = 0, inLoop = 0;
+      const k = (e) => e.ty && e.ty.k, num = (e) => ['int', 'float', 'bool'].includes(k(e));
+      const val = (e) => {
+        if (!e || !num(e)) throw NO;
+        switch (e.kind) {
+          case 'Num': case 'Bool': return;
+          case 'Ident': if (e.constPI || e.constInt) return; if (!e.rec || e.rec.kind || !e.rec.type || e.rec.type.k !== k(e)) throw NO; if (!own.has(e.rec)) { if (e.rec.inout || e.rec.byRef) throw NO; outer.add(e.rec); } return;
+          case 'Unary': if (e.op === '-' ? k(e.e) !== 'float' && e.e.kind !== 'Num' : e.op !== '!') throw NO; val(e.e); return;
+          case 'Bin': {
+            val(e.l); val(e.r); const f = k(e.l) === 'float' || k(e.r) === 'float';
+            if (['&&', '||', '==', '!=', '<', '<=', '>', '>='].includes(e.op)) return;
+            if (f ? !['+', '-', '*', '/'].includes(e.op) || e.idiv || e.dyndiv : !['+', '-'].includes(e.op) && !(e.op === '*' && !inLoop)) throw NO;
+            if (f && inLoop) floats++;
+            return;
+          }
+          case 'Call': { const c = e.callee; if (!c.builtin || e.args.length !== 1 || !(c.name === 'float' || (Object.hasOwn(VMATH, c.name) && k(e.args[0]) === 'float'))) throw NO; val(e.args[0]); return; }
+          case 'If': if (e.bind || e.condFails || !e.else) throw NO; val(e.cond); val(only(e.then)); val(e.else.kind === 'If' ? e.else : only(e.else)); return;
+        }
+        throw NO;
+      };
+      const only = (b) => { if (b.stmts.length !== 1 || b.stmts[0].kind !== 'ExprStmt') throw NO; return b.stmts[0].expr; };
+      const block = (b) => b.stmts.forEach(st);
+      const st = (n) => {
+        switch (n.kind) {
+          case 'Let': if (!n.rec || !n.rec.type || !['int', 'float', 'bool'].includes(n.rec.type.k) || (k(n.value) !== n.rec.type.k && !(n.rec.type.k === 'float' && k(n.value) === 'int'))) throw NO; val(n.value); own.add(n.rec); return;
+          case 'Assign': {
+            const r = n.target.kind === 'Ident' && n.target.rec; if (!r || !own.has(r) || r === s.rec || r.loopVar || !['=', '+=', '-=', '*='].includes(n.op)) throw NO;
+            if (r.type.k !== k(n.value) && !(r.type.k === 'float' && k(n.value) === 'int')) throw NO;
+            if (r.type.k === 'int' && n.op === '*=') throw NO;
+            if (n.op !== '=' && r.type.k === 'float' && inLoop) floats++;
+            val(n.value); return;
+          }
+          case 'ExprStmt': { const e = n.expr; if (e.kind !== 'If' || e.bind || e.condFails) throw NO; val(e.cond); block(e.then); if (e.else) { if (e.else.kind === 'If') st({ kind: 'ExprStmt', expr: e.else }); else block(e.else); } return; }
+          case 'Break': if (!inLoop) throw NO; return;
+          case 'While': {
+            if ((n.invariants || []).some((c) => !c.proven) || (n.decreases || []).some((c) => !c.proven)) throw NO;
+            // it must be plain that every round moves something: some counter stepped by a constant, always
+            const step = n.body.stmts.find((x) => x.kind === 'Assign' && ['+=', '-='].includes(x.op) && x.target.kind === 'Ident' && x.value.kind === 'Num' && k(x.value) === 'int' && Number(x.value.value) !== 0);
+            if (!step) throw NO; let sets = 0; walkNodes(n.body, (x) => { if (x.kind === 'Assign' && x.target.kind === 'Ident' && x.target.rec === step.target.rec) sets++; }); if (sets !== 1) throw NO;
+            loops++; inLoop++; val(n.cond); block(n.body); inLoop--; return;
+          }
+          case 'For': if (n.iter.kind !== 'Range' || n.byRef || (n.invariants || []).some((c) => !c.proven)) throw NO;
+            if (planLanes(n)) throw NO;                 // the inner loop is the better one to widen
+            val(n.iter.lo); val(n.iter.hi); own.add(n.rec); loops++; inLoop++; block(n.body); inLoop--; return;
+        }
+        throw NO;
+      };
+      let n = 0, size = 0;
+      for (const x of s.body.stmts) {          // the longest start of the body that only computes
+        const o = [...outer], w = [...own], l = loops, f = floats;
+        try { st(x); } catch (e) { if (e !== NO) throw e; outer.clear(); o.forEach((r) => outer.add(r)); own.clear(); w.forEach((r) => own.add(r)); loops = l; floats = f; inLoop = 0; break; }
+        n++;
+      }
+      if (!loops || !floats) return null;
+      const rest = s.body.stmts.slice(n), used = new Set(); let calls = false, ok = true;
+      walkNodes(s.body, () => { size++; });
+      walkNodes(rest, (x) => {
+        if (x.kind === 'Ident' && own.has(x.rec) && x.rec !== s.rec) used.add(x.rec);
+        if (x.kind === 'Assign' && x.target.kind === 'Ident' && (outer.has(x.target.rec) || x.target.rec === s.rec)) ok = false;   // the next round's start would see it
+        if (x.kind === 'Call' && !x.callee.builtin) calls = true;
+        if (['Lambda', 'Fn', 'Ref', 'Sync', 'Race', 'Spawn', 'Unsafe'].includes(x.kind)) ok = false;
+      });
+      if (!ok || size > 1500 || (calls && [...outer].some((r) => r.global))) return null;
+      return { start: s.body.stmts.slice(0, n), rest, own, used };
+    }
+    // Emit the wide loop: takes rounds from `iv` while at least LANES are left, leaving `iv` at the first round not done.
+    function wideLoop(s, plan, iv, hi, lim, end) {
+      const W = LANES, vt = (t0) => `<${W} x ${t0}>`, I1 = vt('i1'), slots = new Map(), home = new Map();
+      const lit = (t0, c) => `<${Array(W).fill(`${t0} ${c}`).join(', ')}>`, ALL = lit('i1', 'true');
+      const splat = (t0, v) => { if (!v.startsWith('%')) return lit(t0, v); const a = t(), b = t(); emit(`${a} = insertelement ${vt(t0)} poison, ${t0} ${v}, i64 0`); emit(`${b} = shufflevector ${vt(t0)} ${a}, ${vt(t0)} poison, <${W} x i32> zeroinitializer`); return b; };
+      const op2 = (o, ty0, a, b) => { const r = t(); emit(`${r} = ${o} ${ty0} ${a}, ${b}`); return r; };
+      const andM = (a, b) => (a === ALL ? b : b === ALL ? a : op2('and', I1, a, b)), notM = (a) => op2('xor', I1, a, ALL);
+      const any = (m) => { const a = t(), b = t(); emit(`${a} = bitcast ${I1} ${m} to i${W}`); emit(`${b} = icmp ne i${W} ${a}, 0`); return b; };
+      const vload = (ty0, p2) => { const r = t(); emit(`${r} = load ${ty0}, ptr ${p2}`); return r; };
+      const bad = alloca(I1); let checks = false;
+      // Eight lanes cost about as much as three ordinary rounds, so about three must be busy. The loop
+      // starts with some credit and earns more (up to a limit) while more are; when it's used up, that group's
+      // rounds run in the ordinary loop, and so do the next 8, 24, 56...
+      const budget = alloca('i64'), skip = alloca('i64'); let uneven = false; emit(`store i64 0, ptr ${skip}`); emit(`store i64 192, ptr ${budget}`);
+      const same = (e) => { let ok = true; walkNodes(e, (x) => { if (x.kind === 'Ident' && plan.own.has(x.rec)) ok = false; }); return ok; };   // the same in every lane
+
+      const toD = (x) => { if (x.t === 'double') return x; const r = t(); emit(`${r} = sitofp ${vt('i64')} ${x.v} to ${vt('double')}`); return { v: r, t: 'double' }; };
+      const iop = (o, a, b, m) => {
+        const p2 = t(), r = t(), f = t(), q = `{ ${vt('i64')}, ${I1} }`; checks = true;
+        const name = `@llvm.${{ '+': 'sadd', '-': 'ssub', '*': 'smul' }[o]}.with.overflow.v${W}i64`; laneFns.add(`declare ${q} ${name}(${vt('i64')}, ${vt('i64')})`);
+        emit(`${p2} = call ${q} ${name}(${vt('i64')} ${a}, ${vt('i64')} ${b})`); emit(`${r} = extractvalue ${q} ${p2}, 0`); emit(`${f} = extractvalue ${q} ${p2}, 1`);
+        emit(`store ${I1} ${op2('or', I1, vload(I1, bad), andM(f, m))}, ptr ${bad}`); return r;
+      };
+      const fop = { '+': 'fadd', '-': 'fsub', '*': 'fmul', '/': 'fdiv' };
+      const slotOf = (rec, blockId) => { if (!slots.has(rec)) { slots.set(rec, { p: alloca(vt(ty(rec.type))), t: ty(rec.type) }); home.set(rec, blockId); } return slots.get(rec); };
+      const only = (b) => (b.kind === 'If' ? b : b.stmts[0].expr);
+      function ve(e, m) {
+        switch (e.kind) {
+          case 'Num': case 'Bool': { const x = exprRaw(e); return { v: lit(x.t, x.v), t: x.t }; }
+          case 'Ident': { const sl = slots.get(e.rec); if (sl) return { v: vload(vt(sl.t), sl.p), t: sl.t }; const x = exprRaw(e); return { v: splat(x.t, x.v), t: x.t }; }
+          case 'Unary': { if (e.op === '-' && e.e.kind === 'Num') { const x = exprRaw(e); return { v: splat(x.t, x.v), t: x.t }; } const a = ve(e.e, m); if (e.op === '!') return { v: notM(a.v), t: 'i1' }; const r = t(); emit(`${r} = fneg ${vt('double')} ${a.v}`); return { v: r, t: 'double' }; }
+          case 'Call': { const a = toD(ve(e.args[0], m)); if (e.callee.name === 'float') return a; const f = `@${VMATH[e.callee.name]}.v${W}f64`, V8 = vt('double'), r = t(); laneFns.add(`declare ${V8} ${f}(${V8})`); emit(`${r} = call ${V8} ${f}(${V8} ${a.v})`); return { v: r, t: 'double' }; }
+          case 'If': { const c = ve(e.cond, m).v, a = ve(only(e.then), andM(m, c)), b = ve(only(e.else), andM(m, notM(c))), same = a.t === b.t, x = same ? a : toD(a), y = same ? b : toD(b), r = t(); emit(`${r} = select ${I1} ${c}, ${vt(x.t)} ${x.v}, ${vt(y.t)} ${y.v}`); return { v: r, t: x.t }; }
+        }
+        let a = ve(e.l, m), b = ve(e.r, e.op === '&&' ? andM(m, a.v) : e.op === '||' ? andM(m, notM(a.v)) : m);   // what the right side does matters only where it would run
+        if (e.op === '&&' || e.op === '||') return { v: op2(e.op === '&&' ? 'and' : 'or', I1, a.v, b.v), t: 'i1' };
+        const isF = a.t === 'double' || b.t === 'double'; if (isF) { a = toD(a); b = toD(b); }
+        const cmp = { '==': ['eq', 'oeq'], '!=': ['ne', 'une'], '<': ['slt', 'olt'], '<=': ['sle', 'ole'], '>': ['sgt', 'ogt'], '>=': ['sge', 'oge'] }[e.op];
+        if (cmp) return { v: op2(isF ? `fcmp ${cmp[1]}` : `icmp ${cmp[0]}`, vt(a.t), a.v, b.v), t: 'i1' };
+        return isF ? { v: op2(fop[e.op], vt('double'), a.v, b.v), t: 'double' } : { v: iop(e.op, a.v, b.v, m), t: 'i64' };
+      }
+      let blockIds = 0;
+      const store = (rec, x, m, blockId) => {
+        const sl = slotOf(rec, blockId), v = sl.t === 'double' ? toD(x).v : x.v; let w = v;
+        if (m !== ALL && home.get(rec) !== blockId) { w = t(); emit(`${w} = select ${I1} ${m}, ${vt(sl.t)} ${v}, ${vt(sl.t)} ${vload(vt(sl.t), sl.p)}`); }   // lanes that are done keep theirs
+        emit(`store ${vt(sl.t)} ${w}, ptr ${sl.p}`);
+      };
+      const breaks = (n) => { let hit = false; (function go(x) { if (hit || !x || typeof x !== 'object') return; if (Array.isArray(x)) { x.forEach(go); return; } if (x.kind === 'Break') { hit = true; return; } if (x.kind === 'While' || x.kind === 'For') return; for (const q in x) if (!SKIP.has(q)) go(x[q]); })(n); return hit; };
+      function vb(stmts, m, lp) { const id = ++blockIds; for (const n of stmts) { vs(n, m, lp, id); if (lp && breaks(n)) m = andM(m, notM(vload(I1, lp.brk))); } return m; }
+      function vs(n, m, lp, id) {
+        switch (n.kind) {
+          case 'Let': { const x = ve(n.value, m); slotOf(n.rec, id); store(n.rec, x, m, id); return; }
+          case 'Assign': {
+            const sl = slots.get(n.target.rec); let x = ve(n.value, m);
+            if (n.op !== '=') { const cur = { v: vload(vt(sl.t), sl.p), t: sl.t };
+              x = sl.t === 'double' ? { v: op2(fop[n.op[0]], vt('double'), cur.v, toD(x).v), t: 'double' }
+                : lp && lp.free === n ? { v: op2('add nsw', vt('i64'), cur.v, x.v), t: 'i64' } : { v: iop(n.op[0], cur.v, x.v, m), t: 'i64' }; }
+            store(n.target.rec, x, m, id); return;
+          }
+          case 'Break': emit(`store ${I1} ${op2('or', I1, vload(I1, lp.brk), m)}, ptr ${lp.brk}`); return;
+          case 'ExprStmt': { const e = n.expr, c = ve(e.cond, m).v; vb(e.then.stmts, andM(m, c), lp); if (e.else) { const m2 = andM(m, notM(c)); if (e.else.kind === 'If') vs({ kind: 'ExprStmt', expr: e.else }, m2, lp, id); else vb(e.else.stmts, m2, lp); } return; }
+          case 'While': case 'For': {
+            const act = alloca(I1), brk = alloca(I1), head = L('wide.head'), body = L('wide.body'), out = L('wide.end'), l2 = { brk, free: null }; let iv2, top;
+            emit(`store ${I1} ${m}, ptr ${act}`); emit(`store ${I1} zeroinitializer, ptr ${brk}`);
+            if (n.kind === 'For') { const lo = ve(n.iter.lo, m), h = ve(n.iter.hi, m); top = h.v; iv2 = slotOf(n.rec, -1); emit(`store ${vt('i64')} ${lo.v}, ptr ${iv2.p}`); }
+            else {          // `while k < b ... { ...; k += 1 }`: k + 1 can't overflow, k was just below b
+              const lt = (c) => (c.kind !== 'Bin' ? null : c.op === '&&' ? lt(c.l) || lt(c.r) : c.op === '<' && c.l.kind === 'Ident' && c.l.ty.k === 'int' && c.r.ty.k === 'int' ? c.l.rec : null), kr = lt(n.cond);
+              if (kr) { const sets = []; walkNodes(n.body, (x) => { if (x.kind === 'Assign' && x.target.kind === 'Ident' && x.target.rec === kr) sets.push(x); }); if (sets.length === 1 && sets[0].op === '+=' && sets[0].value.kind === 'Num' && Number(sets[0].value.value) === 1 && n.body.stmts.includes(sets[0])) l2.free = sets[0]; }
+            }
+            emit(`br label %${head}`); label(head);
+            const a = vload(I1, act);
+            const c = n.kind === 'For' ? op2('icmp slt', vt('i64'), vload(vt('i64'), iv2.p), top) : ve(n.cond, a).v;
+            const on = op2('and', I1, a, c), bits = t(), some = t(); emit(`${bits} = bitcast ${I1} ${on} to i${W}`); emit(`${some} = icmp ne i${W} ${bits}, 0`);
+            let go = some;
+            if (n.kind !== 'For' || breaks(n.body) || !same(n.iter.lo) || !same(n.iter.hi)) {     // lanes may stop at different times
+              const pc = t(), left = t(), rich = t(), z = t(); uneven = true; laneFns.add(`declare i${W} @llvm.ctpop.i${W}(i${W})`);
+              emit(`${pc} = call i${W} @llvm.ctpop.i${W}(i${W} ${bits})`); emit(`${z} = zext i${W} ${pc} to i64`);
+              emit(`${left} = add i64 ${vload('i64', budget)}, ${z}`); const l3 = op2('add', 'i64', left, '-3'); emit(`store i64 ${l3}, ptr ${budget}`);
+              emit(`${rich} = icmp sge i64 ${l3}, 0`); go = op2('and', 'i1', some, rich);
+            }
+            const stopAt = F.body.length; emit(`br i1 ${go}, label %${body}, label %${out}`);
+            label(body); const e2 = vb(n.body.stmts, on, l2);
+            if (n.kind === 'For') { const v = vload(vt('i64'), iv2.p), nx = op2('add', vt('i64'), v, lit('i64', 1)), w = t(); emit(`${w} = select ${I1} ${on}, ${vt('i64')} ${nx}, ${vt('i64')} ${v}`); emit(`store ${vt('i64')} ${w}, ptr ${iv2.p}`); }
+            emit(`store ${I1} ${e2}, ptr ${act}`); emit(`br label %${head}`);
+            if (checks) {     // a lane that overflowed has a made-up number in it: stop, rather than loop on it
+              const b = t(), nb = t(), z = t(), g2 = t();
+              F.body[stopAt] = `  ${b} = load ${I1}, ptr ${bad}\n  ${nb} = bitcast ${I1} ${b} to i${W}\n  ${z} = icmp eq i${W} ${nb}, 0\n  ${g2} = and i1 ${go}, ${z}\n  br i1 ${g2}, label %${body}, label %${out}`;
+            }
+            label(out); return;
+          }
+        }
+      }
+      const head = L('lanes.head'), body = L('lanes.body'), few = L('lanes.few'), giveUp = L('lanes.stop'), done = L('lanes.done'), each = L('lanes.each'), one = L('lanes.one'), next = L('lanes.next'), step = L('lanes.step');
+      emit(`br label %${head}`); label(head);
+      const a = vload('i64', iv), h = vload('i64', hi), last = t(), fits = t(), lo2 = t(), both = t();
+      emit(`${last} = add i64 ${a}, ${W}`); emit(`${lo2} = icmp slt i64 ${a}, ${last}`); emit(`${fits} = icmp sle i64 ${last}, ${h}`); emit(`${both} = and i1 ${lo2}, ${fits}`);
+      emit(`br i1 ${both}, label %${body}, label %${few}`); label(few); emit(`store i64 ${h}, ptr ${lim}`); emit(`br label %${done}`); label(body);
+      emit(`store ${I1} zeroinitializer, ptr ${bad}`);
+      const base = splat('i64', a), pv = op2('add nsw', vt('i64'), base, `<${Array.from({ length: W }, (_, i) => `i64 ${i}`).join(', ')}>`);
+      emit(`store ${vt('i64')} ${pv}, ptr ${slotOf(s.rec, 0).p}`);
+      vb(plan.start, ALL, null);
+      if (checks || uneven) {
+        const broke = t(); emit(`${broke} = icmp slt i64 ${vload('i64', budget)}, 0`);
+        emit(`br i1 ${checks ? op2('or', 'i1', broke, any(vload(I1, bad))) : broke}, label %${giveUp}, label %${each}, !prof !910`);
+        label(giveUp); emit(`store i64 64, ptr ${budget}`); const sk = vload('i64', skip), to = op2('add', 'i64', last, sk), wrap = op2('icmp slt', 'i64', to, last), far = op2('icmp sgt', 'i64', to, h), past = op2('or', 'i1', wrap, far), l4 = t(), s2 = op2('shl', 'i64', sk, '1'), s3 = op2('add', 'i64', s2, String(W)), big = op2('icmp sgt', 'i64', sk, '1048576'), s4 = t();
+        emit(`${l4} = select i1 ${past}, i64 ${h}, i64 ${to}`); emit(`store i64 ${l4}, ptr ${lim}`); emit(`${s4} = select i1 ${big}, i64 ${sk}, i64 ${s3}`); emit(`store i64 ${s4}, ptr ${skip}`); emit(`br label %${done}`);
+        label(each);
+        if (uneven) { const q = vload('i64', budget), c = op2('icmp sgt', 'i64', q, '2048'), r = t(); emit(`${r} = select i1 ${c}, i64 2048, i64 ${q}`); emit(`store i64 ${r}, ptr ${budget}`); }
+      }
+      // the rest of each round, in order
+      if (plan.rest.length) {
+        const cells = [...plan.used].map((rec) => { const sl = slots.get(rec), bt = sl.t === 'i1'; const m = alloca(vt(bt ? 'i8' : sl.t)); let v = vload(vt(sl.t), sl.p); if (bt) { const z = t(); emit(`${z} = zext ${I1} ${v} to ${vt('i8')}`); v = z; } emit(`store ${vt(bt ? 'i8' : sl.t)} ${v}, ptr ${m}`); return { rec, m, t: bt ? 'i8' : sl.t }; });
+        const n = alloca('i64'); emit(`store i64 0, ptr ${n}`); emit(`br label %${one}`); label(one);
+        const i = vload('i64', n);
+        for (const c of cells) { const g = t(); emit(`${g} = getelementptr ${c.t}, ptr ${c.m}, i64 ${i}`); let v = vload(c.t, g); if (c.t === 'i8') { const z = t(); emit(`${z} = trunc i8 ${v} to i1`); v = z; } const st = c.t === 'i8' ? 'i1' : c.t; emit(`store ${st} ${v}, ptr ${slot(c.rec, st)}`); }
+        emit(`store i64 ${op2('add nsw', 'i64', a, i)}, ptr ${slot(s.rec, 'i64')}`);
+        F.loops.push({ end, next, region: F.region, arenas: F.arenas.length }); for (const x of plan.rest) stmt(x); F.loops.pop();
+        if (!F.term) emit(`br label %${next}`);
+        label(next); const i2 = vload('i64', n), i3 = op2('add', 'i64', i2, '1'), c = t(); emit(`store i64 ${i3}, ptr ${n}`); emit(`${c} = icmp slt i64 ${i3}, ${W}`); emit(`br i1 ${c}, label %${one}, label %${step}`); label(step);
+      }
+      emit(`store i64 ${last}, ptr ${iv}`); emit(`br label %${head}`); label(done);
+      return head;
+    }
+
     // Emit a loop nest as a fast and a slow copy, if planFast finds a test for it.
     function checkedOnce(s) {
       if (fast || planned || F.arenas.length) return false;
@@ -1241,10 +1442,12 @@
           if (range) { const lo = expr(s.iter.lo), h = expr(s.iter.hi); emit(`store i64 ${lo.v}, ptr ${iv}`); emit(`store i64 ${h.v}, ptr ${hi}`); }
           else { emit(`store i64 0, ptr ${iv}`); emit(`store i64 ${ik === 'bytes' ? blen(iter.v) : alen(iter.v)}, ptr ${hi}`); }
           const head = L('for.head'), body = L('for.body'), next = L('for.next'), end = L('for.end');
+          const wide = range && planLanes(s), lim = wide ? alloca('i64') : hi, more = wide && L('for.more'), again = wide && wideLoop(s, wide, iv, hi, lim, end);   // lim: how far the ordinary loop goes
           emit(`br label %${head}`); label(head);
           const a = t(), b = t(), c = t();
-          emit(`${a} = load i64, ptr ${iv}`); emit(`${b} = load i64, ptr ${hi}`); emit(`${c} = icmp slt i64 ${a}, ${b}`);
-          emit(`br i1 ${c}, label %${body}, label %${end}`);
+          emit(`${a} = load i64, ptr ${iv}`); emit(`${b} = load i64, ptr ${lim}`); emit(`${c} = icmp slt i64 ${a}, ${b}`);
+          emit(`br i1 ${c}, label %${body}, label %${wide ? more : end}`);
+          if (wide) { const x = t(), y = t(); label(more); emit(`${x} = load i64, ptr ${hi}`); emit(`${y} = icmp slt i64 ${a}, ${x}`); emit(`br i1 ${y}, label %${again}, label %${end}`); }
           label(body);
           const et = ty(s.rec.type, s); const vs = slot(s.rec, et); s.rec.arenaLevel = F.arenas.length;
           if (range) emit(`store i64 ${a}, ptr ${vs}`);
@@ -1603,7 +1806,9 @@
     ];
     const tbaa = ['!911 = !{i64 0, i64 1152921504606846976}', '!910 = !{!"branch_weights", i32 1, i32 1000000}', '!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
       '!901 = !{!904, !904, i64 0}', '!902 = !{!905, !905, i64 0}', '!903 = !{!906, !906, i64 0}'];
-    const ir = ['; generated by the Sprout compiler', ...rt, ...globals, '', ...decls, '', ...fns, '', ...tbaa, ...scopeMeta, ''].join('\n');
+    // C expects a bool argument to fill its register; without `zeroext` the bits above the first are whatever was there
+    const abi = (d) => (/^declare .*@llvm\./.test(d) ? d : d.replace(/\(.*\)/, (ps) => ps.replace(/\bi1\b(?! zeroext)/g, 'i1 zeroext')));
+    const ir = ['; generated by the Sprout compiler', ...rt.map(abi), ...globals, "", ...[...decls].map(abi), ...laneFns, '', ...fns, '', ...tbaa, ...scopeMeta, ''].join('\n');
     return { ir, libs: [...libs] };
   }
   const fmtF = (x) => { const s = x.toExponential(16); return s.replace(/e\+?/, 'e'); };
