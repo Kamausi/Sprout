@@ -1324,8 +1324,8 @@
             if (n.kind !== 'For' || breaks(n.body) || !same(n.iter.lo) || !same(n.iter.hi)) {     // lanes may stop at different times
               const pc = t(), left = t(), rich = t(), z = t(); uneven = true; laneFns.add(`declare i${W} @llvm.ctpop.i${W}(i${W})`);
               emit(`${pc} = call i${W} @llvm.ctpop.i${W}(i${W} ${bits})`); emit(`${z} = zext i${W} ${pc} to i64`);
-              emit(`${left} = add i64 ${vload('i64', budget)}, ${z}`); const l3 = op2('add', 'i64', left, '-3'); emit(`store i64 ${l3}, ptr ${budget}`);
-              emit(`${rich} = icmp sge i64 ${l3}, 0`); go = op2('and', 'i1', some, rich);
+              emit(`${left} = add i64 ${vload('i64', budget)}, ${z}`); const l3 = op2('add', 'i64', left, '-3'); emit(`${rich} = icmp sge i64 ${l3}, 0`);
+              const kept = t(); emit(`${kept} = select i1 ${rich}, i64 ${l3}, i64 -1152921504606846976`); emit(`store i64 ${kept}, ptr ${budget}`);   // used up stays used up: a later inner loop can't earn it back go = op2('and', 'i1', some, rich);
             }
             const stopAt = F.body.length; emit(`br i1 ${go}, label %${body}, label %${out}`);
             label(body); const e2 = vb(n.body.stmts, on, l2);

@@ -133,6 +133,7 @@ w('  can\'t specialize. Typed arrays with int indexes now use their own path, wi
 w('- **One byte per flag (native).** A `[bool]` took 8 bytes per element, so sieve\'s 20 million flags were')
 w('  160 MB and the run was limited by memory. They now take 20 MB, as in C.')
 w('- **One byte per flag (WebAssembly).** The same change there took mixed-mode sieve from 784 ms.')
+w('- **Mandelbrot runs eight pixels at once (native).** Sprout works out by itself that the pixels don\'t affect each other. C compilers don\'t do this for a loop whose inner loop stops at different times; C written by hand with vector instructions could. It took 119 ms before.')
 w('- **Long WebAssembly loops (mixed).** See above; nbody took 1,018 ms before and mandelbrot 308.')
 w('- **`array(n, v)` (JS)** filled 20 million slots through a per-element callback; plain values now use `fill`.\n')
 

@@ -25,7 +25,7 @@ function stmts(v, d, loop) {
     else if (r === 6 && loop) o.push(`if ${B(v, 1)} { ${pick(['break', 'break', stmts(v, 0, loop)])} }`);
     else if (r === 7) o.push(`if ${B(v, 1)} { ${stmts(v, d - 1, loop)} } else { ${stmts(v, d - 1, loop)} }`);
     else if (r > 7) { const l = 'k' + id++, w = { ...v, i: [...v.i, l] };
-      if (rnd(2)) o.push(`for ${l} in ${pick(['0', '1', pick(v.i)])}..${pick(['m', '7', pick(v.i)])} { if ${l} > 60 { break }; ${stmts(w, d - 1, true)} }`);
+      if (rnd(2)) o.push(`for ${l} in ${pick(['0', '1', pick(v.i)])}..${pick(['m', '7', pick(v.i)])} { if ${l} > 60 || ${l} < -60 { break }; ${stmts(w, d - 1, true)} }`);
       else o.push(`var ${l} = 0; while ${l} < ${pick(['m', '9', 'm + 3'])}${rnd(2) ? ` && ${B(w, 1)}` : ''} { ${rnd(2) ? `${stmts(w, d - 1, true)}; ${l} += 1` : `${l} += ${1 + rnd(3)}; ${stmts(w, d - 1, true)}`} }`); }
   }
   return o.length ? o.join('; ') : `let z${id++} = 0`;
