@@ -7,8 +7,8 @@ const flags = (portable) => ['-O3', '-w', '-Wno-override-module', ...(portable ?
 const fail = (what, r) => { throw new Error(r.error && r.error.code === 'ENOENT' ? 'native builds need clang, which isn\'t installed (sprout run works without it)' : `${what}: ${(r.stderr || String(r.error || '')).trim()}`); };
 const cacheDir = () => process.env.SPROUT_CACHE || path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'sprout');
 
-function runtimeObject(runtime, portable) {
-  const FLAGS = flags(portable);
+function runtimeObject(runtime, portable, check) {
+  const FLAGS = [...flags(portable), ...(check ? ['-DSPROUT_NO_POOL'] : [])];
   const v = cp.spawnSync('clang', ['--version'], { encoding: 'utf8' });
   if (v.status !== 0) fail('clang', v);
   // -march=native means the object only suits this kind of CPU: the CPU is part of the key
@@ -28,9 +28,10 @@ function runtimeObject(runtime, portable) {
   return { obj, done() {} };
 }
 
-// Build a compiled program's native report ({ir, libs}) into the executable `out`.
-function buildNative(S, report, out, { portable = false } = {}) {
-  const FLAGS = flags(portable), rt = runtimeObject(S.C_RUNTIME, portable), tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sprout-'));
+// Build a compiled program's native report ({ir, libs}) into the executable `out`. `check` is for valgrind:
+// every struct gets its own malloc, so that using one after it's freed shows.
+function buildNative(S, report, out, { portable = false, check = false } = {}) {
+  const FLAGS = flags(portable), rt = runtimeObject(S.C_RUNTIME, portable, check), tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sprout-'));
   try {
     fs.writeFileSync(path.join(tmp, 'p.ll'), report.ir);
     const r = cp.spawnSync('clang', [...FLAGS, '-o', out, path.join(tmp, 'p.ll'), rt.obj, '-lm', ...(report.libs || []).map((l) => '-l' + l)], { encoding: 'utf8' });

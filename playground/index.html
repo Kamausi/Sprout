@@ -3174,7 +3174,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       },
     };
   }
-  Object.assign(V, { planFast, readOnly });
+  Object.assign(V, { planFast, readOnly, PURE_KINDS });
 })(globalThis.Sprout = globalThis.Sprout || {});
 
 // Sprout -> WebAssembly, emitted directly (no clang, no LLVM): Sprout's "mixed mode".
@@ -5825,7 +5825,36 @@ ${V.liveJS(prog)}
     // A region whose code can't write anything (no assignment, no call that might write) has
     // nothing to undo: it fails straight to its handler with no runtime transaction.
     const COMPUTES = new Set(['Ident', 'Num', 'Bool', 'Str', 'Null', 'Bin', 'Unary', 'Index', 'Field', 'Or', 'Range', 'Array', 'Fail', 'If', 'Block', 'ExprStmt', 'StructLit', 'EnumLit']);
-    const readOnly = V.readOnly;
+    // (Calling a function that writes nothing but its own variables counts as writing nothing.)
+    const WRITES = new Set(['Ref', 'Lambda', 'Arena', 'Unsafe', 'Sync', 'Race', 'Spawn', 'Try']), quiet = new Map();
+    function writesNothing(f) {
+      if (quiet.has(f)) return quiet.get(f);
+      const seen = new Set([f]), todo = [f]; let ok = true;
+      while (ok && todo.length) walkNodes(todo.pop().body, (n) => {
+        if (!ok) return;
+        if (n.kind === 'Assign') { const g = n.target; if (g.kind !== 'Ident' || !g.rec || g.rec.global || g.rec.inout || g.rec.byRef) ok = false; }
+        else if (n.kind === 'Call') {
+          const c = n.callee;
+          if (c.builtin) { const b = Object.hasOwn(V.BUILTINS, c.name) ? V.BUILTINS[c.name] : null; if (!b || !(b[2] || []).includes('pure')) ok = false; }
+          else {
+            const r = c.kind === 'Ident' ? c.rec : c.modRec;
+            if (!r || r.kind !== 'fn' || !r.fn || r.fn.params.some((p) => p.inout)) ok = false; else if (!seen.has(r.fn)) { seen.add(r.fn); todo.push(r.fn); }
+          }
+        } else if (WRITES.has(n.kind) || (n.kind === 'For' && n.byRef)) ok = false;
+      });
+      quiet.set(f, ok); return ok;
+    }
+    function readOnly(n) {
+      if (!n || typeof n !== 'object') return true;
+      if (Array.isArray(n)) return n.every(readOnly);
+      if (n.kind === 'Call' && !n.callee.builtin) {
+        const c = n.callee, r = c.kind === 'Ident' ? c.rec : c.modRec;
+        return (V.readOnly(n) || (!!r && r.kind === 'fn' && !!r.fn && !r.fn.params.some((p) => p.inout) && writesNothing(r.fn))) && n.args.every(readOnly);
+      }
+      if (n.kind === 'Call' ? !(V.BUILTINS[n.callee.name] && (V.BUILTINS[n.callee.name][2] || []).includes('pure')) : n.kind && !V.PURE_KINDS.has(n.kind)) return false;
+      for (const k in n) if (k !== 'callee' && !SKIP.has(k) && n[k] && typeof n[k] === 'object' && !readOnly(n[k])) return false;
+      return true;
+    }
     function region(failL, nodes, body) {
       if (readOnly(nodes)) {
         regions.set(failL, { light: true, saved: [] });
@@ -6190,7 +6219,7 @@ ${V.liveJS(prog)}
         const untyped = (tp) => !tp || tp.k === 'any' || ((tp.k === 'arr' || tp.k === 'map') && untyped(tp.of));
         const pt = untyped(e.l.ty) ? e.r.ty : e.l.ty, dt = desc(pt, e);
         const a = expr(e.l);
-        if (V.mayMutate(e.r)) { retainV(a.v, e.l.ty); fresh(a.v, e.l.ty); }
+        if (V.mayMutate(e.r) && !onlyComputes(e.r)) { retainV(a.v, e.l.ty); fresh(a.v, e.l.ty); }
         const b = expr(e.r); const c = call('i1', '@sprout_val_eq', `i64 ${toBits(a.v, 'ptr')}, i64 ${toBits(b.v, 'ptr')}, ptr ${strConst(dt)}`);
         if (e.op === '==') return { v: c, t: 'i1' }; const r = t(); emit(`${r} = xor i1 ${c}, 1`); return { v: r, t: 'i1' };
       }
@@ -6301,7 +6330,7 @@ ${V.liveJS(prog)}
       const args = e.args.map((a, i) => {
         const x = expr(a); const want = ty(sig.params[i], a);
         // a later argument could replace what this one borrows from: hold a reference to it
-        if (cnt(a.ty) && e.args.slice(i + 1).some(b => V.mayMutate(b))) { retainV(x.v, a.ty); fresh(x.v, a.ty); }
+        if (cnt(a.ty) && e.args.slice(i + 1).some(b => V.mayMutate(b) && !onlyComputes(b))) { retainV(x.v, a.ty); fresh(x.v, a.ty); }
         return `${want} ${conv(x.v, x.t, want, a)}`;
       });
       const rt = ty(sig.ret, e);
@@ -6359,7 +6388,7 @@ ${V.liveJS(prog)}
           // that fails prints nothing, and one that changes another's array shows in both
           const vals = e.args.map((a, i) => {
             const x = expr(a);
-            if (cnt(a.ty) && e.args.slice(i + 1).some(b => V.mayMutate(b))) { retainV(x.v, a.ty); fresh(x.v, a.ty); }
+            if (cnt(a.ty) && e.args.slice(i + 1).some(b => V.mayMutate(b) && !onlyComputes(b))) { retainV(x.v, a.ty); fresh(x.v, a.ty); }
             return x;
           });
           e.args.forEach((a, i) => {
@@ -7100,7 +7129,7 @@ ${V.liveJS(prog)}
       const keeps = freesNothing(f), reassigned = new Set();
       if (keeps) walkNodes(f.body, (n) => { if (n.kind === 'Assign' && n.target.kind === 'Ident') reassigned.add(n.target.rec); });
       ps.forEach(({ p, pt }) => {
-        if (keeps && !p.inout && ['arr', 'bytes', 'str', 'map'].includes(p.type.k) && !reassigned.has(p.rec)) (F.borrowed = F.borrowed || new Set()).add(p.rec);
+        if (keeps && !p.inout && !reassigned.has(p.rec) && (['arr', 'bytes', 'str', 'map'].includes(p.type.k) || (p.type.k === 'struct' && !V.mayChange(f.body, p.type, structDefs)))) (F.borrowed = F.borrowed || new Set()).add(p.rec);
         const sl = slot(p.rec, pt);
         if (cnt(p.type) && !(F.borrowed && F.borrowed.has(p.rec))) F.body.push(`  call void @sprout_retain(ptr %arg.${p.name}, i8 ${cc(p.type)})`, `  store ptr %arg.${p.name}, ptr ${sl}`);   // the slot is still null
         else F.body.push(`  store ${pt} %arg.${p.name}, ptr ${sl}`);
@@ -7405,11 +7434,29 @@ void sprout_release(void *p, char c){
 }
 static int counted_desc(const char *d){ return *d == 'S' || *d == 'E' || *d == 'a' || *d == 'm' || *d == 's' || *d == 'y'; }
 static void release_bits(int64_t bits, const char *d){ if (counted_desc(d)) sprout_release((void *)(intptr_t)bits, *d); }
+/* Small structs come from lists of free blocks, one list for each number of fields: much quicker than malloc
+   and free. The first word of a free block points to the next. Build with -DSPROUT_NO_POOL for valgrind. */
+#define SPROUT_POOLED 14
+static int64_t *sprout_pool[SPROUT_POOLED + 1];
+static struct sprout_shape { const char *d; int n; } sprout_shapes[64];
+static void sprout_struct_drop(int64_t *b, int64_t n){
+#ifndef SPROUT_NO_POOL
+  if (n < 1) n = 1;   /* never made smaller than this */
+  if (n <= SPROUT_POOLED) { b[0] = (int64_t)(intptr_t)sprout_pool[n]; sprout_pool[n] = b; return; }
+#endif
+  free(b);
+}
 static void sprout_free_obj(void *p, char c){
   if (c == 'S' || c == 'E') {
-    int64_t *b = p; const char *q = (const char *)(intptr_t)b[-1]; while (*q != '{') q++; q++;
-    for (int k = 0; *q != '}'; k++) { while (*q != '=') q++; q++; release_bits(b[k], q); q = skip_desc(q) + 1; }
-    free(b - 2);
+    int64_t *b = p; const char *d = (const char *)(intptr_t)b[-1], *q = d; int k = 0;
+    struct sprout_shape *z = &sprout_shapes[((uintptr_t)d >> 3 ^ (uintptr_t)d >> 9) & 63];
+    if (z->d == d) k = z->n;   /* seen before, and only numbers inside */
+    else {
+      int plain = 1; while (*q != '{') q++; q++;
+      for (; *q != '}'; k++) { while (*q != '=') q++; q++; if (counted_desc(q)) { plain = 0; sprout_release((void *)(intptr_t)b[k], *q); } q = skip_desc(q) + 1; }
+      if (plain) { z->d = d; z->n = k; }
+    }
+    sprout_struct_drop(b - 2, k);
   } else if (c == 'm') sprout_map_free(p);
   else if (c == 's') sprout_str_free(p);
   else if (c == 'y') { VB *b = p; if (b->base == SPROUT_MAPPED) munmap(b->data, b->len); else if (b->base) sprout_release(b->base, 'y'); else free(b->data); free(b); }
@@ -7466,7 +7513,18 @@ static void sprout_pin(void *v, char c, _Bool own){   /* a heap value an arena s
 }
 char *sprout_str_lift(const char *p);
 static int64_t *sprout_struct_heap(int64_t n, const char *d){
-  int64_t *b = calloc((size_t)n + 2, 8); if (!b) { fputs("out of memory\n", stderr); exit(1); }
+  int64_t *b;
+#ifndef SPROUT_NO_POOL
+  if (n <= SPROUT_POOLED) {
+    if (!(b = sprout_pool[n])) {
+      int64_t w = n + 2; char *m = malloc((size_t)w * 8 * 64); if (!m) { fputs("out of memory\n", stderr); exit(1); }
+      for (int k = 63; k >= 0; k--) { int64_t *x = (int64_t *)m + k * w; x[0] = (int64_t)(intptr_t)b; b = x; }
+    }
+    sprout_pool[n] = (int64_t *)(intptr_t)b[0];
+    for (int64_t k = 0; k < n; k++) b[k + 2] = 0;
+  } else
+#endif
+  { b = calloc((size_t)n + 2, 8); if (!b) { fputs("out of memory\n", stderr); exit(1); } }
   b[0] = 1; b[1] = (int64_t)(intptr_t)d; return b + 2;
 }
 void *sprout_arena_keep(void *v, char c, _Bool own);

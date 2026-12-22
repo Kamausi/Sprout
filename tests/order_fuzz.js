@@ -60,7 +60,7 @@ function program() {
     const kept = parts.slice(3 + 3 * F).filter((x) => { const ok = !S.compile(head + '\n' + x, { official: true }).errors.length; dropped += !ok; return ok; });
     const src = [head, ...kept].join('\n'), c = S.compile(src, { official: true }), rep = S.nativeReport(c.ast);
     if (!rep.ok) { console.log('not native: ' + rep.reason); process.exit(1); }
-    buildNative(S, rep, exe, { portable: !!process.env.VALGRIND });
+    buildNative(S, rep, exe, { portable: !!process.env.VALGRIND, check: !!process.env.VALGRIND });
     const x = process.env.VALGRIND ? cp.spawnSync('valgrind', ['-q', '--error-exitcode=9', '--leak-check=full', '--errors-for-leak-kinds=definite', exe], { encoding: 'utf8' }) : cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000 });
     const js = await run(src, { wasm: false }), all = { mixed: await run(src, {}), 'all-wasm': await run(src, { wasm: 'always' }), native: x.stdout.trim() + '|' + x.stderr.trim() };
     done++; steps += kept.length; undone += (js.match(/undone/g) || []).length;

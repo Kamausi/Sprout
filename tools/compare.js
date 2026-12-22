@@ -13,7 +13,7 @@ const src = fs.readFileSync(process.argv[2], 'utf8'), have = (c) => cp.spawnSync
   if (!rep.ok) console.log(`-- native: can't build it (line ${rep.line}: ${rep.reason})`);
   else if (!have('clang')) console.log('-- native: needs clang');
   else {
-    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-')), exe = path.join(d, 'p'); buildNative(S, rep, exe, { portable: true });   // valgrind can't run every CPU's newest instructions
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-')), exe = path.join(d, 'p'); buildNative(S, rep, exe, { portable: true, check: true });   // valgrind can't run every CPU's newest instructions
     const vg = have('valgrind'), x = vg ? cp.spawnSync('valgrind', ['-q', '--error-exitcode=99', exe], { encoding: 'utf8' }) : cp.spawnSync(exe, { encoding: 'utf8' });
     const memory = (x.stderr.match(/^==\d+==.*$/gm) || []), err = x.stderr.replace(/^==\d+==.*\n?/gm, '').trim();
     say('native', x.stdout.trim() + (err ? '\n[stopped: ' + err + ']' : '')); if (memory.length) { bad++; console.log(memory.slice(0, 12).join('\n')); } else if (vg) console.log('-- memory: clean');

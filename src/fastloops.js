@@ -161,5 +161,5 @@
       },
     };
   }
-  Object.assign(V, { planFast, readOnly });
+  Object.assign(V, { planFast, readOnly, PURE_KINDS });
 })(globalThis.Sprout = globalThis.Sprout || {});

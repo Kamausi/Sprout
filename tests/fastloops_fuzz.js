@@ -97,7 +97,7 @@ const CASES = {
     if (!useNative) continue;
     const rep = S.nativeReport(c.ast); if (!rep.ok) { console.log('not native: ' + rep.reason); process.exit(1); }
     copies += (rep.ir.match(/^loop\.fast\d+:/gm) || []).length;
-    buildNative(S, rep, exe, { portable: !!process.env.VALGRIND });
+    buildNative(S, rep, exe, { portable: !!process.env.VALGRIND, check: !!process.env.VALGRIND });
     const x = process.env.VALGRIND ? cp.spawnSync('valgrind', ['-q', '--error-exitcode=9', exe], { encoding: 'utf8' }) : cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000 });
     wrong('native', x.stdout.trim() + '|' + x.stderr.trim(), ` (exit ${x.status})`);
   }

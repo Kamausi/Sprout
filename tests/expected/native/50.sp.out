@@ -1,0 +1,66 @@
+first 1:2:6 106
+first 1:2:1 2
+new 1:2:3 204
+true true new 3 2
+new 3 3 2 6
+new 5 5 2 8
+7 2 24 9 2 30
+no 0
+bump [1005, 6]
+grow [1005, 6, 0]
+note 112
+move 6
+deep [2005, 6, 0]
+0 3005 [3005, 6, 0]
+no 1
+bump [4005, 6, 0]
+grow [4005, 6, 0, 1]
+note 212
+move 11
+deep [5005, 6, 0, 1]
+2 6005 [6005, 6, 0, 1]
+read 2
+bump undone [6005, 6, 0, 1]
+grow undone [6005, 6, 0, 1]
+note undone 212
+move undone 11
+deep undone [6005, 6, 0, 1]
+4 -1 [6005, 6, 0, 1]
+read 3
+bump undone [6005, 6, 0, 1]
+grow undone [6005, 6, 0, 1]
+note undone 212
+move undone 11
+deep undone [6005, 6, 0, 1]
+6 -1 [6005, 6, 0, 1]
+read 4
+bump undone [6005, 6, 0, 1]
+grow undone [6005, 6, 0, 1]
+note undone 212
+move undone 11
+deep undone [6005, 6, 0, 1]
+8 -1 [6005, 6, 0, 1]
+read 5
+bump undone [6005, 6, 0, 1]
+grow undone [6005, 6, 0, 1]
+note undone 212
+move undone 11
+deep undone [6005, 6, 0, 1]
+10 -1 [6005, 6, 0, 1]
+no 6
+bump undone [6005, 6, 0, 1]
+grow undone [6005, 6, 0, 1]
+note undone 212
+move undone 11
+deep undone [6005, 6, 0, 1]
+-1 -1 [6005, 6, 0, 1]
+no 7
+bump undone [6005, 6, 0, 1]
+grow undone [6005, 6, 0, 1]
+note undone 212
+move undone 11
+deep undone [6005, 6, 0, 1]
+-1 -1 [6005, 6, 0, 1]
+3008255881.0 371403327.0 369 369 Shape.Circle(r: 7) One{a: 14}
+67238890
+[exit 0]
