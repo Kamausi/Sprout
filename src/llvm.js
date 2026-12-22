@@ -109,109 +109,9 @@
     const laneFns = new Set();        // vector intrinsics to declare
     const scopeMeta = []; let scopeId = 1000;
     function planFast(s) {
-      const NO = {}, assigned = new Set(), sets = new Map(), whiles = [], counters = new Map(), loops = new Map(), lets = new Map(), acc = [], writes = new Set(), used = new Set();
-      let size = 0, logs = true;
-      const scan = (n, inner) => {
-        if (!n || typeof n !== 'object') return;
-        if (Array.isArray(n)) { n.forEach((x) => scan(x, inner)); return; }
-        if (n.kind) size++;
-        switch (n.kind) {
-          case 'Call': {
-            const c = n.callee, b = c && c.kind === 'Ident' && c.builtin && Object.hasOwn(V.BUILTINS, c.name) ? V.BUILTINS[c.name] : null;
-            if (!b || !((b[2] || []).includes('pure') || c.name === 'print')) throw NO;   // could change an array's length
-            scan(n.args); return;
-          }
-          case 'Try': case 'Lambda': case 'Match': case 'Arena': case 'Unsafe': case 'Sync': case 'Race': case 'Spawn': case 'Ref': case 'Fn': case 'StructLit': case 'EnumLit': throw NO;
-          case 'Or': if (!readOnly(n.l)) throw NO; break;
-          case 'If': if (!readOnly(n.cond)) throw NO; break;
-          case 'Let': if (!n.rec) throw NO; lets.set(n.rec, n.value); break;
-          case 'For': if (n.byRef) throw NO; if (n.iter.kind === 'Range') loops.set(n.rec, n.iter); else assigned.add(n.rec); break;
-          case 'Assign': {
-            const g = n.target;
-            if (g.kind === 'Ident') { assigned.add(g.rec); if (!sets.has(g.rec)) sets.set(g.rec, []); sets.get(g.rec).push(n); }
-            else if (g.kind === 'Index' && g.obj.ty && g.obj.ty.k === 'arr' && !cnt(g.obj.ty.of)) { if (g.obj.kind === 'Ident') writes.add(g.obj.rec); else logs = false; }
-            else throw NO;
-            break;
-          }
-          case 'Index': if (n.obj.kind === 'Ident' && n.obj.ty && n.obj.ty.k === 'arr') acc.push(n); break;
-          case 'While': whiles.push(n); break;
-        }
-        for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee', 'stuck'].includes(k) && n[k] && typeof n[k] === 'object') scan(n[k]);
-      };
-      try { scan(s); } catch (e) { if (e !== NO) throw e; return null; }
-      if (!acc.length || size > 1500) return null;
-      // A while loop that counts: `while v < b { ...; v += step }` (or down, with > and -=), where that
-      // last statement is the only thing in the nest that changes v. Inside the body v lies between
-      // where it started and b. Uses of v anywhere else have no known range.
-      for (const w of whiles) {
-        const last = w.body.stmts[w.body.stmts.length - 1];
-        if (!last || last.kind !== 'Assign' || last.target.kind !== 'Ident' || !['+=', '-='].includes(last.op)) continue;
-        const rec = last.target.rec, up = last.op === '+=';
-        if (!rec || !rec.type || rec.type.k !== 'int' || rec.inout || sets.get(rec).length !== 1) continue;
-        const find = (c) => (c.kind !== 'Bin' ? null : c.op === '&&' ? find(c.l) || find(c.r)
-          : (up ? ['<', '<='] : ['>', '>=']).includes(c.op) && c.l.kind === 'Ident' && c.l.rec === rec && c.r.ty && c.r.ty.k === 'int' ? c : null);
-        const c = find(w.cond); if (!c) continue;
-        const inside = new Set(); let skips = false;
-        walkNodes(w.body.stmts.slice(0, -1), (n) => { if (n.kind === 'Ident' && n.rec === rec) inside.add(n); if (n.kind === 'Continue') skips = true; });
-        counters.set(rec, { w, last, up, bound: c.r, open: c.op.length === 1, inside, skips });
-      }
-      const steady = (rec) => !assigned.has(rec) && !loops.has(rec) && !lets.has(rec);
-      // Range analysis: build the smallest / largest value of an int expression as arithmetic on values
-      // that don't change in the loop. Returns {lo, hi}: functions that emit it. Null: not known.
-      const memo = new Map(), nsw = new Set();
-      // an operation can't overflow only if both ends of its range were worked out (exactly) in the test
-      const ends = new Map(), tested = (e, bit) => { const b = (ends.get(e) || 0) | bit; ends.set(e, b); if (b === 3) nsw.add(e); };
-      const once = (f) => { let v = null; return (w) => (v === null ? (v = f(w)) : v); };
-      function range(e) {
-        if (memo.has(e)) return memo.get(e);
-        memo.set(e, null); const r = rangeOf(e); memo.set(e, r); return r;
-      }
-      const recRange = (rec, at) => {
-        const k = counters.get(rec);
-        if (k) {
-          if (!k.inside.has(at)) return null;
-          if (k.range === undefined) {
-            k.range = null;                                     // (while it's being worked out)
-            const from = lets.has(rec) ? range(lets.get(rec)) : startOf(rec), b = range(k.bound), step = range(k.last.value);
-            if (from && b && step) {
-              const moves = (w) => w.atLeast1(step.lo(w));      // always the same way, by at least 1
-              const end = once((w) => { moves(w); const x = k.up ? b.hi(w) : b.lo(w); return k.open ? w.op(k.up ? '-' : '+', x, '1') : x; });
-              const begin = once((w) => { moves(w); return k.up ? from.lo(w) : from.hi(w); });
-              k.range = k.up ? { lo: begin, hi: end } : { lo: end, hi: begin };
-              // the last step past the bound must fit too: then stepping needs no overflow check
-              k.steps = (w) => { moves(w); w.op(k.up ? '+' : '-', end(w), step.hi(w)); };
-            }
-          }
-          return k.range;
-        }
-        if (assigned.has(rec)) return null;
-        if (loops.has(rec)) { const it = loops.get(rec), a = range(it.lo), b = range(it.hi); return a && b && { lo: a.lo, hi: once((w) => w.op('-', b.hi(w), '1')) }; }
-        if (lets.has(rec)) return rec.type && rec.type.k === 'int' ? range(lets.get(rec)) : null;
-        return null;
-      };
-      const startOf = (rec) => { const v = once(() => { const r = t(); emit(`${r} = load i64, ptr ${slot(rec, 'i64')}`); return r; }); return { lo: v, hi: v }; };   // its value as the nest is entered
-      function rangeOf(e) {
-        if (!e) return null;
-        if (e.kind === 'Num') { if (e.isFloat || !Number.isSafeInteger(Number(e.value))) return null; const c = String(e.value); return { lo: () => c, hi: () => c }; }
-        if (e.kind === 'Ident') {
-          if (!e.rec || !e.rec.type || e.rec.type.k !== 'int') return null;
-          return steady(e.rec) ? startOf(e.rec) : recRange(e.rec, e);
-        }
-        if (e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args[0].kind === 'Ident' && e.args[0].ty && e.args[0].ty.k === 'arr' && steady(e.args[0].rec)) {
-          const v = once(() => alen(arrOf(e.args[0].rec))); return { lo: v, hi: v };
-        }
-        if (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && e.ty && e.ty.k === 'int') {
-          const a = range(e.l), b = range(e.r); if (!a || !b) return null;
-          const lo = once((w) => { tested(e, 1); if (e.op === '*') { w.atLeast0(a.lo(w)); w.atLeast0(b.lo(w)); } return w.op(e.op, a.lo(w), e.op === '-' ? b.hi(w) : b.lo(w)); });
-          const hi = once((w) => { tested(e, 2); if (e.op === '*') { w.atLeast0(a.lo(w)); w.atLeast0(b.lo(w)); } return w.op(e.op, a.hi(w), e.op === '-' ? b.lo(w) : b.hi(w)); });
-          return { lo, hi };
-        }
-        return null;
-      }
-      const arrs = new Map();
+      const plan = V.planFast(s, { plain: (t) => !cnt(t) }); if (!plan || !plan.known.length) return null;
+      const { known, nsw, logs, writes: W, arrays: all } = plan, arrs = new Map();
       const arrOf = (rec) => { if (!arrs.has(rec)) { const r = t(); emit(`${r} = load ptr, ptr ${slot(rec, 'ptr')}`); arrs.set(rec, r); } return arrs.get(rec); };
-      const known = acc.map((n) => ({ n, r: steady(n.obj.rec) ? range(n.idx) : null })).filter((x) => x.r);
-      if (!known.length) return null;
       return {
         // emit the test; returns the i1 that says the fast copy may run
         test() {
@@ -219,6 +119,8 @@
           const seen = new Set(), need = (key, c) => { if (!seen.has(key)) { seen.add(key); and(c()); } };
           const cmp = (op, a, b) => { const r = t(); emit(`${r} = icmp ${op} i64 ${a}, ${b}`); return r; };
           const w = {
+            start(rec) { const r = t(); emit(`${r} = load i64, ptr ${slot(rec, 'i64')}`); return r; },
+            len: (rec) => alen(arrOf(rec)),
             op(o, a, b) {   // exact, or the fast copy is off
               if (/^-?\d+$/.test(a) && /^-?\d+$/.test(b)) { const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y; if (z >= -(2n ** 63n) && z < 2n ** 63n) return String(z); }
               const p2 = t(), r = t(), f = t(), g = t();
@@ -230,19 +132,15 @@
             atLeast0(v) { if (/^\d+$/.test(v)) return; need('p' + v, () => cmp('sge', v, '0')); },
           };
           const lens = new Map(), len = (rec) => { if (!lens.has(rec)) lens.set(rec, alen(arrOf(rec))); return lens.get(rec); };
-          for (const { n, r } of known) {
-            const lo = r.lo(w), hi = r.hi(w); w.atLeast0(lo);
+          for (const { n, lo: from, hi: to } of known) {
+            const lo = from(w), hi = to(w); w.atLeast0(lo);
             need(`${hi}<${len(n.obj.rec)}`, () => cmp('slt', hi, len(n.obj.rec)));
-            used.add(n.obj.rec);
           }
-          const moving = new Set();
-          for (const k of counters.values()) if (k.steps) { k.steps(w); nsw.add(k.last); if (!k.skips) moving.add(k.w); }   // a continue can skip the step: then it may stand still
-          const W = [...writes].filter(steady);
+          const moving = plan.finish(w);
           if (logs && W.length) {
             const d = t(), dz = t(), inn = t(); emit(`${d} = load i64, ptr @sprout_tx_depth`); emit(`${dz} = icmp eq i64 ${d}, 0`); emit(`${inn} = load i64, ptr @sprout_tx_inner`);
             for (const rec of W) { const born = field(arrOf(rec), '%VAF', 5, 'i64'), f = cmp('sge', born, inn), g = t(); emit(`${g} = or i1 ${dz}, ${f}`); and(g); }
           }
-          const all = [...new Set([...acc.map((n) => n.obj.rec).filter(steady)])];
           for (const a of W) for (const b of all) if (a !== b && !(W.includes(b) && all.indexOf(b) < all.indexOf(a))) { const r = t(); emit(`${r} = icmp ne ptr ${arrOf(a)}, ${arrOf(b)}`); and(r); }
           const dom = scopeId++, ids = new Map(all.map((r) => [r, scopeId++]));
           const lists = new Map(); scopeMeta.push(`!${dom} = distinct !{!${dom}, !"sprout.loop"}`);
@@ -365,23 +263,7 @@
     // A region whose code can't write anything (no assignment, no call that might write) has
     // nothing to undo: it fails straight to its handler with no runtime transaction.
     const COMPUTES = new Set(['Ident', 'Num', 'Bool', 'Str', 'Null', 'Bin', 'Unary', 'Index', 'Field', 'Or', 'Range', 'Array', 'Fail', 'If', 'Block', 'ExprStmt', 'StructLit', 'EnumLit']);
-    const PURE_KINDS = new Set(['Ident', 'Num', 'Bool', 'Str', 'Null', 'Bin', 'Unary', 'Index', 'Field', 'Or', 'Range', 'Array', 'Fail']);
-    function readOnly(n) {
-      if (!n || typeof n !== 'object') return true;
-      if (Array.isArray(n)) return n.every(readOnly);
-      if (n.kind === 'Call') {
-        const c = n.callee; if (!c || c.kind !== 'Ident') return false;
-        let pure = false;
-        if (c.builtin) { const b = V.BUILTINS[c.name]; pure = !!(b && b[2] && b[2].includes('pure')); }
-        else if (c.rec && c.rec.kind === 'fn' && c.rec.type && c.rec.type.k === 'fn') {
-          const sg = c.rec.type; pure = (sg.effects || []).includes('pure') && !(sg.inout || []).some(Boolean);
-        }
-        return pure && n.args.every(readOnly);
-      }
-      if (!PURE_KINDS.has(n.kind)) return false;
-      for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee'].includes(k) && n[k] && typeof n[k] === 'object' && !readOnly(n[k])) return false;
-      return true;
-    }
+    const readOnly = V.readOnly;
     function region(failL, nodes, body) {
       if (readOnly(nodes)) {
         regions.set(failL, { light: true, saved: [] });

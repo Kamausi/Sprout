@@ -255,7 +255,7 @@
       let why = 'invalid module'; try { new WebAssembly.Module(bytes); } catch (e) { why = e.message; }
       throw new Error('internal: the WebAssembly module did not validate: ' + why);
     }
-    return { bytes, fns: list.map(f => f.name), skipped, types: T, strs: [...strs.keys()], wide: env.wide || 0 };
+    return { bytes, fns: list.map(f => f.name), skipped, types: T, strs: [...strs.keys()], wide: env.wide || 0, fast: env.fast || 0, nests: env.nests || 0 };
   }
 
   // Is this top-level name ever assigned? (A `let` can't be, but check anyway: a constant must stay one.)
@@ -508,8 +508,8 @@
     try { return bodyOnce(f, env, bopts); }
     catch (e) {
       if (!(e instanceof TooManyLocals)) throw e;
-      env.outlined.length = outlinedAt;   // too many locals to pass around: compile without outlining
-      return bodyOnce(f, env, { ...bopts, noChunk: true });
+      env.outlined.length = outlinedAt;   // too many locals to pass around: compile without unchecked copies of loops, then without outlining
+      return body(f, env, bopts.noFast ? { ...bopts, noChunk: true } : { ...bopts, noFast: true });
     }
   }
   class TooManyLocals extends Error {}
@@ -591,6 +591,14 @@
         return p.locals ? { locals: p.locals.slice(a, b), leaves: p.leaves.slice(a, b) } : { base: p.base, off: p.off + 8 * a, leaves: p.leaves.slice(a, b) };
       }
       if (e.kind === 'Index') {
+        const hd = e.obj.kind === 'Ident' && nest && nest.arrays.get(e.obj.rec);
+        if (hd) {   // the array stays where it is for the whole nest
+          const il = newLocal(I64), addr = newLocal(I32), stride = arrStride(e.obj.ty), sure = nest.ok.has(e); expr(e.idx); set(il);
+          return { base: { addr, resolve() {
+            if (!sure) { get(il); get(hd.len); op(0x54, 0x45, 0x04, EMPTY); labels.push(null); failNow(); end(); }
+            get(hd.data); get(il); op(0xa7, 0x41, ...sleb(stride), 0x6c, 0x6a); set(addr);
+          } }, off: 0, leaves: elemLeaves(e.obj.ty) };
+        }
         const al = newLocal(I32), il = newLocal(I64), addr = newLocal(I32), stride = arrStride(e.obj.ty);
         expr(e.obj); set(al); expr(e.idx); set(il);
         return { base: { addr, resolve() { elemAddr(al, il, stride, addr); } }, off: 0, leaves: elemLeaves(e.obj.ty) };
@@ -605,7 +613,7 @@
     const writePlace = (p, vals) => {   // vals: locals holding the new leaves
       if (p.locals) { p.locals.forEach((l, i) => { get(vals[i]); set(l); }); return; }
       if (p.base.resolve) p.base.resolve();
-      p.leaves.forEach((l, i) => storeLeaf(p.base.addr, p.off + 8 * i, l.k, vals[i], true));
+      p.leaves.forEach((l, i) => storeLeaf(p.base.addr, p.off + 8 * i, l.k, vals[i], !(nest && nest.noLog)));
     };
     const memPlace = (addr, leaves) => ({ base: { addr }, off: 0, leaves });
     const isPlace = (e) => e.kind === 'Ident' || e.kind === 'Index' || (e.kind === 'Field' && isPlace(e.obj));
@@ -692,8 +700,9 @@
       const copies = saved.map(l => { const c = newLocal(localType(l)); get(l); set(c); return c; });
       let mark = null, jmark = null;
       if (r.mem) { mark = newLocal(I32); gget(G_LOG); set(mark); gget(G_D); op(0x41, 1, 0x6a); gset(G_D); }
+      if (r.mem) memDepth++;
       if (r.js) { jmark = newLocal(F64); call(IMP.tx_enter); set(jmark); jsDepth++; }
-      fails.push(failLabel); try { run(); } finally { fails.pop(); if (r.js) jsDepth--; }
+      fails.push(failLabel); try { run(); } finally { fails.pop(); if (r.js) jsDepth--; if (r.mem) memDepth--; }
       if (r.js) call(IMP.tx_ok);
       if (r.mem) {   // success: leave the context; the outermost one forgets its log
         const d = newLocal(I32); gget(G_D); op(0x41, 1, 0x6b); tee(d); gset(G_D);
@@ -823,7 +832,7 @@
       });
       if (e.op === '!=') op(0x45);
     }
-    function bin(e, t) {
+    function bin(e, t, node = e) {   // node: what the program wrote ('x += 1' comes here as x + 1)
       const o = e.op, lt = T.tys(e.l.ty)[0], rt = T.tys(e.r.ty)[0];
       if ((o === '==' || o === '!=') && T.isEnum(e.l.ty)) return enumEq(e);
       if ((e.l.ty && e.l.ty.k === 'str') || (e.r.ty && e.r.ty.k === 'str')) return strBin(e);
@@ -850,6 +859,8 @@
           else { const b = newLocal(I64); expr(e.r); tee(b); op(0x50, 0x04, EMPTY); labels.push(null); failNow(); end(); get(b); }
           op(o === '/' ? 0x7f : 0x81); return;
         }
+        const exact = nest && nest.nsw.has(node);   // its whole range was tested before the loop
+        if (exact) { expr(e.l); expr(e.r); op({ '+': 0x7c, '-': 0x7d, '*': 0x7e }[o]); return; }
         if (o === '*') {
           const a = newLocal(I64), b = newLocal(I64);
           expr(e.l); set(a); expr(e.r); set(b);
@@ -868,7 +879,7 @@
       if (c.builtin) {
         const n = c.name, args = e.args;
         if (refCall(e, ts)) return;
-        if (n === 'len') { expr(args[0]); op(0x28, 2, 0, 0xad); return; }
+        if (n === 'len') { const hd = args[0].kind === 'Ident' && nest && nest.arrays.get(args[0].rec); if (hd) { get(hd.len); return; } expr(args[0]); op(0x28, 2, 0, 0xad); return; }
         if (n === 'push') {
           const at = args[0].ty, stride = arrStride(at), leaves = elemLeaves(at);
           const a = newLocal(I32), vals = temps(T.tys(at.of));
@@ -1007,7 +1018,7 @@
             const cur = newLocal(T.tys(tt)[0]);
             readPlace(p); set(cur);
             if (T.tys(tt)[0] === F64) { get(cur); as(s.value, F64); op({ '+=': 0xa0, '-=': 0xa1, '*=': 0xa2, '/=': 0xa3 }[s.op]); }
-            else bin({ op: s.op[0], l: { kind: 'Ident', ty: tt, rec: null, $local: cur }, r: s.value, ty: tt, idiv: s.op === '/=' || s.op === '%=' }, I64);
+            else bin({ op: s.op[0], l: { kind: 'Ident', ty: tt, rec: null, $local: cur }, r: s.value, ty: tt, idiv: s.op === '/=' || s.op === '%=' }, I64, s);
           }
           popTo(vals); writePlace(p, vals); return;
         }
@@ -1026,6 +1037,7 @@
         case 'Break': for (let i = loopJs[loopJs.length - 1]; i < jsDepth; i++) call(IMP.tx_ok); op(0x0c, ...uleb(depthTo('brk'))); return;
         case 'Continue': for (let i = loopJs[loopJs.length - 1]; i < jsDepth; i++) call(IMP.tx_ok); op(0x0c, ...uleb(depthTo('cont'))); return;
         case 'While': case 'For': {
+          if (checkedOnce(s)) return;
           const ctx = loopInit(s);
           if (loopNest === 0 && !bopts.noChunk && !outl) chunkedLoop(s, ctx);
           else loopPart(s, ctx);
@@ -1041,11 +1053,75 @@
       }
       throw new Error('wasm: ' + s.kind);
     }
+    // ---- loops over arrays that stay put: read where they are once, check their indexes once ----
+    // An outermost loop nest that can't resize an array (see planFast) keeps each array's address and
+    // length in locals. When the smallest and largest value of some indexes can be worked out up
+    // front, or it writes to arrays, one test picks between two copies of it:
+    //   fast: those indexes are in range, that arithmetic is exact, and no write needs undoing;
+    //   slow: the loop with every check (but still with addresses and lengths at hand).
+    let nest = null, memDepth = 0;   // the nest being emitted; failure contexts open here that log writes
+    const NONE = new Set();
+    function checkedOnce(s) {
+      if (nest || bopts.noFast) return false;
+      const plan = V.planFast(s, { plain: () => true, flat: true, fixed: (rec) => !!rec.wasmConst || (!rec.byRef && slot.has(rec) && !!slot.get(rec).locals) });
+      if (!plan) return false;
+      const arrays = new Map(), at = (rec) => {
+        if (!arrays.has(rec)) {
+          const a = slot.get(rec).locals[0], hd = { data: newLocal(I32), len: newLocal(I64) };
+          get(a); op(0x28, 2, 8); set(hd.data); get(a); op(0x28, 2, 0, 0xad); set(hd.len); arrays.set(rec, hd);
+        }
+        return arrays.get(rec);
+      };
+      plan.arrays.forEach(at);
+      V.laneWalk(s, (n) => { if (n.kind === 'For' && T.isArr(n.iter.ty) && n.iter.kind === 'Ident' && plan.steady(n.iter.rec)) at(n.iter.rec); });
+      if (!arrays.size) return false;
+      const slow = { arrays, ok: NONE, nsw: NONE, moving: NONE, noLog: false };
+      const emitWith = (info) => {
+        const had = new Set(slot.keys()); nest = info;
+        try { stmt(s); } finally { nest = null; }
+        for (const rec of [...slot.keys()]) if (!had.has(rec)) slot.delete(rec);   // the other copy has its own
+      };
+      env.nests = (env.nests || 0) + 1;
+      if ((plan.wrote && memDepth) || (!plan.known.length && !plan.wrote)) { emitWith(slow); return true; }
+      const ok = newLocal(I32); op(0x41, 1); set(ok);
+      const and = () => { get(ok); op(0x71); set(ok); };   // i32 on the stack: one more thing that must hold
+      const seen = new Set(), need = (key, test) => { if (!seen.has(key)) { seen.add(key); test(); and(); } };
+      const put = (v) => { if (typeof v === 'string') op(0x42, ...sleb64(v)); else get(v); };
+      const w = {
+        start(rec) { return rec.wasmConst ? String(rec.wasmConst.value) : slot.get(rec).locals[0]; },
+        len: (rec) => at(rec).len,
+        op(o, a, b) {   // within the range JavaScript keeps exact, or the fast copy is off
+          if (typeof a === 'string' && typeof b === 'string') {
+            const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y;
+            if (z >= -BigInt(SAFE) && z <= BigInt(SAFE)) return String(z);
+            op(0x41, 0); and(); return '0';
+          }
+          const v = newLocal(I64);
+          if (o === '*') { put(a); op(0xb9); put(b); op(0xb9, 0xa2, 0x99, 0x44, ...f64(SAFE), 0x65); and(); }
+          put(a); put(b); op({ '+': 0x7c, '-': 0x7d, '*': 0x7e }[o]); set(v);
+          if (o !== '*') { get(v); op(0x42, ...sleb64(SAFE), 0x7c, 0x42, ...sleb64(2 * SAFE), 0x58); and(); }
+          return v;
+        },
+        atLeast1(v) { if (typeof v === 'string' && Number(v) >= 1) return; need(`1 ${typeof v} ${v}`, () => { put(v); op(0x42, 1, 0x59); }); },
+        atLeast0(v) { if (typeof v === 'string' && Number(v) >= 0) return; need(`0 ${typeof v} ${v}`, () => { put(v); op(0x42, 0, 0x59); }); },
+      };
+      for (const { n, lo, hi } of plan.known) {
+        const from = lo(w), to = hi(w), len = at(n.obj.rec).len; w.atLeast0(from);
+        need(`< ${typeof to} ${to} ${len}`, () => { put(to); get(len); op(0x53); });
+      }
+      const moving = plan.finish(w);
+      if (plan.wrote) { gget(G_D); op(0x45); and(); }
+      env.fast = (env.fast || 0) + 1;
+      get(ok); op(0x04, EMPTY); labels.push(null);
+      emitWith({ arrays, ok: new Set(plan.known.map((k) => k.n)), nsw: plan.nsw, moving, noLog: true });
+      op(0x05); emitWith(slow); end();
+      return true;
+    }
     // ---- loops: the part before the first round (run once), and the rounds (re-enterable: all
     // state between rounds lives in locals, so an outlined copy can pick up where the inline one left)
     function loopInit(s) {
       if (s.kind === 'While') {   // room to remember the variables that decide whether the loop ends
-        const vars = V.stuckVars(s), ctx = {}; if (!vars) return ctx;
+        const vars = nest && nest.moving.has(s) ? null : V.stuckVars(s), ctx = {}; if (!vars) return ctx;
         ctx.st = newLocal(I32); op(0x41, 0); set(ctx.st);
         vars.forEach((r, k) => { ctx['p' + k] = newLocal(T.tys(r.type)[0]); });
         return ctx;
@@ -1068,8 +1144,9 @@
       const at = s.iter.ty, stride = arrStride(at), leaves = elemLeaves(at);
       const a = newLocal(I32), i = newLocal(I32), addr = newLocal(I32);
       expr(s.iter); set(a); op(0x41, 0); set(i);
+      const hd = !s.byRef && s.iter.kind === 'Ident' && nest && nest.arrays.get(s.iter.rec);
       if (s.byRef) slot.set(s.rec, { ref: { arr: a, idx: i, stride } });
-      return { a, i, addr, stride, leaves, sl: s.byRef ? null : recSlot(s.rec) };
+      return { a, i, addr, stride, leaves, hd, sl: s.byRef ? null : recSlot(s.rec) };
     }
     // a whole round moved none of them: the loop can't end. Rerun on JavaScript, which stops with the message.
     function stuckCheck(s, ctx) {
@@ -1102,10 +1179,10 @@
           get(v); op(0x42, 1, 0x7c); set(v); backEdge(outer); op(0x0c, 0);
           end(); end(); return;
         }
-        const { a, i, addr, stride, leaves, sl } = ctx;
+        const { a, i, addr, stride, leaves, sl, hd } = ctx;
         block([], 'brk'); op(0x03, EMPTY); labels.push(null);
-        get(i); get(a); op(0x28, 2, 0, 0x4f, 0x0d, 1);
-        if (sl) { get(a); op(0x28, 2, 8); get(i); op(0x41, ...sleb(stride), 0x6c, 0x6a); set(addr); }
+        get(i); if (hd) { get(hd.len); op(0xa7); } else { get(a); op(0x28, 2, 0); } op(0x4f, 0x0d, 1);
+        if (sl) { if (hd) get(hd.data); else { get(a); op(0x28, 2, 8); } get(i); op(0x41, ...sleb(stride), 0x6c, 0x6a); set(addr); }
         if (sl) { readPlace(memPlace(addr, leaves)); popTo(sl.locals); }
         block([], 'cont'); loopJs.push(jsDepth); stmts(s.body); loopJs.pop(); end();
         get(i); op(0x41, 1, 0x6a); set(i); backEdge(outer); op(0x0c, 0);

@@ -1,6 +1,6 @@
-// Random nested loops over arrays, native against JavaScript. Native runs loops as an unchecked copy
-// when one test up front shows it's safe; indexes here often go out of range, the same array is often
-// passed under two names, and many calls fail and must be rolled back. Needs clang.
+// Random nested loops over arrays: native and WebAssembly against JavaScript. Both run loops as an
+// unchecked copy when one test up front shows it's safe (fastloops.js); indexes here often go out of range, the same array is often
+// passed under two names, and many calls fail and must be rolled back. Native needs clang; NATIVE=0 leaves it out.
 //   node tests/fastloops_fuzz.js [programs] [seed]        (each program holds 30 functions)
 const S = require('../src/load.js'), { buildNative } = require('../src/native.js');
 const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process');
@@ -8,6 +8,7 @@ const N = +(process.argv[2] || 40); let seed = +(process.argv[3] || 1);
 const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; };
 const pick = (a) => a[rnd(a.length)];
 let id = 0;
+let rich = false;              // a rich function also works on an array of bools and one of structs
 let tame = false;               // a tame function's indexes are nearly always in range
 function ix(vars, d = 1) {
   if (tame && rnd(40)) return vars.length ? pick([pick(vars), pick(vars), `n - 1 - ${pick(vars)}`, String(rnd(5)), String(rnd(5))]) : String(rnd(3));
@@ -16,48 +17,72 @@ function ix(vars, d = 1) {
   if (k === 7) return String(rnd(6)); if (k === 8) return `n - 1 - ${v()}`;
   if (k === 9 && d) return `${v()} * w + ${v()}`; if (k === 10) return `(${v()}) * ${1 + rnd(3)}`; return `k0 + ${v()}`;
 }
-const at = (vars) => `${pick(['a', 'b', 'c'])}[${ix(vars)}]`;
+const at = (vars) => `${pick(['a', 'b', 'c', 'd'])}[${ix(vars)}]`;
 const val = (vars) => pick([() => at(vars), () => `(${at(vars)} + ${rnd(9)})`, () => `(${at(vars)} or ${rnd(9)})`, () => `(${at(vars)} - ${at(vars)})`, () => String(rnd(50)), () => (vars.length ? pick(vars) : '1'), () => `(${at(vars)} * 3 % 1009)`])();
 const bound = (vars) => tame && rnd(30) ? pick(['n', 'n', 'len(a)', ...vars]) : pick(['n', 'n', 'n', 'n - 1', 'n + 1', 'len(a)', 'len(b)', 'w', ...(vars.length ? [vars[0], `${vars[0]} + 1`] : [])]);
 const start = (vars) => tame && rnd(20) ? pick(['0', '0', '1', ...vars]) : pick(['0', '0', '0', '1', 'k0', ...(vars.length ? [vars[vars.length - 1], `${vars[vars.length - 1]} + 1`] : [])]);
 function stmts(vars, d) {
   return Array.from({ length: 1 + rnd(3) }, () => {
-    const k = rnd(d > 0 ? 11 : 8);
-    if (k < 4) return `${pick(['a', 'b', 'c'])}[${ix(vars)}] ${pick(['=', '=', '+='])} ${val(vars)} % 100003`;
+    if (!rnd(60)) return pick([`if len(a) + len(d) < 200 { push(${pick(['a', 'd'])}, ${rnd(9)}) }`, `d = ${pick(['a', 'b', 'c'])}`, `d = [${rnd(5)}, 2]`]);   // an array that moves or changes size
+    if (!rnd(20)) { const l = 'l' + id++; return `var ${l} = ${rnd(3)}; ${pick([`${l} = ${val(vars)}`, `if t % 2 == 0 { ${l} = ${val(vars)} }`, `${l} += ${val(vars)}`])}; ${pick(['t += ', 'a[0] = ', 'b[1] += '])}${pick(['a', 'b', 'c', 'd'])}[${l}]`; }
+    if (rich && !rnd(3)) return pick([() => `m[${ix(vars)}] = ${val(vars)} % 2 == 0`, () => `if m[${ix(vars)}] { t += 3 } else { m[${ix(vars)}] = f }`, () => `s[${ix(vars)}].x ${pick(['=', '+='])} ${val(vars)} % 977`, () => `s[${ix(vars)}].y ${pick(['=', '+=', '*='])} 0.5`,
+      () => `t = (t + s[${ix(vars)}].x) % 1000003`, () => `s[${ix(vars)}] = P { x: ${val(vars)} % 31, y: 1.5 }`, () => `for q in a { t = (t + q) % 1000003; if q > 90000 { break } }`, () => `for q in s { t = (t + q.x) % 1000003 }`, () => `one.x = ${val(vars)} % 97; ${at(vars)} = one.x`])();
+    const k = rnd(d > 0 ? 12 : 9);
+    if (k < 4) return `${pick(['a', 'b', 'c', 'd'])}[${ix(vars)}] ${pick(['=', '=', '+='])} ${val(vars)} % 100003`;
     if (k === 4) return `t = (t + ${val(vars)}) % 1000003`;
-    if (k === 5) return `if ${val(vars)} > ${rnd(20)} { ${pick(['a', 'b', 'c'])}[${ix(vars)}] = ${val(vars)} % 5003 } else { t += 1 }`;
-    if (k === 6) { const l = 'l' + id++; return `let ${l} = ${ix(vars)}; ${pick(['a', 'b', 'c'])}[${l}] = ${val(vars)} % 777`; }
+    if (k === 5) return `if ${val(vars)} > ${rnd(20)} { ${pick(['a', 'b', 'c', 'd'])}[${ix(vars)}] = ${val(vars)} % 5003 } else { t += 1 }`;
+    if (k === 6) { const l = 'l' + id++; return `let ${l} = ${ix(vars)}; ${pick(['a', 'b', 'c', 'd'])}[${l}] = ${val(vars)} % 777`; }
     if (k === 7) return `if ${rnd(3) ? `t % ${3 + rnd(40)} == 0` : at(vars) + ' == 3'} { ${pick(['continue', 'break', 'return t', 'f = !f'])} }`;
+    if (k === 8) { const l = 'l' + id++, w = `${pick(['a', 'b', 'c', 'd'])}[${ix([...vars, l, l])}]`; return `if let ${l} = ${at(vars)} { ${rnd(2) ? `t = (t + ${w}) % 1000003` : `${w} = ${val([...vars, l])} % ${pick([7, 5003])}`} }${rnd(2) ? ` else { t += 2 }` : ''}`; }
     return loop(vars, d - 1);
   }).join('\n    ');
 }
 function loop(vars, d) {
   const v = 'i' + id++;
   if (rnd(5) < 2) {                // a counting while loop, up or down; sometimes something else moves v too
-    const up = rnd(3) > 0, step = pick(['1', '1', '2', 'w', ...(vars.length ? [vars[0]] : [])]), odd = rnd(12) === 0 ? `; ${v} ${pick(['+=', '='])} ${rnd(3)}` : '';
+    const up = rnd(3) > 0, step = pick(['1', '1', '2', 'w', ...(vars.length ? [vars[0]] : [])]), odd = rnd(8) === 0 ? `; ${v} ${pick(['+=', '='])} ${rnd(3)}` : '';
     const from = up ? start(vars) : `${bound(vars)}${rnd(8) ? ' - 1' : ''}`, cond = up ? `${v} ${pick(['<', '<', '<='])} ${bound(vars)}${rnd(4) ? '' : ' - 1'}` : `${v} ${pick(['>=', '>=', '>'])} ${pick(['0', '0', '1'])}`;
     const body = stmts([...vars, v], d);   // capped, since a random step can be 0 or go the wrong way
-    return `var ${v} = ${from}\n    var g${v} = 0\n    while ${cond}${rnd(3) ? '' : ' && t < 900000'} {\n    g${v} += 1; if g${v} > 40 { break }\n    ${body}${odd}\n    ${v} ${up ? '+=' : '-='} ${step}\n  }`;
+    return `var ${v} = ${from}\n    var g${v} = 0\n    while ${cond}${rnd(3) ? '' : ' && t < 900000'} {\n    g${v} += 1; if g${v} > 40 { break }\n    ${body}${odd}\n    ${v} ${up ? '+=' : '-='} ${step}\n  }${rnd(5) ? '' : `; t = (t + a[${v}]) % 1000003`}`;
   } return `for ${v} in ${start(vars)}..${bound(vars)} {\n    ${stmts([...vars, v], d)}\n  }`; }
 function program() {
-  const out = [];
+  const out = ['struct P { x: int, y: float }'];
   for (let k = 0; k < 30; k++) {
-    tame = rnd(3) > 0;
-    out.push(`fn f${k}(a: [int], b: [int], c: [int], n: int, w: int, k0: int) -> int <fails> {\n  var t = 0\n  var f = true\n  ${loop([], 2)}\n  t + (if f { 0 } else { 1 })\n}`);
+    tame = rnd(3) > 0; rich = !rnd(3); const l = loop([], 2);
+    const body = rnd(8) ? l : `try { ${l}\n  if t % 3 == 0 { fail } } else { t += 1000 }`;      // writes that may have to be undone
+    out.push(`fn f${k}(a: [int], b: [int], c: [int], n: int, w: int, k0: int${rich ? ', m: [bool], s: [P]' : ''}) -> int <fails> {\n  var t = 0\n  var f = true\n  var d = b\n  ${rich ? 'var one = P { x: 1, y: 2.0 }\n  ' : ''}${body}\n  t + (if f { 0 } else { 1 })\n}`);
     const A = ['p', 'q', 'r'], args = rnd(3) ? A : [pick(A), pick(A), pick(A)], n = tame ? pick([6, 6, 5, 1, 7]) : pick([0, 1, 5, 6, 6, 7]);
-    const run = `f${k}(${args.join(', ')}, ${n}, ${1 + rnd(3)}, ${pick([0, 0, 1, 2, -1, '9223372036854775807'])})`;
+    const run = `f${k}(${args.join(', ')}, ${n}, ${rnd(12) ? 1 + rnd(3) : -rnd(2)}, ${pick([0, 0, 1, 2, -1, '9223372036854775807', '9007199254740991'])}${rich ? ', bs, ss' : ''})`, more = rich ? '\n  var bs = array(6, true)\n  var ss = [P { x: 1, y: 1.0 }, P { x: 2, y: 2.0 }, P { x: 3, y: 3.0 }, P { x: 4, y: 4.0 }, P { x: 5, y: 5.0 }, P { x: 6, y: 6.0 }]' : '', show = `print(p, q, r${rich ? ', bs, ss' : ''})`;
     if (rnd(2)) {     // arrays made inside the attempt need no undo log: loops that write them may run unchecked
-      out.push(`fn go${k}() -> int <fails> {\n  var p = [1, 2, 3, 4, 5, 6]\n  var q = [9, 8, 7, 6, 5, 4]\n  var r = array(${tame ? pick([6, 6, 6, 20, 5]) : pick([6, 6, 20, 3])}, 2)\n  let x = ${run}\n  print(${k}, x)\n  print(p, q, r)\n  x\n}\nprint(go${k}() or -77)`); continue;
+      out.push(`fn go${k}() -> int <fails> {\n  var p = [1, 2, 3, 4, 5, 6]\n  var q = [9, 8, 7, 6, 5, 4]\n  var r = array(${tame ? pick([6, 6, 6, 20, 5]) : pick([6, 6, 20, 3])}, 2)${more}\n  let x = ${run}\n  print(${k}, x)\n  ${show}\n  x\n}\nprint(go${k}() or -77)`); continue;
     }
-    out.push(`fn go${k}() {\n  var p = [1, 2, 3, 4, 5, 6]\n  var q = [9, 8, 7, 6, 5, 4]\n  var r = array(${tame ? pick([6, 6, 6, 20, 5]) : pick([6, 6, 20, 3])}, 2)\n  ${rnd(2) ? `print(${k}, ${run} or -77)` : `try { let x = ${run}; print(${k}, x)${rnd(2) ? '; if x % 2 == 0 { fail }' : ''} } else { print(${k}, "undone") }`}\n  print(p, q, r)\n}\ngo${k}()`);
+    out.push(`fn go${k}() {\n  var p = [1, 2, 3, 4, 5, 6]\n  var q = [9, 8, 7, 6, 5, 4]\n  var r = array(${tame ? pick([6, 6, 6, 20, 5]) : pick([6, 6, 20, 3])}, 2)${more}\n  ${rnd(2) ? `print(${k}, ${run} or -77)` : `try { let x = ${run}; print(${k}, x)${rnd(2) ? '; if x % 2 == 0 { fail }' : ''} } else { print(${k}, "undone") }`}\n  ${show}\n}\ngo${k}()`);
   }
   return out.join('\n');
 }
+// One small program for each thing that keeps the unchecked copy honest: without that condition, it gives a wrong answer.
+const call = (f, a) => `fn go() -> int <fails> { ${a} }\nprint(go() or -77)`;
+const CASES = {
+  'an index that wraps around to a good one': `fn f(a: [int], n: int, k: int) -> int <fails> {\n  var t = 0\n  for i in 1..n { t += a[i * k * k] }\n  t\n}\n${call('f', 'f([7, 8, 9], 3, 4294967296)')}`,
+  'arithmetic outside the indexes': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 9007199254740990\n  for i in 0..n { t += a[i]; a[i] = i }\n  t\n}\n${call('f', 'f([1, 1, 1], 3)')}`,
+  'a step backwards': `fn f(a: [int], n: int, w: int) -> int <fails> {\n  var i = 1\n  var t = 0\n  var c = 0\n  while i < n { c += 1; if c > 3 { break }; t += a[i] + 1; i += w }\n  t\n}\n${call('f', 'f([1, 1, 1], 3, -1)')}`,
+  'a step of zero': `fn f(a: [int], n: int, w: int) -> int <fails> {\n  var i = 0\n  var t = 0\n  while i < n { t = a[i]; i += w }\n  t\n}\n${call('f', 'f([1, 1, 1], 3, 0)')}`,
+  'a continue that skips the step': `fn f(a: [int], n: int) -> int <fails> {\n  var i = 0\n  var t = 0\n  while i < n { if a[i] == 2 { continue }; t += a[i]; i += 1 }\n  t\n}\n${call('f', 'f([1, 2, 1], 3)')}`,
+  'a counter used after its loop': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for k in 0..2 { var i = 0; while i < n { t += a[i]; i += 1 }; t += a[i] + 5 }\n  t\n}\n${call('f', 'f([1, 2, 1], 3)')}`,
+  'a counter moved twice': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  var i = 0\n  while i < n { i += 2; t += a[i] + 1; i += 1 }\n  t\n}\n${call('f', 'f([1, 2], 2)')}`,
+  'an array that grows': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for i in 0..n { push(a, i); a[i] = 50; t += a[i] + len(a) }\n  t + a[0]\n}\nfn go() -> int <fails> { var a = [1, 2, 3]; let x = f(a, 3); print(a); x }\nprint(go() or -77)`,
+  'an array that shrinks': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for i in 0..n { t += a[i] + pop(a) }\n  t\n}\n${call('f', 'var a = [1, 2, 3, 4]; f(a, 4)')}`,
+  'a name for another array': `fn f(a: [int], b: [int], n: int) -> int <fails> {\n  var t = 0\n  var d = a\n  for i in 0..n { t += d[i] + 1; d = b }\n  t\n}\n${call('f', 'f([1, 2, 3], [4], 3)')}`,
+  'an index that is reassigned': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for i in 0..n { var j = 0; if i > 1 { j = 40 }; t += a[j] + 1 }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'if let: a new value each round': `fn id(x: int) -> int { x }\nfn f(a: [int], b: [int], n: int) -> int <fails> {\n  var t = 0\n  for k in 0..2 {\n    t += id(k)\n    for i in 0..n { if let x = a[i] { t += b[x] } }\n    a[id(3)] = 90000000\n  }\n  t\n}\n${call('f', 'var a = [0, 1, 2, 3]; f(a, [5, 6, 7, 8], 4)')}`,
+  'writes that are undone': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  try { for i in 0..n { a[i] = 9 }; if n > 2 { fail } } else { t = 1 }\n  for i in 0..n { t += a[i] }\n  t\n}\n${call('f', 'var a = [1, 2, 3]; f(a, 3)')}`,
+};
 (async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fastloops-')), exe = path.join(dir, 'p'); let bad = 0, done = 0, skipped = 0, copies = 0, undone = 0, ran = 0;
-  while (done < N) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fastloops-')), exe = path.join(dir, 'p'); let bad = 0, done = 0, skipped = 0, copies = 0, undone = 0, ran = 0, wfast = 0, wnests = 0, wruns = 0, wfns = 0; const useNative = process.env.NATIVE !== '0';
+  const cases = Object.entries(CASES);
+  while (cases.length || done < N) {
     // keep only functions that compile, so one bad draw doesn't waste a program
-    let src = program();
+    const one = cases.shift(); let src = one ? one[1] : program(); if (one) { const e = S.compile(src, { official: true }).errors; if (e.length) { console.log(`the case '${one[0]}' doesn't compile: ${e[0].message}`); process.exit(1); } }
     const c0 = S.compile(src, { official: true });
     if (c0.errors.length) {
       const parts = src.split(/\n(?=fn f\d)/); src = parts.filter((p) => !S.compile(p, { official: true }).errors.length).join('\n'); skipped += 1;
@@ -65,15 +90,18 @@ function program() {
     const c = S.compile(src, { official: true }); if (c.errors.length) continue;
     const L = []; let stop = '';
     try { await S.run(src, { official: true, wasm: false, out: (s) => L.push(s) }); } catch (e) { stop = e.message; }
+    const want = L.join('\n').trim() + '|' + stop, wrong = (name, got, note) => { if (want === got) return; bad++; if (bad < 4) { const a = want.split('\n'), b = got.split('\n'), i = a.findIndex((l, j) => l !== b[j]); console.log(`MISMATCH${one ? ` (${one[0]})` : ''} at line ${i}:\n js     ${a.slice(Math.max(0, i - 1), i + 1).join(' // ')}\n ${name} ${b.slice(Math.max(0, i - 1), i + 1).join(' // ')}${note}`); fs.writeFileSync(path.join(os.tmpdir(), `fastloop_bad${bad}.sp`), src); } };
+    { const W = []; let ws = ''; const st = { calls: 0, bails: 0 }; try { await S.run(src, { official: true, wasm: 'always', host: { wasmStats: st }, out: (s) => W.push(s) }); } catch (e) { ws = e.message; }
+      wrong('wasm', W.join('\n').trim() + '|' + ws, ''); const cw = S.compile(src, { official: true, wasm: 'always' }).wasm; if (cw.error) { console.log('WebAssembly not generated: ' + cw.error); process.exit(1); } wfast += cw.fast; wnests += cw.nests; wfns += cw.fns.length; wruns += st.calls; }
+    ran += (want.match(/^\d+ /gm) || []).length; undone += (want.match(/undone|-77/g) || []).length; if (!one) done++;
+    if (!useNative) continue;
     const rep = S.nativeReport(c.ast); if (!rep.ok) { console.log('not native: ' + rep.reason); process.exit(1); }
     copies += (rep.ir.match(/^loop\.fast\d+:/gm) || []).length;
     buildNative(S, rep, exe, { portable: !!process.env.VALGRIND });
     const x = process.env.VALGRIND ? cp.spawnSync('valgrind', ['-q', '--error-exitcode=9', exe], { encoding: 'utf8' }) : cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000 });
-    const want = L.join('\n').trim() + '|' + stop, got = x.stdout.trim() + '|' + x.stderr.trim();
-    ran += (want.match(/^\d+ /gm) || []).length; undone += (want.match(/undone|-77/g) || []).length; done++;
-    if (want !== got) { bad++; if (bad < 3) { const a = want.split('\n'), b = got.split('\n'), i = a.findIndex((l, j) => l !== b[j]); console.log(`MISMATCH at line ${i}:\n js     ${a.slice(i - 1, i + 1).join(' // ')}\n native ${b.slice(i - 1, i + 1).join(' // ')} (exit ${x.status})`); fs.writeFileSync(`/tmp/fastloop_bad${bad}.sp`, src); } }
+    wrong('native', x.stdout.trim() + '|' + x.stderr.trim(), ` (exit ${x.status})`);
   }
   fs.rmSync(dir, { recursive: true, force: true });
-  console.log(`fast loops: ${done} programs, ${ran} calls (${undone} failed and rolled back), ${copies} loops with an unchecked copy, ${bad} programs wrong`);
+  console.log(`fast loops: ${done} programs, ${ran} calls (${undone} failed and rolled back), ${copies} native loops with an unchecked copy, ${wfast} in WebAssembly (${wnests} loops, ${wfns} functions, ${wruns} calls finished there), ${bad} runs wrong`);
   process.exit(bad ? 1 : 0);
 })();

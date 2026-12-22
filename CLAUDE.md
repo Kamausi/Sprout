@@ -21,6 +21,7 @@ One source file goes lexer → parser → checker, then to a backend. All backen
 | `src/wasm.js` | WebAssembly for typed functions. Unsupported functions stay on JavaScript (`Skip`); an int beyond 2^53 reruns the call on JavaScript (`bail`) |
 | `src/llvm.js` | Native backend: LLVM IR, plus the C runtime in `C_RUNTIME`. Unsupported code gives a reason (`no(...)`) |
 | `src/lanes.js` | Which float loops can run eight rounds side by side; shared by `llvm.js` and `wasm.js` |
+| `src/fastloops.js` | Which array indexes can be checked once before a loop, so a copy of it runs unchecked; shared by `llvm.js` and `wasm.js` |
 | `src/native.js` | Runs clang; caches the compiled runtime in `~/.cache/sprout` |
 | `src/verify.js`, `src/smt.js` | The prover and its solver |
 | `src/index.js`, `src/load.js` | The API (`compile`, `run`, `load`) and the Node loader |
@@ -53,7 +54,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 |---|---|
 | `tests/order_fuzz.js` | assignment, calls, reference counting (`VALGRIND=1` also checks memory) |
 | `tests/lanes_fuzz.js` | `lanes.js`, or float loops in either backend |
-| `tests/fastloops_fuzz.js` | `planFast`: native loops checked once, then run unchecked |
+| `tests/fastloops_fuzz.js` | `fastloops.js`, or loops over arrays in either backend (`NATIVE=0` runs only WebAssembly, and is quick) |
 | `tests/loops_fuzz.js` | the never-ending-loop check |
 | `tests/floats.js` | how floats print |
 | `tests/library.js`, `tests/std_property.js` | the library |

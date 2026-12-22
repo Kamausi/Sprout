@@ -9,7 +9,7 @@ What Sprout is built on, and what looks worth building next. Nothing here is cop
 | Text of a float (native) | Schubfach: the shortest digits that read back exactly, using one 128-bit table | Raffaello Giulietti, *The Schubfach way to render doubles* |
 | `sort` on numbers (native) | Radix sort | |
 | `sort` on text (native) | Merge sort | |
-| Loop index checks (native) | Interval analysis, tested once before the loop; the loop then runs unchecked | `planFast` in `src/llvm.js` |
+| Loop index checks (native and WebAssembly) | Interval analysis, tested once before the loop; the loop then runs unchecked | `src/fastloops.js` |
 | Loops over floats with an inner loop (native and WebAssembly) | Eight rounds of the *outer* loop at once, one per vector lane, with a mask for the ones still going; the part of the body with effects then runs in order | `src/lanes.js` |
 | `sprout verify` | Weakest preconditions and a small SMT solver | `src/verify.js`, `src/smt.js` |
 | `rand` | MRG32k3a: two combined recurrences, exact in 53 bits, proven never to overflow | Pierre L'Ecuyer, *Good parameters and implementations for combined multiple recursive random number generators* |

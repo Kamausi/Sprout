@@ -1,26 +1,29 @@
 # Handoff
 
-Written 21 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
+Written 22 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 148 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 152 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 
 ## Speed today
 
-Milliseconds, best of 25 (`docs/benchmarks.md`):
+Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machine than earlier ones, so compare across a row, not with old tables:
 
 | Program | Native | C | WebAssembly | Hand-written JavaScript |
 |---|---:|---:|---:|---:|
-| fib | 6 | 6 | 30 | 40 |
-| sieve | 111 | 109 | 227 | 167 |
-| mandelbrot | 40 | 120 | 110 | 162 |
-| nbody | 107 | 103 | 319 | 178 |
-| quicksort | 266 | 228 | 535 | 515 |
-| sort | 66 | 395 | 462 | 1521 |
-| words | 92 | 101 | 213 | 174 |
+| fib | 8 | 9 | 33 | 50 |
+| sieve | 112 | 118 | 177 | 189 |
+| mandelbrot | 51 | 181 | 143 | 220 |
+| nbody | 153 | 149 | 146 | 246 |
+| quicksort | 390 | 329 | 724 | 723 |
+| sort | 109 | 540 | 557 | 1985 |
+| words | 138 | 149 | 296 | 252 |
 
 ## Done most recently
 
+- WebAssembly checks a loop's array indexes once, before it starts, and then runs an unchecked copy, as native already did. The analysis is shared (`src/fastloops.js`). Even loops that keep their checks no longer reload each array's address and length. nbody runs about 2.7× faster and sieve 2.2×.
+- Fixed a native crash: an index named by `if let x = ...` was checked against its value from before the loop, so valid programs could read outside an array (`examples/36.sp`).
+- `tests/fastloops_fuzz.js` now covers WebAssembly too, and has one small program for each condition that keeps the unchecked copy safe.
 - Float loops run eight rounds side by side, natively and in WebAssembly.
 - `rand`, `stats` and `matrix` library modules.
 - Floats print with the Schubfach method, about 55× faster than before.
@@ -28,16 +31,16 @@ Milliseconds, best of 25 (`docs/benchmarks.md`):
 
 ## Next, in order
 
-1. **Browser speed: nbody (1.8× hand-written JavaScript) and sieve (1.4×).** Both compile fully to WebAssembly, so it's the quality of the code, not a fallback. Best lead, not yet measured: every array access there reloads the length and data pointer, checks bounds, and checks whether it needs undo logging. Native avoids that with `planFast` in `llvm.js` (one test before the loop, then an unchecked copy); `wasm.js` has nothing like it. Sharing that analysis the way `lanes.js` is shared looks like the way in. Measure a hand-stripped version first. V8 is sensitive to what's inside a hot loop: moving one counter out of it saved about a quarter of the time.
-2. **Contracts in WebAssembly.** A function whose contracts are checked at runtime stays on JavaScript, so nearly all of `rand`, `stats` and `matrix` gets no WebAssembly speed in the browser (`node tools/compare.js examples/35.sp` lists them). Simple `requires` and `ensures` on numbers could compile as a test that reruns on JavaScript when it fails, the way int overflow already does. The int core of `rand` is proven, so moving it to `std/` as its own module would also free it.
-3. **words in WebAssembly (1.2×).** `run` stays on JavaScript because arrays of strings aren't supported there.
-4. **Prove more.** Floats and structs can't be verified yet, so three library modules check their contracts at runtime.
-5. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
-6. **More library:** FFT, primes.
+1. **Contracts in WebAssembly.** A function whose contracts are checked at runtime stays on JavaScript, so nearly all of `rand`, `stats` and `matrix` gets no WebAssembly speed in the browser (`node tools/compare.js examples/35.sp` lists them). Simple `requires` and `ensures` on numbers could compile as a test that reruns on JavaScript when it fails, the way int overflow already does. The int core of `rand` is proven, so moving it to `std/` as its own module would also free it.
+2. **words in WebAssembly (1.2×), now the only one slower than hand-written JavaScript.** `run` stays on JavaScript because arrays of strings aren't supported there.
+3. **Prove more.** Floats and structs can't be verified yet, so three library modules check their contracts at runtime.
+4. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
+5. **More library:** FFT, primes.
+6. **Loops with one guarded index.** `if x > 0 { g[i - 1] }` makes the whole nest take the checked copy, on both backends, because the analysis ignores the `if`. Common in grid code; the gain isn't measured.
 
 ## Already settled: don't redo
 
-- **Quicksort against C (1.17×).** Removing *every* check by hand gains only 7%, less than half the gap, and compiler flags don't help. Proving bounds (Pentagons, octagons) can't close it. Details in `docs/algorithms.md`.
+- **Quicksort against C (about 1.2×).** Removing *every* check by hand gains only 7%, less than half the gap, and compiler flags don't help. Proving bounds (Pentagons, octagons) can't close it. Details in `docs/algorithms.md`.
 - **Running only two rounds at a time** with WebAssembly-sized vectors gained nothing in a native trial. Eight at a time does.
 
 ## Known gaps

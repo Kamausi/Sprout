@@ -1,0 +1,4 @@
+-1
+12.0 [P{x: 1, y: 4}, P{x: 3, y: 2}, P{x: 5, y: 1}] [true, true, true]
+-1.0 [P{x: 1, y: 4}, P{x: 3, y: 2}, P{x: 5, y: 1}] [true, true, true]
+[exit 0]

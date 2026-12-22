@@ -87,11 +87,11 @@ Seven programs in Sprout, C, Rust, Go, Java, JavaScript and Python, plus the sam
 each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/`):
 
 - **Native Sprout against C**, as a share of C's time, with bounds and overflow checks on: faster on
-  fib (0.88×), mandelbrot (0.33×), sort (0.17×), words (0.91×); within 5% on sieve (1.02×), nbody (1.03×); slower on quicksort (1.17×).
+  sieve (0.95×), mandelbrot (0.28×), sort (0.20×), words (0.93×); within 5% on fib (0.96×), nbody (1.02×); slower on quicksort (1.19×).
   Mandelbrot's lead comes from running eight pixels at once, which the compiler does by itself;
   C written by hand with vector instructions could do the same.
 - **In the browser or Node**, with nothing to install, typed code runs as WebAssembly:
-  0.3–1.8× the time of hand-written JavaScript, and 5–110× faster than Python.
+  0.3–1.2× the time of hand-written JavaScript, and 6–120× faster than Python.
 - **Bugs:** out-of-bounds indexing and division by zero don't compile until the code says what
   happens. Overflow and a never-ending loop get a counterexample from the prover, and without
   it they stop the program with a line number. The others crash, hang, print a wrong answer or
@@ -132,7 +132,7 @@ bin/sprout verify benchmarks/bugs/overflow.sp --all   # check every function, co
 | [`docs/algorithms.md`](docs/algorithms.md) | The published methods Sprout uses, and the ones worth adding next |
 | `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript and Python; `report.py` writes `docs/benchmarks.md` |
 | `tools/` | Helpers for working on Sprout: compare a program across backends, time builds, check the playground |
-| `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked; `loops_fuzz.js` checks that no loop that would end is ever stopped; `fastloops_fuzz.js` checks native's unchecked loop copies against JavaScript, `lanes_fuzz.js` its side-by-side float loops, `order_fuzz.js` the order things happen in, `floats.js` how floats print; `library.js` checks `rand`, `stats` and `matrix` against independent answers |
+| `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked; `loops_fuzz.js` checks that no loop that would end is ever stopped; `fastloops_fuzz.js` checks the unchecked loop copies (native and WebAssembly) against JavaScript, `lanes_fuzz.js` its side-by-side float loops, `order_fuzz.js` the order things happen in, `floats.js` how floats print; `library.js` checks `rand`, `stats` and `matrix` against independent answers |
 
 ## Tests
 
