@@ -576,7 +576,7 @@
           const t = s.target;
           if (t.kind === 'Index') { ex(t.obj); ex(t.idx); } else if (t.kind === 'Field') ex(t.obj);
           ex(s.value);
-          if (t.kind === 'Index' && t.obj.ty && t.obj.ty.k === 'map') { r.js = true; return; }
+          if (t.kind === 'Index' && t.obj.ty && t.obj.ty.k === 'map') { if (s.op !== '=') failPoint(); r.js = true; return; }   // `m[k] += 1` fails when k isn't there
           if (t.kind === 'Index' || (t.kind === 'Field' && memRoot(t))) failPoint();
           wrote(t); return;
         }

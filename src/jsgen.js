@@ -25,6 +25,9 @@ const $idx = (a, i) => {
 // Arrays and bytes the checker has typed, with an int index: one shape each, so V8 inlines them.
 // (An int past 2^53 is a BigInt and compares false with any length: still out of bounds.)
 const $ia = (a, i) => { if (i >= 0 && i < a.length) return a[i]; throw $FAIL; };
+// Maps the checker has typed, with a string key: a direct lookup, and the write is only logged when it can be undone.
+const $im = (m, k) => { const v = m.get(k); if (v === undefined && !m.has(k)) throw $FAIL; return v; };
+const $sm = (m, k, v) => { if ($D !== 0) $set(m, k, v); else m.set(k, v); };
 const $lg = (a, i) => { const o = a[i]; $L.push(() => { a[i] = o; }); };   // cold: writes are inlined, logging isn't
 const $set = (a, i, v) => {
   if (a instanceof Map) {
@@ -190,7 +193,7 @@ const $tasks = [];
 const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if (e !== $CANCEL) $out('task error: ' + (e === $FAIL ? 'unhandled failure' + ($why ? ': ' + $why : '') : e)); })); };
 `;
 
-  const RESERVED = new Set('break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await async arguments eval undefined NaN Infinity Math'.split(' '));
+  const RESERVED = new Set('break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await async arguments eval undefined NaN Infinity Math String Number Object Array Map Error Promise BigInt Uint8Array WebAssembly'.split(' '));
 
   function genJS(prog, opts = {}) {
     // opts.budget: count steps (loop turns, calls) so compile-time code can't run forever
@@ -451,7 +454,8 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           }
           emit(`if ($D && ${a}.$tx !== $TX) $lg(${a}, ${i});`);
           emit(`${a}[${i}] = ${v};`);
-        } else emit(`$set(${a}, ${i}, ${rhs(`$idx(${a}, ${i})`)});`);
+        } else if (mapped(t)) emit(`$sm(${a}, ${i}, ${rhs(`$im(${a}, ${i})`)});`);
+        else emit(`$set(${a}, ${i}, ${rhs(`$idx(${a}, ${i})`)});`);
       } else {
         const o = fresh('o');
         emit(`const ${o} = ${expr(t.obj)};`);
@@ -485,10 +489,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           const v = fresh('v');
           emit(`let ${v};`);
           let f; const q = e.cond;
-          if (q.kind === 'Index' && dense(q) && readOnly(q.obj) && readOnly(q.idx)) {   // `if xs[i]`: a bounds test, no exception
-            f = fresh('f'); const o = fresh('o'), i = fresh('i');
-            emit(`let ${f} = false; const ${o} = ${expr(q.obj)}, ${i} = ${expr(q.idx)};`);
-            emit(`if (${i} >= 0 && ${i} < ${o}.length) ${v} = ${o}[${i}]; else ${f} = true;`);
+          if (direct(q)) { f = fresh('f'); emit(`let ${f} = false;`); lookup(q, v, () => emit(`${f} = true;`));
           } else f = transaction(() => emit(`${v} = ${expr(e.cond)};`), undefined, e.cond);
           const ok = e.bind ? `!${f}` : `!${f} && ${v}`;
           emit(`if (${ok}) {`); ind++;
@@ -588,6 +589,33 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     };
     const isInt = (n) => !!(n && n.ty && n.ty.k === 'int');
     const dense = (e) => !!(e.obj && e.obj.ty && (e.obj.ty.k === 'arr' || e.obj.ty.k === 'bytes') && isInt(e.idx));
+    const mapped = (e) => !!(e.obj && e.obj.ty && e.obj.ty.k === 'map' && e.idx.ty && e.idx.ty.k === 'str');
+    // `xs[i] or d`, `if m[k]`: one test on a typed array or map instead of an exception. Reading the array
+    // and the index may fail too (`xs[ys[i]]`, `xs[i % n]`), and that's the same failure.
+    const direct = (e) => e.kind === 'Index' && (dense(e) || mapped(e)) && readOnly(e.obj) && readOnly(e.idx);
+    const sure = (e) => {   // can't fail
+      switch (e.kind) {
+        case 'Ident': case 'Num': case 'Str': case 'Bool': return true;
+        case 'Field': return sure(e.obj);
+        case 'Unary': return sure(e.e);
+        case 'Bin': return sure(e.l) && sure(e.r) && !(e.idiv && !(e.r.kind === 'Num' && e.r.value !== 0));
+        case 'Call': return !!e.callee.builtin && ['len', 'str', 'has'].includes(e.callee.name) && e.args.every(sure);
+      }
+      return false;
+    };
+    function lookup(e, r, miss) {   // r = the element, or run what miss() emits
+      const o = fresh('o'), i = fresh('i'), safe = sure(e.obj) && sure(e.idx), f = safe ? null : fresh('f');
+      const none = safe ? miss : () => emit(`${f} = true;`);
+      if (!safe) { emit(`let ${f} = false;`); emit('try {'); ind++; }
+      const [lo, li] = each([e.obj, e.idx], expr);
+      emit(`const ${o} = ${lo}, ${i} = ${li};`);
+      if (dense(e)) emit(`if (${i} >= 0 && ${i} < ${o}.length) ${r} = ${o}[${i}]; else {`);
+      else { emit(`${r} = ${o}.get(${i});`); emit(`if (${r} === undefined && !${o}.has(${i})) {`); }
+      ind++; none(); ind--; emit('}');
+      if (safe) return;
+      ind--; emit(`} catch ($e) { if ($e !== $FAIL) throw $e; ${f} = true; }`);
+      emit(`if (${f}) {`); ind++; miss(); ind--; emit('}');
+    }
     function expr(e) {
       switch (e.kind) {
         case 'Num':
@@ -631,7 +659,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           }
           return `(${a} ${e.op} ${b})`;
         }
-        case 'Index': return `${dense(e) ? '$ia' : '$idx'}(${each([e.obj, e.idx], expr).join(', ')})`;
+        case 'Index': return `${dense(e) ? '$ia' : mapped(e) ? '$im' : '$idx'}(${each([e.obj, e.idx], expr).join(', ')})`;
         case 'Quant': {
           const v = declare(e.rec), lo = fresh('lo'), hi = fresh('hi');
           const body = expr(e.body);
@@ -654,6 +682,9 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
               if (e.args.length > 1 && e.args.slice(1).some(a => !readOnly(a))) vals = vals.map(x => { if (settled(x)) return x; const c = fresh('k'); emit(`const ${c} = ${x};`); return c; });
               return `$b.print(${vals.map((x, i) => { const k = e.args[i].ty && e.args[i].ty.k; return k === 'float' ? `$showf(${x})` : k === 'str' ? x : `$show(${x})`; }).join(', ')})`;
             }
+            const k0 = e.args[0] && e.args[0].ty && e.args[0].ty.k;
+            if (n === 'str' && k0 === 'int') return `String(${expr(e.args[0])})`;
+            if (n === 'len' && ['arr', 'str', 'bytes', 'map'].includes(k0)) return `(${expr(e.args[0])}).${k0 === 'map' ? 'size' : 'length'}`;
             if (n === 'str' && e.args[0] && e.args[0].ty && e.args[0].ty.k === 'float') return `$showf(${expr(e.args[0])})`;
             if (n === 'embed') return JSON.stringify(e.embedded);
             if (n === 'embed_bytes') return `$b64(${JSON.stringify(e.embedded)})`;
@@ -673,16 +704,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         case 'Or': {
           const r = fresh('r');
           emit(`let ${r};`);
-          // `xs[i] or d` on a typed array: a bounds test, no exception at all
-          const l = e.l;
-          if (l.kind === 'Index' && dense(l) && readOnly(l.obj) && readOnly(l.idx)) {
-            const o = fresh('o'), i = fresh('i');
-            const [lo, li] = each([l.obj, l.idx], expr);
-            emit(`const ${o} = ${lo}, ${i} = ${li};`);
-            emit(`if (${i} >= 0 && ${i} < ${o}.length) ${r} = ${o}[${i}]; else {`); ind++;
-            emit(`${r} = ${expr(e.r)};`); ind--; emit('}');
-            return r;
-          }
+          if (direct(e.l)) { lookup(e.l, r, () => emit(`${r} = ${expr(e.r)};`)); return r; }
           transaction(() => emit(`${r} = ${expr(e.l)};`), () => emit(`${r} = ${expr(e.r)};`), e.l);
           return r;
         }

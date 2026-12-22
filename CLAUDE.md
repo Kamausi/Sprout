@@ -58,6 +58,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/contracts_fuzz.js` | contracts, `old(...)`, or how `return`, `break` and `continue` leave a `try` |
 | `tests/nested_fuzz.js` | how arrays go in and out of WebAssembly, arrays inside structs, enums or arrays, `sort` there |
 | `tests/fails_fuzz.js` | failing calls that are caught, the undo log, `inout` and `for &` |
+| `tests/maps_fuzz.js` | maps, or `or` and `if let` on an element (`NATIVE=0` is quick, but only compares JavaScript with WebAssembly) |
 | `tests/loops_fuzz.js` | the never-ending-loop check |
 | `tests/floats.js` | how floats print |
 | `tests/library.js`, `tests/std_property.js` | the library |

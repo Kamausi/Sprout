@@ -2,7 +2,7 @@
 
 Written 22 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 167 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 171 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 
 ## Speed today
@@ -21,6 +21,11 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 
 ## Done most recently
 
+- **Maps are faster on JavaScript:** `m[k] or d`, `if let v = m[k]` and `m[k] = v` on typed maps are now direct lookups, without exceptions. `words` went from 258 to 209 ms side by side (hand-written JavaScript: 197), and a counting loop from 200 to 138. Not in the benchmark table yet.
+- Fixed a crash on JavaScript: in `xs[i % n] or d` or `xs[ys[i]] or d`, a failure while working out the index skipped the fallback. The other backends were right.
+- Fixed a wrong answer in WebAssembly: `m[k] += 1` with a missing key, inside a `try`, didn't put local variables back (`examples/41.sp`, as for the crash above).
+- Variables can be named `String`, `Object`, `Number` and so on without clashing with the generated JavaScript.
+- `tests/maps_fuzz.js`: random programs with maps, on every backend.
 - **Failures handled on the spot now compile to WebAssembly:** `f(x) or 0`, `if let`, and calls inside `try`, at any depth. Side by side, before and after: a lookup with `or` 451 to 90 ms (JavaScript 274), a `try` that undoes its writes 373 to 35, recursion that fails 78 to 9. `matrix.det` on its own got slower (about 75 to 100 ms; JavaScript takes 1100): its writes are now recorded one by one so that a failure can undo them.
 - The undo log grows when it needs to, instead of starting the whole call again on JavaScript at 65,536 writes. Loops that write a list many times over record the whole list once and then run at full speed.
 - Fixed three kinds of wrong answer, all older than this change (`examples/40.sp`): in WebAssembly, passing `&ps[0]` together with `ps`, or the same struct twice, gave the function two copies; an element replaced while someone held the old one by reference (`&ps[0]`, `for &x in ps`) stayed connected to it; and on JavaScript, undoing a list replaced its structs, so an outer undo missed them.
@@ -46,11 +51,11 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 
 ## Next, in order
 
-1. **words in WebAssembly (1.2×), now the only one slower than hand-written JavaScript.** `run` stays on JavaScript because arrays of strings aren't supported there.
-2. **Prove more.** Floats and structs can't be verified yet, so three library modules check their contracts at runtime.
-3. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
-4. **More library:** FFT, primes.
-5. **Loops with one guarded index.** `if x > 0 { g[i - 1] }` makes the whole nest take the checked copy, on both backends, because the analysis ignores the `if`. Common in grid code; the gain isn't measured.
+1. **Prove more.** Floats and structs can't be verified yet, so three library modules check their contracts at runtime.
+2. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
+3. **More library:** FFT, primes.
+4. **Loops with one guarded index.** `if x > 0 { g[i - 1] }` makes the whole nest take the checked copy, on both backends, because the analysis ignores the `if`. Common in grid code; the gain isn't measured.
+5. **Strings and maps in WebAssembly's own memory.** Today they are JavaScript values there, so arrays of strings alone would gain nothing: all the work stays in JavaScript. A hand-written C version of `words` with everything in memory took about 130 ms against 200 for hand-written JavaScript. That's the ceiling, and it's a large project.
 
 ## Already settled: don't redo
 
