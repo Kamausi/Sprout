@@ -75,6 +75,7 @@
   const uleb = (n) => { const o = []; do { let b = n & 0x7f; n = Math.floor(n / 128); if (n) b |= 0x80; o.push(b); } while (n); return o; };
   const sleb = (n) => { const o = []; for (;;) { const b = n & 0x7f; n >>= 7; if ((n === 0 && !(b & 0x40)) || (n === -1 && (b & 0x40))) { o.push(b); return o; } o.push(b | 0x80); } };
   const sleb64 = (v) => { let n = BigInt(v); const o = []; for (;;) { const b = Number(n & 0x7fn); n >>= 7n; if ((n === 0n && !(b & 0x40)) || (n === -1n && (b & 0x40))) { o.push(b); return o; } o.push(b | 0x80); } };
+  const tooBig = (e) => e.kind === 'Num' && !e.isFloat && !Number.isSafeInteger(e.value);   // an int literal that rounds in JavaScript's numbers
   const f64 = (x) => { const b = new Uint8Array(8); new DataView(b.buffer).setFloat64(0, x, true); return [...b]; };
   const str = (s) => { const b = [...new TextEncoder().encode(s)]; return [...uleb(b.length), ...b]; };
   const vec = (items) => [...uleb(items.length), ...items.flat()];
@@ -177,8 +178,8 @@
     // Top-level `let NAME = <number or bool>`: a constant, so compiled code can use it.
     for (const body of [prog.body, ...[...mods].map(m => m.body)]) for (const s of body) {
       if (s.kind !== 'Let' || s.mut || !s.rec || !sc(s.rec.type)) continue;
-      const v = s.value, neg = v && v.kind === 'Unary' && v.op === '-' && v.e.kind === 'Num';
-      if (v && (v.kind === 'Num' || v.kind === 'Bool' || neg) && !assigned(prog, s.rec, mods)) s.rec.wasmConst = { value: neg ? -v.e.value : v.value };
+      const neg = s.value && s.value.kind === 'Unary' && s.value.op === '-', v = neg ? s.value.e : s.value;
+      if (v && (v.kind === 'Num' || (v.kind === 'Bool' && !neg)) && !tooBig(v) && !assigned(prog, s.rec, mods)) s.rec.wasmConst = { value: neg ? -v.value : v.value };
     }
     const skipped = [];
     // 1. Which functions fit the subset on their own, and whom they call.
@@ -368,7 +369,8 @@
       if (loop && (e.kind === 'Bin' || e.kind === 'Unary' || e.kind === 'Field') && sc(e.ty)) facts.loopNum++;
       if ((e.kind === 'Str') || ((e.kind === 'Index' || e.kind === 'Bin') && ((e.obj && isRef(e.obj.ty)) || (e.l && (isRef(e.l.ty) || isRef(e.r.ty))))) || (e.kind === 'Call' && e.callee.builtin && (SCALLS[e.callee.name] || e.args.some(a => isRef(a.ty))))) refOp();
       switch (e.kind) {
-        case 'Num': case 'Bool': case 'Str': return;
+        case 'Num': if (tooBig(e)) throw new Skip(`${e.raw || e.value} is too large to be exact in WebAssembly`, e); return;
+        case 'Bool': case 'Str': return;
         case 'Ident':
           if (e.constPI || (e.rec && e.rec.wasmConst)) return;
           if (!local(e.rec)) throw new Skip(`'${e.name}' isn't a local of this function`, e); return;
@@ -1336,6 +1338,7 @@
         start(rec) { return rec.wasmConst ? String(rec.wasmConst.value) : slot.get(rec).locals[0]; },
         len: (rec) => at(rec).len,
         op(o, a, b) {   // within the range JavaScript keeps exact, or the fast copy is off
+          if (o === 'min' || o === 'max') { if (a === b) return a; const v = newLocal(I64); put(a); put(b); put(a); put(b); op(o === 'min' ? 0x53 : 0x55, 0x1b); set(v); return v; }
           if (typeof a === 'string' && typeof b === 'string') {
             const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y;
             if (z >= -BigInt(SAFE) && z <= BigInt(SAFE)) return String(z);

@@ -2,7 +2,7 @@
 
 Written 22 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 239 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 243 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -22,6 +22,9 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Done most recently
 
+- **Conditions count as proof that an index is in range** (`src/fastloops.js`, `examples/52.sp`). `if x > 0 { g[i - 1] }` used to make the whole loop nest keep all its checks. Now the range analysis learns from `if`, `else`, `&&`, `||` and `!`, for comparisons between ints. A 400 by 400 grid spreading heat went from 172 to 93 ms natively and 221 to 163 in WebAssembly; a game-of-life step from 64 to 43 and 198 to 163. C takes 41 ms on the heat grid, but 99 with overflow checks (`-ftrapv`), the same as Sprout. The other benchmarks are the same. Remember that a condition that *fails* takes the `else` too, so then the `else` learns nothing.
+- `tests/fastloops_fuzz.js` makes guarded indexes too, and has a small program for each new condition. The first sabotage run showed a third of them weren't tested.
+- Fixed wrong answers in WebAssembly for ints written past 2^53: `9007199254740993 % 10` gave 4 there with the literal rounded, and a literal near 2^63 made the whole module invalid, so the program ran on JavaScript without saying so. Functions with such a literal now stay on JavaScript.
 - **Every file has its own types** (`src/names.js`, `examples/51.sp`). Your `struct Line` no longer clashes with `stats.Line`, and `stats.Line` can be written wherever a type can: parameters, `stats.Line { ... }`, `shapes.Kind.Big(3)`, `match`. A plain `NavMesh` still finds the imported one if only one module has it; if two do, the error asks which. Where names are shared, the module's type is renamed `Line$stats` before anything else runs, so the backends didn't have to change, and everything printed shows the plain name. Each condition was broken on purpose and a test notices.
 - `sprout verify` finds modules beside the file, as `run` does, and the linter knows that naming a module's type is using the module.
 - **Native map building is a third faster** (`src/llvm.js`, `examples/50.sp`): 102 to 66 ms, now slightly ahead of WebAssembly (71). None of it was the map maths. An argument is no longer given its own reference when the arguments after it can't free anything (`onlyComputes`), nor is a struct parameter nobody changes; a condition that only calls functions that write nothing needs no undo record (`writesNothing`); and small structs come from lists of free blocks instead of `malloc` (`sprout_pool`), which makes a program full of small structs more than twice as fast. Builds for valgrind pass `check: true` to `buildNative`, which turns those lists off: with them on, valgrind can't see a struct used after it's freed.
@@ -73,8 +76,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 1. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
 2. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
 3. **More library:** FFT, primes.
-4. **Loops with one guarded index.** `if x > 0 { g[i - 1] }` makes the whole nest take the checked copy, on both backends, because the analysis ignores the `if`. Common in grid code; the gain isn't measured.
-5. **Strings and maps in WebAssembly's own memory.** Today they are JavaScript values there, so arrays of strings alone would gain nothing: all the work stays in JavaScript. A hand-written C version of `words` with everything in memory took about 130 ms against 200 for hand-written JavaScript. That's the ceiling, and it's a large project.
+4. **Strings and maps in WebAssembly's own memory.** Today they are JavaScript values there, so arrays of strings alone would gain nothing: all the work stays in JavaScript. A hand-written C version of `words` with everything in memory took about 130 ms against 200 for hand-written JavaScript. That's the ceiling, and it's a large project.
 
 ## Already settled: don't redo
 

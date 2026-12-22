@@ -28,6 +28,12 @@ function stmts(vars, d) {
     if (rich && !rnd(3)) return pick([() => `m[${ix(vars)}] = ${val(vars)} % 2 == 0`, () => `if m[${ix(vars)}] { t += 3 } else { m[${ix(vars)}] = f }`, () => `s[${ix(vars)}].x ${pick(['=', '+='])} ${val(vars)} % 977`, () => `s[${ix(vars)}].y ${pick(['=', '+=', '*='])} 0.5`,
       () => `t = (t + s[${ix(vars)}].x) % 1000003`, () => `s[${ix(vars)}] = P { x: ${val(vars)} % 31, y: 1.5 }`, () => `for q in a { t = (t + q) % 1000003; if q > 90000 { break } }`, () => `for q in s { t = (t + q.x) % 1000003 }`, () => `one.x = ${val(vars)} % 97; ${at(vars)} = one.x`])();
     const k = rnd(d > 0 ? 12 : 9);
+    if (vars.length && !rnd(5)) {      // an index that only its own condition keeps in range (or nearly)
+      const v = pick(vars), c = rnd(3), z = tame ? c : rnd(4), n = tame ? 'n' : pick(['n', 'n', 'len(b)', 'w']), arr = () => pick(['a', 'b', 'c', 'd']), use = (i) => (rnd(2) ? `t = (t + ${arr()}[${i}]) % 1000003` : `${arr()}[${i}] = ${val(vars)} % 777`), l = 'l' + id++;
+      return pick([() => `if ${v} >= ${c} { ${use(`${v} - ${z}`)} }`, () => `if ${v} + ${c} < ${n} { ${use(`${v} + ${z}`)} } else { ${use(v)} }`, () => `if ${v} < ${n} - ${c} && ${v} > ${z} { ${use(`${v} + ${c}`)}; ${use(`${v} - ${z}`)} }`,
+        () => `if ${v} < ${c} || ${arr()}[${v} - ${z}] > 3 { t += 1 } else { ${use(`${v} - ${c}`)} }`, () => `let ${l} = ${ix(vars)}; if ${l} >= 0 && ${n} > ${l} { ${use(l)} }`, () => `let ${l} = ${v} * w + ${pick(vars)}; if ${l} - ${v} >= 0 && !(${l} + ${v} >= ${n}) { ${use(`${l} + ${v}`)}; ${use(`${l} - ${v}`)} }`,
+        () => `if ${v} == ${c} { ${use(`${v} + ${z}`)} } else { ${use(v)} }`])();
+    }
     if (k < 4) return `${pick(['a', 'b', 'c', 'd'])}[${ix(vars)}] ${pick(['=', '=', '+='])} ${val(vars)} % 100003`;
     if (k === 4) return `t = (t + ${val(vars)}) % 1000003`;
     if (k === 5) return `if ${val(vars)} > ${rnd(20)} { ${pick(['a', 'b', 'c', 'd'])}[${ix(vars)}] = ${val(vars)} % 5003 } else { t += 1 }`;
@@ -75,6 +81,38 @@ const CASES = {
   'a name for another array': `fn f(a: [int], b: [int], n: int) -> int <fails> {\n  var t = 0\n  var d = a\n  for i in 0..n { t += d[i] + 1; d = b }\n  t\n}\n${call('f', 'f([1, 2, 3], [4], 3)')}`,
   'an index that is reassigned': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for i in 0..n { var j = 0; if i > 1 { j = 40 }; t += a[j] + 1 }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
   'if let: a new value each round': `fn id(x: int) -> int { x }\nfn f(a: [int], b: [int], n: int) -> int <fails> {\n  var t = 0\n  for k in 0..2 {\n    t += id(k)\n    for i in 0..n { if let x = a[i] { t += b[x] } }\n    a[id(3)] = 90000000\n  }\n  t\n}\n${call('f', 'var a = [0, 1, 2, 3]; f(a, [5, 6, 7, 8], 4)')}`,
+  'a guard that lets one too many through': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x >= 0 { t += a[x - 1] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'a guard at the top that lets one too many through': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x <= n - 1 { t += a[x + 1] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'a guard that needs a gap': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x > 0 { t += a[x - 2] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'the other side of a guard': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x > 0 { t += 1 } else { t += a[x - 1] } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'the other side of two guards': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x < 1 && t > 5 { t += 1 } else { t += a[x - 1] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'either of two guards': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x > 0 || t >= 0 { t += a[x - 1] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'the right side of ||': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x > 0 || a[x - 1] != 12345 { t += 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'the left side of &&': `fn f(a: [int], n: int, k: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if a[(x - 1) * k] != 12345 && x > 0 { t += 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 2, 100000000000)')}`,
+  'not a guard': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if !(x > 0) { t += a[x - 1] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'a guard on an equal value': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x != 0 { t += 1 } else { t += a[x + 3] } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'a condition that fails takes the else': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if 10 / x > 100 || x < 1 { t += 1 } else { t += a[x - 1] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'the other side of <': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x < 0 { t += 1 } else { t += a[x - 1] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'the other side of <=': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x <= -1 { t += 1 } else { t += a[x - 1] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'the other side of >': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x > n - 1 { t += 1 } else { t += a[x + 1] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'the other side of >=': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x >= n { t += 1 } else { t += a[x + 1] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'the other side of ==': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x == 1 { t += 1 } else { t += a[x - 1] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'a low guard says nothing about the top': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x >= 0 { t += a[x + 1] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'a high guard says nothing about the bottom': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x <= 2 { t += a[x - 1] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'a guard with a variable taken away, at the top': `fn f(a: [int], n: int, k: int) -> int <fails> {\n  var t = 0\n  for x in 0..5 { if x - k < n { t += a[x] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3, 1)')}`,
+  'a guard with a variable added, at the bottom': `fn f(a: [int], n: int, k: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x + k > 0 { t += a[x - 1] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3, 1)')}`,
+  'a counter guarded before its loop': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  var j = 0; for x in 0..1 { if j < 1 { while j < 9 { t += a[j] + 1; j += 1 } } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'after the guard': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x > 0 { t += 1 }; t += a[x - 1] + 1 }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'a guarded variable that changes': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { var j = x; if j >= 0 && j < n { j = 50; t += a[j] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'a counter guarded before it counts': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  var j = 1; for x in 0..2 { j = 1; if j > 0 && j < n { while j < 9 { j += 1 }; t += a[j] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'a let outside the guard that overflows': `fn f(a: [int], n: int, k: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { let i = x * k; if x < 1 { t += a[i] } else { t += i % 7 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3, 9223372036854775807)')}`,
+  'a let outside the guard that goes past 2^53': `fn f(a: [int], n: int, k: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { let i = x * k; if x < 1 { t += a[i] } else { t += i % 1000 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3, 9007199254740991)')}`,
+  'a guard with a variable added': `fn f(a: [int], n: int, k: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x + k < n { t += a[x + k + 1] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3, 1)')}`,
+  'a guard with a variable taken away': `fn f(a: [int], n: int, k: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { if x - k >= 0 { t += a[x - k - 1] + 1 } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3, 1)')}`,
+  'a guard with an amount that varies': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { for y in 0..3 { if x + y < n { t += a[x + 2] + 1 } } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'a guard with an amount taken away that varies': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { for y in 0..3 { if x - y >= 0 { t += a[x - 2] + 1 } } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'a guard against something that varies': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { for y in 0..3 { if x > y { t += a[x - 3] + 1 } } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
+  'guards that hold': `fn f(a: [int], b: [int], w: int, h: int) -> int <fails> {\n  var t = 0\n  for y in 0..h { for x in 0..w { let i = y * w + x; var s = a[i]; if x > 0 { s += a[i - 1] }; if x < w - 1 { s += a[i + 1] }; if !(y <= 0) { s += a[i - w] }; if h > y + 1 { s += a[i + w] }; if x == 0 || a[i - 1] > 3 { s += 1 }; let q = x * 3 - 4; if q >= 0 && q < len(a) { s += a[q] }; b[i] = s } }; for v in b { t = t * 3 % 1000003 + v }\n  t\n}\n${call('f', 'f([1, 2, 3, 4, 5, 6], [0, 0, 0, 0, 0, 0], 3, 2)')}`,
   'writes that are undone': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  try { for i in 0..n { a[i] = 9 }; if n > 2 { fail } } else { t = 1 }\n  for i in 0..n { t += a[i] }\n  t\n}\n${call('f', 'var a = [1, 2, 3]; f(a, 3)')}`,
 };
 (async () => {

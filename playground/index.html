@@ -3150,7 +3150,8 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
   //            (at most this many rounds; null when it isn't known, or something could leave early)
   //   finish(w)  what the counting loops need tested; returns the ones that always move
   //   nsw      (filled in as the ends are worked out) operations that can't overflow in the unchecked copy
-  // w has: start(rec), the variable's value now; len(rec); op(o, a, b), exact or the test fails;
+  // w has: start(rec), the variable's value now; len(rec); op(o, a, b), exact or the test fails, where
+  // o is + - * or 'min' or 'max';
   // atLeast0(v), atLeast1(v). Values are whatever the backend uses, except that constants are strings.
   function planFast(s, o) {
     const NO = {}, assigned = new Set(), sets = new Map(), whiles = [], counters = new Map(), loops = new Map(), lets = new Map(), acc = [], writes = new Set();
@@ -3201,24 +3202,89 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       counters.set(rec, { w, last, up, bound: c.r, open: c.op.length === 1, inside, skips });
     }
     const steady = (rec) => !assigned.has(rec) && !loops.has(rec) && !lets.has(rec) && (!o.fixed || o.fixed(rec));
+    // What the conditions around a piece of code say about ints: `if x > 0 { g[i - 1] }` only reads when
+    // x is at least 1. A chain, innermost first: {up, rec, at: where the condition names it, lo, hi}, of
+    // functions that give a bound from w, or null. Only of variables that keep their value for a whole
+    // round (rangeIn checks), so what a condition said is still true wherever the chain applies.
+    const around = new Map();        // node -> its chain
+    const isInt = (e) => e.ty && e.ty.k === 'int', FLIP = { '<': '>', '>': '<', '<=': '>=', '>=': '<=', '==': '==' }, NOT = { '<': '>=', '>': '<=', '<=': '>', '>=': '<', '!=': '==' };
+    const learn = (c, yes, up) => {
+      if (c.kind === 'Unary' && c.op === '!') return learn(c.e, !yes, up);
+      if (c.kind !== 'Bin') return up;
+      if (c.op === (yes ? '&&' : '||')) return learn(c.r, yes, learn(c.l, yes, up));
+      const o = yes ? c.op : NOT[c.op]; if (!FLIP[o] || !isInt(c.l) || !isInt(c.r)) return up;
+      return about(c.r, FLIP[o], c.l, up, about(c.l, o, c.r, up, up));
+    };
+    // `a o b`, where a is v, v + k or v - k: then v o b - k, or v o b + k
+    const about = (a, o, b, known, up) => {
+      let v = a, k = null, sign = '-';
+      if (a.kind === 'Bin' && (a.op === '+' || a.op === '-')) { if (a.l.kind === 'Ident') { v = a.l; k = a.r; } else if (a.op === '+' && a.r.kind === 'Ident') { v = a.r; k = a.l; } if (a.op === '-') sign = '+'; }
+      if (v.kind !== 'Ident' || !v.rec) return up;
+      const bound = (low) => {
+        const x = range(b, known), y = k && range(k, known); if (!x || (k && !y)) return null;
+        return once((w) => {
+          let e = low ? x.lo(w) : x.hi(w);
+          if (y) e = w.op(sign, e, low === (sign === '+') ? y.lo(w) : y.hi(w));
+          return o === '>' ? w.op('+', e, '1') : o === '<' ? w.op('-', e, '1') : e;
+        });
+      };
+      return { up, rec: v.rec, at: v, lo: o === '<' || o === '<=' ? null : () => bound(true), hi: o === '>' || o === '>=' ? null : () => bound(false) };
+    };
+    (function place(n, chain) {
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { for (const x of n) place(x, chain); return; }
+      if (n.kind) around.set(n, chain);
+      if (n.kind === 'If' && !n.bind) { place(n.cond, chain); place(n.then, learn(n.cond, true, chain)); place(n.else, n.condFails ? chain : learn(n.cond, false, chain)); return; }   // a condition that fails takes the else too, whatever it would have said
+      if (n.kind === 'Bin' && (n.op === '&&' || n.op === '||')) { place(n.l, chain); place(n.r, learn(n.l, n.op === '&&', chain)); return; }
+      for (const k in n) if (!SKIP.has(k) && !CONTRACT.has(k)) place(n[k], chain);
+    })(s, null);
+    // The variables a value is worked out from, so that conditions about others don't matter to it.
+    const from = new Map();
+    const madeOf = (e) => {
+      if (from.has(e)) return from.get(e);
+      const out = new Set(); from.set(e, out);
+      walk(e, (n) => {
+        if (n.kind !== 'Ident' || !n.rec || out.has(n.rec)) return;
+        out.add(n.rec); const k = counters.get(n.rec), it = loops.get(n.rec);
+        for (const x of [lets.get(n.rec), it && it.lo, it && it.hi, k && k.bound, k && k.last.value]) if (x) for (const r of madeOf(x)) out.add(r);
+      });
+      return out;
+    };
     // Range analysis: build the smallest / largest value of an int expression as arithmetic on values
     // that don't change in the loop. Returns {lo, hi}: functions that emit it. Null: not known.
     const memo = new Map(), nsw = new Set();
     // an operation can't overflow only if both ends of its range were worked out (exactly) in the test
-    const ends = new Map(), tested = (e, bit) => { const b = (ends.get(e) || 0) | bit; ends.set(e, b); if (b === 3) nsw.add(e); };
+    // (and only from conditions that hold wherever it's worked out: an index's own `if` says nothing about a `let` outside it)
+    const holds = (e, chain) => { let c = around.get(e) || null; while (c && c !== chain) c = c.up; return c === chain; };
+    const ends = new Map(), tested = (e, bit, chain) => { if (!holds(e, chain)) return; const b = (ends.get(e) || 0) | bit; ends.set(e, b); if (b === 3) nsw.add(e); };
     const once = (f) => { let v = null; return (w) => (v === null ? (v = f(w)) : v); };
-    function range(e) {
-      if (memo.has(e)) return memo.get(e);
-      memo.set(e, null); const r = rangeOf(e); memo.set(e, r); return r;
+    function range(e, chain) {
+      if (!e) return null;
+      while (chain && !madeOf(e).has(chain.rec)) chain = chain.up;
+      let m = memo.get(e); if (!m) memo.set(e, m = new Map());
+      if (m.has(chain)) return m.get(chain);
+      m.set(chain, null); const r = rangeOf(e, chain); m.set(chain, r); return r;
     }
-    const startOf = (rec) => { const v = once((w) => w.start(rec)); return { lo: v, hi: v }; };   // its value as the nest is entered
-    const recRange = (rec, at) => {
+    // a variable's range, narrowed by what the conditions say about it
+    const rangeIn = (rec, at, chain) => {
+      const base = steady(rec) ? startOf(rec) : recRange(rec, at, chain), k = counters.get(rec);
+      if (assigned.has(rec) && !k) return base;
+      let lo = base && base.lo, hi = base && base.hi;
+      for (let c = chain; c; c = c.up) if (c.rec === rec && (!k || k.inside.has(c.at))) {
+        const a = c.lo && c.lo(), b = c.hi && c.hi(), was = lo, had = hi;
+        if (a) lo = was ? once((w) => w.op('max', was(w), a(w))) : a;
+        if (b) hi = had ? once((w) => w.op('min', had(w), b(w))) : b;
+      }
+      return lo && hi ? { lo, hi } : null;
+    };
+    const starts = new Map(), startOf = (rec) => { if (!starts.has(rec)) { const v = once((w) => w.start(rec)); starts.set(rec, { lo: v, hi: v }); } return starts.get(rec); };   // its value as the nest is entered
+    const recRange = (rec, at, chain) => {
       const k = counters.get(rec);
       if (k) {
         if (!k.inside.has(at)) return null;
         if (k.range === undefined) {
           k.range = null;                                     // (while it's being worked out)
-          const from = lets.has(rec) ? range(lets.get(rec)) : !o.fixed || o.fixed(rec) ? startOf(rec) : null, b = range(k.bound), step = range(k.last.value);
+          const from = lets.has(rec) ? range(lets.get(rec), null) : !o.fixed || o.fixed(rec) ? startOf(rec) : null, b = range(k.bound, null), step = range(k.last.value, null);
           if (from && b && step) {
             const moves = (w) => w.atLeast1(step.lo(w));      // always the same way, by at least 1
             const end = once((w) => { moves(w); const x = k.up ? b.hi(w) : b.lo(w); return k.open ? w.op(k.up ? '-' : '+', x, '1') : x; });
@@ -3231,33 +3297,32 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         return k.range;
       }
       if (assigned.has(rec)) return null;
-      if (loops.has(rec)) { const it = loops.get(rec), a = range(it.lo), b = range(it.hi); return a && b && { lo: a.lo, hi: once((w) => w.op('-', b.hi(w), '1')) }; }
-      if (lets.has(rec)) return rec.type && rec.type.k === 'int' ? range(lets.get(rec)) : null;
+      if (loops.has(rec)) { const it = loops.get(rec), a = range(it.lo, chain), b = range(it.hi, chain); return a && b && { lo: a.lo, hi: once((w) => w.op('-', b.hi(w), '1')) }; }
+      if (lets.has(rec)) return rec.type && rec.type.k === 'int' ? range(lets.get(rec), chain) : null;
       return null;
     };
-    function rangeOf(e) {
-      if (!e) return null;
+    function rangeOf(e, chain) {
       if (e.kind === 'Num') { if (e.isFloat || !Number.isSafeInteger(Number(e.value))) return null; const c = String(e.value); return { lo: () => c, hi: () => c }; }
       if (e.kind === 'Ident') {
         if (!e.rec || !e.rec.type || e.rec.type.k !== 'int') return null;
-        return steady(e.rec) ? startOf(e.rec) : recRange(e.rec, e);
+        return rangeIn(e.rec, e, chain);
       }
       if (e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args[0].kind === 'Ident' && e.args[0].ty && e.args[0].ty.k === 'arr' && steady(e.args[0].rec)) {
         const v = once((w) => w.len(e.args[0].rec)); return { lo: v, hi: v };
       }
       if (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && e.ty && e.ty.k === 'int') {
-        const a = range(e.l), b = range(e.r); if (!a || !b) return null;
-        const lo = once((w) => { tested(e, 1); if (e.op === '*') { w.atLeast0(a.lo(w)); w.atLeast0(b.lo(w)); } return w.op(e.op, a.lo(w), e.op === '-' ? b.hi(w) : b.lo(w)); });
-        const hi = once((w) => { tested(e, 2); if (e.op === '*') { w.atLeast0(a.lo(w)); w.atLeast0(b.lo(w)); } return w.op(e.op, a.hi(w), e.op === '-' ? b.lo(w) : b.hi(w)); });
+        const a = range(e.l, chain), b = range(e.r, chain); if (!a || !b) return null;
+        const lo = once((w) => { tested(e, 1, chain); if (e.op === '*') { w.atLeast0(a.lo(w)); w.atLeast0(b.lo(w)); } return w.op(e.op, a.lo(w), e.op === '-' ? b.hi(w) : b.lo(w)); });
+        const hi = once((w) => { tested(e, 2, chain); if (e.op === '*') { w.atLeast0(a.lo(w)); w.atLeast0(b.lo(w)); } return w.op(e.op, a.hi(w), e.op === '-' ? b.lo(w) : b.hi(w)); });
         return { lo, hi };
       }
       return null;
     }
-    const known = acc.map((n) => ({ n, r: steady(n.obj.rec) ? range(n.idx) : null })).filter((x) => x.r).map(({ n, r }) => ({ n, lo: r.lo, hi: r.hi }));
+    const known = acc.map((n) => ({ n, r: steady(n.obj.rec) ? range(n.idx, around.get(n) || null) : null })).filter((x) => x.r).map(({ n, r }) => ({ n, lo: r.lo, hi: r.hi }));
     let rounds = [], leaves = false;
     walk(s, (n) => { if (['Break', 'Continue', 'Return', 'Fail'].includes(n.kind)) leaves = true; });
     for (let at = s; at && rounds;) {
-      const a = at.iter && at.iter.kind === 'Range' ? range(at.iter.lo) : null, b = a && range(at.iter.hi);
+      const a = at.iter && at.iter.kind === 'Range' ? range(at.iter.lo, null) : null, b = a && range(at.iter.hi, null);
       if (b) rounds.push({ lo: a.lo, hi: b.hi }); else rounds = null;
       at = at.body.stmts.find((x) => x.kind === 'For' || x.kind === 'While');
     }
@@ -3350,6 +3415,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
   const uleb = (n) => { const o = []; do { let b = n & 0x7f; n = Math.floor(n / 128); if (n) b |= 0x80; o.push(b); } while (n); return o; };
   const sleb = (n) => { const o = []; for (;;) { const b = n & 0x7f; n >>= 7; if ((n === 0 && !(b & 0x40)) || (n === -1 && (b & 0x40))) { o.push(b); return o; } o.push(b | 0x80); } };
   const sleb64 = (v) => { let n = BigInt(v); const o = []; for (;;) { const b = Number(n & 0x7fn); n >>= 7n; if ((n === 0n && !(b & 0x40)) || (n === -1n && (b & 0x40))) { o.push(b); return o; } o.push(b | 0x80); } };
+  const tooBig = (e) => e.kind === 'Num' && !e.isFloat && !Number.isSafeInteger(e.value);   // an int literal that rounds in JavaScript's numbers
   const f64 = (x) => { const b = new Uint8Array(8); new DataView(b.buffer).setFloat64(0, x, true); return [...b]; };
   const str = (s) => { const b = [...new TextEncoder().encode(s)]; return [...uleb(b.length), ...b]; };
   const vec = (items) => [...uleb(items.length), ...items.flat()];
@@ -3452,8 +3518,8 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     // Top-level `let NAME = <number or bool>`: a constant, so compiled code can use it.
     for (const body of [prog.body, ...[...mods].map(m => m.body)]) for (const s of body) {
       if (s.kind !== 'Let' || s.mut || !s.rec || !sc(s.rec.type)) continue;
-      const v = s.value, neg = v && v.kind === 'Unary' && v.op === '-' && v.e.kind === 'Num';
-      if (v && (v.kind === 'Num' || v.kind === 'Bool' || neg) && !assigned(prog, s.rec, mods)) s.rec.wasmConst = { value: neg ? -v.e.value : v.value };
+      const neg = s.value && s.value.kind === 'Unary' && s.value.op === '-', v = neg ? s.value.e : s.value;
+      if (v && (v.kind === 'Num' || (v.kind === 'Bool' && !neg)) && !tooBig(v) && !assigned(prog, s.rec, mods)) s.rec.wasmConst = { value: neg ? -v.value : v.value };
     }
     const skipped = [];
     // 1. Which functions fit the subset on their own, and whom they call.
@@ -3643,7 +3709,8 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       if (loop && (e.kind === 'Bin' || e.kind === 'Unary' || e.kind === 'Field') && sc(e.ty)) facts.loopNum++;
       if ((e.kind === 'Str') || ((e.kind === 'Index' || e.kind === 'Bin') && ((e.obj && isRef(e.obj.ty)) || (e.l && (isRef(e.l.ty) || isRef(e.r.ty))))) || (e.kind === 'Call' && e.callee.builtin && (SCALLS[e.callee.name] || e.args.some(a => isRef(a.ty))))) refOp();
       switch (e.kind) {
-        case 'Num': case 'Bool': case 'Str': return;
+        case 'Num': if (tooBig(e)) throw new Skip(`${e.raw || e.value} is too large to be exact in WebAssembly`, e); return;
+        case 'Bool': case 'Str': return;
         case 'Ident':
           if (e.constPI || (e.rec && e.rec.wasmConst)) return;
           if (!local(e.rec)) throw new Skip(`'${e.name}' isn't a local of this function`, e); return;
@@ -4611,6 +4678,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         start(rec) { return rec.wasmConst ? String(rec.wasmConst.value) : slot.get(rec).locals[0]; },
         len: (rec) => at(rec).len,
         op(o, a, b) {   // within the range JavaScript keeps exact, or the fast copy is off
+          if (o === 'min' || o === 'max') { if (a === b) return a; const v = newLocal(I64); put(a); put(b); put(a); put(b); op(o === 'min' ? 0x53 : 0x55, 0x1b); set(v); return v; }
           if (typeof a === 'string' && typeof b === 'string') {
             const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y;
             if (z >= -BigInt(SAFE) && z <= BigInt(SAFE)) return String(z);
@@ -5773,6 +5841,7 @@ ${V.liveJS(prog)}
             start(rec) { const r = t(); emit(`${r} = load i64, ptr ${slot(rec, 'i64')}`); return r; },
             len: (rec) => alen(arrOf(rec)),
             op(o, a, b) {   // exact, or the fast copy is off
+              if (o === 'min' || o === 'max') { if (a === b) return a; const c = cmp(o === 'min' ? 'slt' : 'sgt', a, b), r = t(); emit(`${r} = select i1 ${c}, i64 ${a}, i64 ${b}`); return r; }
               if (/^-?\d+$/.test(a) && /^-?\d+$/.test(b)) { const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y; if (z >= -(2n ** 63n) && z < 2n ** 63n) return String(z); }
               const p2 = t(), r = t(), f = t(), g = t();
               emit(`${p2} = call { i64, i1 } @llvm.${{ '+': 'sadd', '-': 'ssub', '*': 'smul' }[o]}.with.overflow.i64(i64 ${a}, i64 ${b})`);
