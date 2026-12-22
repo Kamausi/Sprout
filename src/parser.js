@@ -42,6 +42,7 @@
       // C ABI types for extern signatures: Sprout sees int/float, the native backend sees the exact C type
       if (['i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'isize', 'usize'].includes(name)) return { k: 'int', c: name };
       if (['f32', 'f64'].includes(name)) return { k: 'float', c: name };
+      if (at('.') && peek(1).type === 'ident') { p++; return { k: 'struct', name: eat('ident').value, mod: name, line: t.line, col: t.col }; }   // shapes.Point
       return { k: 'struct', name, line: t.line, col: t.col };
     }
     function effects() {
@@ -195,7 +196,12 @@
           while (!at(')')) { args.push(expr()); if (!opt(',')) break; }
           eat(')'); e = node('Call', e, { callee: e, args });
         } else if (at('[') && !t.nl) { p++; const idx = expr(); eat(']'); e = node('Index', e, { obj: e, idx }); }
-        else if (at('.')) { p++; e = node('Field', t, { obj: e, name: eat('ident').value }); }
+        else if (at('.')) {
+          p++; const name = eat('ident').value;
+          // shapes.Point { x: 1 }
+          if (e.kind === 'Ident' && at('{') && !noStruct && !peek().nl && /^[A-Z]/.test(name)) e = node('StructLit', e, { name, mod: e.name, fields: structFields() });
+          else e = node('Field', t, { obj: e, name });
+        }
         else return e;
       }
     }
@@ -245,13 +251,16 @@
             const m = matchExpr(t); if (m) return m;
           }
           if (at('{') && !noStruct && /^[A-Z]/.test(t.value)) {
-            p++; const fields = [];
-            while (!at('}')) { const f = eat('ident').value; eat(':'); fields.push({ name: f, value: expr() }); if (!opt(',')) break; }
-            eat('}'); return node('StructLit', t, { name: t.value, fields });
+            return node('StructLit', t, { name: t.value, fields: structFields() });
           }
           return node('Ident', t, { name: t.value });
       }
       p--; err(`unexpected '${t.value ?? t.type}'`);
+    }
+    function structFields() {
+      eat('{'); const fields = [];
+      while (!at('}')) { const f = eat('ident').value; eat(':'); fields.push({ name: f, value: expr() }); if (!opt(',')) break; }
+      eat('}'); return fields;
     }
     // `match (x) {` vs a call `match(x)`: a match has a '{' right after the value
     function looksLikeMatch() {
@@ -268,15 +277,16 @@
         const pt = peek(); let pat;
         if (pt.type === 'ident' && pt.value === '_' ) { p++; pat = { wild: true, line: pt.line, col: pt.col }; }
         else {
-          let name = eat('ident').value, en = null;
+          let name = eat('ident').value, en = null, mod;
           if (opt('.')) { en = name; name = eat('ident').value; }
+          if (en && opt('.')) { mod = en; en = name; name = eat('ident').value; }   // shapes.Kind.Big(n)
           let binds = null;
           if (opt('(')) {
             binds = [];
             while (!at(')')) { const b = eat('ident'); binds.push({ name: b.value, line: b.line, col: b.col }); if (!opt(',')) break; }
             eat(')');
           }
-          pat = { en, name, binds, line: pt.line, col: pt.col };
+          pat = { en, mod, name, binds, line: pt.line, col: pt.col };
         }
         if (!at('=>')) err(`expected '=>' after the case`);
         p++;

@@ -77,6 +77,46 @@ function native(code) {
     if (!w.errors.length && !w.skipped.length) pass++;
     else { fail++; console.log('FAIL web/town.sp: ' + (w.errors[0] || w.skipped[0].name + ': ' + w.skipped[0].reason)); }
   }
+  // ---- which type a name means (src/names.js)
+  {
+    const modules = {
+      plane: 'struct Point { x: int, y: int }\nstruct Only { n: int }\nenum Side { Left, Right(by: int) }\nfn at(x: int) -> Point { Point { x: x, y: 0 } }\nfn Only(n: int) -> int { n * 2 }\nfn size(s: Side) -> int { match s { Left => 1, Right(n) => n } }\nfn twice(T: type, v: T) -> [T] { [v, v] }',
+      globe: 'struct Point { lat: float }\nstruct Side { deg: int }\nfn here() -> Point { Point { lat: 1.5 } }', mid: 'import plane\nfn at() -> plane.Point { plane.at(1) }',
+      wrong: 'struct Point { a: int }\nfn f() -> int { Point { a: "x" }.a }',
+      lost: 'fn g() -> int { 1 }\nfn f(p: nope.Point) -> int { 1 }',
+    };
+    for (const [name, code, want] of [
+      ['two modules', 'import plane\nimport globe\nfn f(p: Point) { print(p) }', "'Point' could be plane.Point or globe.Point"],
+      ['no such module', 'fn f(p: plane.Point) { print(p) }', "no module named 'plane' is imported here"],
+      ['no such type', 'import plane\nprint(plane.Pt { x: 1 })', "plane has no type called 'Pt'"],
+      ['two types', 'import plane\nstruct Point { a: int }\nlet p: Point = plane.at(1)', "'p' is declared Point but this is plane.Point"],
+      ['twice in a file', 'struct A { x: int }\nstruct A { y: int }', "struct 'A' declared twice"],
+      ['an error in a module', 'import wrong\nstruct Point { b: int }\nprint(wrong.f())', "field 'a' wants int, got str"],
+      ['without the module', 'import plane\nlet p = Point { x: 1, y: 2 }\nfn f(o: Only) -> int { o.n }\nprint(p, plane.at(3) == Point { x: 3, y: 0 }, f(Only { n: 4 }), Side.Right(3))', 'Point{x: 1, y: 2} true 4 Side.Right(by: 3)'],
+      ['a module of a module', 'import mid\nlet p = Point { x: 1, y: 0 }\nprint(p == mid.at())', 'true'],
+      ['a variable called like a type', 'import plane\nstruct Point { a: int }\nlet Side = 5\nprint(Side + 1, plane.size(plane.Side.Left), plane.size(plane.Side.Right(7)))', '6 1 7'],
+      ['a type parameter called like a type', 'import plane\nimport globe\nfn two(Point: type, v: Point) -> [Point] { [v, v] }\nprint(two(int, 3))', '[3, 3]'],
+      ['a type passed on', 'import plane\nstruct Point { a: int }\nprint(plane.twice(Point, Point { a: 1 }), plane.twice(plane.Point, plane.at(2)), type_name(plane.Point))', '[Point{a: 1}, Point{a: 1}] [Point{x: 2, y: 0}, Point{x: 2, y: 0}] Point'],
+      ['matching', 'import plane\nenum Side { Up(by: int) }\nfn n(s: plane.Side) -> int { match s { plane.Side.Left => 0, plane.Side.Right(by) => by } }\nprint(n(plane.Side.Right(4)), plane.Side.Right(4), Side.Up(1))', '4 Side.Right(by: 4) Side.Up(by: 1)'],
+      ['a function called like a type', 'import plane\nprint(plane.Only(4), plane.Only { n: 1 })', '8 Only{n: 1}'],
+      ['a parameter called like a module', 'import plane\nfn f(plane: plane.Point) -> int { plane.x }\nprint(f(plane.at(6)), plane.size(plane.Side.Left))', '6 1'],
+      ['a missing field', 'import plane\nstruct Point { a: int }\nprint(plane.Point { x: 1 })', "missing field 'y' in plane.Point"],
+      ['while compiling', 'import plane\nstruct Point { a: int }\nlet base: plane.Point = plane.Point { x: 7, y: 1 }\nprint(comptime [plane.Point { x: base.x, y: 2 }], comptime Point { a: 3 }, comptime { plane.at(5) })', '[Point{x: 7, y: 2}] Point{a: 3} Point{x: 5, y: 0}'],
+      ['fields', 'import globe\nstruct Point { q: int }\nstruct Has { p: Point, o: globe.Point, l: [map[globe.Point]] }\nprint(Has { p: Point { q: 1 }, o: globe.here(), l: [] })', 'Has{p: Point{q: 1}, o: Point{lat: 1.5}, l: []}'],
+    ]) {
+      const lines = [];
+      try { const r = await S.run(code, { modules, out: (s) => lines.push(s) }); for (const e of r.errors) lines.push(e.message); } catch (e) { lines.push('stopped: ' + e.message); }
+      if (lines.join('\n').startsWith(want)) pass++; else { fail++; console.log(`FAIL names: ${name}\n${lines.join('\n')}`); }
+    }
+    const wrong = S.compile('import wrong\nstruct Point { b: int }\nprint(wrong.f())', { modules }).errors[0];
+    const lost = S.compile('import lost\nprint(lost.g())', { modules }).errors[0];
+    if (wrong.file === 'wrong' && wrong.line === 2 && lost.file === 'lost' && lost.line === 2) pass++; else { fail++; console.log('FAIL names: an error says which module it is in'); }
+    const web = await S.open('import plane\nstruct Point { a: int }\nfn sum(ps: [plane.Point]) -> int { var t = 0; for p in ps { t += p.x }; t }\nfn one() -> plane.Point { plane.Point { x: 2, y: 3 } }', { modules });
+    let no = ''; try { web.fns.sum([{ $s: 'Other', x: 1, y: 2 }]); } catch (e) { no = e.message; }
+    if (web.fns.sum([{ $s: 'Point', x: 4, y: 2 }]) === 4 && web.fns.one().x === 2 && /takes plane\.Point/.test(no)) pass++; else { fail++; console.log('FAIL names: from JavaScript: ' + no); }
+    const uses = S.compile('import stats\nfn f(l: stats.Line) -> float { l.r }\nprint(f(stats.Line { slope: 0.0, start: 0.0, r: 1.0 }))');
+    if (!S.lint(uses.ast).some((w) => /imported/.test(w.message))) pass++; else { fail++; console.log('FAIL names: naming a type is using its module'); }
+  }
   // ---- the command line: the same program run and built must print the same; bad input exits non-zero
   {
     const cp = require('child_process'), os = require('os'), d = fs.mkdtempSync(path.join(os.tmpdir(), 'sprout-cli-'));
@@ -90,6 +130,15 @@ function native(code) {
     let r = cli('run', 'main.sp'); expect('run', r.code === 0 && r.out === '42\nhi false\n', r);
     r = cli('check', 'bad.sp'); expect('check reports errors', r.code === 1 && /unexpected/.test(r.err), r);
     r = cli('verify', 'over.sp', '--all'); expect('verify finds overflow', r.code === 1 && /overflow/.test(r.out), r);
+    // modules beside the program, with a type of the same name in each
+    fs.writeFileSync(path.join(d, 'plane.sp'), 'struct Point { x: int, y: int }\nenum Side { Left, Right(by: int) }\nfn at(x: int) -> Point { Point { x: x, y: 0 } }\nfn side(x: int) -> Side { if x < 0 { Side.Left } else { Side.Right(x) } }\n');
+    fs.writeFileSync(path.join(d, 'globe.sp'), 'import plane\nstruct Point { lat: float }\nfn here() -> Point { Point { lat: 1.5 } }\nfn flat() -> plane.Point { plane.Point { x: 8, y: 9 } }\n');
+    fs.writeFileSync(path.join(d, 'types.sp'), 'import plane\nimport globe\nstruct Point { name: str }\nenum Side { Heads }\nfn right(p: plane.Point) -> int\n  requires p.x < 1000\n  ensures result > p.x\n{ let q = plane.Point { x: p.x + 1, y: p.y }; q.x }\nprint(Point { name: "me" }, plane.at(3), globe.here(), globe.flat(), right(plane.at(3)), Side.Heads, plane.side(4))\nmatch plane.side(5) { plane.Side.Left => print("left"), Right(n) => print(n) }\n');
+    fs.writeFileSync(path.join(d, 'which.sp'), 'import plane\nimport globe\nfn f(p: Point) { print(p) }\n');
+    const typed = 'Point{name: "me"} Point{x: 3, y: 0} Point{lat: 1.5} Point{x: 8, y: 9} 4 Side.Heads Side.Right(by: 4)\n5\n';
+    r = cli('run', 'types.sp'); expect('types with one name', r.code === 0 && r.out === typed, r);
+    r = cli('verify', 'types.sp'); expect('verify reads modules', r.code === 0 && /proven/.test(r.out), r);
+    r = cli('check', 'which.sp'); expect('a name two modules have', r.code === 1 && /'Point' could be plane\.Point or globe\.Point/.test(r.err), r);
     r = cli('run', 'gone.sp'); expect('missing file', r.code === 1 && /can't read/.test(r.err), r);
     r = cli('nonsense'); expect('unknown command', r.code === 1, r);
     if (cp.spawnSync('clang', ['--version']).status === 0) for (const k of ['first build', 'cached build', 'portable build']) {

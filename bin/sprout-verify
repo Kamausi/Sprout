@@ -45,8 +45,11 @@ function z3All(queries) {
 const [file, ...rest] = process.argv.slice(2);
 if (!file) { console.log('usage: sprout-verify <file.sp> [--js] [--z3]'); process.exit(1); }
 const src = fs.readFileSync(file, 'utf8');
-const r = V.compile(src, { official: true });
-if (r.errors.length) { for (const e of r.errors) console.error(red(V.report(src, e, path.basename(file))) + '\n'); process.exit(1); }
+// modules written beside the program, as `sprout run` finds them
+const dir = path.dirname(path.resolve(file)), modules = {};
+for (const n of fs.readdirSync(dir)) if (n.endsWith('.sp') && n !== path.basename(file)) { try { modules[n.slice(0, -3)] = fs.readFileSync(path.join(dir, n), 'utf8'); } catch {} }
+const r = V.compile(src, { official: true, modules });
+if (r.errors.length) { for (const e of r.errors) console.error(red(V.report(src, e, path.basename(file), modules)) + '\n'); process.exit(1); }
 const out = V.verifyAll(r.ast, src, path.basename(file), Object.assign(rest.includes('--z3') ? { solveAll: z3All } : {}, { all: rest.includes('--all') }));
 if (rest.includes('--js')) { console.log(V.toJS(r.ast)); process.exit(0); }
 if (out.gen.fns.length) console.log(`verifying ${path.basename(file)} (exact integers, no 64-bit overflow; termination where loops and recursion have decreases)`);

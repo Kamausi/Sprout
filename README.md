@@ -32,6 +32,8 @@ print(spread([12, -3, 40, 7, 7]))   # 43, and `ensures result >= 0` is proven, n
 - **Memory.** Reference counting by default, plus `arena { }` blocks for hot code.
 - **Data and formats.** Structs, enums with exhaustive `match`, generics and compile-time
   code. Raw bytes and memory-mapped files are in the core, and file formats are libraries.
+- **Modules.** `import shapes` finds `shapes.sp` beside your file. Each file has its own types, so your
+  `Point` and `shapes.Point` can live side by side.
 - **C interop.** Calls over the C ABI, with official packages that wrap zlib, SQLite,
   libwebp, poppler and FFmpeg.
 - **Contracts, proven.** `requires`, `ensures`, `invariant`, `assert` and `decreases`, with

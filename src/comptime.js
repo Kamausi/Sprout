@@ -441,7 +441,7 @@
           if (t.k !== 'struct') stop(a[0], `${typeKey(t)} isn't a struct, so it has no fields`, `check first with \`if is_struct(T)\``);
           return at(e, 'Array', { items: structs.get(t.name).fields.map(f => at(e, 'Str', { value: f.name, ct: true })) });
         }
-        case 'type_name': want(1); return at(e, 'Str', { value: typeKey(typeArg(a[0], scope)), ct: true });
+        case 'type_name': want(1); return at(e, 'Str', { value: typeKey(typeArg(a[0], scope)).replace(/\$\w+/g, ''), ct: true });
         case 'zero': want(1); return zero(typeArg(a[0], scope), e);
         case 'is_struct': case 'is_array': case 'is_map': want(1); return at(e, 'Bool', { value: ctCond(e, scope), ct: true });
         case 'elem': case 'field_type': stop(e, `${n}(...) is a type, so it can't be used as a value here`, `pass it to a type parameter, or compare it: ${n}(...) == int`);

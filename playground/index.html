@@ -229,6 +229,7 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
       // C ABI types for extern signatures: Sprout sees int/float, the native backend sees the exact C type
       if (['i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'isize', 'usize'].includes(name)) return { k: 'int', c: name };
       if (['f32', 'f64'].includes(name)) return { k: 'float', c: name };
+      if (at('.') && peek(1).type === 'ident') { p++; return { k: 'struct', name: eat('ident').value, mod: name, line: t.line, col: t.col }; }   // shapes.Point
       return { k: 'struct', name, line: t.line, col: t.col };
     }
     function effects() {
@@ -382,7 +383,12 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
           while (!at(')')) { args.push(expr()); if (!opt(',')) break; }
           eat(')'); e = node('Call', e, { callee: e, args });
         } else if (at('[') && !t.nl) { p++; const idx = expr(); eat(']'); e = node('Index', e, { obj: e, idx }); }
-        else if (at('.')) { p++; e = node('Field', t, { obj: e, name: eat('ident').value }); }
+        else if (at('.')) {
+          p++; const name = eat('ident').value;
+          // shapes.Point { x: 1 }
+          if (e.kind === 'Ident' && at('{') && !noStruct && !peek().nl && /^[A-Z]/.test(name)) e = node('StructLit', e, { name, mod: e.name, fields: structFields() });
+          else e = node('Field', t, { obj: e, name });
+        }
         else return e;
       }
     }
@@ -432,13 +438,16 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
             const m = matchExpr(t); if (m) return m;
           }
           if (at('{') && !noStruct && /^[A-Z]/.test(t.value)) {
-            p++; const fields = [];
-            while (!at('}')) { const f = eat('ident').value; eat(':'); fields.push({ name: f, value: expr() }); if (!opt(',')) break; }
-            eat('}'); return node('StructLit', t, { name: t.value, fields });
+            return node('StructLit', t, { name: t.value, fields: structFields() });
           }
           return node('Ident', t, { name: t.value });
       }
       p--; err(`unexpected '${t.value ?? t.type}'`);
+    }
+    function structFields() {
+      eat('{'); const fields = [];
+      while (!at('}')) { const f = eat('ident').value; eat(':'); fields.push({ name: f, value: expr() }); if (!opt(',')) break; }
+      eat('}'); return fields;
     }
     // `match (x) {` vs a call `match(x)`: a match has a '{' right after the value
     function looksLikeMatch() {
@@ -455,15 +464,16 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
         const pt = peek(); let pat;
         if (pt.type === 'ident' && pt.value === '_' ) { p++; pat = { wild: true, line: pt.line, col: pt.col }; }
         else {
-          let name = eat('ident').value, en = null;
+          let name = eat('ident').value, en = null, mod;
           if (opt('.')) { en = name; name = eat('ident').value; }
+          if (en && opt('.')) { mod = en; en = name; name = eat('ident').value; }   // shapes.Kind.Big(n)
           let binds = null;
           if (opt('(')) {
             binds = [];
             while (!at(')')) { const b = eat('ident'); binds.push({ name: b.value, line: b.line, col: b.col }); if (!opt(',')) break; }
             eat(')');
           }
-          pat = { en, name, binds, line: pt.line, col: pt.col };
+          pat = { en, mod, name, binds, line: pt.line, col: pt.col };
         }
         if (!at('=>')) err(`expected '=>' after the case`);
         p++;
@@ -492,6 +502,92 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
 
   V.parse = parse;
 })(globalThis.Sprout = globalThis.Sprout || {});
+// Which struct or enum a name means. Each file has its own types: a name means the file's own type first,
+// then one from a module it imports, and `shapes.Point` always means the one in shapes. The rest of the
+// compiler keeps types in one table by name, so where two files share a name, a module's type is renamed
+// Point$shapes here, before anything else looks. Programs without such a clash are left exactly as they are.
+(function (V) {
+  'use strict';
+  const isNode = (n) => n && typeof n === 'object';
+  const SKIP = new Set(['module', 'rec', 'scope', 'embedded']);
+  // the name as written where it was declared, and as another file would write it
+  V.plainName = (s) => { const i = s.indexOf('$'); return i < 0 ? s : s.slice(0, i); };
+  V.fullName = (s) => { const i = s.indexOf('$'); return i < 0 ? s : `${s.slice(i + 1)}.${s.slice(0, i)}`; };
+
+  function names(ast) {
+    const errors = [], files = [], seen = new Set();
+    ast.typesFrom = new Set();   // the modules whose types the program itself names (for src/lint.js)
+    // what one file declares, what it imports, and which names stand for values in it
+    const scan = (name, body) => {
+      const f = { name, body, types: new Map(), imports: new Map(), values: new Set() };
+      files.push(f); seen.add(body);
+      (function walk(n) {
+        if (!isNode(n)) return;
+        if (Array.isArray(n)) { n.forEach(walk); return; }
+        if ((n.kind === 'Struct' || n.kind === 'Enum') && !f.types.has(n.name)) f.types.set(n.name, n.name);
+        if (n.kind === 'Import') { if (n.module) f.imports.set(n.name, n.module.body); return; }
+        if (['Fn', 'Let', 'For', 'Quant', 'Extern'].includes(n.kind)) f.values.add(n.name);
+        if (n.kind === 'If' && n.bind) f.values.add(n.bind);
+        if (Array.isArray(n.params)) n.params.forEach((p) => { if (p.name) f.values.add(p.name); });
+        if (n.pat && n.pat.binds) n.pat.binds.forEach((b) => f.values.add(b.name));
+        for (const k in n) if (!SKIP.has(k)) walk(n[k]);
+      })(body);
+      for (const [m, b] of f.imports) if (!seen.has(b)) scan(m, b);
+    };
+    scan(null, ast.body);
+    const owners = new Map();
+    for (const f of files) for (const t of f.types.keys()) owners.set(t, [...(owners.get(t) || []), f]);
+    // two files with the same type, or a type called what another file calls a variable
+    for (const [t, fs] of owners) for (const f of fs) if (f.name && (fs.length > 1 || files.some((o) => o !== f && o.values.has(t)))) f.types.set(t, `${t}$${f.name}`);
+    const byBody = new Map(files.map((f) => [f.body, f]));
+
+    for (const f of files) {
+      const say = (n, msg, hint) => { const e = new V.SproutError(msg, n.line || 1, n.col || 1, hint); if (f.name) e.file = f.name; errors.push(e); };
+      const from = (mod) => byBody.get(f.imports.get(mod));
+      // `mod.name`, as the name the compiler knows it by
+      const inModule = (mod, name, n) => {
+        const m = from(mod);
+        if (!m) { say(n, `no module named '${mod}' is imported here`, `import it first: \`import ${mod}\``); return name; }
+        if (!m.types.has(name)) { say(n, `${mod} has no type called '${name}'`, m.types.size ? `its types: ${[...m.types.keys()].join(', ')}` : undefined); return name; }
+        if (!f.name) ast.typesFrom.add(mod);
+        return m.types.get(name);
+      };
+      const lookup = (name, n) => {
+        if (f.types.has(name)) return f.types.get(name);
+        const all = [...f.imports.keys()].filter((m) => from(m).types.has(name));
+        if (all.length > 1) { say(n, `'${name}' could be ${all.map((m) => `${m}.${name}`).join(' or ')}`, `write \`${all[0]}.${name}\` to say which`); return name; }
+        if (all.length) { if (!f.name) ast.typesFrom.add(all[0]); return from(all[0]).types.get(name); }
+        const o = owners.get(name); return o ? o[0].types.get(name) : name;   // from a module's module
+      };
+      // the type named by o[key], perhaps with a module in o.mod
+      const settle = (o, key, shadow) => {
+        if (o.mod) { o[key] = inModule(o.mod, o[key], o); o.mod = undefined; }
+        else if (!shadow.has(o[key])) o[key] = lookup(o[key], o);
+      };
+      const done = new Set();
+      (function walk(n, shadow) {
+        if (!isNode(n) || done.has(n)) return;
+        done.add(n);
+        if (Array.isArray(n)) { n.forEach((x) => walk(x, shadow)); return; }
+        if (n.kind === 'Import') return;
+        // T in `fn f(T: type, ...)` is that type, whatever else is called T
+        if (n.kind === 'Fn') { const ts = n.params.filter((p) => p.type && p.type.k === 'type').map((p) => p.name); if (ts.length) shadow = new Set([...shadow, ...ts]); }
+        if (n.k === 'struct') { settle(n, 'name', shadow); return; }
+        if (n.kind === 'StructLit') settle(n, 'name', shadow);
+        if (n.pat && n.pat.en) settle(n.pat, 'en', shadow);
+        if ((n.kind === 'Struct' || n.kind === 'Enum') && f.types.has(n.name)) n.name = f.types.get(n.name);
+        if (n.kind === 'Field' && n.obj.kind === 'Ident') {
+          const m = from(n.obj.name);   // shapes.Kind in shapes.Kind.Big(3), or a type passed to a function
+          if (m && m.types.has(n.name) && !m.body.some((s) => ['Fn', 'Let'].includes(s.kind) && s.name === n.name)) { n.name = inModule(n.obj.name, n.name, n); n.kind = 'Ident'; n.obj = undefined; return; }
+        }
+        if (n.kind === 'Ident' && owners.has(n.name) && !f.values.has(n.name)) { n.name = lookup(n.name, n); return; }
+        for (const k in n) if (!SKIP.has(k)) walk(n[k], shadow);
+      })(f.body, new Set());
+    }
+    return errors;
+  }
+  V.names = names;
+})(globalThis.Sprout = globalThis.Sprout || {});
 
 
 // Sprout checker: gradual types + effects.
@@ -509,7 +605,7 @@ textarea{flex:1;border:0;resize:none;background:transparent;color:var(--ink);fon
   const T = (k, extra) => ({ k, ...extra });
   const BYTES = T('bytes'), FILE = T('file'), MAP = T('map'), PTR = T('ptr');
   const ANY = T('any'), INT = T('int'), FLOAT = T('float'), BOOL = T('bool'), STR = T('str'), VOID = T('void');
-  const show = (t) => !t ? '?' : t.k === 'arr' ? `[${show(t.of)}]` : t.k === 'struct' || t.k === 'enum' ? t.name
+  const show = (t) => !t ? '?' : t.k === 'arr' ? `[${show(t.of)}]` : t.k === 'struct' || t.k === 'enum' ? V.fullName(t.name)
     : t.k === 'map' && t.of && t.of.k !== 'any' ? `map[${show(t.of)}]`
     : t.k === 'fn' ? `fn(${t.params.map(show).join(', ')}) -> ${show(t.ret)}` : t.k;
   const isNum = (t) => t.k === 'int' || t.k === 'float';
@@ -1601,17 +1697,18 @@ const $eq = (a, b) => {
   if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && $eq(v, b.get(k)));
   if (a && b && typeof a === 'object' && a.$s && a.$s === b.$s && a.$v === b.$v) return Object.keys(a).every(k => k[0] === '$' || $eq(a[k], b[k]));
   return false; };
+const $nm = (s) => { const i = s.indexOf('$'); return i < 0 ? s : s.slice(0, i); };   // see src/names.js
 const $isv = (v, e, c) => v !== null && typeof v === 'object' && v.$s === e && v.$v === c;
 const $iter = (x) => x instanceof Map ? x.keys() : x;
 const $kind = (v) => v === null || v === undefined ? 'null' : typeof v === 'string' ? 'str' : typeof v === 'boolean' ? 'bool'
   : typeof v === 'number' ? (Number.isInteger(v) ? 'int' : 'float') : Array.isArray(v) ? 'array' : v instanceof Map ? 'map'
-  : v instanceof Uint8Array ? 'bytes' : typeof v === 'function' ? 'fn' : v.$s ? v.$s : 'object';
+  : v instanceof Uint8Array ? 'bytes' : typeof v === 'function' ? 'fn' : v.$s ? $nm(v.$s) : 'object';
 const $show = (v) => v === null ? 'null' : v instanceof Map ? '{' + [...v].map(([k, x]) => JSON.stringify(k) + ': ' + $showIn(x)).join(', ') + '}'
   : v instanceof Uint8Array ? 'bytes[' + Array.from(v.subarray(0, 16)).join(', ') + (v.length > 16 ? ', … ' + v.length + ' total' : '') + ']'
   : v && v.$file ? '<file ' + v.$file + '>'
   : Array.isArray(v) ? '[' + v.map($showIn).join(', ') + ']'
-  : v && typeof v === 'object' && v.$v !== undefined ? v.$s + '.' + v.$v + (Object.keys(v).some(k => k[0] !== '$') ? '(' + Object.keys(v).filter(k => k[0] !== '$').map(k => k + ': ' + $showIn(v[k])).join(', ') + ')' : '')
-  : v && typeof v === 'object' && v.$s ? v.$s + '{' + Object.keys(v).filter(k => k[0] !== '$').map(k => k + ': ' + $showIn(v[k])).join(', ') + '}'
+  : v && typeof v === 'object' && v.$v !== undefined ? $nm(v.$s) + '.' + v.$v + (Object.keys(v).some(k => k[0] !== '$') ? '(' + Object.keys(v).filter(k => k[0] !== '$').map(k => k + ': ' + $showIn(v[k])).join(', ') + ')' : '')
+  : v && typeof v === 'object' && v.$s ? $nm(v.$s) + '{' + Object.keys(v).filter(k => k[0] !== '$').map(k => k + ': ' + $showIn(v[k])).join(', ') + '}'
   : typeof v === 'function' ? '<fn>' : v === undefined ? 'void' : String(v);
 const $showIn = (v) => typeof v === 'string' ? JSON.stringify(v) : $show(v);
 const $showf = (v) => Number.isInteger(v) ? v.toFixed(1) : String(v);
@@ -2740,7 +2837,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           if (t.k !== 'struct') stop(a[0], `${typeKey(t)} isn't a struct, so it has no fields`, `check first with \`if is_struct(T)\``);
           return at(e, 'Array', { items: structs.get(t.name).fields.map(f => at(e, 'Str', { value: f.name, ct: true })) });
         }
-        case 'type_name': want(1); return at(e, 'Str', { value: typeKey(typeArg(a[0], scope)), ct: true });
+        case 'type_name': want(1); return at(e, 'Str', { value: typeKey(typeArg(a[0], scope)).replace(/\$\w+/g, ''), ct: true });
         case 'zero': want(1); return zero(typeArg(a[0], scope), e);
         case 'is_struct': case 'is_array': case 'is_map': want(1); return at(e, 'Bool', { value: ctCond(e, scope), ct: true });
         case 'elem': case 'field_type': stop(e, `${n}(...) is a type, so it can't be used as a value here`, `pass it to a type parameter, or compare it: ${n}(...) == int`);
@@ -5436,8 +5533,8 @@ const $live = (D, x) => {
   const out = (t, S, at, seen) => {
     if (t.k === 'bool') return S[at] !== 0;
     if (t.k === 'int' || t.k === 'float' || t.k === 'js') return S[at];
-    if (t.k === 'struct') { const o = { $s: t.name }; for (const [name, f, a] of t.fields) o[name] = out(f, S, at + a, seen); return o; }
-    if (t.k === 'enum') { const [name, fs] = t.cases[S[at]], o = { $s: t.name, $v: name }; for (const [n, f, a] of fs) o[n] = out(f, S, at + a, seen); return o; }
+    if (t.k === 'struct') { const o = { $s: $nm(t.name) }; for (const [name, f, a] of t.fields) o[name] = out(f, S, at + a, seen); return o; }
+    if (t.k === 'enum') { const [name, fs] = t.cases[S[at]], o = { $s: $nm(t.name), $v: name }; for (const [n, f, a] of fs) o[n] = out(f, S, at + a, seen); return o; }
     const p = S[at]; let a = seen.get(p); if (a) return a;
     const n = G.I[p / 4], d = G.I[p / 4 + 2], e = t.of; a = new Array(n); seen.set(p, a);
     if (e.k === 'bool') for (let i = 0; i < n; i++) a[i] = G.U[d + i] !== 0;
@@ -5454,7 +5551,7 @@ const $live = (D, x) => {
     if (t.k === 'bool') { if (typeof v !== 'boolean') bad(t, v, what); s.push(v ? 1 : 0); return; }
     if (t.k === 'js') { if (t.map ? !(v instanceof Map) : typeof v !== 'string') bad(t, v, what); s.push(v); return; }
     if (v === null || typeof v !== 'object') bad(t, v, what);
-    if (t.k === 'struct') { if (Array.isArray(v) || (v.$s !== undefined && v.$s !== t.name)) bad(t, v, what); for (const [name, f] of t.fields) into(f, v[name], s, seen, \`\${what}, field '\${name}',\`); return; }
+    if (t.k === 'struct') { if (Array.isArray(v) || (v.$s !== undefined && v.$s !== t.name && v.$s !== $nm(t.name))) bad(t, v, what); for (const [name, f] of t.fields) into(f, v[name], s, seen, \`\${what}, field '\${name}',\`); return; }
     if (t.k === 'enum') {
       const c = t.cases.findIndex((c) => c[0] === v.$v), o = s.length; if (c < 0) bad(t, v, what);
       const sub = []; for (const [name, f, a] of t.cases[c][1]) { sub.length = 0; into(f, v[name], sub, seen, what); for (let i = 0; i < sub.length; i++) s[o + a + i] = sub[i]; }
@@ -6273,7 +6370,7 @@ ${V.liveJS(prog)}
       const k = name + '.' + vi;
       if (!caseDescs.has(k)) {
         const v = enumDefs.get(name).variants[vi];
-        caseDescs.set(k, `S${name}.${v.name}{#=i;${v.fields.map(f => `${f.name}=${desc(f.type, n)};`).join('')}}`);
+        caseDescs.set(k, `S${V.plainName(name)}.${v.name}{#=i;${v.fields.map(f => `${f.name}=${desc(f.type, n)};`).join('')}}`);
       }
       return caseDescs.get(k);
     }
@@ -6294,7 +6391,7 @@ ${V.liveJS(prog)}
         case 'struct': {
           if (seen.has(tp.name)) no(`printing a struct that contains itself isn't native yet`, n);
           const st = structDefs.get(tp.name); const inner = new Set([...seen, tp.name]);
-          return `S${tp.name}{${st.fields.map(f => `${f.name}=${desc(f.type, n, inner)};`).join('')}}`;
+          return `S${V.plainName(tp.name)}{${st.fields.map(f => `${f.name}=${desc(f.type, n, inner)};`).join('')}}`;
         }
       }
       return no(`printing ${V.showType(tp)} isn't native yet`, n);
@@ -6558,7 +6655,7 @@ ${V.liveJS(prog)}
             emit(`${both} = and i1 ${w}, ${fin}`); emit(`${r} = select i1 ${both}, ptr ${strConst('int')}, ptr ${strConst('float')}`); return { v: r, t: 'ptr' };
           }
           ty(at, e);
-          const k = { int: 'int', bool: 'bool', str: 'str', arr: 'array', map: 'map', bytes: 'bytes' }[at.k] || (at.k === 'struct' || at.k === 'enum' ? at.name : null);
+          const k = { int: 'int', bool: 'bool', str: 'str', arr: 'array', map: 'map', bytes: 'bytes' }[at.k] || (at.k === 'struct' || at.k === 'enum' ? V.plainName(at.name) : null);
           if (!k) no(`kind(${V.showType(at)}) isn't native`, e);
           return { v: strConst(k), t: 'ptr' };
         }
@@ -10930,7 +11027,7 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
     // A file of only declarations is a library: its public functions are for others to call.
     const isLibrary = prog.body.every(s => ['Fn', 'Struct', 'Import', 'Extern', 'Let'].includes(s.kind));
     block(prog.body, [new Set()]);
-    for (const s of prog.body) if (s.kind === 'Import' && importUses.get(s.name) === 0)
+    for (const s of prog.body) if (s.kind === 'Import' && importUses.get(s.name) === 0 && !(prog.typesFrom && prog.typesFrom.has(s.name)))
       warn('unused-import', s, `'${s.name}' is imported but never used`, `remove \`import ${s.name}\``, s.name);
     for (const d of decls) {
       const r = reads.get(d.rec) || 0, w = writes.get(d.rec) || 0;
@@ -10985,7 +11082,14 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
       for (const k in n) if (!['rec', 'scope', 'ty', 'sig', 'module'].includes(k)) walk(n[k]);
     })(tree);
   }
+  // An error names a type the way this file would write it, not by its inner name (src/names.js).
   function compileOnce(src, opts = {}) {
+    const r = compileAll(src, opts);
+    for (const e of r.errors) { e.message = said(e.message); if (e.hint) e.hint = said(e.hint); }
+    return r;
+  }
+  const said = (s) => String(s).replace(/\b([A-Za-z_]\w*)\$([a-z_]\w*)/g, '$2.$1');
+  function compileAll(src, opts) {
     let ast;
     const cache = new Map();
     const loadMod = (name) => {
@@ -11015,6 +11119,8 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
       })(tree.body);
     }
     try { ast = V.parse(src); resolve(ast); } catch (e) { if (e instanceof V.SproutError) return { errors: [e] }; throw e; }
+    const wrong = V.names(ast);
+    if (wrong.length) return { ast, errors: wrong };
     // comptime <expr>: run the expression as its own small program and bake in the value
     const cterr = comptime(ast, src, opts);
     if (cterr.length) return { ast, errors: cterr };
@@ -11094,7 +11200,7 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
   }
   const litSrc = (e) => e.kind === 'Num' ? (e.isFloat && Number.isInteger(e.value) ? e.value.toFixed(1) : String(e.value)) : e.kind === 'Str' ? JSON.stringify(e.value)
     : e.kind === 'Bool' ? String(e.value) : e.kind === 'Unary' ? e.op + litSrc(e.e) : e.kind === 'Array' ? `[${e.items.map(litSrc).join(', ')}]`
-    : e.kind === 'StructLit' ? `${e.name} { ${e.fields.map(f => `${f.name}: ${litSrc(f.value)}`).join(', ')} }` : 'null';
+    : e.kind === 'StructLit' ? `${V.fullName(e.name)} { ${e.fields.map(f => `${f.name}: ${litSrc(f.value)}`).join(', ')} }` : 'null';
   function toLiteral(v, ty, at) {
     const pos = { line: at.line, col: at.col };
     const k = ty && ty.k;

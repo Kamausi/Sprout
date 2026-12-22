@@ -2173,7 +2173,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           if (t.k !== 'struct') stop(a[0], `${typeKey(t)} isn't a struct, so it has no fields`, `check first with \`if is_struct(T)\``);
           return at(e, 'Array', { items: structs.get(t.name).fields.map(f => at(e, 'Str', { value: f.name, ct: true })) });
         }
-        case 'type_name': want(1); return at(e, 'Str', { value: typeKey(typeArg(a[0], scope)), ct: true });
+        case 'type_name': want(1); return at(e, 'Str', { value: typeKey(typeArg(a[0], scope)).replace(/\$\w+/g, ''), ct: true });
         case 'zero': want(1); return zero(typeArg(a[0], scope), e);
         case 'is_struct': case 'is_array': case 'is_map': want(1); return at(e, 'Bool', { value: ctCond(e, scope), ct: true });
         case 'elem': case 'field_type': stop(e, `${n}(...) is a type, so it can't be used as a value here`, `pass it to a type parameter, or compare it: ${n}(...) == int`);
@@ -5962,7 +5962,7 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
     // A file of only declarations is a library: its public functions are for others to call.
     const isLibrary = prog.body.every(s => ['Fn', 'Struct', 'Import', 'Extern', 'Let'].includes(s.kind));
     block(prog.body, [new Set()]);
-    for (const s of prog.body) if (s.kind === 'Import' && importUses.get(s.name) === 0)
+    for (const s of prog.body) if (s.kind === 'Import' && importUses.get(s.name) === 0 && !(prog.typesFrom && prog.typesFrom.has(s.name)))
       warn('unused-import', s, `'${s.name}' is imported but never used`, `remove \`import ${s.name}\``, s.name);
     for (const d of decls) {
       const r = reads.get(d.rec) || 0, w = writes.get(d.rec) || 0;

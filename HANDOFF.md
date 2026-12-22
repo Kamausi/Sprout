@@ -2,7 +2,7 @@
 
 Written 22 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 212 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 239 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -22,6 +22,8 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Done most recently
 
+- **Every file has its own types** (`src/names.js`, `examples/51.sp`). Your `struct Line` no longer clashes with `stats.Line`, and `stats.Line` can be written wherever a type can: parameters, `stats.Line { ... }`, `shapes.Kind.Big(3)`, `match`. A plain `NavMesh` still finds the imported one if only one module has it; if two do, the error asks which. Where names are shared, the module's type is renamed `Line$stats` before anything else runs, so the backends didn't have to change, and everything printed shows the plain name. Each condition was broken on purpose and a test notices.
+- `sprout verify` finds modules beside the file, as `run` does, and the linter knows that naming a module's type is using the module.
 - **Native map building is a third faster** (`src/llvm.js`, `examples/50.sp`): 102 to 66 ms, now slightly ahead of WebAssembly (71). None of it was the map maths. An argument is no longer given its own reference when the arguments after it can't free anything (`onlyComputes`), nor is a struct parameter nobody changes; a condition that only calls functions that write nothing needs no undo record (`writesNothing`); and small structs come from lists of free blocks instead of `malloc` (`sprout_pool`), which makes a program full of small structs more than twice as fast. Builds for valgrind pass `check: true` to `buildNative`, which turns those lists off: with them on, valgrind can't see a struct used after it's freed.
 - **WebAssembly got faster** (`src/wasm.js`, `examples/47.sp`, `examples/48.sp`): building a 60 by 60 map went from about 107 to 73 ms, 200 people walking from 1.93 to 1.47 ms a step, `sieve` is 30% and `quicksort` 10% faster; `nbody`, `mandelbrot` and `fib` are the same. Four changes: V8 is told that the call that fails never returns (one byte, 12% on its own); short functions are put in place of their calls (`smallFn`, `inPlace`); indexes and comparisons use exact 64-bit arithmetic with no range check (`exact`, `most`); `push` has a short path for when there's room.
 - **Undoing whole lists** in WebAssembly is one block copy (`logall`, `BLOCK`), not a record per number, and is used far more often: a call that moves 20,000 kept objects went from 10.7 to 1.2 ms. Blake asked how Sprout compares with three.js, which is how it was found: for the per-frame number work (positions into matrices, then what's in view), with identical results, three.js 0.188 takes 3.5 to 4 and 1.7 ms, Sprout 1.2 and 0.3. three.js does far more than Sprout's small renderer.
@@ -79,10 +81,13 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 - **Quicksort against C (about 1.2×).** Removing *every* check by hand gains only 7%, less than half the gap, and compiler flags don't help. Proving bounds (Pentagons, octagons) can't close it. Details in `docs/algorithms.md`.
 - **Running only two rounds at a time** with WebAssembly-sized vectors gained nothing in a native trial. Eight at a time does.
 
+- **Storing ints in 4 bytes instead of 8** in lists. In a C trial of the map's hottest loops it gained 0 to 20% on the ones that walk big lists, so a few percent of the whole, for a check on every write.
+
 ## Known gaps
 
-- **Struct names are shared by the whole program.** A module's struct clashes with one of the same name in the user's file ("declared twice"), and `navmesh.NavMesh` isn't a type you can write. That's why the names in `navmesh.sp` start with Nav.
-- **Map building is still slower than Recast's C++**: native 66 ms and WebAssembly 71 ms against about 40 (Recast's number is from an earlier session; its package crashed on the last try). navcat takes about 150. Left to try: smaller ints in lists (less memory to go through), and returning small structs without making them in memory. Counting references to lists that are swapped between variables is about 5% of native time.
+- Two modules can't both be used when they have the same *module* name, and importing under another name (`import x as y`) doesn't exist.
+- Passing an object from JavaScript to `Sprout.load` functions (not `Sprout.open`): where two files share a type name, a library type's `$s` is `Point$shapes` there.
+- **Map building is still slower than Recast's C++**: native 66 ms and WebAssembly 71 ms against about 40 (Recast's number is from an earlier session; its package crashed on the last try). navcat takes about 150. Left to try: returning small structs without making them in memory. Counting references to lists that are swapped between variables is about 5% of native time.
 - Structs are passed to WebAssembly functions field by field, so programs with big structs compile large: the town page is 740 KB (210 KB zipped).
 - With `Sprout.open`, a contract that breaks or an int past 2^53 stops the call without saying which line; `Sprout.load` does say.
 - Native can't build: untyped code, `<suspends>` functions (`sync`, `race`, `spawn`), closures, `open`. It says why, and `sprout run` still works.

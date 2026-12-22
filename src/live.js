@@ -90,8 +90,8 @@ const $live = (D, x) => {
   const out = (t, S, at, seen) => {
     if (t.k === 'bool') return S[at] !== 0;
     if (t.k === 'int' || t.k === 'float' || t.k === 'js') return S[at];
-    if (t.k === 'struct') { const o = { $s: t.name }; for (const [name, f, a] of t.fields) o[name] = out(f, S, at + a, seen); return o; }
-    if (t.k === 'enum') { const [name, fs] = t.cases[S[at]], o = { $s: t.name, $v: name }; for (const [n, f, a] of fs) o[n] = out(f, S, at + a, seen); return o; }
+    if (t.k === 'struct') { const o = { $s: $nm(t.name) }; for (const [name, f, a] of t.fields) o[name] = out(f, S, at + a, seen); return o; }
+    if (t.k === 'enum') { const [name, fs] = t.cases[S[at]], o = { $s: $nm(t.name), $v: name }; for (const [n, f, a] of fs) o[n] = out(f, S, at + a, seen); return o; }
     const p = S[at]; let a = seen.get(p); if (a) return a;
     const n = G.I[p / 4], d = G.I[p / 4 + 2], e = t.of; a = new Array(n); seen.set(p, a);
     if (e.k === 'bool') for (let i = 0; i < n; i++) a[i] = G.U[d + i] !== 0;
@@ -108,7 +108,7 @@ const $live = (D, x) => {
     if (t.k === 'bool') { if (typeof v !== 'boolean') bad(t, v, what); s.push(v ? 1 : 0); return; }
     if (t.k === 'js') { if (t.map ? !(v instanceof Map) : typeof v !== 'string') bad(t, v, what); s.push(v); return; }
     if (v === null || typeof v !== 'object') bad(t, v, what);
-    if (t.k === 'struct') { if (Array.isArray(v) || (v.$s !== undefined && v.$s !== t.name)) bad(t, v, what); for (const [name, f] of t.fields) into(f, v[name], s, seen, \`\${what}, field '\${name}',\`); return; }
+    if (t.k === 'struct') { if (Array.isArray(v) || (v.$s !== undefined && v.$s !== t.name && v.$s !== $nm(t.name))) bad(t, v, what); for (const [name, f] of t.fields) into(f, v[name], s, seen, \`\${what}, field '\${name}',\`); return; }
     if (t.k === 'enum') {
       const c = t.cases.findIndex((c) => c[0] === v.$v), o = s.length; if (c < 0) bad(t, v, what);
       const sub = []; for (const [name, f, a] of t.cases[c][1]) { sub.length = 0; into(f, v[name], sub, seen, what); for (let i = 0; i < sub.length; i++) s[o + a + i] = sub[i]; }

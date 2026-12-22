@@ -37,7 +37,14 @@
       for (const k in n) if (!['rec', 'scope', 'ty', 'sig', 'module'].includes(k)) walk(n[k]);
     })(tree);
   }
+  // An error names a type the way this file would write it, not by its inner name (src/names.js).
   function compileOnce(src, opts = {}) {
+    const r = compileAll(src, opts);
+    for (const e of r.errors) { e.message = said(e.message); if (e.hint) e.hint = said(e.hint); }
+    return r;
+  }
+  const said = (s) => String(s).replace(/\b([A-Za-z_]\w*)\$([a-z_]\w*)/g, '$2.$1');
+  function compileAll(src, opts) {
     let ast;
     const cache = new Map();
     const loadMod = (name) => {
@@ -67,6 +74,8 @@
       })(tree.body);
     }
     try { ast = V.parse(src); resolve(ast); } catch (e) { if (e instanceof V.SproutError) return { errors: [e] }; throw e; }
+    const wrong = V.names(ast);
+    if (wrong.length) return { ast, errors: wrong };
     // comptime <expr>: run the expression as its own small program and bake in the value
     const cterr = comptime(ast, src, opts);
     if (cterr.length) return { ast, errors: cterr };
@@ -146,7 +155,7 @@
   }
   const litSrc = (e) => e.kind === 'Num' ? (e.isFloat && Number.isInteger(e.value) ? e.value.toFixed(1) : String(e.value)) : e.kind === 'Str' ? JSON.stringify(e.value)
     : e.kind === 'Bool' ? String(e.value) : e.kind === 'Unary' ? e.op + litSrc(e.e) : e.kind === 'Array' ? `[${e.items.map(litSrc).join(', ')}]`
-    : e.kind === 'StructLit' ? `${e.name} { ${e.fields.map(f => `${f.name}: ${litSrc(f.value)}`).join(', ')} }` : 'null';
+    : e.kind === 'StructLit' ? `${V.fullName(e.name)} { ${e.fields.map(f => `${f.name}: ${litSrc(f.value)}`).join(', ')} }` : 'null';
   function toLiteral(v, ty, at) {
     const pos = { line: at.line, col: at.col };
     const k = ty && ty.k;

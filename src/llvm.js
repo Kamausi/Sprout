@@ -719,7 +719,7 @@
       const k = name + '.' + vi;
       if (!caseDescs.has(k)) {
         const v = enumDefs.get(name).variants[vi];
-        caseDescs.set(k, `S${name}.${v.name}{#=i;${v.fields.map(f => `${f.name}=${desc(f.type, n)};`).join('')}}`);
+        caseDescs.set(k, `S${V.plainName(name)}.${v.name}{#=i;${v.fields.map(f => `${f.name}=${desc(f.type, n)};`).join('')}}`);
       }
       return caseDescs.get(k);
     }
@@ -740,7 +740,7 @@
         case 'struct': {
           if (seen.has(tp.name)) no(`printing a struct that contains itself isn't native yet`, n);
           const st = structDefs.get(tp.name); const inner = new Set([...seen, tp.name]);
-          return `S${tp.name}{${st.fields.map(f => `${f.name}=${desc(f.type, n, inner)};`).join('')}}`;
+          return `S${V.plainName(tp.name)}{${st.fields.map(f => `${f.name}=${desc(f.type, n, inner)};`).join('')}}`;
         }
       }
       return no(`printing ${V.showType(tp)} isn't native yet`, n);
@@ -1004,7 +1004,7 @@
             emit(`${both} = and i1 ${w}, ${fin}`); emit(`${r} = select i1 ${both}, ptr ${strConst('int')}, ptr ${strConst('float')}`); return { v: r, t: 'ptr' };
           }
           ty(at, e);
-          const k = { int: 'int', bool: 'bool', str: 'str', arr: 'array', map: 'map', bytes: 'bytes' }[at.k] || (at.k === 'struct' || at.k === 'enum' ? at.name : null);
+          const k = { int: 'int', bool: 'bool', str: 'str', arr: 'array', map: 'map', bytes: 'bytes' }[at.k] || (at.k === 'struct' || at.k === 'enum' ? V.plainName(at.name) : null);
           if (!k) no(`kind(${V.showType(at)}) isn't native`, e);
           return { v: strConst(k), t: 'ptr' };
         }

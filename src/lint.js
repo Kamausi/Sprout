@@ -84,7 +84,7 @@
     // A file of only declarations is a library: its public functions are for others to call.
     const isLibrary = prog.body.every(s => ['Fn', 'Struct', 'Import', 'Extern', 'Let'].includes(s.kind));
     block(prog.body, [new Set()]);
-    for (const s of prog.body) if (s.kind === 'Import' && importUses.get(s.name) === 0)
+    for (const s of prog.body) if (s.kind === 'Import' && importUses.get(s.name) === 0 && !(prog.typesFrom && prog.typesFrom.has(s.name)))
       warn('unused-import', s, `'${s.name}' is imported but never used`, `remove \`import ${s.name}\``, s.name);
     for (const d of decls) {
       const r = reads.get(d.rec) || 0, w = writes.get(d.rec) || 0;

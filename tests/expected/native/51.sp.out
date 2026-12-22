@@ -1,0 +1,9 @@
+Line{from: "Oslo", to: "Rome"} 2.0 Line{slope: 2, start: 0, r: 1}
+Line{slope: 3.5, start: 0, r: 1} 1.5 false
+Both{mine: [Line{from: "Oslo", to: "Rome"}], theirs: [Line{slope: 1.5, start: 0, r: 1}, Line{slope: 0.5, start: 2, r: 1}], named: {"one": Matrix{rows: 1, cols: 1, data: [1]}}}
+Line Line Line [Matrix]
+-1 0 Matrix{name: "mine"}
+[Line{slope: 3.5, start: 0, r: 1}, Line{slope: 3.5, start: 0, r: 1}] [Line{from: "Oslo", to: "Rome"}, Line{from: "Oslo", to: "Rome"}]
+Line{slope: 8, start: 1, r: 1} true
+true
+[exit 0]

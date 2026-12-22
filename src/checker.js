@@ -15,7 +15,7 @@
   const T = (k, extra) => ({ k, ...extra });
   const BYTES = T('bytes'), FILE = T('file'), MAP = T('map'), PTR = T('ptr');
   const ANY = T('any'), INT = T('int'), FLOAT = T('float'), BOOL = T('bool'), STR = T('str'), VOID = T('void');
-  const show = (t) => !t ? '?' : t.k === 'arr' ? `[${show(t.of)}]` : t.k === 'struct' || t.k === 'enum' ? t.name
+  const show = (t) => !t ? '?' : t.k === 'arr' ? `[${show(t.of)}]` : t.k === 'struct' || t.k === 'enum' ? V.fullName(t.name)
     : t.k === 'map' && t.of && t.of.k !== 'any' ? `map[${show(t.of)}]`
     : t.k === 'fn' ? `fn(${t.params.map(show).join(', ')}) -> ${show(t.ret)}` : t.k;
   const isNum = (t) => t.k === 'int' || t.k === 'float';

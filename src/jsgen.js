@@ -79,17 +79,18 @@ const $eq = (a, b) => {
   if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && $eq(v, b.get(k)));
   if (a && b && typeof a === 'object' && a.$s && a.$s === b.$s && a.$v === b.$v) return Object.keys(a).every(k => k[0] === '$' || $eq(a[k], b[k]));
   return false; };
+const $nm = (s) => { const i = s.indexOf('$'); return i < 0 ? s : s.slice(0, i); };   // see src/names.js
 const $isv = (v, e, c) => v !== null && typeof v === 'object' && v.$s === e && v.$v === c;
 const $iter = (x) => x instanceof Map ? x.keys() : x;
 const $kind = (v) => v === null || v === undefined ? 'null' : typeof v === 'string' ? 'str' : typeof v === 'boolean' ? 'bool'
   : typeof v === 'number' ? (Number.isInteger(v) ? 'int' : 'float') : Array.isArray(v) ? 'array' : v instanceof Map ? 'map'
-  : v instanceof Uint8Array ? 'bytes' : typeof v === 'function' ? 'fn' : v.$s ? v.$s : 'object';
+  : v instanceof Uint8Array ? 'bytes' : typeof v === 'function' ? 'fn' : v.$s ? $nm(v.$s) : 'object';
 const $show = (v) => v === null ? 'null' : v instanceof Map ? '{' + [...v].map(([k, x]) => JSON.stringify(k) + ': ' + $showIn(x)).join(', ') + '}'
   : v instanceof Uint8Array ? 'bytes[' + Array.from(v.subarray(0, 16)).join(', ') + (v.length > 16 ? ', … ' + v.length + ' total' : '') + ']'
   : v && v.$file ? '<file ' + v.$file + '>'
   : Array.isArray(v) ? '[' + v.map($showIn).join(', ') + ']'
-  : v && typeof v === 'object' && v.$v !== undefined ? v.$s + '.' + v.$v + (Object.keys(v).some(k => k[0] !== '$') ? '(' + Object.keys(v).filter(k => k[0] !== '$').map(k => k + ': ' + $showIn(v[k])).join(', ') + ')' : '')
-  : v && typeof v === 'object' && v.$s ? v.$s + '{' + Object.keys(v).filter(k => k[0] !== '$').map(k => k + ': ' + $showIn(v[k])).join(', ') + '}'
+  : v && typeof v === 'object' && v.$v !== undefined ? $nm(v.$s) + '.' + v.$v + (Object.keys(v).some(k => k[0] !== '$') ? '(' + Object.keys(v).filter(k => k[0] !== '$').map(k => k + ': ' + $showIn(v[k])).join(', ') + ')' : '')
+  : v && typeof v === 'object' && v.$s ? $nm(v.$s) + '{' + Object.keys(v).filter(k => k[0] !== '$').map(k => k + ': ' + $showIn(v[k])).join(', ') + '}'
   : typeof v === 'function' ? '<fn>' : v === undefined ? 'void' : String(v);
 const $showIn = (v) => typeof v === 'string' ? JSON.stringify(v) : $show(v);
 const $showf = (v) => Number.isInteger(v) ? v.toFixed(1) : String(v);

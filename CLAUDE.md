@@ -12,10 +12,11 @@ A programming language that aims to end the "two-language problem": as quick to 
 
 ## How it fits together
 
-One source file goes lexer → parser → checker, then to a backend. All backends must print exactly the same thing.
+One source file goes lexer → parser → names → checker, then to a backend. All backends must print exactly the same thing.
 
 | File | What it does |
 |---|---|
+| `src/names.js` | Which struct or enum a name means. Where two files share a name, a module's type becomes `Point$shapes` inside the compiler; show users `V.plainName` or `V.fullName` |
 | `src/checker.js` | Types and effects; `BUILTINS`; `stuckVars` (finds loops that can't end) |
 | `src/jsgen.js` | JavaScript backend. Handles every program, and is the reference for the others (but it has had bugs of its own) |
 | `src/wasm.js` | WebAssembly for typed functions. Unsupported functions stay on JavaScript (`Skip`); an int beyond 2^53, or a contract that doesn't hold, reruns the call on JavaScript (`bail`), which reports it |
