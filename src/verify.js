@@ -16,11 +16,16 @@
 // <fails> function) carry no obligations, since ensures describes successful returns.
 // Proofs are partial correctness: they don't show that loops terminate.
 //
-// The verifiable fragment is int and bool code plus arrays of ints: arithmetic, comparisons,
-// if/else, while/for loops, calls, asserts, `xs[i]`, `len`, `push`, `pop`, `array(n, v)` and
-// `for x in xs`. Specs can say `forall i in lo..hi: ...`, `exists i in lo..hi: ...` and
-// `old(e)` (e as it was when the function started). Anything else (strings, maps, floats,
-// structs, try) makes the function "not verified yet", and its contracts stay runtime checks.
+// The verifiable fragment is ints, bools, floats, structs of those, and arrays of any of them:
+// arithmetic, comparisons, if/else, while/for loops, calls, inout, asserts, `xs[i]`, `len`,
+// `push`, `pop`, `sort`, `array(n, v)`, `for x in xs`, `or` and `try`. Specs can say
+// `forall i in lo..hi: ...`, `exists i in lo..hi: ...` and `old(e)` (e as it was when the
+// function started). Anything else (maps, enums, function values) makes the function "not
+// verified yet", and its contracts stay runtime checks. Strings are passed over when nothing
+// can go wrong in them. Nothing is ever skipped that could write, fail or break a contract.
+//
+// Floats are in src/floatfacts.js. A struct is a value: { s: name, f: { field: term or struct } },
+// with null for a field the prover can't follow. An array of structs is one array per field.
 //
 // Arrays are references, as in the language: `var b = a` shares, and a callee can change
 // the caller's array. The verifier keeps a symbolic heap: reads fold over the writes made so
@@ -30,6 +35,9 @@
 // a witness for the false case, and instances at every index the function reads. So a
 // "proven" stays sound; a counterexample that leans on a quantifier is only "possible".
 (function (V) {
+  const MAX_LEN = 2 ** 53;    // more elements than any computer can address
+  const SKIP = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'resultRec', 'calls']);
+  const calleeOf = (x) => { const r = x.callee.builtin ? null : x.callee.kind === 'Ident' ? x.callee.rec : x.callee.modRec; return r && r.kind === 'fn' && r.fn ? r.fn : null; };
   class Unsupported extends Error { constructor(msg, n) { super(msg); this.line = n && n.line; } }
   const MAX_PATHS = 4000;
 
@@ -67,8 +75,48 @@
       let paths = 0;
       const no = (msg, n) => { throw new Unsupported(msg, n); };
       const isIntLike = (t) => t && (t.k === 'int' || t.k === 'bool');
-      const isArr = (t) => t && t.k === 'arr' && t.of && t.of.k === 'int';
-      const notArr = (t, n, what) => no(`${what} is ${V.showType(t)}; only int, bool and [int] are verifiable yet`, n);
+      const structs = prog.structs || new Map();
+      const isStruct = (t) => !!t && t.k === 'struct' && structs.has(t.name);
+      const isScalar = (t) => isIntLike(t) || (!!t && t.k === 'float');
+      const isArr = (t) => !!t && t.k === 'arr' && isVal(t.of);
+      const isVal = (t) => isScalar(t) || isArr(t) || isStruct(t);
+      const notArr = (t, n, what) => no(`${what} is ${V.showType(t)}; only int, bool, float, structs and arrays of them are verifiable yet`, n);
+      const fieldsOf = (t) => structs.get(t.name).fields;
+
+      // ---- floats: the numbers this function and the contracts it relies on mention
+      const F = (() => {
+        const fs = new Set(), is = new Set();
+        const walk = (x) => {
+          if (!x || typeof x !== 'object') return;
+          if (Array.isArray(x)) { x.forEach(walk); return; }
+          if (x.kind === 'Num') { if (x.isFloat) { const v = Number(x.value); if (v === v) fs.add(v); } else { try { is.add(BigInt(x.raw || x.value)); } catch (e) { /* not a plain int */ } } }
+          if (x.kind === 'Call') { const g = calleeOf(x); if (g) { walk(g.requires); walk(g.ensures); } }
+          for (const k in x) if (!SKIP.has(k)) walk(x[k]);
+        };
+        walk([f.requires, f.ensures, f.decreases, f.body]);
+        return V.floatFacts(declare, sym, [...fs], [...is]);
+      })();
+
+      // ---- values: a term, or a struct of values
+      const isObj = (v) => v !== null && typeof v === 'object';
+      const zip = (a, b, fn) => (a === null || b === null ? null : isObj(a) ? { s: a.s, f: Object.fromEntries(Object.keys(a.f).map((k) => [k, zip(a.f[k], b.f[k], fn)])) } : fn(a, b));
+      const ite = (c, a, b) => zip(a, b, (x, y) => (x === y ? x : `(ite ${c} ${x} ${y})`));
+      const same = (a, b) => (a === b ? true : isObj(a) && isObj(b) ? Object.keys(a.f).every((k) => same(a.f[k], b.f[k])) : false);
+      const leaves = (v, t, name = '', out = []) => {     // [[name, term, type]], without what can't be followed
+        if (v === null || v === undefined) return out;
+        if (isObj(v)) { for (const fl of fieldsOf(t)) leaves(v.f[fl.name], fl.type, name + '.' + fl.name, out); } else out.push([name, v, t]);
+        return out;
+      };
+      // an unknown value of a type; `start`: it came from the caller, before anything here was made
+      function unknown(t, name, st, start) {
+        if (!isVal(t)) return null;
+        if (isStruct(t)) return { s: t.name, f: Object.fromEntries(fieldsOf(t).map((fl) => [fl.name, unknown(fl.type, name + '.' + fl.name, st, start)])) };
+        if (t.k === 'float') return F.fresh(name);
+        const v = declare(sym(name), t.k === 'bool' ? 'Bool' : 'Int');
+        if (t.k === 'int') st.pc.push(inRange(v)); else if (start && t.k === 'arr') st.pc.push(`(<= ${v} 0)`);   // any of the caller's arrays may be the same one
+        return v;
+      }
+      const hidden = (v, t) => (v === null ? holdsArrays(t) : isObj(v) ? fieldsOf(t).some((fl) => hidden(v.f[fl.name], fl.type)) : false);
 
       // ---- the heap: epochs say what the arrays held before the writes listed in a heap state
       // { kind: 'start' } | { kind: 'havoc', prev, W: ref terms or null for every array, guard }
@@ -85,9 +133,20 @@
       const anyEq = (r, W) => { if (W.includes(r)) return 'true'; const parts = W.map((w) => eq(r, w)).filter((x) => x !== 'false'); return parts.length ? `(or ${parts.join(' ')})` : 'false'; };
       let watching = false;   // reads made only to show a counterexample: not instantiation points
       function app(list, key, mk) { let a = list.find((x) => x.key === key); if (!a) { a = mk(); a.key = key; list.push(a); } return a; }
-      function read(h, r, i) {
-        let t = baseRead(h.e, r, i);
-        for (const [rk, ik, vk] of h.w) {
+      // An element is found by array, index and tag: arrays of different types are never the same
+      // array, and each field of a struct has a tag of its own.
+      function readEl(h, r, i, t, tag = '') {
+        if (isStruct(t)) return { s: t.name, f: Object.fromEntries(fieldsOf(t).map((fl) => [fl.name, readEl(h, r, i, fl.type, `${tag || t.name}.${fl.name}`)])) };
+        return isVal(t) ? read(h, r, i, tag + ':' + t.k) : null;
+      }
+      function writeEl(h, r, i, t, v, tag = '') {
+        if (v === null) return;
+        if (isStruct(t)) { for (const fl of fieldsOf(t)) writeEl(h, r, i, fl.type, v.f[fl.name], `${tag || t.name}.${fl.name}`); } else h.w.push([r, i, v, tag + ':' + t.k]);
+      }
+      function read(h, r, i, tag) {
+        let t = baseRead(h.e, r, i, tag);
+        for (const [rk, ik, vk, gk] of h.w) {
+          if (gk !== tag) continue;
           const c1 = eq(r, rk), c2 = eq(i, ik);
           if (c1 === 'false' || c2 === 'false') continue;
           t = c1 === 'true' && c2 === 'true' ? vk : `(ite (and ${c1} ${c2}) ${vk} ${t})`;
@@ -99,16 +158,16 @@
         for (const [rk, nk] of h.l) { const c = eq(r, rk); if (c === 'false') continue; t = c === 'true' ? nk : `(ite ${c} ${nk} ${t})`; }
         return t;
       }
-      function baseRead(e, r, i) {
+      function baseRead(e, r, i, tag) {
         const E = epochs[e];
-        if (E.kind === 'choice') return `(ite ${E.cond} ${read(E.a, r, i)} ${read(E.b, r, i)})`;
-        if (E.kind === 'fill') return `(ite (= ${r} ${E.ref}) ${E.value} ${read(E.prev, r, i)})`;
+        if (E.kind === 'choice') return `(ite ${E.cond} ${read(E.a, r, i, tag)} ${read(E.b, r, i, tag)})`;
+        if (E.kind === 'fill') { const v = E.values.get(tag), old = read(E.prev, r, i, tag); return v === undefined ? old : `(ite (= ${r} ${E.ref}) ${v} ${old})`; }
         if (!watching) indexTerms.add(i);
-        const a = app(E.apps, r + '|' + i, () => ({ r, i, s: declare(sym('h'), 'Int') }));
+        const a = app(E.apps, r + '|' + i + '|' + tag, () => ({ r, i, tag, s: tag.endsWith(':float') ? F.fresh('h') : declare(sym('h'), tag.endsWith(':bool') ? 'Bool' : 'Int') }));
         if (E.kind === 'start') return a.s;
         const changed = E.W === null ? 'true' : anyEq(r, E.W);
-        if (changed === 'false') return read(E.prev, r, i);
-        return changed === 'true' && E.guard === 'true' ? a.s : `(ite (and ${E.guard} ${changed}) ${a.s} ${read(E.prev, r, i)})`;
+        if (changed === 'false') return read(E.prev, r, i, tag);
+        return changed === 'true' && E.guard === 'true' ? a.s : `(ite (and ${E.guard} ${changed}) ${a.s} ${read(E.prev, r, i, tag)})`;
       }
       function baseLen(e, r) {
         const E = epochs[e];
@@ -128,7 +187,7 @@
       // facts that hold everywhere, limited to what this query can reach: one value per array and
       // index, 64-bit elements, lengths >= 0, and what each forall/exists placeholder means
       function axioms(seed) {
-        const out = [];
+        const out = [], rounding = new Set();
         let text = seed;
         // definitions of division results this query mentions (their facts can mention more)
         for (let round = 0, grew = true; grew && round < 6; round++) {
@@ -137,6 +196,8 @@
         }
         for (const d of divDefs) { d.used = false; if (text.includes(d.q) || text.includes(d.r)) { decls.set(d.q, 'Int'); decls.set(d.r, 'Int'); } }
         const has = (sym) => text.includes(sym);
+        const pull = () => { for (let grew = true; grew;) { grew = false; for (const d of F.defs) if (!d.used && d.need.every(has)) { d.used = true; rounding.add(d.fact); out.push(d.fact); text += d.fact; grew = true; } } };
+        pull();
         const done = new Set();
         const cands = () => {
           const c = new Set([...indexTerms].filter((t) => has(t)));
@@ -161,22 +222,31 @@
             }
           }
         }
+        pull();
+        const n0 = out.length;
         for (const E of epochs) {
           const apps = E.apps.filter((a) => has(a.s)), lapps = E.lapps.filter((a) => has(a.s));
           for (let x = 0; x < apps.length; x++) {
-            const a = apps[x]; out.push(inRange(a.s));
+            const a = apps[x];
+            if (a.tag.endsWith(':int')) out.push(inRange(a.s));
+            // an array found inside one of the caller's arrays, before any change, is the caller's too
+            if (a.tag.endsWith(':arr') && E.kind === 'start') out.push(`(=> (<= ${a.r} 0) (<= ${a.s} 0))`);
             for (let y = 0; y < x; y++) {
-              const b = apps[y], c1 = eq(a.r, b.r), c2 = eq(a.i, b.i);
+              const b = apps[y]; if (a.tag !== b.tag) continue;
+              const c1 = eq(a.r, b.r), c2 = eq(a.i, b.i);
               if (c1 === 'false' || c2 === 'false') continue;
               out.push(`(=> (and ${c1} ${c2}) (= ${a.s} ${b.s}))`);
             }
           }
           for (let x = 0; x < lapps.length; x++) {
-            const a = lapps[x]; out.push(`(and (<= 0 ${a.s}) (<= ${a.s} ${INT_MAX}))`);
+            const a = lapps[x]; out.push(`(and (<= 0 ${a.s}) (<= ${a.s} ${MAX_LEN}))`);
             for (let y = 0; y < x; y++) { const b = lapps[y], c = eq(a.r, b.r); if (c !== 'false') out.push(`(=> ${c} (= ${a.s} ${b.s}))`); }
           }
         }
-        return out;
+        text += out.slice(n0).join(' ');
+        pull();   // floats that only these facts mention
+        for (const d of F.defs) d.used = false;
+        out.plain = out.filter((x) => !rounding.has(x)); return out;
       }
       // ---- obligations
       function oblige(kind, clause, st, phi, extra = {}) {
@@ -186,28 +256,26 @@
         report.obligations.push({
           kind, clause: clause || extra.clause || null, line: extra.line || (clause && clause.line), col: extra.col || (clause && clause.col),
           text: extra.text || (clause && clause.text), callee: extra.callee,
-          pc: [...ax, ...st.pc], phi, decls: new Map(decls), watch, quantified: quants.some((q) => ax.join(' ').includes(q.q) || phi.includes(q.q)),
+          pc: [...ax, ...st.pc], phi, decls: new Map(decls), watch, quantified: quants.some((q) => ax.join(' ').includes(q.q) || phi.includes(q.q)), plain: [...ax.plain, ...st.pc], calc: F.calc, landmarks: F.landmarks,
+          rounded: [phi, ...ax, ...st.pc].some((x) => /\|fl:(float|sum|product|quotient|rest|sqrt|log|exp|sin|cos|tan|atan2|pow|floor|round|int)\./.test(x)),
         });
       }
       function watchList(st, result) {
         const w = [];
-        for (const p of params) {
-          if (isIntLike(p.rec.type)) w.push([p.name, st.init.get(p.rec), p.rec.type.k]);
-          else if (isArr(p.rec.type) && st.init.has(p.rec)) {
-            // the array as it was passed in: its length and first few elements
-            const r = st.init.get(p.rec);
-            watching = true;
-            w.push([p.name + '.len', lenRead(heap0, r), 'int']);
-            for (let k = 0; k < 6; k++) w.push([`${p.name}.${k}`, read(heap0, r, String(k)), 'int']);
-            watching = false;
-          }
+        const show = (name, v, t) => { for (const [n, x, lt] of leaves(v, t, name)) if (isScalar(lt)) w.push([(lt.k === 'float' ? '~' : '') + n, x, lt.k]); };
+        for (const p of params) if (st.init.has(p.rec)) for (const [n, r, t] of leaves(st.init.get(p.rec), p.rec.type, p.name)) {
+          if (!isArr(t)) { show(n, r, t); continue; }
+          // the array as it was passed in: its length and first few elements
+          watching = true;
+          w.push([n + '.len', lenRead(heap0, r), 'int']);
+          if (isScalar(t.of)) for (let k = 0; k < 6; k++) show(`${n}.${k}`, readEl(heap0, r, String(k), t.of), t.of);
+          watching = false;
         }
-        if (result && f.sig && f.sig.ret && isIntLike(f.sig.ret)) w.push(['result', result, f.sig.ret.k === 'bool' ? 'bool' : 'int']);
+        if (result && f.sig && f.sig.ret && isVal(f.sig.ret)) show('result', result, f.sig.ret);
         // inside a loop the inputs alone don't pin down the failing round: show the locals too
         if (st.round) {
           const ps = new Set(params.map((p) => p.rec));
-          for (const [rec, term] of st.round) if (!ps.has(rec) && rec.name && isIntLike(rec.type) && typeof term === 'string' && !/^-?\d+$/.test(term))
-            w.push(['@' + rec.name, term, rec.type.k === 'bool' ? 'bool' : 'int']);
+          for (const [rec, term] of st.round) if (!ps.has(rec) && rec.name && isVal(rec.type) && !(typeof term === 'string' && /^-?\d+$/.test(term))) show('@' + rec.name, term, rec.type);
         }
         return w;
       }
@@ -215,16 +283,17 @@
       function clauseTerm(c, st) { const saved = curClause; curClause = c; try { return ev(c.expr, st); } finally { curClause = saved; } }
 
       // ---- expressions -> SMT terms
-      function ev(e, st) {
+      function ev(e, st, reading) {
+        if (!reading && fromOld(e) && holdsArrays(e.ty)) no('a list from old(...) can only be read with [i] or len(...) here', e);
         switch (e.kind) {
-          case 'Num': if (e.isFloat) no('floats aren\'t verifiable yet', e); return bv(e.raw || e.value);
+          case 'Num': return e.isFloat || (e.ty && e.ty.k === 'float') ? F.lit(Number(e.value)) : bv(e.raw || e.value);
           case 'Bool': return e.value ? 'true' : 'false';
           case 'Ident': {
-            if (e.constPI) no('floats aren\'t verifiable yet', e);
+            if (e.constPI) return F.lit(Math.PI);
             if (e.constInt) return bv(e.constInt);
             const rec = e.rec;
             if (!rec || rec.kind) no(`'${e.name}' as a value isn't verifiable`, e);
-            if (!isIntLike(rec.type) && !isArr(rec.type)) notArr(rec.type, e, `'${e.name}'`);
+            if (!isVal(rec.type)) notArr(rec.type, e, `'${e.name}'`);
             if (!st.env.has(rec)) no(rec.global ? `'${e.name}' is a global; only locals and parameters are verifiable yet` : `'${e.name}' isn't something the prover can follow yet`, e);
             return st.env.get(rec);
           }
@@ -232,6 +301,7 @@
             if (e.op === '-' && e.e.kind === 'Num' && !e.e.isFloat) return bv('-' + (e.e.raw || e.e.value));
             const a = ev(e.e, st);
             if (e.op === '!') return `(not ${a})`;
+            if (e.ty.k === 'float') return F.neg(a);
             return checked(`(- ${a})`, e, st, 'this negation');
           }
           case 'Bin': {
@@ -241,20 +311,23 @@
               const a = ev(e.l, st);
               const g = e.op === '&&' ? a : `(not ${a})`;
               if (st.spec) return `(${e.op === '&&' ? 'and' : 'or'} ${a} ${ev(e.r, guarded(st, g))})`;
-              const right = clone(st); right.pc.push(g); right.inOr = st.inOr;
-              right.failConds = st.failConds ? [] : null; right.undetermined = false;
-              const base = right.pc.length;
-              const b = ev(e.r, right);
-              const learned = right.pc.slice(base);
-              if (learned.length) st.pc.push(`(=> ${g} (and ${learned.join(' ')}))`);
-              if (st.failConds && right.failConds.length) st.failConds.push(`(=> ${g} (and ${right.failConds.join(' ')}))`);
-              if (right.undetermined) st.undetermined = true;
-              if (right.heap.e !== st.heap.e || right.heap.w.length !== st.heap.w.length || right.heap.l.length !== st.heap.l.length)
-                st.heap = epoch({ kind: 'choice', cond: g, a: right.heap, b: snapHeap(st.heap) });
+              const b = under(st, g, (x) => ev(e.r, x));
               return `(${e.op === '&&' ? 'and' : 'or'} ${a} ${b})`;
             }
             const lt = e.l.ty, rt = e.r.ty;
-            if (!isIntLike(lt) || !isIntLike(rt)) no(`'${e.op}' on ${V.showType(lt)} isn't verifiable yet`, e);
+            if (isScalar(lt) && isScalar(rt) && (lt.k === 'float' || rt.k === 'float')) {
+              const cmp = ['==', '!=', '<', '<=', '>', '>='].includes(e.op);
+              const side = (x) => {      // an int next to a float is converted; how one that a float can't hold compares is left open
+                const v = ev(x, st); if (x.ty.k === 'float') return v;
+                if (cmp && !(x.kind === 'Num' && Math.abs(Number(x.value)) <= 2 ** 53)) no('comparing an int with a float isn\'t verifiable yet: write float(...) around the int', x);
+                return F.fromInt(v);
+              };
+              const a = side(e.l), b = side(e.r);
+              if (cmp) return F.cmp(e.op, a, b);
+              if ('+-*/%'.includes(e.op)) return F.bin(e.op, a, b);
+              no(`'${e.op}' on floats isn't verifiable yet`, e);
+            }
+            if (!isIntLike(lt) || !isIntLike(rt)) no(`'${e.op}' on ${V.showType(isIntLike(lt) ? rt : lt)} isn't verifiable yet`, e);
             const a = ev(e.l, st), b = ev(e.r, st);
             switch (e.op) {
               case '+': return checked(`(+ ${a} ${b})`, e, st, 'this addition');
@@ -275,20 +348,32 @@
           case 'Call': return call(e, st);
           case 'Index': {
             if (!isArr(e.obj.ty)) notArr(e.obj.ty, e.obj, 'indexing');
-            const r = ev(e.obj, st), i = ev(e.idx, st), ok = inBounds(st.heap, r, i);
+            const r = held(e.obj, st), i = ev(e.idx, st), h = heapOf(e.obj, st), ok = inBounds(h, r, i);
             if (st.spec && !st.inOr) oblige('spec-index', null, st, `(=> (and ${(st.guards || []).join(' ')} true) ${ok})`, { line: e.line, col: e.col, text: 'this index', clause: curClause });
             else if (!st.spec || st.inOr) { tryFail(st, `(not ${ok})`); st.pc.push(ok); if (st.failConds) st.failConds.push(ok); }   // the success path continues in bounds
             indexTerms.add(i);
-            return read(st.heap, r, i);
+            return readEl(h, r, i, e.obj.ty.of);
           }
           case 'Array': {
             if (st.spec) no('array literals in contracts aren\'t verifiable yet', e);
             if (!isArr(e.ty) && e.items.length) notArr(e.ty, e, 'this array');
-            const vals = e.items.map((x) => ev(x, st));
+            const vals = e.items.map((x) => evAs(x, st, e.ty.of));
             const a = alloc(st);
-            vals.forEach((v, k) => st.heap.w.push([a, String(k), v]));
+            vals.forEach((v, k) => writeEl(st.heap, a, String(k), e.ty.of, v));
             st.heap.l.push([a, String(vals.length)]);
             return a;
+          }
+          case 'StructLit': {
+            if (!isStruct(e.ty)) notArr(e.ty, e, 'this');
+            const given = new Map(e.fields.map((g) => [g.name, null]));
+            for (const g of e.fields) { const t = fieldsOf(e.ty).find((x) => x.name === g.name).type; if (isVal(t)) given.set(g.name, evAs(g.value, st, t)); else pass(g.value, st); }
+            return { s: e.name, f: Object.fromEntries(fieldsOf(e.ty).map((x) => [x.name, given.get(x.name)])) };
+          }
+          case 'Field': {
+            if (!e.obj.ty || !isStruct(e.obj.ty)) no(`'.${e.name}' isn't verifiable yet`, e);
+            const v = held(e.obj, st).f[e.name];
+            if (v === null) notArr(e.ty, e, `'.${e.name}'`);
+            return v;
           }
           case 'Quant': {
             if (!st.spec) no('forall and exists only work in contracts', e);
@@ -317,14 +402,16 @@
             // when it fails (a failing call, a division by zero), the fallback.
             const left = clone(st); left.spec = st.spec; left.inOr = true; left.guards = st.guards; left.old = st.old; left.silent = st.silent; const base = left.pc.length;
             left.failConds = []; left.undetermined = false; left.tryFail = null;
-            const a = ev(e.l, left);
+            const a = evAs(e.l, left, e.ty);
             const learned = left.pc.slice(base);
-            const sort = e.ty && e.ty.k === 'bool' ? 'Bool' : e.ty && e.ty.k === 'int' ? 'Int' : no(`'or' on ${V.showType(e.ty)} isn't verifiable yet`, e);
-            const ok = declare(sym('ok'), 'Bool'), r = declare(sym('or'), sort);
+            if (!isVal(e.ty)) no(`'or' on ${V.showType(e.ty)} isn't verifiable yet`, e);
+            const ok = declare(sym('ok'), 'Bool'), r = unknown(e.ty, 'or', st);
+            const is = (v) => leaves(zip(r, v, (x, y) => `(= ${x} ${y})`), e.ty).map((x) => x[1]).join(' ');
             const changed = left.heap.e !== st.heap.e || left.heap.w.length !== st.heap.w.length || left.heap.l.length !== st.heap.l.length;
             if (changed) st.heap = epoch({ kind: 'choice', cond: ok, a: left.heap, b: snapHeap(st.heap) });   // a failure undoes its writes
-            const b = ev(e.r, st);
-            st.pc.push(`(=> ${ok} (and (= ${r} ${a}) ${learned.join(' ')} true))`, `(=> (not ${ok}) (= ${r} ${b}))`);
+            joinEnv(st, left, ok); st.allocs = left.allocs;
+            const b = under(st, `(not ${ok})`, (x) => evAs(e.r, x, e.ty));
+            st.pc.push(`(=> ${ok} (and ${is(a)} ${learned.join(' ')} true))`, `(=> (not ${ok}) (and ${is(b)} true))`);
             // when every way the left side fails is known (bounds, division by zero), it
             // succeeds exactly when none of them happens
             if (!left.undetermined) st.pc.push(`(= ${ok} (and ${left.failConds.join(' ')} true))`);
@@ -336,11 +423,57 @@
             if (e.bind || e.condFails || !e.else) no('this if-expression isn\'t verifiable yet', e);
             const one = (b) => (b.stmts.length === 1 && b.stmts[0].kind === 'ExprStmt') ? b.stmts[0].expr : no('if-expressions with statements aren\'t verifiable yet', b);
             const c = ev(e.cond, st);
-            return `(ite ${c} ${ev(one(e.then), st)} ${ev(one(e.else), st)})`;
+            if (!isVal(e.ty)) no('this if-expression isn\'t verifiable yet', e);
+            // each side happens only when the condition says so
+            const side = (b, g) => (st.spec ? evAs(one(b), guarded(st, g), e.ty) : under(st, g, (x) => evAs(one(b), x, e.ty)));
+            const a = side(e.then, c), b = side(e.else, `(not ${c})`);
+            return ite(c, a, b);
           }
         }
         return no(`${e.kind === 'Str' ? 'strings' : e.kind === 'Index' ? 'indexing' : e.kind === 'Or' ? "'or'" : e.kind} isn't verifiable yet`, e);
       }
+      // old(xs)[i] and len(old(xs)) read the list as it was. A list is known by its name here, so one that
+      // comes out of old(...) must be read right there: anywhere else it would be read as it is now.
+      const fromOld = (e) => (e.kind === 'Old' ? holdsArrays(e.expr.ty) : (e.kind === 'Field' || e.kind === 'Index') && fromOld(e.obj));
+      const heapOf = (e, st) => (fromOld(e) && st.old ? st.old.heap : st.heap);
+      const held = (e, st) => ev(e, st, true);
+      // e where a value of type t belongs: an int becomes a float
+      const evAs = (e, st, t) => { const v = ev(e, st); return t && t.k === 'float' && e.ty && e.ty.k === 'int' ? F.fromInt(v) : v; };
+      // run fn as code that happens only when g holds: what it learns, writes and fails on depends on g
+      function under(st, g, fn) {
+        const x = clone(st); x.pc.push(g); x.inOr = st.inOr; x.spec = st.spec; x.failConds = st.failConds ? [] : null; x.undetermined = false;
+        const base = x.pc.length, v = fn(x), learned = x.pc.slice(base);
+        if (learned.length) st.pc.push(`(=> ${g} (and ${learned.join(' ')}))`);
+        if (st.failConds && x.failConds.length) st.failConds.push(`(=> ${g} (and ${x.failConds.join(' ')}))`);
+        if (x.undetermined) st.undetermined = true;
+        if (x.heap.e !== st.heap.e || x.heap.w.length !== st.heap.w.length || x.heap.l.length !== st.heap.l.length)
+          st.heap = epoch({ kind: 'choice', cond: g, a: x.heap, b: snapHeap(st.heap) });
+        joinEnv(st, x, g); st.allocs = x.allocs;
+        return v;
+      }
+      const joinEnv = (st, x, g) => { for (const [rec, v] of st.env) { const w = x.env.get(rec); if (!same(v, w)) st.env.set(rec, ite(g, w, v)); } };
+      // An expression of a type the prover can't hold, such as a string. Its value isn't needed; all
+      // that matters is that it can't write, fail or break a contract. Anything else is refused.
+      function pass(e, st) {
+        if (isVal(e.ty)) { ev(e, st); return; }
+        if (e.kind === 'Str' || (e.kind === 'Ident' && e.rec && !e.rec.kind)) return;
+        if (e.kind === 'Bin' && ['+', '==', '!='].includes(e.op)) { pass(e.l, st); pass(e.r, st); return; }
+        if (e.kind === 'Field' && e.obj.ty && isStruct(e.obj.ty)) { ev(e.obj, st); return; }
+        if (e.kind === 'Call' && e.callee.builtin && ['str', 'trim', 'lower', 'upper', 'replace', 'char'].includes(e.callee.name)) { for (const a of e.args) pass(a, st); return; }
+        no(`this ${V.showType(e.ty)} isn't verifiable yet`, e);
+      }
+      // a place to store to: a local and the fields after it, or an element and the fields after it
+      function place(t) {
+        const path = []; let x = t;
+        while (x.kind === 'Field') { path.unshift(x.name); x = x.obj; }
+        return { base: x, path, root: x.kind === 'Ident' ? x.rec : null };
+      }
+      const rootOf = (n) => { const x = n && n.kind === 'Ref' ? n.e : n; return x ? place(x).root : null; };
+      const typeAt = (t, path) => path.reduce((a, k) => fieldsOf(a).find((x) => x.name === k).type, t);
+      const getAt = (v, path) => path.reduce((a, k) => (a === null ? null : a.f[k]), v);
+      const setAt = (v, path, x) => (path.length ? { s: v.s, f: { ...v.f, [path[0]]: setAt(v.f[path[0]], path.slice(1), x) } } : x);
+      const holdsArrays = (t, seen = new Set()) => !!t && (['arr', 'map', 'any', 'bytes', 'fn'].includes(t.k) || (t.k === 'enum') || (isStruct(t) && !seen.has(t.name) && (seen.add(t.name), fieldsOf(t).some((x) => holdsArrays(x.type, seen)))));
+
       // An executed arithmetic result must fit in 64 bits; contracts use exact integers.
       function checked(t, e, st, what) {
         if (!st.spec) oblige('overflow', null, st, inRange(t), { line: e.line, col: e.col, text: what });
@@ -355,7 +488,7 @@
       function alloc(st) {
         const a = declare(sym('arr'), 'Int');
         st.pc.push(`(> ${a} 0)`);
-        const others = new Set([...[...st.env].filter(([rec]) => isArr(rec.type)).map(([, t]) => t), ...(st.allocs || [])]);
+        const others = new Set([...[...st.env].flatMap(([rec, v]) => leaves(v, rec.type)).filter((x) => isArr(x[2])).map((x) => x[1]), ...(st.allocs || [])]);
         for (const t of others) { st.pc.push(`(distinct ${a} ${t})`); apart.add(a + ' ' + t); apart.add(t + ' ' + a); }
         (st.allocs = st.allocs || []).push(a);
         return a;
@@ -367,22 +500,25 @@
         if (freshMemo.has(g)) return freshMemo.get(g);
         freshMemo.set(g, false);
         const fresh = new Set(), spoiled = new Set(); let ok = true;
-        const isFreshExpr = (x) => x && (x.kind === 'Array' || (x.kind === 'Call' && x.callee.builtin && x.callee.name === 'array'));
+        if (isStruct(g.sig.ret) && (leaves(unknown(g.sig.ret, 'x', { pc: [] }), g.sig.ret).filter((x) => isArr(x[2])).length > 1)) return false;   // two fields could be one array
+        const isFreshExpr = (x) => !!x && (x.kind === 'Array' || (x.kind === 'Call' && ((x.callee.builtin && x.callee.name === 'array') || (!!calleeOf(x) && returnsFresh(calleeOf(x))))) ||
+          (x.kind === 'StructLit' && x.fields.every((y) => !holdsArrays(y.value.ty) || good(y.value))));
+        const good = (x) => isFreshExpr(x) || (!!x && x.kind === 'Ident' && !!x.rec && fresh.has(x.rec) && !spoiled.has(x.rec));
         (function walk(x) {
           if (!x || typeof x !== 'object') return;
           if (Array.isArray(x)) { x.forEach(walk); return; }
           if (x.kind === 'Fn' || x.kind === 'Lambda') return;
           if (x.kind === 'Let' && x.rec) { if (isFreshExpr(x.value)) fresh.add(x.rec); }
-          if (x.kind === 'Assign' && x.target.kind === 'Ident' && x.target.rec && !isFreshExpr(x.value)) spoiled.add(x.target.rec);
-          for (const key in x) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'resultRec'].includes(key)) walk(x[key]);
+          if (x.kind === 'Assign' && holdsArrays(x.target.ty || (x.target.rec && x.target.rec.type)) && rootOf(x.target) && !isFreshExpr(x.value)) spoiled.add(rootOf(x.target));
+          if (x.kind === 'Ref' && rootOf(x)) spoiled.add(rootOf(x));
+          for (const key in x) if (!SKIP.has(key)) walk(x[key]);
         })(g.body);
-        const good = (x) => isFreshExpr(x) || (x && x.kind === 'Ident' && x.rec && fresh.has(x.rec) && !spoiled.has(x.rec));
         (function rets(x) {
           if (!x || typeof x !== 'object') return;
           if (Array.isArray(x)) { x.forEach(rets); return; }
           if (x.kind === 'Fn' || x.kind === 'Lambda') return;
           if (x.kind === 'Return' && !good(x.value)) ok = false;
-          for (const key in x) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'resultRec'].includes(key)) rets(x[key]);
+          for (const key in x) if (!SKIP.has(key)) rets(x[key]);
         })(g.body);
         const ss = g.body.stmts, last = ss[ss.length - 1];
         if (!last || last.kind !== 'ExprStmt' || !good(last.expr)) { if (!(last && last.kind === 'Return')) ok = false; }
@@ -397,26 +533,34 @@
         let w = 'none';
         const fresh = new Set();  // locals that only ever hold new arrays
         const params = new Set(g.params.map((p) => p.rec));
-        const target = (n) => { if (!n || n.kind !== 'Ident' || !n.rec) return 'all'; if (params.has(n.rec)) return 'args'; if (fresh.has(n.rec)) return 'none'; return 'all'; };
+        const spoiled = new Set();
+        const target = (n) => { const r = rootOf(n); if (!r || spoiled.has(r)) return 'all'; if (params.has(r)) return 'args'; if (fresh.has(r)) return 'none'; return 'all'; };
+        const isNew = (v) => !!v && (v.kind === 'Array' || (v.kind === 'Call' && ((v.callee.builtin && v.callee.name === 'array') || (!!calleeOf(v) && returnsFresh(calleeOf(v))))));
         const join = (x) => { if (x === 'all' || w === 'all') w = 'all'; else if (x === 'args') w = 'args'; };
+        // a local or an inout parameter that's given some other array stands for that one from then on
+        (function walk(x) {
+          if (!x || typeof x !== 'object') return;
+          if (Array.isArray(x)) { x.forEach(walk); return; }
+          if (x.kind === 'Assign' && rootOf(x.target) && holdsArrays(x.target.ty || (x.target.rec && x.target.rec.type)) && !isNew(x.value)) spoiled.add(rootOf(x.target));
+          if (x.kind === 'Ref' && rootOf(x) && holdsArrays(rootOf(x).type)) spoiled.add(rootOf(x));
+          for (const key in x) if (!SKIP.has(key)) walk(x[key]);
+        })(g.body);
         (function walk(x) {
           if (!x || typeof x !== 'object') return;
           if (Array.isArray(x)) { x.forEach(walk); return; }
           if (x.kind === 'Fn' || x.kind === 'Lambda') return;
-          if (x.kind === 'Let' && x.value && x.value.kind === 'Array' && x.rec) fresh.add(x.rec);
-          if (x.kind === 'Let' && x.value && x.value.kind === 'Call' && x.value.callee.builtin && x.value.callee.name === 'array' && x.rec) fresh.add(x.rec);
-          if (x.kind === 'Assign' && x.target.kind === 'Index') join(target(x.target.obj));
-          if (x.kind === 'Assign' && x.target.kind === 'Ident' && x.target.rec && fresh.has(x.target.rec) && !(x.value.kind === 'Array')) fresh.delete(x.target.rec);
+          if (x.kind === 'Let' && x.rec && isNew(x.value)) fresh.add(x.rec);
+          if (x.kind === 'Assign' && place(x.target).base.kind === 'Index') join(target(place(x.target).base.obj));
           if (x.kind === 'For' && x.byRef) join(target(x.iter));
           if (x.kind === 'Call') {
             if (x.callee.builtin) { const b = V.BUILTINS[x.callee.name]; if (b && b[2].includes('mut')) join(target(x.args[0])); }
             else {
               const rec = x.callee.kind === 'Ident' ? x.callee.rec : x.callee.modRec;
               if (!rec || !rec.fn || rec.kind !== 'fn') join('all');
-              else { const k = writes(rec.fn); if (k === 'all') join('all'); else if (k === 'args') for (const a of x.args) if (a.ty && a.ty.k === 'arr') join(target(a)); }
+              else { const k = writes(rec.fn); if (k === 'all') join('all'); else if (k === 'args') for (const a of x.args) if (holdsArrays(a.ty || (a.e && a.e.ty))) join(target(a)); }
             }
           }
-          for (const key in x) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'resultRec'].includes(key)) walk(x[key]);
+          for (const key in x) if (!SKIP.has(key)) walk(x[key]);
         })(g.body);
         writesMemo.set(g, w);
         return w;
@@ -429,26 +573,44 @@
             const a = ev(e.args[0], st), b = ev(e.args[1], st);
             return `(ite (${n === 'min' ? '<' : '>'} ${a} ${b}) ${a} ${b})`;
           }
-          if (n === 'len' && isArr(e.args[0].ty)) return lenRead(st.heap, ev(e.args[0], st));
+          const fl = (k) => evAs(e.args[k], st, { k: 'float' });
+          if (n === 'min' || n === 'max') { const a = fl(0), b = fl(1); return F.pick(n, a, b); }
+          if (n === 'float' && isScalar(e.args[0].ty) && e.args[0].ty.k !== 'bool') return fl(0);
+          if (n === 'int' && e.args[0].ty.k === 'int') return ev(e.args[0], st);
+          if ((n === 'floor' || n === 'round' || n === 'int') && isScalar(e.args[0].ty) && e.args[0].ty.k !== 'bool') {
+            const x = fl(0), r = F.toInt(x, n);
+            if (!st.spec) { oblige('overflow', null, st, F.fits(x), { line: e.line, col: e.col, text: `this ${n}(...)` }); st.pc.push(F.fits(x)); }
+            return r;
+          }
+          if (['sqrt', 'abs', 'sin', 'cos', 'tan', 'exp', 'log'].includes(n)) return F.fn(n, fl(0));
+          if (n === 'atan2' || n === 'pow') { const a = fl(0), b = fl(1), r = F.fresh(n); F.calc.set(r, [n, a, b]); return r; }
+          if (n === 'random' && !st.spec) { const r = F.fresh(n); st.pc.push(F.cmp('<=', F.lit(0), r), F.cmp('<', r, F.lit(1))); return r; }
+          if (n === 'now' && !st.spec) { const r = F.fresh(n); st.pc.push(F.ok(r)); return r; }
+          if (n === 'sort' && isArr(e.args[0].ty)) {
+            if (st.spec) no('sort in a contract', e);
+            st.heap = epoch({ kind: 'havoc', prev: st.heap, W: [ev(e.args[0], st)], WL: [], guard: 'true' });    // the same elements in some order
+            return 'true';
+          }
+          if (n === 'len' && isArr(e.args[0].ty)) { const r = held(e.args[0], st); return lenRead(heapOf(e.args[0], st), r); }
           if (n === 'push' && isArr(e.args[0].ty)) {
             if (st.spec) no('push in a contract', e);
-            const r = ev(e.args[0], st), v = ev(e.args[1], st), k = lenRead(st.heap, r);
-            st.heap.w.push([r, k, v]); st.heap.l.push([r, `(+ ${k} 1)`]);
+            const el = e.args[0].ty.of, r = ev(e.args[0], st), v = evAs(e.args[1], st, el), k = lenRead(st.heap, r);
+            writeEl(st.heap, r, k, el, v); st.heap.l.push([r, `(+ ${k} 1)`]);
             return 'true';
           }
           if (n === 'pop' && isArr(e.args[0].ty)) {
             if (st.spec) no('pop in a contract', e);
             const r = ev(e.args[0], st), k = lenRead(st.heap, r);
             tryFail(st, `(<= ${k} 0)`); st.pc.push(`(> ${k} 0)`); if (st.failConds) st.failConds.push(`(> ${k} 0)`);   // popping an empty array fails
-            const v = declare(sym('pop'), 'Int'); st.pc.push(`(= ${v} ${read(st.heap, r, `(- ${k} 1)`)})`);
+            const v = named(readEl(st.heap, r, `(- ${k} 1)`, e.args[0].ty.of), e.args[0].ty.of, 'pop', st);
             st.heap.l.push([r, `(- ${k} 1)`]);
             return v;
           }
           if (n === 'array' && isArr(e.ty)) {
             if (st.spec) no('array(...) in a contract', e);
-            const k = ev(e.args[0], st), v = ev(e.args[1], st);
-            const a = alloc(st);
-            const hv = epoch({ kind: 'fill', prev: st.heap, ref: a, value: v });
+            const k = ev(e.args[0], st), v = evAs(e.args[1], st, e.ty.of);
+            const a = alloc(st), all = { w: [] }; writeEl(all, a, '0', e.ty.of, v);
+            const hv = epoch({ kind: 'fill', prev: st.heap, ref: a, values: new Map(all.w.map((x) => [x[3], x[2]])) });
             st.heap = hv; st.heap.l.push([a, `(ite (< ${k} 0) 0 ${k})`]);
             return a;
           }
@@ -457,14 +619,24 @@
         const rec = e.callee.kind === 'Ident' ? e.callee.rec : e.callee.modRec;
         if (!rec || !rec.fn || rec.kind !== 'fn') no('only direct calls are verifiable', e);
         const g = rec.fn;
-        if (!isIntLike(g.sig.ret) && g.sig.ret.k !== 'void' && !isArr(g.sig.ret)) notArr(g.sig.ret, e, `'${g.name}' returns a value that`);
-        const args = e.args.map((a, i) => { if (!isIntLike(g.params[i].type) && !isArr(g.params[i].type)) notArr(g.params[i].type, a, `'${g.name}' takes a value that`); return ev(a, st); });
+        if (!isVal(g.sig.ret) && g.sig.ret.k !== 'void') notArr(g.sig.ret, e, `'${g.name}' returns a value that`);
+        const outs = [];     // inout: what the callee may leave in the caller's variables
+        const args = e.args.map((a, i) => {
+          const t = g.params[i].type;
+          if (!isVal(t)) { if (t.k !== 'str') notArr(t, a, `'${g.name}' takes a value that`); pass(a, st); return null; }
+          if (a.kind !== 'Ref') return evAs(a, st, t);
+          const to = place(a.e);
+          if (!to.root || !st.env.has(to.root)) no('an inout argument that isn\'t a local isn\'t verifiable yet', a);
+          if (outs.some((o) => o.root === to.root)) no('two inout arguments from one variable aren\'t verifiable yet', a);
+          outs.push({ ...to, i, t }); return ev(a.e, st);
+        });
+        if (st.spec && outs.length) no('inout in a contract', e);
         if (st.spec && writes(g) !== 'none') no(`'${g.name}' changes arrays, so it can't be used in a contract`, e);
         if (st.failConds && (g.sig.effects || []).includes('fails')) st.undetermined = true;
         if ((g.sig.effects || []).includes('fails')) tryFail(st, 'true');
         // substitute parameters in the callee's clauses
         const pre = snapHeap(st.heap);
-        const sub = { env: new Map(g.params.map((p, i) => [p.rec, args[i]])), pc: st.pc, init: st.init, spec: true, heap: st.heap, silent: true };
+        const sub = { env: new Map(g.params.map((p, i) => [p.rec, args[i]]).filter((x) => x[1] !== null)), pc: st.pc, init: st.init, spec: true, heap: st.heap, silent: true };
         if (!isMain && g === f) {
           const dec = (f.decreases || [])[0];
           if (!dec) { if (!report.endless.some((x) => x.rec)) report.endless.push({ rec: true, why: `'${f.name}' calls itself and has no decreases clause` }); }
@@ -478,14 +650,18 @@
         // the callee may change the arrays it was given (or, for 'all', any array)
         const wk = st.spec ? 'none' : writes(g);
         if (wk !== 'none') {
-          const W = wk === 'all' ? null : g.params.map((p, i) => (isArr(p.type) ? args[i] : null)).filter(Boolean);
+          const W = wk === 'all' || g.params.some((p, i) => hidden(args[i], p.type)) ? null : g.params.flatMap((p, i) => leaves(args[i], p.type)).filter((x) => isArr(x[2])).map((x) => x[1]);
           st.heap = epoch({ kind: 'havoc', prev: st.heap, W, guard: 'true' });
         }
         const post = { ...sub, heap: st.heap, old: { env: sub.env, heap: pre } };
+        for (const o of outs) {
+          const v = unknown(o.t, g.params[o.i].name, st);
+          post.env = new Map(post.env).set(g.params[o.i].rec, v); st.env.set(o.root, setAt(st.env.get(o.root), o.path, v));
+        }
         if (g.sig.ret.k === 'void') { for (const c of g.ensures || []) st.pc.push(ev(c.expr, post)); return 'true'; }
-        const r = isArr(g.sig.ret) && !st.spec && returnsFresh(g) ? alloc(st) : declare(sym(`${g.name}.result`), g.sig.ret.k === 'bool' ? 'Bool' : 'Int');
-        if (g.sig.ret.k === 'int') st.pc.push(inRange(r));
-        if (g.resultRec) post.env = new Map(sub.env).set(g.resultRec, r);
+        let r = unknown(g.sig.ret, `${g.name}.result`, st);
+        if (!st.spec && holdsArrays(g.sig.ret) && returnsFresh(g)) { const own = (v, t) => (v === null ? null : isObj(v) ? { s: v.s, f: Object.fromEntries(fieldsOf(t).map((x) => [x.name, own(v.f[x.name], x.type)])) } : isArr(t) ? alloc(st) : v); r = own(r, g.sig.ret); }
+        if (g.resultRec) post.env = new Map(post.env).set(g.resultRec, r);
         for (const c of g.ensures || []) st.pc.push(ev(c.expr, post));
         if (!(g.ensures || []).length && !report.notes.some(x => x.includes(`'${g.name}'`)))
           report.notes.push(`calls '${g.name}', which has no ensures, so the prover knows nothing about its result`);
@@ -494,7 +670,15 @@
 
       // ---- statements, in continuation-passing style so every path is followed
       const clone = (st) => ({ env: new Map(st.env), pc: st.pc.slice(), init: st.init, heap: snapHeap(st.heap), allocs: (st.allocs || []).slice(), old: st.old, tryFail: st.tryFail, tryBase: st.tryBase, round: st.round });
-      const fresh = (rec) => { const n = declare(sym(rec.name), rec.type.k === 'bool' ? 'Bool' : 'Int'); return n; };
+      // a named value gets symbols of its own, so products of it stay products of one thing
+      const named = (v, t, name, st) => {
+        if (v === null) return null;
+        if (isObj(v)) return { s: v.s, f: Object.fromEntries(fieldsOf(t).map((x) => [x.name, named(v.f[x.name], x.type, name + '.' + x.name, st)])) };
+        if (t.k === 'arr' || /^\|[^|]+\|$/.test(v) || /^(\(- )?\d+\)?$/.test(v) || v === 'true' || v === 'false') return v;
+        // (a float's symbol would lose what's known about how it was made)
+        if (t.k === 'float') return v;
+        const n = declare(sym(name), t.k === 'bool' ? 'Bool' : 'Int'); st.pc.push(`(= ${n} ${v})`); return n;
+      };
 
       function block(stmts, i, st, k) {
         if (++paths > MAX_PATHS) no('too many paths to explore', f);
@@ -504,44 +688,36 @@
         switch (s.kind) {
           case 'Fn': case 'Struct': case 'Extern': case 'Import': return rest(st);
           case 'Let': {
-            if (isArr(s.rec.type)) { st.env.set(s.rec, ev(s.value, st)); return rest(st); }
-            if (!isIntLike(s.rec.type)) {
-              if (mentions(s.value, ['Bin'], ['/', '%'])) no(`'${s.name}' is ${V.showType(s.rec.type)}; only int and bool are verifiable yet`, s);
-              return rest(st);            // a non-numeric local the proof never needs
-            }
-            // a named value gets a symbol of its own, so products of it stay products of one thing
-            let t = ev(s.value, st);
-            if (!/^\|[^|]+\|$/.test(t) && !/^(\(- )?\d+\)?$/.test(t) && t !== 'true' && t !== 'false') {
-              const v = declare(sym(s.name), s.rec.type.k === 'bool' ? 'Bool' : 'Int');
-              st.pc.push(`(= ${v} ${t})`); t = v;
-            }
-            st.env.set(s.rec, t); return rest(st);
+            if (!isVal(s.rec.type)) { pass(s.value, st); return rest(st); }
+            st.env.set(s.rec, named(evAs(s.value, st, s.rec.type), s.rec.type, s.name, st)); return rest(st);
           }
           case 'Assign': {
-            if (s.target.kind === 'Index') {
-              const t = s.target;
-              if (!isArr(t.obj.ty)) notArr(t.obj.ty, t.obj, 'this write');
-              const r = ev(t.obj, st), i = ev(t.idx, st);
-              tryFail(st, `(not ${inBounds(st.heap, r, i)})`);
-              st.pc.push(inBounds(st.heap, r, i));          // writing out of bounds fails
-              const v = ev(s.value, st);
-              const cur = read(st.heap, r, i);
-              const what = { '+=': 'this addition', '-=': 'this subtraction', '*=': 'this multiplication' }[s.op];
-              const nv = s.op === '=' ? v : checked(`(${{ '+=': '+', '-=': '-', '*=': '*' }[s.op]} ${cur} ${v})`, s, st, what);
-              indexTerms.add(i);
-              st.heap.w.push([r, i, nv]);
-              return rest(st);
+            // the target and index first, then the value, then the bounds check and the store
+            const to = place(s.target), at = to.base.kind === 'Index' ? to.base : null;
+            if (!at && !to.root) no('this assignment isn\'t verifiable yet', s);
+            if (at && !isArr(at.obj.ty)) notArr(at.obj.ty, at.obj, 'this write');
+            if (!at && !st.env.has(to.root)) {
+              if (isVal(to.root.type) || to.root.global) no(`'${to.root.name}' is a global; only locals are verifiable yet`, s);
+              if (to.path.length) no('this assignment isn\'t verifiable yet', s);
+              pass(s.value, st); return rest(st);
             }
-            if (s.target.kind !== 'Ident') no('writes to fields aren\'t verifiable yet', s);
-            const rec = s.target.rec;
-            if (!st.env.has(rec)) no(`'${rec.name}' is a global; only locals are verifiable yet`, s);
-            const v = ev(s.value, st), cur = st.env.get(rec);
-            const what = { '+=': 'this addition', '-=': 'this subtraction', '*=': 'this multiplication' }[s.op];
-            st.env.set(rec, s.op === '=' ? v : checked(`(${{ '+=': '+', '-=': '-', '*=': '*' }[s.op]} ${cur} ${v})`, s, st, what));
+            const whole = at ? at.obj.ty.of : to.root.type, t = typeAt(whole, to.path);
+            const r = at ? ev(at.obj, st) : null, i = at ? ev(at.idx, st) : null;
+            if (!isVal(t)) { pass(s.value, st); if (at) { const ok = inBounds(st.heap, r, i); tryFail(st, `(not ${ok})`); st.pc.push(ok); } return rest(st); }
+            const heapWas = st.heap, writesWas = st.heap.w.length + st.heap.l.length, envWas = new Map(st.env);
+            const v = evAs(s.value, st, t);
+            if (s.op !== '=' && (st.heap !== heapWas || st.heap.w.length + st.heap.l.length !== writesWas || [...envWas].some(([k, x]) => !same(x, st.env.get(k))))) no('a value that changes things while it is being added isn\'t verifiable yet', s);
+            if (at) { const ok = inBounds(st.heap, r, i); tryFail(st, `(not ${ok})`); st.pc.push(ok); indexTerms.add(i); }      // writing out of bounds fails
+            const old = at ? readEl(st.heap, r, i, whole) : st.env.get(to.root), cur = getAt(old, to.path);
+            const sign = s.op[0], what = { '+': 'this addition', '-': 'this subtraction', '*': 'this multiplication' }[sign];
+            if (s.op !== '=' && !(isScalar(t) && t.k !== 'bool' && (what || (t.k === 'float' && sign === '/')))) no(`'${s.op}' isn't verifiable yet`, s);
+            const nv = s.op === '=' ? v : t.k === 'float' ? F.bin(sign, cur, v) : checked(`(${sign} ${cur} ${v})`, s, st, what);
+            const next = setAt(old, to.path, nv);
+            if (at) writeEl(st.heap, r, i, whole, next); else st.env.set(to.root, next);
             return rest(st);
           }
           case 'Return': {
-            const v = s.value ? ev(s.value, st) : null;
+            const v = s.value ? evAs(s.value, st, f.sig && f.sig.ret) : null;
             ensures(st, v); return;
           }
           case 'Fail': tryFail(st, 'true'); return;            // a failing path promises nothing
@@ -560,7 +736,7 @@
           // the then-branch knows the condition succeeded (and was true); the else-branch knows nothing
           const a = clone(st);
           const c = ev(e.cond, a);
-          if (e.bind) { if (!isIntLike(e.rec.type)) no(`'if let' on ${V.showType(e.rec.type)} isn't verifiable yet`, e); a.env.set(e.rec, c); } else a.pc.push(c);
+          if (e.bind) { if (!isVal(e.rec.type)) no(`'if let' on ${V.showType(e.rec.type)} isn't verifiable yet`, e); a.env.set(e.rec, c); } else a.pc.push(c);
           block(e.then.stmts, 0, a, cont(rest));
           const b = clone(st);
           if (e.else) block(e.else.stmts, 0, b, cont(rest)); else rest(b);
@@ -576,7 +752,7 @@
         }
         if (e.kind === 'Block' || e.kind === 'Unsafe') return block((e.body || e).stmts, 0, st, cont(rest));
         if (e.kind === 'Call' && e.callee.builtin && e.callee.name === 'print') {
-          for (const a of e.args) if (isIntLike(a.ty) || isArr(a.ty)) ev(a, st); else if (mentions(a, ['Bin'], ['/', '%', '+', '-', '*']) || mentions(a, ['Index', 'Call'])) no('this value inside print isn\'t verifiable yet', a);
+          for (const a of e.args) pass(a, st);
           return rest(st);
         }
         if (e.kind === 'Call') { ev(e, st); return rest(st); }
@@ -601,9 +777,9 @@
         (function walk(n) {
           if (!n || typeof n !== 'object') return;
           if (Array.isArray(n)) { n.forEach(walk); return; }
-          if (n.kind === 'Assign' && n.target.kind === 'Ident') out.add(n.target.rec);
+          if ((n.kind === 'Assign' && rootOf(n.target)) || (n.kind === 'Ref' && rootOf(n))) out.add(rootOf(n.kind === 'Ref' ? n : n.target));
           if (n.kind === 'Fn' || n.kind === 'Lambda') return;
-          for (const key in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'resultRec'].includes(key)) walk(n[key]);
+          for (const key in n) if (!SKIP.has(key)) walk(n[key]);
         })(stmts);
         return out;
       }
@@ -614,7 +790,7 @@
           const lw = loopWrites(body, recs, st);
           if (lw !== 'none') h.heap = epoch({ kind: 'havoc', prev: h.heap, W: lw.W, WL: lw.WL, guard: 'true' });
         }
-        for (const r of recs) if (h.env.has(r)) { const n = fresh(r); h.env.set(r, n); if (r.type.k === 'int') h.pc.push(inRange(n)); }
+        for (const r of recs) if (h.env.has(r)) h.env.set(r, unknown(r.type, r.name, h));
         return h;
       }
       // the arrays a loop body may change, as references before the loop (or 'all')
@@ -622,25 +798,28 @@
         let all = false, allLen = false; const W = new Set(), WL = new Set();
         // element writes change contents; push, pop and callees may change lengths too
         const target = (n, len) => {
-          if (!n || n.kind !== 'Ident' || !n.rec || !st.env.has(n.rec) || reassigned.has(n.rec)) { all = true; if (len) allLen = true; return; }
-          W.add(st.env.get(n.rec)); if (len) WL.add(st.env.get(n.rec));
+          const x = n && n.kind === 'Ref' ? n.e : n, rec = rootOf(n);
+          if (!rec || !st.env.has(rec) || reassigned.has(rec)) { all = true; if (len) allLen = true; return; }
+          const t = typeAt(rec.type, place(x).path), v = getAt(st.env.get(rec), place(x).path);
+          if (hidden(v, t)) { all = true; if (len) allLen = true; }
+          for (const [, ref, lt] of leaves(v, t)) if (isArr(lt)) { W.add(ref); if (len) WL.add(ref); }
         };
         let any = false;
         (function walk(x) {
           if (!x || typeof x !== 'object') return;
           if (Array.isArray(x)) { x.forEach(walk); return; }
           if (x.kind === 'Fn' || x.kind === 'Lambda') return;
-          if (x.kind === 'Assign' && x.target.kind === 'Index') { any = true; target(x.target.obj, false); }
+          if (x.kind === 'Assign' && place(x.target).base.kind === 'Index') { any = true; target(place(x.target).base.obj, false); }
           if (x.kind === 'Array' || (x.kind === 'Call' && x.callee.builtin && x.callee.name === 'array')) any = true;
           if (x.kind === 'Call') {
-            if (x.callee.builtin) { const b = V.BUILTINS[x.callee.name]; if (b && b[2].includes('mut')) { any = true; target(x.args[0], true); } }
+            if (x.callee.builtin) { const b = V.BUILTINS[x.callee.name]; if (b && b[2].includes('mut')) { any = true; target(x.args[0], x.callee.name !== 'sort'); } }
             else {
               const rec = x.callee.kind === 'Ident' ? x.callee.rec : x.callee.modRec;
               const k = rec && rec.fn && rec.kind === 'fn' ? writes(rec.fn) : 'all';
-              if (k === 'all') { any = true; all = true; allLen = true; } else if (k === 'args') for (const a of x.args) if (a.ty && a.ty.k === 'arr') { any = true; target(a, true); }
+              if (k === 'all') { any = true; all = true; allLen = true; } else if (k === 'args') for (const a of x.args) if (holdsArrays(a.ty || (a.e && a.e.ty))) { any = true; target(a, true); }
             }
           }
-          for (const key in x) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'resultRec'].includes(key)) walk(x[key]);
+          for (const key in x) if (!SKIP.has(key)) walk(x[key]);
         })(body);
         if (!any) return 'none';
         return { W: all ? null : [...W], WL: allLen ? null : all ? [...WL] : [...WL] };
@@ -678,9 +857,10 @@
           if (!isArr(s.iter.ty)) notArr(s.iter.ty, s.iter, 'this loop');
           if (s.byRef) no('`for &x in xs` isn\'t verifiable yet', s);
           if (invs.length) no('give a loop over an array an index to write its invariant with: `for i in 0..len(xs)`', s);
-          if (s.iter.kind !== 'Ident' || assigned(s.body.stmts).has(s.iter.rec)) no('loop over a variable the body doesn\'t reassign', s);
-          if (mentions(s.body.stmts, ['Call']) && changesLength(s.body.stmts, s.iter.rec)) no('this loop changes the length of the array it walks through', s);
+          if (rootOf(s.iter) && assigned(s.body.stmts).has(rootOf(s.iter))) no('loop over a variable the body doesn\'t reassign', s);
           arr = ev(s.iter, st); lo = '0'; hi = lenRead(st.heap, arr);
+          const lw = loopWrites(s.body.stmts, assigned(s.body.stmts), st);     // under any name
+          if (lw !== 'none' && (lw.WL === null || lw.WL.some((w) => eq(arr, w) !== 'false'))) no('this loop may change the length of the array it walks through', s);
         }
         // no iterations at all
         const skip = clone(st); skip.pc.push(`(>= ${lo} ${hi})`);
@@ -690,7 +870,7 @@
         for (const c of invs) oblige('invariant-entry', c, run, spec(c.expr, at(run, lo), c));
         const h = havoc(run, assigned(s.body.stmts), s.body.stmts);
         const i = declare(sym(arr ? 'k' : s.name), 'Int');
-        if (arr) h.env.set(s.rec, read(h.heap, arr, i)); else h.env.set(s.rec, i);
+        if (arr) h.env.set(s.rec, readEl(h.heap, arr, i, s.iter.ty.of)); else h.env.set(s.rec, i);
         h.pc.push(`(<= ${lo} ${i})`, `(< ${i} ${hi})`);
         if (arr) indexTerms.add(i);
         for (const c of invs) h.pc.push(spec(c.expr, { ...h, silent: true }));
@@ -727,18 +907,9 @@
       const st0 = { env: new Map(), pc: [], init, heap: snapHeap(heap0), allocs: [] };
       try {
       for (const p of params) {
-        if (isArr(p.rec.type)) {
-          const r = declare(sym(p.name), 'Int');
-          st0.env.set(p.rec, r); init.set(p.rec, r); st0.pc.push(`(<= ${r} 0)`); // arrays from the caller: any of them may be the same
-          continue;
-        }
-        if (!isIntLike(p.rec.type)) {
-          if ((f.requires || []).length || (f.ensures || []).length) no(`parameter '${p.name}' is ${V.showType(p.rec.type)}; only int and bool are verifiable yet`, p);
-          continue;
-        }
-        const s0 = declare(sym(p.name), p.rec.type.k === 'bool' ? 'Bool' : 'Int');
-        st0.env.set(p.rec, s0); init.set(p.rec, s0);
-        if (p.rec.type.k === 'int') st0.pc.push(inRange(s0));
+        if (!isVal(p.rec.type)) continue;     // anything that needs it is refused where it's used
+        const v = unknown(p.rec.type, p.name, st0, true);
+        st0.env.set(p.rec, v); init.set(p.rec, v);
       }
       } catch (e) {      // a contract about a parameter that can't be verified yet
         if (!(e instanceof Unsupported)) throw e;
@@ -755,7 +926,7 @@
         };
         loopK = { brk: () => no('break outside a loop', f), cont: () => no('continue outside a loop', f) };
         if (!isMain && last && last.kind === 'ExprStmt' && f.sig.ret.k !== 'void' && last.expr.ty && last.expr.ty.k !== 'void' && last.expr.kind !== 'If') {
-          block(stmts.slice(0, -1), 0, st0, { next: (st) => ensures(st, ev(last.expr, st)), brk: loopK.brk, cont: loopK.cont });
+          block(stmts.slice(0, -1), 0, st0, { next: (st) => ensures(st, evAs(last.expr, st, f.sig.ret)), brk: loopK.brk, cont: loopK.cont });
         } else if (!isMain && last && last.kind === 'ExprStmt' && last.expr.kind === 'If' && f.sig.ret.k !== 'void' && last.expr.ty && last.expr.ty.k !== 'void') {
           // a trailing if/else whose branches end in values: each branch returns its value
           block(stmts.slice(0, -1), 0, st0, { next: (st) => tailIf(last.expr, st), brk: loopK.brk, cont: loopK.cont });
@@ -774,7 +945,7 @@
           const ss = b.stmts, l = ss[ss.length - 1];
           if (l && l.kind === 'ExprStmt' && l.expr.ty && l.expr.ty.k !== 'void') {
             if (l.expr.kind === 'If') block(ss.slice(0, -1), 0, x, { next: (y) => tailIf(l.expr, y), brk: loopK.brk, cont: loopK.cont });
-            else block(ss.slice(0, -1), 0, x, { next: (y) => ensures(y, ev(l.expr, y)), brk: loopK.brk, cont: loopK.cont });
+            else block(ss.slice(0, -1), 0, x, { next: (y) => ensures(y, evAs(l.expr, y, f.sig.ret)), brk: loopK.brk, cont: loopK.cont });
           } else block(ss, 0, x, { next: () => {}, brk: loopK.brk, cont: loopK.cont });
         };
         branch(e.then, c);
@@ -782,19 +953,6 @@
       }
     }
 
-    function changesLength(stmts, rec) {
-      let hit = false;
-      (function walk(x) {
-        if (hit || !x || typeof x !== 'object') return;
-        if (Array.isArray(x)) { x.forEach(walk); return; }
-        if (x.kind === 'Call') {
-          if (x.callee.builtin && ['push', 'pop'].includes(x.callee.name) && x.args[0] && x.args[0].kind === 'Ident' && x.args[0].rec === rec) hit = true;
-          if (!x.callee.builtin && x.args.some((a) => a.kind === 'Ident' && a.rec === rec)) hit = true; // a callee might push
-        }
-        for (const k in x) if (!['rec', 'scope', 'ty', 'sig'].includes(k)) walk(x[k]);
-      })(stmts);
-      return hit;
-    }
     function mentions(n, kinds, ops) {
       let hit = false;
       (function walk(x) {
@@ -810,7 +968,7 @@
     const hasContracts = (f) => (f.requires || []).length || (f.ensures || []).length || (f.decreases || []).length || mentions(f.body, ['While']) && hasDecreases(f.body) || mentions(f.body, ['Assert']) || mentions(f.body, ['While', 'For']) && hasInvariant(f.body);
     const hasDecreases = (b) => { let h = false; (function w(x) { if (h || !x || typeof x !== 'object') return; if (Array.isArray(x)) { x.forEach(w); return; } if (x.kind === 'While' && (x.decreases || []).length) h = true; for (const k in x) if (!['rec', 'scope', 'ty', 'sig'].includes(k)) w(x[k]); })(b); return h; };
     const hasInvariant = (b) => { let h = false; (function w(x) { if (h || !x || typeof x !== 'object') return; if (Array.isArray(x)) { x.forEach(w); return; } if ((x.kind === 'While' || x.kind === 'For') && (x.invariants || []).length) h = true; for (const k in x) if (!['rec', 'scope', 'ty', 'sig'].includes(k)) w(x[k]); })(b); return h; };
-    const callsContracted = (body) => { let h = false; (function w(x) { if (h || !x || typeof x !== 'object') return; if (Array.isArray(x)) { x.forEach(w); return; } if (x.kind === 'Call' && x.callee.rec && x.callee.rec.fn && ((x.callee.rec.fn.requires || []).length)) h = true; for (const k in x) if (!['rec', 'scope', 'ty', 'sig'].includes(k)) w(x[k]); })(body); return h; };
+    const callsContracted = (body) => { let h = false; (function w(x) { if (h || !x || typeof x !== 'object') return; if (Array.isArray(x)) { x.forEach(w); return; } if (x.kind === 'Call' && calleeOf(x) && (calleeOf(x).requires || []).length) h = true; for (const k in x) if (!['rec', 'scope', 'ty', 'sig'].includes(k)) w(x[k]); })(body); return h; };
     const all = [];
     (function walk(stmts) { for (const s of stmts) if (s.kind === 'Fn') { all.push(s); walk(s.body.stmts); } })(prog.body);
     for (const f of all) if (opts.all || hasContracts(f) || callsContracted(f.body)) fns.push(analyze(f, false));
@@ -862,7 +1020,7 @@
       if (!x || typeof x !== 'object') return;
       if (Array.isArray(x)) { x.forEach(y => walk(y, owner)); return; }
       if (x.kind === 'Fn') { walk(x.body, x); return; }
-      if (x.kind === 'Call' && x.callee.rec && x.callee.rec.fn) { const g = x.callee.rec.fn; if (!callers.has(g)) callers.set(g, []); callers.get(g).push(owner); }
+      if (x.kind === 'Call' && calleeOf(x)) { const g = calleeOf(x); if (!callers.has(g)) callers.set(g, []); callers.get(g).push(owner); }
       if (x.kind === 'Ident' && x.rec && x.rec.fn && !x.isCallee) { /* value use handled by marking below */ }
       for (const key in x) if (!['rec', 'scope', 'ty', 'sig', 'module', 'modRec', 'refs', 'fn', 'resultRec'].includes(key)) walk(x[key], owner);
     })(prog.body, null);

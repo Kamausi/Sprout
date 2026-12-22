@@ -25,9 +25,10 @@ One source file goes lexer → parser → checker, then to a backend. All backen
 | `src/fastloops.js` | Which array indexes can be checked once before a loop, so a copy of it runs unchecked; shared by `llvm.js` and `wasm.js` |
 | `src/native.js` | Runs clang; caches the compiled runtime in `~/.cache/sprout` |
 | `src/verify.js`, `src/smt.js` | The prover and its solver |
+| `src/floatfacts.js` | What the prover knows about floats. Every fact must be true of every float: a false one lets it prove anything |
 | `src/index.js`, `src/load.js` | The API (`compile`, `run`, `load`, `open`, `webModule`) and the Node loader |
 | `std/*.sp` | Library modules that must prove completely: their checks are then dropped |
-| `std/checked/*.sp` | Library modules that use floats: contracts are checked as they run |
+| `std/checked/*.sp` | Library modules that don't prove completely: contracts are checked as they run |
 | `src/stdlib_bundle.js` | `bin`, `csv`, `json`, `zlib` and the official packages. Generated elsewhere: this repo has no separate sources for them |
 
 A new `src/*.js` module must be added in **both** `src/load.js` and `playground/build.py`. No dependencies, no build step, plain JavaScript.
@@ -64,6 +65,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/loops_fuzz.js` | the never-ending-loop check |
 | `tests/live.js` | `live.js`, or how WebAssembly lays out memory (`node --expose-gc tests/live.js` also checks that memory is let go) |
 | `tests/floats.js` | how floats print |
+| `tests/prover_fuzz.js` | `verify.js`, `smt.js` or `floatfacts.js` |
 | `tests/library.js`, `tests/std_property.js` | the library |
 
 What has worked, and what has gone wrong without it:
@@ -75,7 +77,7 @@ What has worked, and what has gone wrong without it:
 
 ## Benchmarks
 
-`python3 benchmarks/run.py` takes about 9 minutes and needs clang, rustc, go, java and python3. Then `python3 benchmarks/report.py` and `python3 tools/readme_numbers.py`. Never edit `docs/benchmarks.md` by hand. Timings here swing by 30% or more, so compare with interleaved runs: `tools/time.py` for executables, `tools/time_wasm.js` for WebAssembly.
+`python3 benchmarks/run.py` takes about 9 minutes and needs clang, rustc, go, java and python3. Then `python3 benchmarks/report.py` and `python3 tools/readme_numbers.py`. `benchmarks/more/run.py 7` times 16 more languages (about 10 minutes; `--check` only checks their answers). Never edit `docs/benchmarks.md` by hand. Timings here swing by 30% or more, so compare with interleaved runs: `tools/time.py` for executables, `tools/time_wasm.js` for WebAssembly.
 
 ## Shipping
 

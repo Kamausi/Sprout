@@ -1,0 +1,277 @@
+{
+ "C++": {
+  "compiler_says": "",
+  "overflow": {
+   "exit": 0,
+   "out": "0",
+   "err": ""
+  },
+  "bounds": {
+   "exit": -8,
+   "out": "",
+   "err": ""
+  },
+  "divzero": {
+   "exit": -8,
+   "out": "",
+   "err": ""
+  },
+  "loop": {
+   "exit": -8,
+   "out": "",
+   "err": ""
+  }
+ },
+ "C#": {
+  "compiler_says": "",
+  "overflow": {
+   "exit": 0,
+   "out": "-223372036854775808",
+   "err": ""
+  },
+  "bounds": {
+   "exit": -6,
+   "out": "",
+   "err": "Unhandled exception. System.ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')\n   at System.Collections.Generic.Lis"
+  },
+  "divzero": {
+   "exit": -6,
+   "out": "",
+   "err": "Unhandled exception. System.DivideByZeroException: Attempted to divide by zero.\n   at Bugs.Mean(Int64 total, Int64 count) in /tmp/sprout-bugs-more/cs.src/bugs.cs:line 5\n   at Bugs.Main(String[] v) in "
+  },
+  "loop": {
+   "exit": null
+  }
+ },
+ "Visual Basic": {
+  "compiler_says": "",
+  "overflow": {
+   "exit": -6,
+   "out": "",
+   "err": "Unhandled exception. System.OverflowException: Arithmetic operation resulted in an overflow.\n   at Bugs.Average(Int64 a, Int64 b) in /tmp/sprout-bugs-more/vb.src/bugs.vb:line 5\n   at Bugs.Main(String["
+  },
+  "bounds": {
+   "exit": -6,
+   "out": "",
+   "err": "Unhandled exception. System.ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')\n   at System.Collections.Generic.Lis"
+  },
+  "divzero": {
+   "exit": -6,
+   "out": "",
+   "err": "Unhandled exception. System.DivideByZeroException: Attempted to divide by zero.\n   at Bugs.Mean(Int64 total, Int64 count) in /tmp/sprout-bugs-more/vb.src/bugs.vb:line 11\n   at Bugs.Main(String[] v) in"
+  },
+  "loop": {
+   "exit": null
+  }
+ },
+ "Kotlin": {
+  "compiler_says": "Picked up _JAVA_OPTIONS: -XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_base64_encodeBlock,_base64_decodeBlock",
+  "overflow": {
+   "exit": 0,
+   "out": "-223372036854775808",
+   "err": "Picked up _JAVA_OPTIONS: -XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_base64_encodeBlock,_base64_decodeBlock"
+  },
+  "bounds": {
+   "exit": 1,
+   "out": "",
+   "err": "Picked up _JAVA_OPTIONS: -XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_base64_encodeBlock,_base64_decodeBlock\nException in thread \"main\" java.lang.ArrayIndexOutOfBoundsException: Index 3 out of"
+  },
+  "divzero": {
+   "exit": 1,
+   "out": "",
+   "err": "Picked up _JAVA_OPTIONS: -XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_base64_encodeBlock,_base64_decodeBlock\nException in thread \"main\" java.lang.ArithmeticException: / by zero\n\tat BugsKt.mean"
+  },
+  "loop": {
+   "exit": null
+  }
+ },
+ "Swift": {
+  "compiler_says": "",
+  "overflow": {
+   "exit": -4,
+   "out": "",
+   "err": "*** Signal 4: Backtracing from 0x56209e16f0ba... done ***\n\n*** Program crashed: Illegal instruction at 0x000056209e16f0ba ***\n\nThread 0 \"swift\" crashed:\n\n0      0x000056209e16f0ba main + 602 in swift\n"
+  },
+  "bounds": {
+   "exit": -4,
+   "out": "",
+   "err": "*** Signal 4: Backtracing from 0x55d92cd970c0... done ***\n\n*** Program crashed: Illegal instruction at 0x000055d92cd970c0 ***\n\nThread 0 \"swift\" crashed:\n\n0      0x000055d92cd970c0 main + 608 in swift\n"
+  },
+  "divzero": {
+   "exit": -4,
+   "out": "",
+   "err": "*** Signal 4: Backtracing from 0x55e34f95d0be... done ***\n\n*** Program crashed: Illegal instruction at 0x000055e34f95d0be ***\n\nThread 0 \"swift\" crashed:\n\n0      0x000055e34f95d0be main + 606 in swift\n"
+  },
+  "loop": {
+   "exit": null
+  }
+ },
+ "Dart": {
+  "compiler_says": "",
+  "overflow": {
+   "exit": 0,
+   "out": "-223372036854775808",
+   "err": ""
+  },
+  "bounds": {
+   "exit": 255,
+   "out": "",
+   "err": "Unhandled exception:\nRangeError (length): Invalid value: Not in inclusive range 0..2: 3\n#0      main (file:///home/user/Sprout/benchmarks/bugs/more/bugs.dart)\n#1      _delayEntrypointInvocation.<anony"
+  },
+  "divzero": {
+   "exit": 255,
+   "out": "",
+   "err": "Unhandled exception:\nIntegerDivisionByZeroException\n#0      main (file:///home/user/Sprout/benchmarks/bugs/more/bugs.dart)\n#1      _delayEntrypointInvocation.<anonymous closure> (dart:isolate-patch/is"
+  },
+  "loop": {
+   "exit": null
+  }
+ },
+ "Fortran": {
+  "compiler_says": "",
+  "overflow": {
+   "exit": 0,
+   "out": "9000000000000000000",
+   "err": ""
+  },
+  "bounds": {
+   "exit": 0,
+   "out": "0",
+   "err": ""
+  },
+  "divzero": {
+   "exit": -8,
+   "out": "",
+   "err": "Program received signal SIGFPE: Floating-point exception - erroneous arithmetic operation.\n\nBacktrace for this error:\n#0  0x7fe28a623e59 in ???\n#1  0x7fe28a622e75 in ???\n#2  0x7fe28a24532f in ???\n\tat "
+  },
+  "loop": {
+   "exit": null
+  }
+ },
+ "Object Pascal": {
+  "compiler_says": "",
+  "overflow": {
+   "exit": 0,
+   "out": "-223372036854775808",
+   "err": ""
+  },
+  "bounds": {
+   "exit": 0,
+   "out": "0",
+   "err": ""
+  },
+  "divzero": {
+   "exit": 217,
+   "out": "",
+   "err": "An unhandled exception occurred at $00000000004010D5:\nEDivByZero: Division by zero\n  $00000000004010D5"
+  },
+  "loop": {
+   "exit": null
+  }
+ },
+ "PHP": {
+  "compiler_says": "",
+  "overflow": {
+   "exit": 255,
+   "out": "",
+   "err": "PHP Fatal error:  Uncaught TypeError: intdiv(): Argument #1 ($num1) must be of type int, float given in /home/user/Sprout/benchmarks/bugs/more/bugs.php:2\nStack trace:\n#0 /home/user/Sprout/benchmarks/b"
+  },
+  "bounds": {
+   "exit": 0,
+   "out": "NULL",
+   "err": "PHP Warning:  Undefined array key 3 in /home/user/Sprout/benchmarks/bugs/more/bugs.php on line 3"
+  },
+  "divzero": {
+   "exit": 255,
+   "out": "",
+   "err": "PHP Fatal error:  Uncaught DivisionByZeroError: Division by zero in /home/user/Sprout/benchmarks/bugs/more/bugs.php:4\nStack trace:\n#0 /home/user/Sprout/benchmarks/bugs/more/bugs.php(4): intdiv()\n#1 /h"
+  },
+  "loop": {
+   "exit": null
+  }
+ },
+ "Perl": {
+  "compiler_says": "",
+  "overflow": {
+   "exit": 0,
+   "out": "9000000000000000001",
+   "err": ""
+  },
+  "bounds": {
+   "exit": 0,
+   "out": "1",
+   "err": "Use of uninitialized value in addition (+) at /home/user/Sprout/benchmarks/bugs/more/bugs.pl line 7."
+  },
+  "divzero": {
+   "exit": 255,
+   "out": "",
+   "err": "Illegal division by zero at /home/user/Sprout/benchmarks/bugs/more/bugs.pl line 4."
+  },
+  "loop": {
+   "exit": null
+  }
+ },
+ "Ruby": {
+  "compiler_says": "",
+  "overflow": {
+   "exit": 0,
+   "out": "9000000000000000000",
+   "err": ""
+  },
+  "bounds": {
+   "exit": 0,
+   "out": "nil",
+   "err": ""
+  },
+  "divzero": {
+   "exit": 1,
+   "out": "",
+   "err": "/home/user/Sprout/benchmarks/bugs/more/bugs.rb:3:in `/': divided by 0 (ZeroDivisionError)\n\tfrom /home/user/Sprout/benchmarks/bugs/more/bugs.rb:3:in `mean'\n\tfrom /home/user/Sprout/benchmarks/bugs/more/"
+  },
+  "loop": {
+   "exit": null
+  }
+ },
+ "Lua": {
+  "compiler_says": "",
+  "overflow": {
+   "exit": 0,
+   "out": "-223372036854775808",
+   "err": ""
+  },
+  "bounds": {
+   "exit": 0,
+   "out": "nil",
+   "err": ""
+  },
+  "divzero": {
+   "exit": 1,
+   "out": "",
+   "err": "lua5.4: /home/user/Sprout/benchmarks/bugs/more/bugs.lua:3: attempt to divide by zero\nstack traceback:\n\t/home/user/Sprout/benchmarks/bugs/more/bugs.lua:3: in local 'mean'\n\t/home/user/Sprout/benchmarks/"
+  },
+  "loop": {
+   "exit": null
+  }
+ },
+ "R": {
+  "compiler_says": "",
+  "overflow": {
+   "exit": 0,
+   "out": "[1] NA",
+   "err": "Warning message:\nIn a + b : NAs produced by integer overflow"
+  },
+  "bounds": {
+   "exit": 0,
+   "out": "[1] NA",
+   "err": ""
+  },
+  "divzero": {
+   "exit": 0,
+   "out": "[1] NA",
+   "err": ""
+  },
+  "loop": {
+   "exit": null
+  }
+ }
+}

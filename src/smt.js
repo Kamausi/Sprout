@@ -846,6 +846,7 @@
   // values for a report: arrays come as name.len plus name.0 .. name.5; show them as lists
   function showValues(values) {
     if (!values.length) return 'any input';
+    values = values.map(([n, v]) => (n[0] === '~' ? [n.slice(1), V.showFloat(V.floatOfKey(v))] : [n, v]));   // floats are solved for as keys: see floatfacts.js
     const out = []; const arrays = new Map();
     for (const [n, v] of values) {
       const m = /^(.*)\.(len|\d+)$/.exec(n);
@@ -863,6 +864,7 @@
   }
   // opts.solveAll(queries) -> results replaces the built-in solver (the CLI's --z3).
   // Returns { lines: [{ kind: 'ok' | 'skip' | 'error' | 'note' | 'summary', text }], proven, broken, unknown }.
+  V.showFloat = (x) => (Object.is(x, -0) ? '-0.0' : Number.isInteger(x) && Math.abs(x) < 1e21 ? x.toFixed(1) : String(x)).replace('Infinity', 'infinity');
   V.verifyAll = function (ast, src, file = 'main.sp', opts = {}) {
     const gen = V.verifyGen(ast, { all: !!opts.all });
     const obs = gen.fns.flatMap((f) => f.obligations);
@@ -874,6 +876,11 @@
         const r = solveSMT(small, { timeoutMs: opts.timeoutMs || 10000 });
         return r.status === 'proven' || small === full ? r : solveSMT(full, { timeoutMs: opts.timeoutMs || 10000 });
       });
+    obs.forEach((o, i) => {       // floats: only an input that really breaks it is a counterexample
+      if (!o.rounded || o.quantified || results[i].status === 'proven') return;
+      const values = V.breakFloats(o, results[i].values, opts.breakTries);
+      results[i] = values ? { status: 'counterexample', values, real: true } : { status: 'unknown', reason: 'rounding' };
+    });
     V.applyVerification(ast, gen, results);
     const lines = []; let proven = 0, broken = 0, unknown = 0, ending = 0;
     const ends = termination(gen);
@@ -886,12 +893,13 @@
       for (const o of bad) {
         // a counterexample that leans on forall/exists may miss a fact the solver didn't instantiate
         const ce = o.result.status === 'counterexample' && !o.quantified;
-        const maybe = o.result.status === 'counterexample' && o.quantified;
+        const maybe = o.result.status === 'counterexample' && !ce;
         if (ce) broken++; else unknown++;
         const msg = (KIND_MSG[o.kind] || (() => `can't prove ${o.text}`))(o, f.name);
         const shown = o.result.status === 'counterexample' ? showValues(o.result.values) : '';
         const hint = ce ? 'counterexample: ' + shown
           : maybe ? 'possible counterexample (forall/exists make this one hard to confirm): ' + shown
+          : o.result.reason === 'rounding' ? 'no input that breaks it was found either; the prover knows only some facts about how floats round, so try a simpler claim or a wider margin'
           : 'the solver gave up on this one; try a stronger invariant or a simpler expression';
         lines.push({ kind: 'error', text: V.report(src, new V.SproutError(msg, o.line || f.line, o.col || 1, hint), file) });
       }

@@ -9,7 +9,7 @@
 #   let r = rand.seeded(42)
 #   print(rand.between(r, 1, 7), rand.unit(r), rand.normal(r, 0.0, 1.0))
 #
-# The int functions are proven by `sprout verify`: no overflow, and always in the range they promise.
+# Every function is proven by `sprout verify`: no overflow, always in the range it promises, always ends.
 
 # A generator: six ints that each draw moves along.
 fn seeded(seed: int) -> [int]
@@ -76,18 +76,20 @@ fn shuffle(r: [int], xs: [int]) requires len(r) == 6 && len(xs) < 4294967087 {
 }
 
 # A float from 0.0 up to but not including 1.0, using 53 random bits.
-fn unit(r: [int]) -> float requires len(r) == 6 {
+fn unit(r: [int]) -> float requires len(r) == 6
+    ensures len(r) == 6
+    ensures 0.0 <= result && result < 1.0 {
   let high = between(r, 0, 134217728)            # 27 bits
   let low = between(r, 0, 67108864)              # 26 bits
   (float(high) * 67108864.0 + float(low)) / 9007199254740992.0
 }
 
 # True with probability p.
-fn chance(r: [int], p: float) -> bool requires len(r) == 6 { unit(r) < p }
+fn chance(r: [int], p: float) -> bool requires len(r) == 6 ensures len(r) == 6 { unit(r) < p }
 
 # A float from the bell curve with this mean and standard deviation (Marsaglia's polar method).
-fn normal(r: [int], mean: float, sd: float) -> float requires len(r) == 6 {
-  while true {
+fn normal(r: [int], mean: float, sd: float) -> float requires len(r) == 6 ensures len(r) == 6 {
+  for tries in 0..200 invariant len(r) == 6 {      # each try works 4 times in 5: all 200 failing is a chance in 10^133
     let x = 2.0 * unit(r) - 1.0
     let y = 2.0 * unit(r) - 1.0
     let s = x * x + y * y
@@ -97,4 +99,6 @@ fn normal(r: [int], mean: float, sd: float) -> float requires len(r) == 6 {
 }
 
 # Waiting time until the next event, when they come `rate` times per unit on average.
-fn exponential(r: [int], rate: float) -> float requires len(r) == 6 && rate > 0.0 { -log(1.0 - unit(r)) / rate }
+fn exponential(r: [int], rate: float) -> float requires len(r) == 6 && rate > 0.0
+    ensures len(r) == 6
+    ensures result >= 0.0 { -log(1.0 - unit(r)) / rate }

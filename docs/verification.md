@@ -48,6 +48,27 @@ fn fill(xs: [int], v: int)
   `||` and the quantifier's range into account. At runtime, a read outside the array makes
   the contract count as broken. `(xs[i] or 0)` also works when a default is what you mean.
 
+## Floats
+
+```
+fn slot(x: float, lo: float, hi: float, slots: int) -> int
+    requires -1000.0 <= lo && lo < hi && hi <= 1000.0 && lo <= x && x <= hi
+    requires 0 < slots && slots < 1000000
+    ensures 0 <= result && result < slots { ... }
+```
+
+A float claim is about the rounded numbers the program really computes, not about ideal ones.
+
+- **Exact:** comparing, negating, `abs`, `min` and `max`.
+- **`floor`, `round`, `int` and `float`** are known against the numbers in your program and against each other. Turning
+  a float into an int must be proven to fit, since it stops the program when it doesn't.
+- **Known facts about `+ - * /` and `sqrt`:** their sign, when they are infinite or not a number, that a larger
+  input never gives a smaller result, and bounds from the numbers in your program. Whole numbers stay exact up to 2^53.
+- **Less is known** about `log`, `exp`, `sin` and `cos` (their range), and nothing about `tan`, `atan2` and `pow`.
+- **Not known:** how large a rounding error is. `x + 0.1 - 0.1 == x` can't be proven, and is false.
+- **Not a number is a real input.** `x * x >= 0.0` is false for it. `requires x == x` rules it out.
+- **A counterexample is worked out with real float arithmetic** before it is shown.
+
 ## What the prover knows
 
 - **Integers are mathematical integers in specs.** Every `+ - * /` and negation the program
@@ -57,6 +78,7 @@ fn fill(xs: [int], v: int)
 - **Arrays are shared references.** `var b = a` shares, and a callee can change the arrays you
   pass it. The prover tracks which arrays a call or a loop may change. Everything else keeps
   what was known about it.
+- **Structs are values.** Each field is followed on its own, through assignment, `inout` and lists of structs.
 - **A new array differs from every existing one.** That covers `[]`, `[a, b]`, `array(n, v)`,
   and a function that returns an array it made itself.
 - **`try { a } else { b }`.** The `else` branch runs only when something in `a` can fail, and
@@ -64,8 +86,8 @@ fn fill(xs: [int], v: int)
 - **`x or d`.** When every way `x` can fail is known (bounds, division by zero, `pop` on an
   empty array), `d` is used exactly when one of them happens.
 
-Not verifiable yet: strings, maps, floats, structs and function values. A function that uses
-them keeps its contracts as runtime checks, and the report says why.
+Not verifiable yet: maps, enums, bytes, function values and globals, and what is in a string. (Joining and
+printing strings is fine.) A function that uses them keeps its contracts as runtime checks, and the report says why.
 
 ## Reading a report
 
@@ -95,6 +117,9 @@ error: can't prove `ensures result == xs[0]` of 'first_or_zero'
   the indexes the function reads. Every axiom is valid, so a proof is sound.
 - **Each query starts small.** First come the facts connected to the goal, and if those don't
   prove it, everything.
+
+`tests/prover_fuzz.js` checks every fact about floats on random numbers, then proves claims about random
+programs and runs them to look for one that fails.
 
 `bin/sprout-verify --z3` sends the same queries to Z3 instead, if it's installed. The two agree
 on every example in this repository.

@@ -2,7 +2,7 @@
 //   const Sprout = require('./src/load.js')
 const fs = require('fs'), path = require('path');
 delete globalThis.Sprout;
-for (const m of ['lexer', 'parser', 'checker', 'jsgen', 'comptime', 'lanes', 'fastloops', 'wasm', 'live', 'llvm', 'verify', 'smt', 'fmt', 'lint', 'index'])
+for (const m of ['lexer', 'parser', 'checker', 'jsgen', 'comptime', 'lanes', 'fastloops', 'wasm', 'live', 'llvm', 'floatfacts', 'verify', 'smt', 'fmt', 'lint', 'index'])
   (0, eval)(fs.readFileSync(path.join(__dirname, m + '.js'), 'utf8'));
 (0, eval)(fs.readFileSync(path.join(__dirname, 'stdlib_bundle.js'), 'utf8'));
 // standard modules written as files (std/*.sp), each proven by the test suite
@@ -13,7 +13,7 @@ for (const f of fs.existsSync(stdDir) ? fs.readdirSync(stdDir).filter((f) => f.e
   S.STDLIB[name] = fs.readFileSync(path.join(stdDir, f), 'utf8');
   S.PROVEN_STD.add(name);
 }
-// ...and ones that use floats or structs, which the prover can't take yet: their contracts are checked as they run
+// ...and ones that use something the prover can't prove completely: their contracts are checked as they run
 const checkedDir = path.join(stdDir, 'checked');
 for (const f of fs.existsSync(checkedDir) ? fs.readdirSync(checkedDir).filter((f) => f.endsWith('.sp')) : []) S.STDLIB[f.slice(0, -3)] = fs.readFileSync(path.join(checkedDir, f), 'utf8');
 module.exports = S;

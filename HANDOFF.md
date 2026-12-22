@@ -2,34 +2,40 @@
 
 Written 22 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 184 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 195 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
 ## Speed today
 
-Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machine than earlier ones, so compare across a row, not with old tables:
+Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare across a row, not with old tables:
 
 | Program | Native | C | WebAssembly | Hand-written JavaScript |
 |---|---:|---:|---:|---:|
-| fib | 8 | 9 | 33 | 50 |
-| sieve | 112 | 118 | 177 | 189 |
-| mandelbrot | 51 | 181 | 143 | 220 |
-| nbody | 153 | 149 | 146 | 246 |
-| quicksort | 390 | 329 | 724 | 723 |
-| sort | 109 | 540 | 557 | 1985 |
-| words | 138 | 149 | 296 | 252 |
+| fib | 7 | 8 | 31 | 46 |
+| sieve | 124 | 123 | 191 | 198 |
+| mandelbrot | 51 | 151 | 123 | 191 |
+| nbody | 137 | 135 | 138 | 214 |
+| quicksort | 346 | 290 | 441 | 674 |
+| sort | 95 | 490 | 380 | 2298 |
+| words | 129 | 146 | 251 | 242 |
 
 ## Done most recently
 
-- **Walking maps and crowds**, asked for by Blake after seeing Blood's `navcat.blood` (no source for it could be found; Blood's own compiler isn't public yet either). `std/checked/navmesh.sp` and `std/checked/crowd.sp` follow Recast and Detour. Compared with navcat (JavaScript): the same polygons on 400 random levels, and the same routes on 1,800 random trips. A 60 by 60 level takes about 168 ms in WebAssembly, navcat 160, Recast's C++ in WebAssembly 40. One step of a 400-person crowd takes about 7 ms, navcat 11.
+- **The prover handles floats and structs** (`src/floatfacts.js`, and struct values in `src/verify.js`), also `inout`, lists of anything it knows, `sort`, and strings that only get joined or printed. `rand` and `stats` now prove completely and moved to `std/`. Proving `stats` showed that `histogram` could stop the program when `hi - lo` was too large for a float; its `requires` now rules that out.
+- A counterexample with floats is worked out with real float arithmetic before it's shown (`V.breakFloats`).
+- While there, fixed six ways the prover could claim something false (`examples/verify/traps.sp`): `old(xs)[i]` and `len(old(xs))` read the list as it is now, so a function that changed a list could be "proven" not to; a skipped `let` or `print` it didn't understand, facts learned in one side of an `if` expression used in the other, writes made inside `&&` or `or`, the order of an indexed assignment, and a loop whose list is resized under another name.
+- `tests/prover_fuzz.js` checks every float fact on random numbers, and runs what the prover claims about random programs.
+- **Sixteen more languages** in the comparison (`benchmarks/more/`, `benchmarks/bugs/more/`): the rest of the 20 most used, and a few others.
+- **Structs and whole numbers got cheaper** everywhere: a struct that's never changed isn't copied. Building a 60 by 60 map went from about 200 to 118 ms in WebAssembly and from 600 to 110 natively, measured side by side.
+- **Walking maps and crowds**, asked for by Blake after seeing Blood's `navcat.blood` (no source for it could be found; Blood's own compiler isn't public yet either). `std/checked/navmesh.sp` and `std/checked/crowd.sp` follow Recast and Detour. Compared with navcat (JavaScript): the same polygons on 400 random levels, and the same routes on 1,800 random trips. A 60 by 60 level took about 168 ms in WebAssembly then (118 now), navcat 160, Recast's C++ in WebAssembly 40. One step of a 400-person crowd takes about 7 ms, navcat 11.
 - **Data can stay in WebAssembly between calls** (`src/live.js`: `Sprout.open`, `sprout build --web`). `examples/web/` is a page made with it: town, map, crowd and a small WebGPU renderer, with a plain canvas where there's no WebGPU.
 - In headless Chromium a WebGPU canvas is lost at once unless it's started with `--enable-unsafe-webgpu --use-webgpu-adapter=swiftshader --enable-features=Vulkan --use-vulkan=swiftshader --use-angle=vulkan`. Even then screenshots can come out white; read the texture back.
 - WebAssembly no longer records writes to memory made since the current `try` or failing call began: undoing drops that memory anyway. Building a map got 4 times faster. Each condition was broken on purpose and a tester caught it.
 - **A branch that leaves gives no value:** `let x = if a { 1 } else { return 9 }` is now an int. Before, it was untyped: slow on the web and refused by native (`examples/44.sp`).
 - Fixed: native refused `[[], []]` where a `[[int]]` was wanted.
 - Fixed: ints and floats now mean the same on every backend, such as an int stored where a float is wanted, or a float too big to become an int (`examples/42.sp`, `tests/numbers_fuzz.js`).
-- **Maps are faster on JavaScript:** `m[k] or d`, `if let v = m[k]` and `m[k] = v` on typed maps are now direct lookups, without exceptions. `words` went from 258 to 209 ms side by side (hand-written JavaScript: 197), and a counting loop from 200 to 138. Not in the benchmark table yet.
+- **Maps are faster on JavaScript:** `m[k] or d`, `if let v = m[k]` and `m[k] = v` on typed maps are now direct lookups, without exceptions. `words` went from 258 to 209 ms side by side (hand-written JavaScript: 197), and a counting loop from 200 to 138.
 - Fixed a crash on JavaScript: in `xs[i % n] or d` or `xs[ys[i]] or d`, a failure while working out the index skipped the fallback. The other backends were right.
 - Fixed a wrong answer in WebAssembly: `m[k] += 1` with a missing key, inside a `try`, didn't put local variables back (`examples/41.sp`, as for the crash above).
 - Variables can be named `String`, `Object`, `Number` and so on without clashing with the generated JavaScript.
@@ -42,7 +48,6 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 - Copying arrays in for each call could cost far more than the call: reading one row of a big grid in a loop was up to 80 times slower than plain JavaScript for a flat array, and thousands of times for a nested one. Each function now times one call in 8 (`meter` in `src/wasm.js`) and leaves the next calls to JavaScript when copying dominates.
 - Passing the same array twice no longer sends the call to JavaScript.
 - `tests/nested_fuzz.js`: random programs that share, nest, sort and undo arrays.
-- The benchmark table above is from before this change; `sort` in WebAssembly is about 25% faster now (513 to 376 ms side by side).
 - Contracts that are checked as the program runs now compile to WebAssembly (`requires`, `ensures`, `assert`, `invariant`, `decreases`, `forall`, `exists`, and `old` of numbers and structs). When one doesn't hold, the call reruns on JavaScript, which reports it. In a side-by-side run against JavaScript: `rand.unit` 594 to 77 ms, `rand.normal` 519 to 63, `rand.shuffle` 137 to 34, `stats.variance` 322 to 102. These are not in the benchmark table.
 - Fixed a wrong answer in WebAssembly: inside a `try`, `pop` then `push` writes over the old last element, and a failure didn't bring it back (`examples/38.sp`).
 - Fixed `old(p.x)`, `old(ps[0].x)` and `old(a_global)`: on JavaScript they read the changed value, so correct programs were stopped (`examples/37.sp`).
@@ -59,7 +64,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 
 ## Next, in order
 
-1. **Prove more.** Floats and structs can't be verified yet, so five library modules check their contracts at runtime.
+1. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. Maps, enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
 2. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
 3. **More library:** FFT, primes.
 4. **Loops with one guarded index.** `if x > 0 { g[i - 1] }` makes the whole nest take the checked copy, on both backends, because the analysis ignores the `if`. Common in grid code; the gain isn't measured.
@@ -73,7 +78,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). This run was on a slower machin
 ## Known gaps
 
 - **Struct names are shared by the whole program.** A module's struct clashes with one of the same name in the user's file ("declared twice"), and `navmesh.NavMesh` isn't a type you can write. That's why the names in `navmesh.sp` start with Nav.
-- **Map building is about 4 times slower than Recast's C++.** Removing every check saves at most 10%. The likely cause is that each number takes 8 bytes in WebAssembly memory; smaller ints in lists would be the thing to try.
+- **Map building is about 3 times slower than Recast's C++** (118 ms against 40, navcat 165). Removing every check saves at most 10%. Left to try: reading each list's address and length once per loop, returning small structs without making them in memory, and smaller ints in lists.
 - Structs are passed to WebAssembly functions field by field, so programs with big structs compile large: the town page is 740 KB (210 KB zipped).
 - With `Sprout.open`, a contract that breaks or an int past 2^53 stops the call without saying which line; `Sprout.load` does say.
 - Native can't build: untyped code, `<suspends>` functions (`sync`, `race`, `spawn`), closures, `open`. It says why, and `sprout run` still works.

@@ -28,6 +28,19 @@ for (let k = 0; k < 400; k++) {
   prog.push(`arrays.fill(xs, 3)`); add('xs', lit(xs.map(() => 3)));
   cases.push({ src: prog.join('\n'), want: want.join('\n') });
 }
+// rand and stats: nothing to compare with here (tests/library.js does that), but with every contract
+// checked and the wildest floats, none may break and nothing may stop the program
+const EDGE = ['0.0', '(-1.0 * 0.0)', '1.0', '(-1.0)', '0.1', '1e300', '(-1e300)', '1.7976931348623157e308', '(-1.7976931348623157e308)', '5e-324', '1e-300', '(1.0 / 0.0)', '(-1.0 / 0.0)', '(0.0 / 0.0)', '9007199254740993.0'];
+const fl = () => (rnd(3) ? `(${((rnd(2001) - 1000) / 8).toFixed(3)})` : EDGE[rnd(EDGE.length)]), fls = (n) => lit(Array.from({ length: n }, fl));
+for (let k = 0; k < 300; k++) {
+  const n = 1 + rnd(8), prog = ['import rand', 'import stats', `let r = rand.seeded(${rnd(2) ? rnd(1000000) - 500000 : (-9223372036854775807n + BigInt(rnd(1000))).toString()})`, `let xs: [float] = ${fls(n)}`, `let ys: [float] = ${fls(n)}`];
+  prog.push('var a = [stats.sum(xs), stats.mean(xs), stats.median(xs), stats.lowest(xs), stats.highest(xs)]', `push(a, stats.quantile(xs, ${['0.0', '1.0', '0.5', '0.999999', '5e-324'][rnd(5)]}))`);
+  if (n > 1) prog.push('push(a, stats.variance(xs))', 'push(a, stats.stdev(xs))', 'if let l = stats.fit(xs, ys) { push(a, l.slope) }');
+  const [lo, hi] = [['0.0', '1.0'], ['(-125.0)', '125.0'], ['5e-324', '1e-323'], ['(-4e299)', '4e299'], ['1.0', '1.0000000000000002']][rnd(5)];
+  prog.push(`var h = stats.histogram(xs, ${lo}, ${hi}, ${1 + rnd(9)})`, 'rand.shuffle(r, h)');
+  prog.push(`push(a, rand.unit(r) + rand.normal(r, ${fl()}, ${fl()}) + rand.exponential(r, ${['1.0', '5e-324', '1e308', '(1.0 / 0.0)'][rnd(4)]}))`, `print(rand.chance(r, ${fl()}) || true, rand.between(r, ${-rnd(5)}, ${1 + rnd(1000)}) < 1000)`);
+  cases.push({ src: prog.join('\n'), want: 'true true' });
+}
 // math: random and edge values, checked against exact BigInt arithmetic
 const MAX = (1n << 63n) - 1n, MIN = -(1n << 63n);
 const edge = () => [0n, 1n, -1n, 2n, -2n, 7n, -7n, 99n, MAX, MIN, MAX - 1n, MIN + 1n, 3037000499n, 3037000500n][rnd(14)];

@@ -32,6 +32,8 @@ w('is measured by scripts in [`benchmarks/`](../benchmarks) and can be rerun:\n'
 w('```')
 w('python3 benchmarks/run.py         # speed: 7 programs x 9 implementations')
 w('python3 benchmarks/bugs/run.py    # the same 4 bugs in 7 languages')
+w('python3 benchmarks/more/run.py    # both again, in the other popular languages')
+w('python3 benchmarks/bugs/more/run.py')
 w('python3 benchmarks/report.py      # rewrites this page from the results')
 w('```\n')
 
@@ -93,6 +95,31 @@ w('**Startup and builds.** Sprout compiles a program in ' +
   f"{M['build_ms']['Sprout native fib']:,.0f} ms for fib, against {M['build_ms']['C fib']:,.0f} ms for C, "
   f"{M['build_ms']['Go fib']:,.0f} ms for Go and {M['build_ms']['Rust fib']:,.0f} ms for Rust. The first build on a machine also "
   "compiles Sprout's C runtime, about 0.7 s, which is then cached.\n")
+
+# ---- the other popular languages
+more = json.load(open(os.path.join(B, 'more', 'results.json'))); MR, MM = more['results'], more['meta']
+w('### The other popular languages\n')
+w('The same programs in the rest of the 20 most used languages, with a few more. Every time shown is for a run that')
+w(f"printed the right answer: the best of {MM['rounds']}, or a single run where one takes over 3 seconds. Startup is included, as above.")
+w('Sprout, C and Python are from the table above, to compare with.\n')
+w('| language | ' + ' | '.join(PROGS) + ' |')
+w('|---|' + '---:|' * len(PROGS))
+rows = [(f'**{n}**', {p: ms(p, i) for p in PROGS}) for n, i in (('Sprout, native', 'Sprout native'), ('Sprout, WebAssembly', 'Sprout mixed (Wasm)'))] + [('C', {p: ms(p, 'C') for p in PROGS}), ('Python', {p: ms(p, 'Python') for p in PROGS})]
+rows += [(l, {p: v.get('ms') for p, v in ps.items()}) for l, ps in MR.items()]
+def cell(l, p, v): return fmt(v) if v else f"over {MM['limit']} s" if str(MR[l][p].get('why')).startswith('over') else '–'
+for l, r in rows: w(f'| {l} | ' + ' | '.join(cell(l, p, r[p]) for p in PROGS) + ' |')
+w('')
+w('A dash: the language has no way to say it (SQL has no arrays, Fortran no built-in sort or map), or it was left out (Octave).\n')
+nat = lambda p: ms(p, 'Sprout native'); web = lambda p: ms(p, 'Sprout mixed (Wasm)')
+beats = lambda f: {l: [p for p in PROGS if MR[l][p].get('ms') and MR[l][p]['ms'] < 0.95 * f(p)] for l in MR}
+bn, bw = beats(nat), beats(web)
+w('**Where another language beats native Sprout** by more than 5%: ' + ('; '.join(f"{l} on {', '.join(ps)}" for l, ps in bn.items() if ps) or 'nowhere here') + '.\n')
+w('**Where one beats Sprout as WebAssembly**, the version that needs nothing installed: ' + ('; '.join(f"{l} on {', '.join(ps)}" for l, ps in bw.items() if ps) or 'nowhere here') + '.\n')
+w('What these are: Visual Basic and C# on .NET 8, Kotlin on the same Java as above, MATLAB through Octave (MATLAB itself')
+w('needs a licence and is faster), Delphi through Free Pascal, SQL through SQLite, Lua also through LuaJIT.')
+w('**Not measured, and why:** TypeScript runs as the JavaScript above, with the types removed. Assembly is what the C compiler')
+w('writes here; by hand it could be faster than anything in these tables. Scratch programs aren\'t text and run on a page made')
+w('for lessons. Shell and PowerShell start other programs, so they would measure those.\n')
 
 w('### Found and fixed while running these\n')
 w('The first run of this comparison found Sprout far slower than it should be. Each cause was fixed in the')
@@ -193,7 +220,25 @@ w('checked as the loop runs. A loop with no `decreases` is stopped if a whole ro
 w('could end it, which catches `step = 0` but not every endless loop: one that counts the wrong way runs on.')
 w('`tests/loops_fuzz.js` checks that a loop that would have ended is never stopped. These checks are always')
 w('on. When added, they cost 0–11% natively, except on fib, which is only calls and adds: 5 ms to 8.\n')
-w('**Where Sprout is not ahead.** Python\'s unbounded ints give the right answer to the overflow with no')
+mb = json.load(open(os.path.join(B, 'bugs', 'more', 'results.json')))
+def said(b, l):
+    e = mb[l][b]; o, err, x = e.get('out', ''), e.get('err', ''), e['exit']
+    if x is None: return 'hangs'
+    if x: return 'crashes' if l == 'C++' or x == -8 else 'stops at run time'
+    warn = ', with a warning' if 'arning' in err or 'uninitialized' in err else ''
+    if b == 'overflow':
+        if o.startswith('900000000000000000'): return 'right answer' if l != 'Fortran' else 'right answer here, but the standard doesn\'t promise one'
+        return f'prints `NA`{warn}' if 'NA' in o else f'prints `{o}`, wrong'
+    if o in ('nil', 'NULL', '[1] NA'): return f"carries on with `{o.replace('[1] ', '')}`{warn}"
+    return f'carries on as if it were 0{warn}'
+w('The same four in the other languages. None of their compilers reported any of them:\n')
+w('| language | overflow | past the end | divide by zero | endless loop |'); w('|---|---|---|---|---|')
+for l in mb: w(f'| {l} | ' + ' | '.join(said(b, l) for b in ['overflow', 'bounds', 'divzero', 'loop']) + ' |')
+w('')
+w('C++\'s crashes are luck, as in C: the language allows anything at all to happen. Pascal and Fortran can check both')
+w('overflow and list ends, but only when asked to by a compiler setting that release builds leave off.\n')
+
+w('**Where Sprout is not ahead.** Python\'s, Ruby\'s and (up to a point) Perl\'s bigger numbers give the right answer to the overflow with no')
 w('proof at all, at the speed cost shown above. Rust debug builds also panic on overflow at run time (its')
 w('release builds wrap, as tested here). And the prover isn\'t free: it proves what it can and reports what it')
 w('can\'t, so the guarantees cover the functions it verifies, not every program automatically.\n')

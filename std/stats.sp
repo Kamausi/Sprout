@@ -1,4 +1,5 @@
-# stats: everyday statistics on [float], written so rounding doesn't build up.
+# stats: everyday statistics on [float], written so rounding doesn't build up. Every function is
+# proven by `sprout verify`: nothing here can stop your program, whatever numbers are in the lists.
 #
 #   import stats
 #   let xs = [2.0, 4.0, 4.0, 5.0]
@@ -20,7 +21,8 @@ fn mean(xs: [float]) -> float requires len(xs) > 0 { sum(xs) / float(len(xs)) }
 
 # How spread out xs is, as a sample: the squared distances from the mean, over n - 1. The mean is
 # itself rounded, so what the distances add up to (it should be zero) corrects the result.
-fn variance(xs: [float]) -> float requires len(xs) > 1 {
+fn variance(xs: [float]) -> float requires len(xs) > 1
+    ensures result >= 0.0 || result != result {      # not a number if xs holds one, or an infinity
   let m = mean(xs)
   var squares = 0.0
   var off = 0.0
@@ -29,10 +31,10 @@ fn variance(xs: [float]) -> float requires len(xs) > 1 {
     squares += d * d
     off += d
   }
-  (squares - off * off / float(len(xs))) / float(len(xs) - 1)
+  max(0.0, squares - off * off / float(len(xs))) / float(len(xs) - 1)
 }
 
-fn stdev(xs: [float]) -> float requires len(xs) > 1 { sqrt(variance(xs)) }
+fn stdev(xs: [float]) -> float requires len(xs) > 1 ensures result >= 0.0 || result != result { sqrt(variance(xs)) }
 
 # The value a share q of the way through xs in order: 0.5 is the median, 0.25 the first quartile.
 # Between two values, it's in proportion (as in R, NumPy and Excel).
@@ -76,9 +78,13 @@ fn fit(xs: [float], ys: [float]) -> Line <fails> requires len(xs) == len(ys) && 
 
 # How many of xs fall in each of `bins` equal steps from lo to hi. The last step includes hi;
 # anything outside isn't counted.
-fn histogram(xs: [float], lo: float, hi: float, bins: int) -> [int] requires lo < hi && bins > 0 {
+fn histogram(xs: [float], lo: float, hi: float, bins: int) -> [int]
+    requires lo < hi && hi - lo <= 1e300 && bins > 0 && bins <= 1000000000
+    ensures len(result) == bins {
   let counts = array(bins, 0)
-  for x in xs {
+  for i in 0..len(xs)
+      invariant len(counts) == bins && forall j in 0..bins: 0 <= counts[j] && counts[j] <= i {
+    let x = xs[i] or lo
     if x >= lo && x <= hi {
       var k = floor((x - lo) / (hi - lo) * float(bins))
       if k >= bins { k = bins - 1 }

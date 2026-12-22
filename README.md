@@ -50,6 +50,8 @@ run in the browser, on a phone or in Node, with no install.
   function this way, contracts or not. In code that isn't verified, a
   result that doesn't fit stops the program with the line number. `wrap_add`, `wrap_sub` and
   `wrap_mul` wrap, for hashes and the like.
+- **Floats are the rounded ones the program computes**, not ideal ones, so a proof still holds after rounding,
+  for infinities and for values that aren't a number.
 - **Arrays are shared references, as in the language.** The prover tracks which arrays a call
   or a loop can change.
 - **A counterexample is checked before it is shown.** When a counterexample depends on
@@ -70,13 +72,13 @@ verified, in which case the prover checks each call site instead.
 |---|---|
 | `arrays` | `largest`, `smallest`, `index_of`, `contains`, `count`, `sum`, `is_sorted`, `binary_search`, `copy`, `reversed`, `fill`, `swap` |
 | `math` | `abs`, `sign`, `min`, `max`, `clamp`, `midpoint`, `isqrt`, `div_floor`, `mod_floor`, `gcd`, `digits`, `checked_add`, `checked_sub` |
+| `rand` | `seeded`, `draw`, `between`, `shuffle`, `unit`, `chance`, `normal`, `exponential`: the same seed gives the same numbers on every device |
+| `stats` | `sum`, `mean`, `variance`, `stdev`, `median`, `quantile`, `lowest`, `highest`, `fit`, `histogram` |
 
-Five more use floats, which the prover can't take yet, so their contracts are checked as they run:
+Three more aren't proven completely, so their contracts are checked as they run:
 
 | Module | What's in it |
 |---|---|
-| `rand` | `seeded`, `draw`, `between`, `shuffle`, `unit`, `chance`, `normal`, `exponential`: the same seed gives the same numbers on every device |
-| `stats` | `sum`, `mean`, `variance`, `stdev`, `median`, `quantile`, `lowest`, `highest`, `fit`, `histogram` |
 | `matrix` | `zeros`, `identity`, `of`, `at`, `transpose`, `add`, `scale`, `mul`, `solve`, `det`, `inverse` |
 | `navmesh` | `build` turns a level's triangles into a map of where someone can walk; `path`, `nearest`, `slide` and `sight` use it. Recast's and Detour's methods |
 | `crowd` | `start`, `add`, `send`, `step`, `place`: many people finding their way at once, round walls and each other |
@@ -89,11 +91,14 @@ Seven programs in Sprout, C, Rust, Go, Java, JavaScript and Python, plus the sam
 each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/`):
 
 - **Native Sprout against C**, as a share of C's time, with bounds and overflow checks on: faster on
-  sieve (0.95×), mandelbrot (0.28×), sort (0.20×), words (0.93×); within 5% on fib (0.96×), nbody (1.02×); slower on quicksort (1.19×).
+  fib (0.90×), mandelbrot (0.34×), sort (0.19×), words (0.88×); within 5% on sieve (1.01×), nbody (1.02×); slower on quicksort (1.19×).
   Mandelbrot's lead comes from running eight pixels at once, which the compiler does by itself;
   C written by hand with vector instructions could do the same.
 - **In the browser or Node**, with nothing to install, typed code runs as WebAssembly:
-  0.3–1.2× the time of hand-written JavaScript, and 6–120× faster than Python.
+  0.2–1.0× the time of hand-written JavaScript, and 6–118× faster than Python.
+- **Against 16 more languages** (C++, C#, Swift, Kotlin, Dart, Fortran, PHP, Ruby, R, SQL and others), native Sprout is
+  beaten by more than 5% only by C++ (nbody, quicksort) and Fortran (fib, nbody). As WebAssembly it's behind compiled
+  languages on several programs; [the page](docs/benchmarks.md) lists each one.
 - **Bugs:** out-of-bounds indexing and division by zero don't compile until the code says what
   happens. Overflow and a never-ending loop get a counterexample from the prover, and without
   it they stop the program with a line number. The others crash, hang, print a wrong answer or
@@ -141,21 +146,21 @@ gpu.queue.writeBuffer(buffer, 0, Float32Array.from(world.positions.view()))
 | `src/` | The compiler: lexer, parser, checker, JS / WebAssembly / LLVM backends, comptime, formatter, linter, verifier (`verify.js`) and solver (`smt.js`) |
 | `src/stdlib_bundle.js` | The compiled standard library and official packages, with sample files |
 | `std/` | Standard modules written as Sprout files, all proven |
-| `std/checked/` | `rand` (random numbers that replay from a seed), `stats`, `matrix`, `navmesh` and `crowd`: they use floats, which the prover can't take yet, so their contracts are checked as they run. The generator's int core is proven |
+| `std/checked/` | `matrix`, `navmesh` and `crowd`: not proven completely, so their contracts are checked as they run |
 | `bin/sprout` | The command line: `run`, `build`, `check`, `verify`, `fmt` |
 | `bin/sprout-verify` | The prover on its own (`sprout verify` calls it) |
 | `examples/` | Example programs; `examples/verify/` are the contract examples, `examples/web/` a web page with a crowd in it |
 | `playground/` | `build.py` makes `index.html` from `template.html` and the sources |
 | [`docs/algorithms.md`](docs/algorithms.md) | The published methods Sprout uses, and the ones worth adding next |
-| `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript and Python; `report.py` writes `docs/benchmarks.md` |
+| `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript, Python and 16 more languages; `report.py` writes `docs/benchmarks.md` |
 | `tools/` | Helpers for working on Sprout: compare a program across backends, time builds, check the playground |
-| `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked; `loops_fuzz.js` checks that no loop that would end is ever stopped; `fastloops_fuzz.js` checks the unchecked loop copies (native and WebAssembly) against JavaScript, `lanes_fuzz.js` its side-by-side float loops, `order_fuzz.js` the order things happen in, `contracts_fuzz.js` contracts checked as they run, `nested_fuzz.js` arrays inside structs, enums and other arrays, `fails_fuzz.js` failures that are caught and undone, `maps_fuzz.js` maps, `numbers_fuzz.js` ints mixed with floats, `floats.js` how floats print; `library.js` checks `rand`, `stats` and `matrix` against independent answers |
+| `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked; `loops_fuzz.js` checks that no loop that would end is ever stopped; `fastloops_fuzz.js` checks the unchecked loop copies (native and WebAssembly) against JavaScript, `lanes_fuzz.js` its side-by-side float loops, `order_fuzz.js` the order things happen in, `contracts_fuzz.js` contracts checked as they run, `nested_fuzz.js` arrays inside structs, enums and other arrays, `fails_fuzz.js` failures that are caught and undone, `maps_fuzz.js` maps, `numbers_fuzz.js` ints mixed with floats, `floats.js` how floats print; `prover_fuzz.js` looks for anything the prover claims that isn't true; `library.js` checks `rand`, `stats` and `matrix` against independent answers |
 
 ## Tests
 
 ```
 node tests/run.js              # examples (JS, WebAssembly, native with clang), proofs, std
-node tests/std_property.js     # 700 random programs through std, every contract live
+node tests/std_property.js     # 1000 random programs through std, every contract live
 python3 playground/build.py    # rebuild the playground (fails if a script doesn't parse)
 ```
 
@@ -163,7 +168,7 @@ python3 playground/build.py    # rebuild the playground (fails if a script doesn
 
 - The package commands (`sprout add`, test, bench) and the VS Code extension. This repository
   holds the compiler, prover, library and playground.
-- Proofs about strings, maps, floats and structs: functions using them keep their contracts
+- Proofs about maps, enums and what is in a string: functions using them keep their contracts
   as runtime checks.
 - Termination proofs for mutual recursion.
 - Rust-style ownership checking.
