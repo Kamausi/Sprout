@@ -1,0 +1,79 @@
+# Sprout
+
+A programming language that aims to end the "two-language problem": as quick to write as a scripting language, as fast as C, and provably free of whole classes of bugs. Blake owns it. Current state and what to do next: [HANDOFF.md](HANDOFF.md).
+
+## What Blake wants
+
+- Only the language and its library. No demo games or apps.
+- It must run on any device with nothing to install, so the JavaScript and WebAssembly backends matter as much as native.
+- Native code should beat C. Say honestly where it doesn't.
+- "Continue" means: pick the most valuable next step, build it, test it, push it, report briefly.
+- Reports are read on a phone: short, plain words, the result first. No internal names without an explanation.
+
+## How it fits together
+
+One source file goes lexer → parser → checker, then to a backend. All backends must print exactly the same thing.
+
+| File | What it does |
+|---|---|
+| `src/checker.js` | Types and effects; `BUILTINS`; `stuckVars` (finds loops that can't end) |
+| `src/jsgen.js` | JavaScript backend. Handles every program, and is the reference for the others (but it has had bugs of its own) |
+| `src/wasm.js` | WebAssembly for typed functions. Unsupported functions stay on JavaScript (`Skip`); an int beyond 2^53 reruns the call on JavaScript (`bail`) |
+| `src/llvm.js` | Native backend: LLVM IR, plus the C runtime in `C_RUNTIME`. Unsupported code gives a reason (`no(...)`) |
+| `src/lanes.js` | Which float loops can run eight rounds side by side; shared by `llvm.js` and `wasm.js` |
+| `src/native.js` | Runs clang; caches the compiled runtime in `~/.cache/sprout` |
+| `src/verify.js`, `src/smt.js` | The prover and its solver |
+| `src/index.js`, `src/load.js` | The API (`compile`, `run`, `load`) and the Node loader |
+| `std/*.sp` | Library modules that must prove completely: their checks are then dropped |
+| `std/checked/*.sp` | Library modules that use floats: contracts are checked as they run |
+| `src/stdlib_bundle.js` | `bin`, `csv`, `json`, `zlib` and the official packages. Generated elsewhere: this repo has no separate sources for them |
+
+A new `src/*.js` module must be added in **both** `src/load.js` and `playground/build.py`. No dependencies, no build step, plain JavaScript.
+
+## Rules that keep it correct
+
+- **Order is left to right**: an assignment works out its target and index, then the value, then checks bounds and stores. The value's code may resize or replace the target, so never keep an element's address across it.
+- **Failure undoes.** Inside `try`, `or` or a `<fails>` call, every write to a global, array, map or struct must go through the undo log.
+- **Native memory is reference counted.** Expression results are borrowed unless marked `own`. Anything read before a sibling expression that could free it must be held (`markHolds`).
+- **Ints never wrap silently.** Overflow stops the program with a line number; `wrap_add` and friends wrap on purpose.
+- **An optimization may only skip a check it has shown is unnecessary**, and must fall back to the ordinary path when unsure.
+- Bool arguments to C need `zeroext`.
+
+## Testing
+
+```
+node tests/run.js                 # everything in examples/, proofs, std, the command line (needs clang for native)
+node tests/run.js --update        # record new expected output: read the diff before committing it
+node tools/compare.js file.sp     # one program on every backend, with valgrind for memory
+```
+
+Then the random testers for whatever you touched (each takes `[count] [seed]`):
+
+| Tester | Run it after changing |
+|---|---|
+| `tests/order_fuzz.js` | assignment, calls, reference counting (`VALGRIND=1` also checks memory) |
+| `tests/lanes_fuzz.js` | `lanes.js`, or float loops in either backend |
+| `tests/fastloops_fuzz.js` | `planFast`: native loops checked once, then run unchecked |
+| `tests/loops_fuzz.js` | the never-ending-loop check |
+| `tests/floats.js` | how floats print |
+| `tests/library.js`, `tests/std_property.js` | the library |
+
+What has worked, and what has gone wrong without it:
+
+- **Break it on purpose.** After adding an optimization, disable each of its safety conditions in turn and confirm a test fails. Twice the tests were blind.
+- **Stress fallbacks** by shrinking their thresholds temporarily (for lanes: the credit of 192 and 64). That found a wrong-answer bug after normal testing passed. Do this *before* pushing.
+- **Record fixed bugs** as an example in `examples/`, then `--update`.
+- **Measure before building.** Edit the generated code by hand to see the most an idea could gain. That ruled out weeks of prover work for quicksort.
+
+## Benchmarks
+
+`python3 benchmarks/run.py` takes about 9 minutes and needs clang, rustc, go, java and python3. Then `python3 benchmarks/report.py` and `python3 tools/readme_numbers.py`. Never edit `docs/benchmarks.md` by hand. Timings here swing by 30% or more, so compare with interleaved runs: `tools/time.py` for executables, `tools/time_wasm.js` for WebAssembly.
+
+## Shipping
+
+1. Tests pass.
+2. `python3 playground/build.py`, then `python3 tools/check_playground.py` if Playwright is installed.
+3. Commit in plain words and push to `main`: that's how this repo has been run. No pull requests so far.
+4. The playground also lives as a private claude.ai artifact (link in HANDOFF.md). It must be updated separately, and only with artifact tools.
+
+`playground/build.py` insists that `comptime.js`, `fmt.js` and `lint.js` match the copies inside `playground/template.html` exactly. If you change one, change both.

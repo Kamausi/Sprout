@@ -131,6 +131,7 @@ bin/sprout verify benchmarks/bugs/overflow.sp --all   # check every function, co
 | `playground/` | `build.py` makes `index.html` from `template.html` and the sources |
 | [`docs/algorithms.md`](docs/algorithms.md) | The published methods Sprout uses, and the ones worth adding next |
 | `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript and Python; `report.py` writes `docs/benchmarks.md` |
+| `tools/` | Helpers for working on Sprout: compare a program across backends, time builds, check the playground |
 | `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked; `loops_fuzz.js` checks that no loop that would end is ever stopped; `fastloops_fuzz.js` checks native's unchecked loop copies against JavaScript, `lanes_fuzz.js` its side-by-side float loops, `order_fuzz.js` the order things happen in, `floats.js` how floats print; `library.js` checks `rand`, `stats` and `matrix` against independent answers |
 
 ## Tests
@@ -143,8 +144,8 @@ python3 playground/build.py    # rebuild the playground (fails if a script doesn
 
 ## Not here yet
 
-- The `sprout` command (packages, linter, test, bench, `sprout add`) and the VS Code
-  extension. This repository holds the compiler, prover, library and playground.
+- The package commands (`sprout add`, test, bench) and the VS Code extension. This repository
+  holds the compiler, prover, library and playground.
 - Proofs about strings, maps, floats and structs: functions using them keep their contracts
   as runtime checks.
 - Termination proofs for mutual recursion.
