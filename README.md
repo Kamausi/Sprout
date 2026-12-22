@@ -69,6 +69,15 @@ verified, in which case the prover checks each call site instead.
 | Module | What's in it |
 |---|---|
 | `arrays` | `largest`, `smallest`, `index_of`, `contains`, `count`, `sum`, `is_sorted`, `binary_search`, `copy`, `reversed`, `fill`, `swap` |
+| `math` | `abs`, `sign`, `min`, `max`, `clamp`, `midpoint`, `isqrt`, `div_floor`, `mod_floor`, `gcd`, `digits`, `checked_add`, `checked_sub` |
+
+Three more use floats, which the prover can't take yet, so their contracts are checked as they run:
+
+| Module | What's in it |
+|---|---|
+| `rand` | `seeded`, `draw`, `between`, `shuffle`, `unit`, `chance`, `normal`, `exponential`: the same seed gives the same numbers on every device |
+| `stats` | `sum`, `mean`, `variance`, `stdev`, `median`, `quantile`, `lowest`, `highest`, `fit`, `histogram` |
+| `matrix` | `zeros`, `identity`, `of`, `at`, `transpose`, `add`, `scale`, `mul`, `solve`, `det`, `inverse` |
 
 The compiled standard library also includes `bin`, `csv`, `json` and `zlib`.
 
