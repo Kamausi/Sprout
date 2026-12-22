@@ -10,7 +10,7 @@ What Sprout is built on, and what looks worth building next. Nothing here is cop
 | `sort` on numbers (native) | Radix sort | |
 | `sort` on text (native) | Merge sort | |
 | Loop index checks (native) | Interval analysis, tested once before the loop; the loop then runs unchecked | `planFast` in `src/llvm.js` |
-| Loops over floats with an inner loop (native) | Eight rounds of the *outer* loop at once, one per vector lane, with a mask for the ones still going; the part of the body with effects then runs in order | `planLanes` in `src/llvm.js` |
+| Loops over floats with an inner loop (native and WebAssembly) | Eight rounds of the *outer* loop at once, one per vector lane, with a mask for the ones still going; the part of the body with effects then runs in order | `src/lanes.js` |
 | `sprout verify` | Weakest preconditions and a small SMT solver | `src/verify.js`, `src/smt.js` |
 | Compression | DEFLATE with Huffman coding | RFC 1951 |
 
@@ -19,9 +19,8 @@ What Sprout is built on, and what looks worth building next. Nothing here is cop
 ## Next, in order of what they would change
 
 1. **Reference counting with reuse**: [Perceus](https://www.microsoft.com/en-us/research/publication/perceus-garbage-free-reference-counting-with-reuse/), from the Koka language. Drops each value at its last use and reuses its memory in place.
-2. **The same wide loops in WebAssembly**, which has two lanes per vector.
-3. **Library modules that don't exist yet**: random numbers (PCG or xoshiro256**), statistics (Welford's running variance, Neumaier summation), FFT, primes (Miller-Rabin), small matrices.
-4. **Text to float**: Eisel-Lemire, as in [fast_float](https://github.com/fastfloat/fast_float). Native uses the C library's `strtod` today.
+2. **Library modules that don't exist yet**: random numbers (PCG or xoshiro256**), statistics (Welford's running variance, Neumaier summation), FFT, primes (Miller-Rabin), small matrices.
+3. **Text to float**: Eisel-Lemire, as in [fast_float](https://github.com/fastfloat/fast_float). Native uses the C library's `strtod` today.
 
 ## Looked at, and not worth it
 

@@ -1,4 +1,4 @@
-// Random loops whose rounds native code runs several at a time (see planLanes in src/llvm.js), against
+// Random loops whose rounds native code runs several at a time (see src/lanes.js), against
 // JavaScript, to the last digit: inner loops that stop at different times, breaks, values that turn
 // into NaN or infinity, ints that overflow in one round of eight, and an ordered rest of the body that
 // adds up, prints, stores, breaks, continues, returns or fails. Needs clang.
@@ -31,7 +31,7 @@ function stmts(v, d, loop) {
   return o.length ? o.join('; ') : `let z${id++} = 0`;
 }
 const rest = () => pick([() => 'tf += a; ti += j', () => 'ti += j', () => 'tf += b * float(i)', () => `if a > b { ti += 1 }`, () => `if i % 5 == 3 { continue }; tf += a`, () => `if i == ${rnd(40)} { break }; ti += j`, () => `if i == ${rnd(60)} && c { return tf }; tf += b`, () => `out[i] = j; tf += a`,
-  () => `if i == ${rnd(60)} { fail }; ti += j`, () => 'print(i, a, b, j, c)', () => `ti += big - ${rnd(3)}; ti -= big`, () => `if c { print(i, a) }; note(j)`])();
+  () => `if i == ${rnd(60)} { fail }; ti += j`, () => (rnd(3) ? 'ti += j; tf -= b' : 'print(i, a, b, j, c)'), () => `ti += big - ${rnd(3)}; ti -= big`, () => `if c { print(i, a) }; note(j)`])();
 function program() {
   const out = [`var seen = 0\nfn note(x: int) { seen = if x > 1000 { 1 } else { seen + 1 } }`];
   for (let k = 0; k < 20; k++) {
@@ -44,7 +44,7 @@ function program() {
   return out;
 }
 (async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lanes-')), exe = path.join(dir, 'p'); let bad = 0, wide = 0, fns = 0, stops = 0, dropped = 0;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lanes-')), exe = path.join(dir, 'p'); let bad = 0, wide = 0, wasm = 0, fns = 0, stops = 0, dropped = 0;
   for (let k = 0; k < N; k++) {
     const parts = program(); let head = parts[0]; const units = [];
     for (let j = 1; j < parts.length; j += 2) units.push(parts[j] + '\n' + parts[j + 1]);
@@ -57,11 +57,16 @@ function program() {
       buildNative(S, rep, exe, { portable: k % 2 === 1 });
       const x = cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000 }), want = L.join('\n').trim() + '|' + stop, got = x.stdout.trim() + '|' + x.stderr.trim();
       if (want !== got) { if (bad++ < 3) { const a = want.split('\n'), b = got.split('\n'), i = a.findIndex((l, j) => l !== b[j]); console.log(`MISMATCH at line ${i + 1}:\n js     ${a[i]}\n native ${b[i]} (exit ${x.status})`); fs.writeFileSync(`/tmp/lanes_bad${bad}.sp`, src); } break; }
+      for (const [name, o] of [['mixed', {}], ['all-wasm', { wasm: 'always' }]]) {        // the same loops as WebAssembly
+        const M = []; let end = ''; try { const r = await S.run(src, { official: true, out: (l) => M.push(l), ...o }); if (!at && r.wasm) wasm += r.wasm.wide || 0; } catch (e) { end = e.message; }
+        const g = M.join('\n').trim() + '|' + end;
+        if (g !== want) { if (bad++ < 3) { const a = want.split('\n'), b = g.split('\n'), i = a.findIndex((l, j) => l !== b[j]); console.log(`MISMATCH (${name}) at line ${i + 1}:\n js     ${a[i]}\n ${name} ${b[i]}`); fs.writeFileSync(`/tmp/lanes_bad${bad}.sp`, src); } break; }
+      }
       if (!stop) break; stops++;
       at += L.filter((l) => /^\[/.test(l)).length + 1;
     }
   }
   fs.rmSync(dir, { recursive: true, force: true });
-  console.log(`lanes: ${N} programs, ${fns} functions, ${wide} loops run ${8} rounds at a time (${stops} programs stopped by an overflow, ${dropped} functions didn't compile), ${bad} wrong`);
+  console.log(`lanes: ${N} programs, ${fns} functions, ${wide} loops run 8 rounds at a time natively and ${wasm} in WebAssembly (${stops} programs stopped by an overflow, ${dropped} functions didn't compile), ${bad} wrong`);
   process.exit(bad ? 1 : 0);
 })();

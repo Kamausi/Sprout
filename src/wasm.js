@@ -21,6 +21,9 @@
 //  - sin, pow, round and friends call JavaScript's Math, so they give identical results.
 // A function outside the subset simply stays on JavaScript; `skipped` says why.
 (function (V) {
+  const V128 = 0x7b, LANES = 8;
+  let simd = null;       // does this device run vector instructions? (every browser since 2023)
+  const hasSimd = () => (simd === null ? (simd = typeof WebAssembly !== 'undefined' && WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]))) : simd);
   const F64 = 0x7c, I32 = 0x7f, I64 = 0x7e, EXT = 0x6f, EMPTY = 0x40, SAFE = 2 ** 53;
   const IMPORTS = [ // [name, params, result]
     ['fail', [], null], ['bail', [], null], ['fmod', [F64, F64], F64], ['round', [F64], F64],
@@ -230,7 +233,7 @@
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
       unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []],
     };
-    const fbodies = [...list.map(f => body(f, env, { noChunk: !!opts.noChunk })), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
+    const fbodies = [...list.map(f => body(f, env, { noChunk: !!opts.noChunk, noSimd: opts.simd === false })), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
     const funcs = [
       ...list.map(f => { const s = sigOf(f); return uleb(typeOf(s.params, s.results)); }),
       ...list.map(f => { const s = sigOf(f); return uleb(typeOf(s.params.map(abi), s.results.map(abi))); }),
@@ -252,7 +255,7 @@
       let why = 'invalid module'; try { new WebAssembly.Module(bytes); } catch (e) { why = e.message; }
       throw new Error('internal: the WebAssembly module did not validate: ' + why);
     }
-    return { bytes, fns: list.map(f => f.name), skipped, types: T, strs: [...strs.keys()] };
+    return { bytes, fns: list.map(f => f.name), skipped, types: T, strs: [...strs.keys()], wide: env.wide || 0 };
   }
 
   // Is this top-level name ever assigned? (A `let` can't be, but check anyway: a constant must stay one.)
@@ -506,7 +509,7 @@
     catch (e) {
       if (!(e instanceof TooManyLocals)) throw e;
       env.outlined.length = outlinedAt;   // too many locals to pass around: compile without outlining
-      return bodyOnce(f, env, { noChunk: true });
+      return bodyOnce(f, env, { ...bopts, noChunk: true });
     }
   }
   class TooManyLocals extends Error {}
@@ -1050,7 +1053,16 @@
       if (s.iter.kind === 'Range') {
         const v = recSlot(s.rec).locals[0], h = newLocal(I64);
         as(s.iter.lo, I64); set(v); as(s.iter.hi, I64); set(h);
-        return { v, h };
+        const ctx = { v, h }, plan = !bopts.noSimd && hasSimd() && V.planLanes(s);
+        if (plan) {
+          let size = 0; V.laneWalk(plan.rest, () => { size++; });       // the ordered part is written out once per lane
+          if (size <= 80) {
+            ctx.lim = newLocal(I64); ctx.skip = newLocal(I64); ctx.credit = newLocal(I32); ctx.tick = newLocal(I32);
+            get(v); set(ctx.lim); op(0x42, 0); set(ctx.skip); op(0x41, ...sleb(192)); set(ctx.credit); op(0x41, 0); set(ctx.tick);
+            ctx.wide = { plan, slots: new Map(), home: new Map(), fixed: new Map(), pool: [], bad: newLocal(V128), last: newLocal(I64) };
+          }
+        }
+        return ctx;
       }
       // over an array: the length and data are read again each round, as JavaScript's for-of does
       const at = s.iter.ty, stride = arrStride(at), leaves = elemLeaves(at);
@@ -1082,8 +1094,10 @@
         }
         if (s.iter.kind === 'Range') {
           const { v, h } = ctx;
-          block([], 'brk'); op(0x03, EMPTY); labels.push(null);
+          const again = {};
+          block([], 'brk'); op(0x03, EMPTY); labels.push(again);
           get(v); get(h); op(0x59, 0x0d, 1);
+          if (ctx.wide) wideRounds(s, ctx, outer, again);
           block([], 'cont'); loopJs.push(jsDepth); stmts(s.body); loopJs.pop(); end();
           get(v); op(0x42, 1, 0x7c); set(v); backEdge(outer); op(0x0c, 0);
           end(); end(); return;
@@ -1097,6 +1111,136 @@
         get(i); op(0x41, 1, 0x6a); set(i); backEdge(outer); op(0x0c, 0);
         end(); end();
       } finally { loopNest--; }
+    }
+    // Eight rounds of the loop at once, two to a vector (see lanes.js and wideLoop in llvm.js, which this
+    // mirrors). Falls through to the ordinary round when there are too few rounds left, when the lanes
+    // stop at such different times that it isn't worth it, or when an int leaves the exact range.
+    function wideRounds(s, ctx, outer, again) {
+      const W = LANES, H = W / 2, hs = Array.from({ length: H }, (_, i) => i), { plan, slots, home, fixed, pool, bad, last } = ctx.wide;
+      const sd = (n, ...imm) => op(0xfd, ...uleb(n), ...imm);
+      const AND = 78, ANDNOT = 79, OR = 80, NOT = 77, SELECT = 82, ANY = 83;
+      const tmp = () => (pool.length ? pool.pop() : newLocal(V128)), tmps = () => hs.map(tmp), free = (ls) => { if (ls) pool.push(...ls); };
+      // what is the same in every lane and every round is put in a vector once, before the lanes start
+      const steady = (key, make) => { if (!fixed.has(key)) fixed.set(key, { l: newLocal(V128), make }); get(fixed.get(key).l); };
+      const num = (v, t) => steady(t + ':' + v, t === F64 ? () => { op(0x44, ...f64(v)); sd(20); } : () => { op(0x42, ...sleb64(v)); sd(18); });
+      const typeOfRec = (r) => T.tys(r.type)[0], recKeys = ctx.wide.keys = ctx.wide.keys || new Map(), idOf = (r) => { if (!recKeys.has(r)) recKeys.set(r, recKeys.size); return recKeys.get(r); };
+      const slotOf = (rec, id) => { if (!slots.has(rec)) { slots.set(rec, { l: hs.map(() => newLocal(V128)), t: typeOfRec(rec) }); home.set(rec, id); } return slots.get(rec); };
+      const only = (b) => (b.kind === 'If' ? b : b.stmts[0].expr);
+      let checks = false, uneven = false, ids = 0;
+      const kind = (e) => T.tys(tyOf(e))[0];
+      function vD(e, h, m) {          // as a float
+        if (kind(e) === F64) { ve(e, h, m); return; }
+        if (e.kind === 'Num') { num(Number(e.value), F64); return; }
+        if (e.kind === 'Ident' && !slots.has(e.rec)) { steady('f' + (e.rec ? idOf(e.rec) : e.name), () => { as(e, F64); sd(20); }); return; }
+        const x = tmp(); ve(e, h, m); set(x); get(x); sd(29, 0); op(0xb9); sd(20); get(x); sd(29, 1); op(0xb9); sd(34, 1); pool.push(x);
+      }
+      const checked = (r, m) => { get(r); sd(192); num(SAFE, I64); sd(217); if (m) { get(m); sd(AND); } get(bad); sd(OR); set(bad); checks = true; };
+      function vInt(o, left, right, m) {
+        const a = tmp(), b = tmp(), r = tmp(); left(); set(a); right(); set(b);
+        if (o === '*') { get(a); sd(192); num(2 ** 31, I64); sd(217); get(b); sd(192); num(2 ** 31, I64); sd(217); sd(OR); if (m) { get(m); sd(AND); } get(bad); sd(OR); set(bad); }
+        get(a); get(b); sd({ '+': 206, '-': 209, '*': 213 }[o]); set(r); checked(r, m); get(r); pool.push(a, b, r);
+      }
+      function ve(e, h, m) {           // push half h of the value; m: the mask it matters under (null: every lane)
+        switch (e.kind) {
+          case 'Num': num(Number(e.value), kind(e)); return;
+          case 'Bool': steady('b:' + !!e.value, () => { op(0x42, ...sleb64(e.value ? -1 : 0)); sd(18); }); return;
+          case 'Ident': {
+            const sl = slots.get(e.rec); if (sl) { get(sl.l[h]); return; }
+            const t = kind(e); steady('v' + (e.rec ? idOf(e.rec) : e.name), () => { if (t === I32) op(0x42, 0); expr(e); if (t === I32) { op(0xad, 0x7d); sd(18); } else sd(t === F64 ? 20 : 18); }); return;
+          }
+          case 'Unary': if (e.op === '-' && e.e.kind === 'Num') { num(-Number(e.e.value), kind(e)); return; } ve(e.e, h, m); sd(e.op === '!' ? NOT : 237); return;
+          case 'Call': vD(e.args[0], h, m); if (e.callee.name !== 'float') sd(e.callee.name === 'sqrt' ? 239 : 236); return;
+          case 'If': { const f = kind(e) === F64, v = f ? vD : ve; v(only(e.then), h, m); v(only(e.else), h, m); ve(e.cond, h, m); sd(SELECT); return; }
+        }
+        const o = e.op; if (o === '&&' || o === '||') { ve(e.l, h, m); ve(e.r, h, m); sd(o === '&&' ? AND : OR); return; }
+        const isF = kind(e.l) === F64 || kind(e.r) === F64, cmp = { '==': [214, 71], '!=': [215, 72], '<': [216, 73], '>': [217, 74], '<=': [218, 75], '>=': [219, 76] }[o];
+        if (cmp || isF) { const v = isF ? vD : ve; v(e.l, h, m); v(e.r, h, m); sd(cmp ? cmp[isF ? 1 : 0] : { '+': 240, '-': 241, '*': 242, '/': 243 }[o]); return; }
+        vInt(o, () => ve(e.l, h, m), () => ve(e.r, h, m), m);
+      }
+      const store = (rec, h, m, id) => { const l = slots.get(rec).l[h]; if (m && home.get(rec) !== id) { get(l); get(m[h]); sd(SELECT); } set(l); };   // lanes that are done keep theirs
+      function vb(stmts, m, lp) {
+        const id = ++ids, mine = [];
+        for (const n of stmts) {
+          vs(n, m, lp, id);
+          if (lp && V.laneBreaks(n)) { const m2 = tmps(); hs.forEach((h) => { get(m[h]); get(lp.brk[h]); sd(ANDNOT); set(m2[h]); }); mine.push(m2); m = m2; }
+        }
+        return [m, () => mine.forEach(free)];
+      }
+      const inner = (stmts, m, lp) => vb(stmts, m, lp)[1]();
+      function vs(n, m, lp, id) {
+        switch (n.kind) {
+          case 'Let': { const sl = slotOf(n.rec, id); hs.forEach((h) => { (sl.t === F64 ? vD : ve)(n.value, h, m && m[h]); store(n.rec, h, m, id); }); return; }
+          case 'Assign': {
+            const rec = n.target.rec, sl = slots.get(rec);
+            hs.forEach((h) => {
+              const mh = m && m[h], old = () => get(sl.l[h]);
+              if (lp && lp.free === n) { old(); get(mh); sd(209); set(sl.l[h]); return; }      // a mask is -1 in the lanes still going
+              if (n.op === '=') (sl.t === F64 ? vD : ve)(n.value, h, mh);
+              else if (sl.t === F64) { old(); vD(n.value, h, mh); sd({ '+': 240, '-': 241, '*': 242 }[n.op[0]]); }
+              else vInt(n.op[0], old, () => ve(n.value, h, mh), mh);
+              store(rec, h, m, id);
+            }); return;
+          }
+          case 'Break': hs.forEach((h) => { get(lp.brk[h]); get(m[h]); sd(OR); set(lp.brk[h]); }); return;
+          case 'ExprStmt': {
+            const e = n.expr, c = tmps(), c2 = e.else && tmps();
+            hs.forEach((h) => { ve(e.cond, h, m && m[h]); if (e.else) { tee(c[h]); sd(NOT); if (m) { get(m[h]); sd(AND); } set(c2[h]); if (m) { get(c[h]); get(m[h]); sd(AND); set(c[h]); } } else { if (m) { get(m[h]); sd(AND); } set(c[h]); } });
+            inner(e.then.stmts, c, lp); if (e.else) { if (e.else.kind === 'If') vs({ kind: 'ExprStmt', expr: e.else }, c2, lp, id); else inner(e.else.stmts, c2, lp); }
+            free(c); free(c2); return;
+          }
+          case 'While': case 'For': {
+            const isFor = n.kind === 'For', act = tmps(), leaves = V.laneBreaks(n.body.stmts), brk = leaves && tmps(), l2 = { brk, free: isFor ? null : V.laneFreeStep(n) }; let top, iv;
+            hs.forEach((h) => { if (m) get(m[h]); else steady('b:true', () => { op(0x42, ...sleb64(-1)); sd(18); }); set(act[h]); if (leaves) { get(act[h]); get(act[h]); sd(81); set(brk[h]); } });
+            if (isFor) { top = tmps(); iv = slotOf(n.rec, -1); const lo = tmps(); hs.forEach((h) => { ve(n.iter.lo, h, m && m[h]); set(lo[h]); ve(n.iter.hi, h, m && m[h]); set(top[h]); }); hs.forEach((h) => { get(lo[h]); set(iv.l[h]); }); free(lo); }
+            // Lanes that may stop at different times: every 64 rounds, count how many are busy. The count sits in a
+            // loop around the hot one, because V8 makes much worse code for a loop that has it inside.
+            const count = !isFor || leaves || !plan.same(n.iter.lo) || !plan.same(n.iter.hi), out = {};
+            block([], out); if (count) { uneven = true; op(0x03, EMPTY); labels.push(null); }
+            op(0x03, EMPTY); labels.push(null); const leave = () => op(0x0d, ...uleb(depthTo(out)));
+            hs.forEach((h) => { if (isFor) { get(iv.l[h]); get(top[h]); sd(216); } else ve(n.cond, h, act[h]); get(act[h]); sd(AND); set(act[h]); });
+            hs.forEach((h, i) => { get(act[h]); if (i) sd(OR); }); sd(ANY); op(0x45); leave();
+            const at = code.length, [e2, done] = vb(n.body.stmts, act, l2);
+            if (isFor) hs.forEach((h) => { get(iv.l[h]); get(act[h]); sd(209); set(iv.l[h]); });
+            if (e2 !== act) hs.forEach((h) => { get(e2[h]); set(act[h]); }); done();
+            if (checks) { const rest = code.splice(at); get(bad); sd(ANY); leave(); for (const x of rest) code.push(x); }   // a made-up number: stop, rather than loop on it
+            backEdge(false);
+            if (count) {
+              get(ctx.tick); op(0x41, 1, 0x6a); tee(ctx.tick); op(0x41, ...sleb(63), 0x71, 0x0d, 0); end();
+              hs.forEach((h, i) => { get(act[h]); sd(196); op(0x69); if (i) op(0x6a); });
+              op(0x41, 4, 0x6b, 0x41, 6, 0x74); get(ctx.credit); op(0x6a); tee(ctx.credit); op(0x41, 0, 0x4e, 0x0d, 0);
+              op(0x41, ...sleb(-(2 ** 30))); set(ctx.credit); end();
+            } else { op(0x0c, 0); end(); }
+            end();
+            free(act); free(brk); free(top); return;
+          }
+        }
+      }
+      env.wide = (env.wide || 0) + 1;
+      const skip = {}; block([], skip); const toSkip = () => op(0x0d, ...uleb(depthTo(skip)));
+      get(ctx.v); get(ctx.lim); op(0x53); toSkip();
+      get(ctx.v); op(0x42, ...sleb64(W), 0x7c); tee(last); get(ctx.h); op(0x55, 0x04, EMPTY); labels.push(null); get(ctx.h); set(ctx.lim); op(0x0c, ...uleb(depthTo(skip))); end();
+      const saved = code; code = [];
+      const pv = slotOf(s.rec, 0); hs.forEach((h) => { get(ctx.v); sd(18); sd(12, ...[2 * h, 2 * h + 1].flatMap((x) => [x, 0, 0, 0, 0, 0, 0, 0])); sd(206); set(pv.l[h]); });
+      inner(plan.start, null, null);
+      const wide = code; code = saved;
+      for (const { l, make } of fixed.values()) { make(); set(l); }
+      if (checks) { sd(12, ...Array(16).fill(0)); set(bad); }
+      for (const x of wide) code.push(x);
+      if (checks || uneven) {
+        get(ctx.credit); op(0x41, 0, 0x48); if (checks) { get(bad); sd(ANY); op(0x72); }
+        op(0x04, EMPTY); labels.push(null);
+        op(0x41, ...sleb(64)); set(ctx.credit); get(last); get(ctx.skip); op(0x7c); set(ctx.lim);
+        get(ctx.skip); op(0x42, ...sleb64(2 ** 20), 0x53, 0x04, EMPTY); labels.push(null); get(ctx.skip); op(0x42, 1, 0x86, 0x42, ...sleb64(W), 0x7c); set(ctx.skip); end();
+        op(0x0c, ...uleb(depthTo(skip))); end();
+        if (uneven) { op(0x41, ...sleb(2048)); get(ctx.credit); get(ctx.credit); op(0x41, ...sleb(2048), 0x4a, 0x1b); set(ctx.credit); }
+      }
+      if (plan.rest.length) for (let i = 0; i < W; i++) {      // the rest of each round, in order
+        for (const rec of plan.used) { const sl = slots.get(rec); get(sl.l[i >> 1]); sd(sl.t === F64 ? 33 : 29, i & 1); if (sl.t === I32) op(0xa7, 0x41, 1, 0x71); set(recSlot(rec).locals[0]); }
+        get(last); op(0x42, ...sleb64(W - i), 0x7d); set(ctx.v);
+        block([], 'cont'); loopJs.push(jsDepth); stmts({ stmts: plan.rest }); loopJs.pop(); end();
+      }
+      get(last); set(ctx.v); backEdge(outer); op(0x0c, ...uleb(depthTo(again)));
+      end();
     }
     // Every back-edge inside a chunked loop spends one round of the budget; the outermost loop's
     // back-edge is where a chunk ends (between rounds, so everything is in locals).

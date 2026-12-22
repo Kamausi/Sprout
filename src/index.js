@@ -80,7 +80,7 @@
     const errors = V.check(ast).filter(e => { const k = `${e.file}:${e.line}:${e.col}:${e.message}`; return !seen.has(k) && seen.add(k); });
     if (errors.length) return { ast, errors };
     // Mixed mode: typed numeric functions also compile to WebAssembly (opts.wasm === false turns it off).
-    if (opts.wasm !== false && V.genWasm) { try { ast.wasm = V.genWasm(ast, { always: opts.wasm === 'always', noChunk: !!opts.wasmNoChunk }); } catch (e) { ast.wasm = { bytes: null, fns: [], skipped: [], error: String(e && e.message || e) }; } }
+    if (opts.wasm !== false && V.genWasm) { try { ast.wasm = V.genWasm(ast, { always: opts.wasm === 'always', noChunk: !!opts.wasmNoChunk, simd: opts.simd }); } catch (e) { ast.wasm = { bytes: null, fns: [], skipped: [], error: String(e && e.message || e) }; } }
     return { ast, errors, js: V.toJS(ast), wasm: ast.wasm };
   }
   // comptime: evaluate each `comptime <expr>` while compiling, by compiling and running a small
@@ -197,8 +197,8 @@
       },
     };
   }
-  async function run(src, { out = (s) => console.log(s), host = {}, fs = memoryFS(), readFile, modules, wasm, official, checkStd, wasmNoChunk } = {}) {
-    const r = compile(src, { readFile: readFile || ((p) => fs.read(p)), modules, wasm, official, checkStd, wasmNoChunk });
+  async function run(src, { out = (s) => console.log(s), host = {}, fs = memoryFS(), readFile, modules, wasm, official, checkStd, wasmNoChunk, simd } = {}) {
+    const r = compile(src, { readFile: readFile || ((p) => fs.read(p)), modules, wasm, official, checkStd, wasmNoChunk, simd });
     if (r.errors.length) return r;
     const fn = new Function('$out', '$host', '$fs', r.js);
     await fn(out, Object.assign(defaultHost(), host), fs);

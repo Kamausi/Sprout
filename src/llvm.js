@@ -1171,82 +1171,9 @@
     }
     function block(b) { for (const s of b.stmts) stmt(s); }
 
-    // ---- several rounds side by side ----
-    // `for px in 0..n { ...float math with its own inner loop...; rest }`: compilers only vectorize the
-    // innermost loop, and here each of its rounds needs the last one. But when the start of the outer
-    // body just computes numbers, rounds of the *outer* loop don't affect each other: run LANES of them
-    // at once, one per vector lane, with a mask saying which lanes are still going. Then run the rest of
-    // the body one round at a time, in order. Every lane does the same IEEE operations, so results are
-    // the same to the last bit. If any lane overflows an int, nothing has happened yet that can be seen:
-    // the ordinary loop takes over from that round and reports it.
+    // ---- several rounds side by side (see lanes.js) ----
     const LANES = 8, VMATH = { sqrt: 'llvm.sqrt', abs: 'llvm.fabs' };
-    function planLanes(s) {
-      if (s.iter.kind !== 'Range' || s.byRef || (s.invariants || []).length) return null;
-      const NO = {}, own = new Set([s.rec]), outer = new Set(); let loops = 0, floats = 0, inLoop = 0;
-      const k = (e) => e.ty && e.ty.k, num = (e) => ['int', 'float', 'bool'].includes(k(e));
-      const val = (e) => {
-        if (!e || !num(e)) throw NO;
-        switch (e.kind) {
-          case 'Num': case 'Bool': return;
-          case 'Ident': if (e.constPI || e.constInt) return; if (!e.rec || e.rec.kind || !e.rec.type || e.rec.type.k !== k(e)) throw NO; if (!own.has(e.rec)) { if (e.rec.inout || e.rec.byRef) throw NO; outer.add(e.rec); } return;
-          case 'Unary': if (e.op === '-' ? k(e.e) !== 'float' && e.e.kind !== 'Num' : e.op !== '!') throw NO; val(e.e); return;
-          case 'Bin': {
-            val(e.l); val(e.r); const f = k(e.l) === 'float' || k(e.r) === 'float';
-            if (['&&', '||', '==', '!=', '<', '<=', '>', '>='].includes(e.op)) return;
-            if (f ? !['+', '-', '*', '/'].includes(e.op) || e.idiv || e.dyndiv : !['+', '-'].includes(e.op) && !(e.op === '*' && !inLoop)) throw NO;
-            if (f && inLoop) floats++;
-            return;
-          }
-          case 'Call': { const c = e.callee; if (!c.builtin || e.args.length !== 1 || !(c.name === 'float' || (Object.hasOwn(VMATH, c.name) && k(e.args[0]) === 'float'))) throw NO; val(e.args[0]); return; }
-          case 'If': if (e.bind || e.condFails || !e.else) throw NO; val(e.cond); val(only(e.then)); val(e.else.kind === 'If' ? e.else : only(e.else)); return;
-        }
-        throw NO;
-      };
-      const only = (b) => { if (b.stmts.length !== 1 || b.stmts[0].kind !== 'ExprStmt') throw NO; return b.stmts[0].expr; };
-      const block = (b) => b.stmts.forEach(st);
-      const st = (n) => {
-        switch (n.kind) {
-          case 'Let': if (!n.rec || !n.rec.type || !['int', 'float', 'bool'].includes(n.rec.type.k) || (k(n.value) !== n.rec.type.k && !(n.rec.type.k === 'float' && k(n.value) === 'int'))) throw NO; val(n.value); own.add(n.rec); return;
-          case 'Assign': {
-            const r = n.target.kind === 'Ident' && n.target.rec; if (!r || !own.has(r) || r === s.rec || r.loopVar || !['=', '+=', '-=', '*='].includes(n.op)) throw NO;
-            if (r.type.k !== k(n.value) && !(r.type.k === 'float' && k(n.value) === 'int')) throw NO;
-            if (r.type.k === 'int' && n.op === '*=') throw NO;
-            if (n.op !== '=' && r.type.k === 'float' && inLoop) floats++;
-            val(n.value); return;
-          }
-          case 'ExprStmt': { const e = n.expr; if (e.kind !== 'If' || e.bind || e.condFails) throw NO; val(e.cond); block(e.then); if (e.else) { if (e.else.kind === 'If') st({ kind: 'ExprStmt', expr: e.else }); else block(e.else); } return; }
-          case 'Break': if (!inLoop) throw NO; return;
-          case 'While': {
-            if ((n.invariants || []).some((c) => !c.proven) || (n.decreases || []).some((c) => !c.proven)) throw NO;
-            // it must be plain that every round moves something: some counter stepped by a constant, always
-            const step = n.body.stmts.find((x) => x.kind === 'Assign' && ['+=', '-='].includes(x.op) && x.target.kind === 'Ident' && x.value.kind === 'Num' && k(x.value) === 'int' && Number(x.value.value) !== 0);
-            if (!step) throw NO; let sets = 0; walkNodes(n.body, (x) => { if (x.kind === 'Assign' && x.target.kind === 'Ident' && x.target.rec === step.target.rec) sets++; }); if (sets !== 1) throw NO;
-            loops++; inLoop++; val(n.cond); block(n.body); inLoop--; return;
-          }
-          case 'For': if (n.iter.kind !== 'Range' || n.byRef || (n.invariants || []).some((c) => !c.proven)) throw NO;
-            if (planLanes(n)) throw NO;                 // the inner loop is the better one to widen
-            val(n.iter.lo); val(n.iter.hi); own.add(n.rec); loops++; inLoop++; block(n.body); inLoop--; return;
-        }
-        throw NO;
-      };
-      let n = 0, size = 0;
-      for (const x of s.body.stmts) {          // the longest start of the body that only computes
-        const o = [...outer], w = [...own], l = loops, f = floats;
-        try { st(x); } catch (e) { if (e !== NO) throw e; outer.clear(); o.forEach((r) => outer.add(r)); own.clear(); w.forEach((r) => own.add(r)); loops = l; floats = f; inLoop = 0; break; }
-        n++;
-      }
-      if (!loops || !floats) return null;
-      const rest = s.body.stmts.slice(n), used = new Set(); let calls = false, ok = true;
-      walkNodes(s.body, () => { size++; });
-      walkNodes(rest, (x) => {
-        if (x.kind === 'Ident' && own.has(x.rec) && x.rec !== s.rec) used.add(x.rec);
-        if (x.kind === 'Assign' && x.target.kind === 'Ident' && (outer.has(x.target.rec) || x.target.rec === s.rec)) ok = false;   // the next round's start would see it
-        if (x.kind === 'Call' && !x.callee.builtin) calls = true;
-        if (['Lambda', 'Fn', 'Ref', 'Sync', 'Race', 'Spawn', 'Unsafe'].includes(x.kind)) ok = false;
-      });
-      if (!ok || size > 1500 || (calls && [...outer].some((r) => r.global))) return null;
-      return { start: s.body.stmts.slice(0, n), rest, own, used };
-    }
+    const planLanes = V.planLanes, breaks = V.laneBreaks;
     // Emit the wide loop: takes rounds from `iv` while at least LANES are left, leaving `iv` at the first round not done.
     function wideLoop(s, plan, iv, hi, lim, end) {
       const W = LANES, vt = (t0) => `<${W} x ${t0}>`, I1 = vt('i1'), slots = new Map(), home = new Map();
@@ -1261,7 +1188,7 @@
       // starts with some credit and earns more (up to a limit) while more are; when it's used up, that group's
       // rounds run in the ordinary loop, and so do the next 8, 24, 56...
       const budget = alloca('i64'), skip = alloca('i64'); let uneven = false; emit(`store i64 0, ptr ${skip}`); emit(`store i64 192, ptr ${budget}`);
-      const same = (e) => { let ok = true; walkNodes(e, (x) => { if (x.kind === 'Ident' && plan.own.has(x.rec)) ok = false; }); return ok; };   // the same in every lane
+      const same = plan.same;
 
       const toD = (x) => { if (x.t === 'double') return x; const r = t(); emit(`${r} = sitofp ${vt('i64')} ${x.v} to ${vt('double')}`); return { v: r, t: 'double' }; };
       const iop = (o, a, b, m) => {
@@ -1294,7 +1221,6 @@
         if (m !== ALL && home.get(rec) !== blockId) { w = t(); emit(`${w} = select ${I1} ${m}, ${vt(sl.t)} ${v}, ${vt(sl.t)} ${vload(vt(sl.t), sl.p)}`); }   // lanes that are done keep theirs
         emit(`store ${vt(sl.t)} ${w}, ptr ${sl.p}`);
       };
-      const breaks = (n) => { let hit = false; (function go(x) { if (hit || !x || typeof x !== 'object') return; if (Array.isArray(x)) { x.forEach(go); return; } if (x.kind === 'Break') { hit = true; return; } if (x.kind === 'While' || x.kind === 'For') return; for (const q in x) if (!SKIP.has(q)) go(x[q]); })(n); return hit; };
       function vb(stmts, m, lp) { const id = ++blockIds; for (const n of stmts) { vs(n, m, lp, id); if (lp && breaks(n)) m = andM(m, notM(vload(I1, lp.brk))); } return m; }
       function vs(n, m, lp, id) {
         switch (n.kind) {
@@ -1312,10 +1238,7 @@
             const act = alloca(I1), brk = alloca(I1), head = L('wide.head'), body = L('wide.body'), out = L('wide.end'), l2 = { brk, free: null }; let iv2, top;
             emit(`store ${I1} ${m}, ptr ${act}`); emit(`store ${I1} zeroinitializer, ptr ${brk}`);
             if (n.kind === 'For') { const lo = ve(n.iter.lo, m), h = ve(n.iter.hi, m); top = h.v; iv2 = slotOf(n.rec, -1); emit(`store ${vt('i64')} ${lo.v}, ptr ${iv2.p}`); }
-            else {          // `while k < b ... { ...; k += 1 }`: k + 1 can't overflow, k was just below b
-              const lt = (c) => (c.kind !== 'Bin' ? null : c.op === '&&' ? lt(c.l) || lt(c.r) : c.op === '<' && c.l.kind === 'Ident' && c.l.ty.k === 'int' && c.r.ty.k === 'int' ? c.l.rec : null), kr = lt(n.cond);
-              if (kr) { const sets = []; walkNodes(n.body, (x) => { if (x.kind === 'Assign' && x.target.kind === 'Ident' && x.target.rec === kr) sets.push(x); }); if (sets.length === 1 && sets[0].op === '+=' && sets[0].value.kind === 'Num' && Number(sets[0].value.value) === 1 && n.body.stmts.includes(sets[0])) l2.free = sets[0]; }
-            }
+            else l2.free = V.laneFreeStep(n);
             emit(`br label %${head}`); label(head);
             const a = vload(I1, act);
             const c = n.kind === 'For' ? op2('icmp slt', vt('i64'), vload(vt('i64'), iv2.p), top) : ve(n.cond, a).v;
