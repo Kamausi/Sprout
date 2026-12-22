@@ -63,7 +63,7 @@ What has worked, and what has gone wrong without it:
 - **Break it on purpose.** After adding an optimization, disable each of its safety conditions in turn and confirm a test fails. Twice the tests were blind.
 - **Stress fallbacks** by shrinking their thresholds temporarily (for lanes: the credit of 192 and 64). That found a wrong-answer bug after normal testing passed. Do this *before* pushing.
 - **Record fixed bugs** as an example in `examples/`, then `--update`.
-- **Measure before building.** Edit the generated code by hand to see the most an idea could gain. That ruled out weeks of prover work for quicksort.
+- **Measure before building.** Edit the generated code by hand to see the most an idea could gain. That ruled out a large prover project for quicksort.
 
 ## Benchmarks
 

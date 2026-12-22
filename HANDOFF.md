@@ -29,15 +29,16 @@ Milliseconds, best of 25 (`docs/benchmarks.md`):
 ## Next, in order
 
 1. **Browser speed: nbody (1.8× hand-written JavaScript) and sieve (1.4×).** Both compile fully to WebAssembly, so it's the quality of the code, not a fallback. Best lead, not yet measured: every array access there reloads the length and data pointer, checks bounds, and checks whether it needs undo logging. Native avoids that with `planFast` in `llvm.js` (one test before the loop, then an unchecked copy); `wasm.js` has nothing like it. Sharing that analysis the way `lanes.js` is shared looks like the way in. Measure a hand-stripped version first. V8 is sensitive to what's inside a hot loop: moving one counter out of it saved about a quarter of the time.
-2. **words in WebAssembly (1.2×).** `run` stays on JavaScript because arrays of strings aren't supported there.
-3. **Prove more.** Floats and structs can't be verified yet, so three library modules check their contracts at runtime.
-4. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
-5. **More library:** FFT, primes.
+2. **Contracts in WebAssembly.** A function whose contracts are checked at runtime stays on JavaScript, so nearly all of `rand`, `stats` and `matrix` gets no WebAssembly speed in the browser (`node tools/compare.js examples/35.sp` lists them). Simple `requires` and `ensures` on numbers could compile as a test that reruns on JavaScript when it fails, the way int overflow already does. The int core of `rand` is proven, so moving it to `std/` as its own module would also free it.
+3. **words in WebAssembly (1.2×).** `run` stays on JavaScript because arrays of strings aren't supported there.
+4. **Prove more.** Floats and structs can't be verified yet, so three library modules check their contracts at runtime.
+5. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
+6. **More library:** FFT, primes.
 
 ## Already settled: don't redo
 
 - **Quicksort against C (1.17×).** Removing *every* check by hand gains only 7%, less than half the gap, and compiler flags don't help. Proving bounds (Pentagons, octagons) can't close it. Details in `docs/algorithms.md`.
-- **Two lanes per vector in WebAssembly** gains nothing; it takes eight rounds in four vectors.
+- **Running only two rounds at a time** with WebAssembly-sized vectors gained nothing in a native trial. Eight at a time does.
 
 ## Known gaps
 
