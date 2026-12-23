@@ -13,7 +13,7 @@ let fresh = 0, inLoop = 0, inTry = false, clean = false, names = [];
 // A loop gives memory back only if it puts no string or list in a variable from outside, so half of them don't.
 const OUTER = /(^|[^\w.])(s|u|xs|m|w|p|p\.name|p\.tags) (\+)?= |swap\(/;
 const may = (s) => (inTry || rnd(12) === 0 ? s : `try { ${s} } else { t += 1 }`);   // something that can fail: hardly ever outside a try, or the program would show nothing
-const LIT = ['""', '"a"', '"b"', '"ab"', '"é"', '"😀"', '"key"', '"the quick brown fox"', '"\\n"', '"0"', '"-12"', '"1.5"', '" x "'];
+const LIT = ['""', '"\\0"', '"a"', '"b"', '"ab"', '"é"', '"😀"', '"key"', '"the quick brown fox"', '"\\n"', '"0"', '"-12"', '"1.5"', '" x "'];
 const num = () => one([() => 't', () => 'i0', () => String(rnd(12)), () => `len(${str(0)})`, () => 'len(xs)', () => `len(${pick(['m', 'w'])})`, () => 'p.n', () => 't * 1000003', () => `-${rnd(200)}`, () => '(m["a"] or 3)', () => `(find(${str(0)}, ${str(0)}) or -1)`, () => `(code(${str(0)}) or 7)`, () => `(to_int(${str(0)}) or 9)`]);
 const atom = () => one([() => pick(LIT), () => pick(LIT), () => 's', () => 'u', () => 'p.name', () => `str(${num()})`, () => `(xs[${idx()}] or ${pick(LIT)})`, () => `(p.tags[${idx()}] or s)`, () => `(w[${pick(['s', '"a"', '"b"', 'u'])}] or "none")`, () => (names.length ? pick(names) : 'u')]);
 const idx = () => pick(['0', '1', 't % 3', 'i0', 'len(xs) - 1', '2']);

@@ -3,6 +3,8 @@
 //
 //   text   { length, hash, letters }: two bytes a letter (the units JavaScript counts in), at an address that
 //          is a multiple of 8. The hash is 0 until someone needs it. Text never changes, so it can be shared.
+//          The hash takes in one letter after another, h = (h + letter) * MUL, so that of a text and a bit more goes
+//          on from that of the text.
 //   long   from JOIN letters on, joining makes a note of the two halves: { length, -1, left, right }. Reading it
 //          writes the letters out once and turns it into { length, -2, where they are }. So adding to the end
 //          of a long text again and again doesn't copy it each time.
@@ -15,7 +17,8 @@
 (function (V) {
   const F64 = 0x7c, I32 = 0x7f, I64 = 0x7e, EMPTY = 0x40;
   const JOIN = 256, LONGEST = 2 ** 29 - 24;   // (JavaScript allows no longer text)
-  const MIX = '-7046029254386353131';         // 0x9E3779B97F4A7C15
+  const SEED = 0x2F0B4C47, MUL = 0x5BD1E995 | 0, POW = [MUL]; for (let i = 0; i < 3; i++) POW.unshift(Math.imul(POW[0], MUL));   // MUL^4, MUL^3, MUL^2, MUL
+  const SHORT = 16;   // up to so many letters are copied and compared without a loop: what guessing its end wrong costs is more than the rest
   const TYPES = {
     tnew: [[I32], [I32]], tflat: [[I32], [I32]], tfill: [[I32, I32], []], tput: [[I32, I32], [I32]], tint: [[I32, I64], [I32]], tend: [[I32, I32], [I32]],
     tcat: [[I32, I32], [I32]], tcati: [[I32, I64], [I32]], tfromi: [[I64], [I32]], teq: [[I32, I32], [I32]], tcmp: [[I32, I32], [I32]],
@@ -41,11 +44,30 @@
     const mark = (p) => { get(p); gget(G_KEEP); op(0x49); iff(() => { get(p); gset(G_KEEP); }); };
     // copy bytes: `from` and `to` move along. 8 at a time, so up to 7 more than asked for land after `to` (see `alloc`)
     const copy = (to, from, end) => block((out) => { loop((again) => { get(to); get(end); op(0x4f); brIf(out); get(to); ld8(from); op(0x37, 0, 0); up(to, 8); up(from, 8); br(again); }); });
-    // are n bytes at a and b the same? If not, `no`; n, a and b are used up
-    const same = (a, b, n, no) => {
-      block((out) => { loop((again) => { get(n); i32(8); op(0x4c); brIf(out); ld8(a); ld8(b); op(0x52); iff(no); up(a, 8); up(b, 8); up(n, -8); br(again); }); });
-      get(n); i32(0); op(0x4a); iff(() => { ld8(a); ld8(b); op(0x85); i32(64); get(n); i32(3); op(0x74, 0x6b, 0xad, 0x86, 0x50, 0x45); iff(no); });
+    // are n bytes at a and b the same? If not, `no`; n, a and b are used up, and s is one to work with
+    const same = (a, b, n, s, no) => {
+      const pair = () => { ld8(a); ld8(b); op(0x85); }, twice = () => { get(s); op(0xad, 0x86); };
+      block((out) => { loop((again) => { get(n); i32(2 * SHORT); op(0x4c); brIf(out); pair(); op(0x50, 0x45); iff(no); up(a, 8); up(b, 8); up(n, -8); br(again); }); });
+      get(n); i32(8); op(0x4a);
+      // 9 to 32 bytes: 8 from the start, 8 up to the end, and with more than 16 the 8 next to each. They overlap, but nothing is left out
+      iff(() => {
+        const next = (sign) => [a, b].forEach((p) => { get(p); get(s); op(sign, 0x29, 0, 0); });
+        get(n); i32(1); op(0x6b); i32(1); op(0x76); i32(8); op(0x71); set(s);
+        pair(); next(0x6a); op(0x85, 0x84); [a, b].forEach((p) => { get(p); get(n); op(0x6a); i32(8); op(0x6b); set(p); }); pair(); op(0x84); next(0x6b); op(0x85, 0x84, 0x50, 0x45); iff(no);
+      }, () => { i32(32); get(n); i32(2); op(0x74, 0x6b); set(s); pair(); twice(); twice(); op(0x50, 0x45); iff(no); });   // (in two steps: 64 at once would shift nothing)
     };
+    // a text's hash, worked out if nobody has yet. t: the text (then in one place), h: where it goes
+    const hashOf = (t, h) => { ld(t, 4); tee(h); i32(1); op(0x48); iff(() => { flat(t); get(t); call(H.thash); set(h); }); };
+    const start = (h) => { get(h); get(h); i32(15); op(0x76, 0x73); };          // where in a map's table to look first (its lowest bits)
+    const add = (h, letter) => { get(h); letter(); op(0x6a); i32(MUL); op(0x6c); set(h); };
+    const short32 = (to, at, from) => [0, 8, 16, 24].forEach((k) => { get(to); ld8(from, 8 + k); op(0x37, 0, at + k); });   // SHORT letters, needed or not
+    const fits = (r, n) => { gget(G_HEAP); tee(r); i32(n); op(0x6a, 0x3f, 0); i32(16); op(0x74, 0x4d); };                  // r: the end of memory. Are there n bytes after it?
+    // a number below 10,000 (n) as four digits, each in 16 bits of d, the first one lowest; then how many bits its leading zeros take
+    const four = (n, d) => {
+      get(n); i32(5243); op(0x6c); i32(19); op(0x76, 0xad); tee(d); get(n); op(0xad); get(d); i64(100); op(0x7e, 0x7d); i64(32); op(0x86, 0x84); tee(d); i64(16); op(0x86);
+      get(d); i64(103); op(0x7e); i64(10); op(0x88); i64(0xF0000000Fn); op(0x83); i64(655359); op(0x7e, 0x7d); set(d);
+    };
+    const skip = (d) => { get(d); i64(1n << 48n); op(0x84, 0x7a); i64(48); op(0x83); }, zeros = () => i64(0x30003000300030n);
     switch (name) {
       case 'tnew':       // (letters) -> text of that length, to be filled in
         get(0); i32(1); op(0x74); i32(8); op(0x6a); call(H.alloc); tee(1); get(0); op(0xad, 0x37, 0, 0); get(1); return [I32];
@@ -68,39 +90,50 @@
         ld(0, 0); call(H.tnew); set(1); get(0); get(1); i32(8); op(0x6a); call(H.tfill);
         st(0, 4, () => i32(-2)); st(0, 8, () => get(1)); mark(0); get(1); return [I32];
       case 'tput':       // (where, short text) -> where it ends
-        get(1); i32(8); op(0x6a); set(2); get(0); ld(1, 0); i32(1); op(0x74, 0x6a); set(3); copy(0, 2, 3); get(3); return [I32, I32];
+        get(0); ld(1, 0); tee(2); i32(1); op(0x74, 0x6a); set(3);
+        get(2); i32(SHORT); op(0x4d); iff(() => { short32(0, 0, 1); get(3); ret(); });
+        up(1, 8); copy(0, 1, 3); get(3); return [I32, I32];
       case 'tcat':       // (text, text) -> both together
         ld(1, 0); op(0x45); iff(() => { get(0); ret(); }); ld(0, 0); op(0x45); iff(() => { get(1); ret(); });
+        ld(0, 0); ld(1, 0); op(0x72); i32(SHORT); op(0x49); fits(3, 88); op(0x71);
+        iff(() => {
+          short32(3, 8, 0); get(3); ld(0, 0); i32(1); op(0x74, 0x6a); tee(2); short32(2, 8, 1); get(3); ld(0, 0); ld(1, 0); op(0x6a, 0xad, 0x37, 0, 0);
+          ld(1, 0); i32(1); op(0x74, 0x6a); i32(15); op(0x6a); i32(-8); op(0x71); gset(G_HEAP); get(3); ret();
+        });
         ld(0, 0); ld(1, 0); op(0x6a); tee(2); i32(JOIN); op(0x4f);
         iff(() => {
           get(2); i32(LONGEST); op(0x4b); iff(() => { call(IMP.bail); op(0x00); });
           i32(16); call(H.alloc); set(3); st(3, 0, () => get(2)); st(3, 4, () => i32(-1)); st(3, 8, () => get(0)); st(3, 12, () => get(1)); get(3); ret();
         });
-        get(2); call(H.tnew); tee(3); i32(8); op(0x6a); get(0); call(H.tput); get(1); call(H.tput); op(0x1a); get(3); return [I32, I32];
-      case 'tint': {     // (where, int) -> writes it in digits; where it ends
-        const digit = (v) => { v(); i32(48); op(0x6a); };
-        get(1); i64(100); op(0x54);
-        iff(() => {
-          get(1); op(0xa7); tee(2); i32(10); op(0x49); iff(() => { get(0); digit(() => get(2)); op(0x3b, 0, 0); get(0); i32(2); op(0x6a); ret(); });
-          get(0); get(2); i32(103); op(0x6c); i32(10); op(0x76); tee(3); i32(48); op(0x6a); get(2); get(3); i32(10); op(0x6c, 0x6b); i32(48); op(0x6a); i32(16); op(0x74, 0x72, 0x36, 0, 0);
-          get(0); i32(4); op(0x6a); ret();
+        get(2); i32(1); op(0x74); i32(24); op(0x6a); call(H.alloc); tee(3); get(3); i32(8); op(0x6a); get(0); call(H.tput); get(1); call(H.tput); call(H.tend); return [I32, I32];
+      case 'tint':       // (where, int) -> writes it in digits; where it ends
+        get(1); i64(10000); op(0x5a);
+        iff(() => {      // more than four digits: first those before the last four, or a minus and the rest
+          get(1); i64(0); op(0x53); iff(() => { get(0); i32(45); op(0x3b, 0, 0); get(0); i32(2); op(0x6a); i64(0); get(1); op(0x7d); call(H.tint); ret(); });
+          get(0); get(1); i64(10000); op(0x80); tee(3); call(H.tint); set(0);
+          get(1); get(3); i64(10000); op(0x7e, 0x7d, 0xa7); set(2); four(2, 3); get(0); get(3); zeros(); op(0x7c, 0x37, 0, 0); get(0); i32(8); op(0x6a); ret();
         });
-        get(1); i64(0); op(0x53); iff(() => { get(0); i32(45); op(0x3b, 0, 0); up(0, 2); i64(0); get(1); op(0x7d); set(1); });
-        get(1); set(4); loop((again) => { up(0, 2); get(4); i64(10); op(0x80); tee(4); op(0x50, 0x45); brIf(again); });   // how many digits
-        get(0); set(3);
-        loop((again) => { up(3, -2); get(3); get(1); get(1); i64(10); op(0x80); tee(4); i64(10); op(0x7e, 0x7d, 0xa7); i32(48); op(0x6a, 0x3b, 0, 0); get(4); tee(1); op(0x50, 0x45); brIf(again); });
-        get(0); return [I32, I32, I64];
-      }
+        get(1); op(0xa7); set(2); four(2, 3); skip(3); set(4);
+        get(0); get(3); zeros(); op(0x7c); get(4); op(0x88, 0x37, 0, 0); get(0); i32(8); op(0x6a); get(4); op(0xa7); i32(3); op(0x76, 0x6b); return [I32, I64, I64];
       case 'tfromi':     // (int) -> text
         i32(48); call(H.alloc); tee(1); get(1); i32(8); op(0x6a); get(0); call(H.tint); call(H.tend); return [I32];
-      case 'tcati':      // (text, int) -> both together
+      case 'tcati':      // (text, int) -> both together. With a short text and at most two digits, the hash too: such text is often a key
+        ld(0, 0); tee(2); i32(SHORT); op(0x4d); get(1); i64(100); op(0x54, 0x71); fits(3, 64); op(0x71);
+        iff(() => {
+          const digit = (v) => { get(7); v(); i32(48); op(0x6a); tee(8); op(0x3b, 0, 8); up(7, 2); add(4, () => get(8)); };
+          ld(0, 4); tee(4); op(0x45); iff(() => { get(0); call(H.thash); set(4); });
+          short32(3, 8, 0); get(3); get(2); i32(1); op(0x74, 0x6a); set(7);
+          get(1); op(0xa7); tee(5); i32(103); op(0x6c); i32(10); op(0x76); tee(6); iff(() => digit(() => get(6))); digit(() => { get(5); get(6); i32(10); op(0x6c, 0x6b); });
+          st(3, 0, () => { get(7); get(3); op(0x6b); i32(1); op(0x76); }); st(3, 4, () => { get(4); i32(0x7fffffff); op(0x71); });
+          get(7); i32(15); op(0x6a); i32(-8); op(0x71); gset(G_HEAP); get(3); ret();
+        });
         ld(0, 0); i32(JOIN - 24); op(0x4f); iff(() => { get(0); get(1); call(H.tfromi); call(H.tcat); ret(); });
-        ld(0, 0); i32(1); op(0x74); i32(56); op(0x6a); call(H.alloc); tee(2); get(2); i32(8); op(0x6a); get(0); call(H.tput); get(1); call(H.tint); call(H.tend); return [I32];
+        ld(0, 0); i32(1); op(0x74); i32(56); op(0x6a); call(H.alloc); tee(2); get(2); i32(8); op(0x6a); get(0); call(H.tput); get(1); call(H.tint); call(H.tend); return [I32, I32, I32, I32, I32, I32, I32];
       case 'teq':
         get(0); get(1); op(0x46); iff(() => { i32(1); ret(); }); ld(0, 0); ld(1, 0); op(0x47); iff(() => { i32(0); ret(); });
-        flat(0); flat(1); ld(0, 0); i32(1); op(0x74); set(2); up(0, 8); up(1, 8); same(0, 1, 2, () => { i32(0); ret(); }); i32(1); return [I32];
+        flat(0); flat(1); ld(0, 0); i32(1); op(0x74); set(2); up(0, 8); up(1, 8); same(0, 1, 2, 3, () => { i32(0); ret(); }); i32(1); return [I32, I32];
       case 'tat':        // (letters at, text, bytes of it) -> are they the same?
-        up(1, 8); same(0, 1, 2, () => { i32(0); ret(); }); i32(1); return [];
+        up(1, 8); same(0, 1, 2, 3, () => { i32(0); ret(); }); i32(1); return [I32];
       case 'tcmp':       // (text, text) -> -1, 0 or 1, by the first letter that differs
         ld(0, 0); set(2); ld(1, 0); set(3); flat(0); flat(1);
         get(0); get(2); get(3); get(2); get(3); op(0x49, 0x1b); i32(1); op(0x74, 0x6a); set(4);
@@ -146,30 +179,34 @@
         get(1); op(0xad); return [I32, I32];
       case 'tchar':      // (number) -> that character
         get(0); i64(0xd800); op(0x54); iff(() => { get(0); op(0xa7); call(H.tone); ret(); }); get(0); op(0xb9); call(IMP.x_char); return [];
-      case 'thash':      // (text in one place) -> its hash: above 0
+      case 'thash': {    // (text in one place) -> its hash: 0 or more
+        const letter = (k) => { get(2); op(0x2f, 0, 2 * k); };
         ld(0, 4); tee(1); iff(() => { get(1); ret(); });
-        ld(0, 0); i32(1); op(0x74); tee(2); op(0xad); set(4); get(0); i32(8); op(0x6a); set(1);
-        const stir = (x) => { get(4); x(); op(0x85); i64(MIX); op(0x7e); tee(4); get(4); i64(32); op(0x88, 0x85); set(4); };
-        block((out) => { loop((again) => { get(2); i32(8); op(0x4c); brIf(out); stir(() => ld8(1)); up(1, 8); up(2, -8); br(again); }); });
-        get(2); iff(() => stir(() => { ld8(1); i32(64); get(2); i32(3); op(0x74, 0x6b, 0xad, 0x86); }));
-        get(4); op(0xa7); i32(0x7fffffff); op(0x71); i32(1); op(0x72); set(1); st(0, 4, () => get(1)); get(1); return [I32, I32, I32, I64];
+        i32(SEED); set(1); get(0); i32(8); op(0x6a); tee(2); ld(0, 0); i32(1); op(0x74, 0x6a); set(3);
+        block((out) => { loop((again) => {   // four letters a round
+          get(3); get(2); op(0x6b); i32(8); op(0x48); brIf(out);
+          get(1); letter(0); op(0x6a); i32(POW[0]); op(0x6c); [1, 2, 3].forEach((k) => { letter(k); i32(POW[k]); op(0x6c, 0x6a); }); set(1); up(2, 8); br(again);
+        }); });
+        block((out) => { loop((again) => { get(2); get(3); op(0x4f); brIf(out); add(1, () => letter(0)); up(2, 2); br(again); }); });
+        get(1); i32(0x7fffffff); op(0x71); set(1); st(0, 4, () => get(1)); get(1); return [I32, I32, I32];
+      }
 
       case 'note':       // (address): remember the 8 bytes around it before they change, if a failure could want them back
         get(0); gget(G_NEW); op(0x49); iff(() => { get(0); i32(-8); op(0x71); call(H.log64); }); return [];
       case 'mnew': i32(24); call(H.alloc); tee(0); i64(0); op(0x37, 0, 0); get(0); i64(0); op(0x37, 0, 8); get(0); i64(0); op(0x37, 0, 16); get(0); return [I32];
       case 'mfind':      // (map, key) -> its entry, or 0
         ld(0, 4); op(0x45); iff(() => { i32(0); ret(); });
-        flat(1); get(1); call(H.thash); tee(2); set(3); ld(0, 8); i32(1); op(0x74); i32(1); op(0x6b); set(4);
+        hashOf(1, 2); start(2); set(3); ld(0, 8); i32(1); op(0x74); i32(1); op(0x6b); set(4);
         loop((again) => {
           ld(0, 16); get(3); get(4); op(0x71); i32(2); op(0x74, 0x6a, 0x28, 2, 0); tee(5); op(0x45); iff(() => { i32(0); ret(); });
           up(3, 1); ld(0, 20); get(5); i32(4); op(0x74, 0x6a); i32(16); op(0x6b); tee(5); op(0x28, 2, 4); get(2); op(0x47); brIf(again);
           block((differs) => {
             ld(5, 0); tee(6); op(0x28, 2, 0); ld(1, 0); op(0x47); brIf(differs);
-            ld(1, 0); i32(1); op(0x74); set(7); up(6, 8); get(1); i32(8); op(0x6a); set(8); same(6, 8, 7, () => br(differs)); get(5); ret();
+            ld(1, 0); i32(1); op(0x74); set(7); up(6, 8); get(1); i32(8); op(0x6a); set(8); same(6, 8, 7, 9, () => br(differs)); get(5); ret();
           });
           br(again);
         });
-        op(0x00); return [I32, I32, I32, I32, I32, I32, I32];
+        op(0x00); return [I32, I32, I32, I32, I32, I32, I32, I32];
       case 'mroom':      // (map): entries and a table with more room, without the removed ones unless a loop walks over them
         ld(0, 8); set(1);
         ld(0, 12); op(0x45); ld(0, 0); i32(1); op(0x74); get(1); op(0x4d, 0x71); get(1); op(0x45, 0x45, 0x71);
@@ -183,7 +220,7 @@
           iff(() => {
             get(7); ld8(5); op(0x37, 0, 0); get(7); ld8(5, 8); op(0x37, 0, 8); up(7, 16);
             ld(5, 0); iff(() => {
-              ld(5, 4); set(9); loop((next) => { get(3); get(9); get(8); op(0x71); i32(2); op(0x74, 0x6a); tee(10); op(0x28, 2, 0); up(9, 1); brIf(next); });
+              ld(5, 4); set(9); start(9); set(9); loop((next) => { get(3); get(9); get(8); op(0x71); i32(2); op(0x74, 0x6a); tee(10); op(0x28, 2, 0); up(9, 1); brIf(next); });
               st(10, 0, () => { get(7); get(4); op(0x6b); i32(4); op(0x76); });
             });
           });
@@ -193,10 +230,10 @@
         st(0, 4, () => { get(7); get(4); op(0x6b); i32(4); op(0x76); }); st(0, 8, () => get(1)); st(0, 16, () => get(3)); st(0, 20, () => get(4));
         return [I32, I32, I32, I32, I32, I32, I32, I32, I32, I32];
       case 'madd':       // (map, a key that isn't in it) -> a new entry, its value still to be stored
-        flat(1); get(1); call(H.thash); set(2); mark(0);
+        hashOf(1, 2); mark(0);
         ld(0, 4); ld(0, 8); op(0x46); iff(() => { get(0); call(H.mroom); });
         get(0); call(H.note); st(0, 0, () => { ld(0, 0); i32(1); op(0x6a); }); ld(0, 4); i32(1); op(0x6a); set(3); st(0, 4, () => get(3));
-        ld(0, 8); i32(1); op(0x74); i32(1); op(0x6b); set(4); get(2); set(5);
+        ld(0, 8); i32(1); op(0x74); i32(1); op(0x6b); set(4); start(2); set(5);
         loop((next) => { ld(0, 16); get(5); get(4); op(0x71); i32(2); op(0x74, 0x6a); tee(6); op(0x28, 2, 0); up(5, 1); brIf(next); });
         get(6); call(H.note); st(6, 0, () => get(3));
         ld(0, 20); get(3); i32(4); op(0x74, 0x6a); i32(16); op(0x6b); set(3); st(3, 0, () => get(1)); st(3, 4, () => get(2)); get(3); return [I32, I32, I32, I32, I32];

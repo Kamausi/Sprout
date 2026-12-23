@@ -1073,7 +1073,7 @@
       op(0x41, ...sleb(room)); ps.forEach((x, i) => { if (at[i] >= 0 && x.k !== 'int') { get(at[i]); op(0x28, 2, 0, 0x6a); } }); tee(n);
       const again = (x, i) => { if (at[i] < 0) pushText(x); else get(at[i]); };
       op(0x41, ...sleb(V.wasmText.JOIN), 0x49, 0x04, I32); labels.push(null);
-      get(n); op(0x41, 1, 0x74, 0x41, 8, 0x6a); call(H.alloc); tee(p); get(p); op(0x41, 8, 0x6a);
+      get(n); op(0x41, 1, 0x74, 0x41, 24, 0x6a); call(H.alloc); tee(p); get(p); op(0x41, 8, 0x6a);
       ps.forEach((x, i) => { again(x, i); call(x.k === 'int' ? H.tint : H.tput); }); call(H.tend); op(0x05);
       ps.forEach((x, i) => { again(x, i); if (x.k === 'int') { if (i) call(H.tcati); else call(H.tfromi); } else if (i) call(H.tcat); }); end();
     }

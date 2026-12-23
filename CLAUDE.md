@@ -64,6 +64,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/order_fuzz.js` | assignment, calls, reference counting (`VALGRIND=1` also checks memory) |
 | `tests/lanes_fuzz.js` | `lanes.js`, or float loops in either backend |
 | `tests/pairs_fuzz.js` | `planPairs` in `lanes.js`, `pairRounds` in `wasm.js` |
+| `tests/texts.js` | `text.js`, or `join` in `wasm.js`: calls its functions directly, at every length and right up against the end of memory (5 seconds) |
 | `tests/text_fuzz.js` | `text.js`, or strings, maps or giving memory back in `wasm.js` (`NATIVE=0` leaves native out; `STRESS=1` puts joining off nearly every time) |
 | `tests/scan_fuzz.js` | `planScan` or `planSkip` in `lanes.js`, `scanAhead` or `skipAhead` in either backend (`NATIVE=0` runs only WebAssembly) |
 | `tests/split_fuzz.js` | `planSplit` in `lanes.js`, `splitAhead` or `splitter` in either backend, or how a whole list is remembered for undoing (`sprout_arr_whole`, `hold`). `NATIVE=0` and `VALGRIND=1` as above |
