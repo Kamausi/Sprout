@@ -77,7 +77,35 @@
     });
     const same = (e) => { let eq = true; walk(e, (x) => { if (x.kind === 'Ident' && own.has(x.rec)) eq = false; }); return eq; };   // equal in every lane
     if (!ok || size > 1500 || (calls && [...outer].some((r) => r.global))) return null;
-    return { start: s.body.stmts.slice(0, n), rest, own, used, same };
+    const start = s.body.stmts.slice(0, n), sets = (r) => { let c = 0; walk(start, (x) => { if (x.kind === 'Assign' && x.target.rec === r) c++; }); return c; };     // how many places set it
+    return { start, rest, own, used, same, sets, wants: laneWants(start, used) };
+  }
+  // Rounds that run side by side take part in a block or not: they've left the loop it's in, or they're in the other half
+  // of an `if`. For each block inside `start`: the variables whose values matter where the ones that don't take part go on.
+  // Only those must be kept from changing; the others may be worked out for all, which is quicker than choosing.
+  function laneWants(start, used) {
+    const wants = new Map(), add = (to, from) => { from.forEach((r) => to.add(r)); return to; };
+    const reads = (e, to) => { walk(e, (x) => { if (x.kind === 'Ident' && x.rec) to.add(x.rec); }); return to; };
+    const keep = (b, set) => { wants.set(b, add(wants.get(b) || new Set(), set)); };
+    // What matters before these statements, when `after` does after them, and `out` where a `break` goes.
+    const block = (stmts, after, out) => { let w = new Set(after); for (let i = stmts.length - 1; i >= 0; i--) w = one(stmts[i], w, out); return w; };
+    const branch = (e, after, out) => {
+      const other = !e.else ? after : e.else.kind === 'If' ? branch(e.else, after, out) : block(e.else.stmts, after, out);
+      keep(e.then, add(new Set(other), after)); if (e.else && e.else.kind !== 'If') keep(e.else, after);
+      return reads(e.cond, add(block(e.then.stmts, after, out), other));
+    };
+    const one = (n, w, out) => {
+      switch (n.kind) {
+        case 'Let': w.delete(n.rec); return reads(n.value, w);
+        case 'Assign': if (n.op === '=') w.delete(n.target.rec); else w.add(n.target.rec); return reads(n.value, w);
+        case 'Break': return new Set(out);
+        case 'ExprStmt': return branch(n.expr, w, out);
+      }
+      const isFor = n.kind === 'For', head = isFor ? new Set(w) : reads(n.cond, new Set(w));      // While, For: until nothing more turns out to matter
+      for (let size = -1; head.size !== size;) { size = head.size; const b = block(n.body.stmts, head, w); if (isFor) b.delete(n.rec); add(head, b); }
+      keep(n.body, w); return isFor ? reads(n.iter, head) : head;
+    };
+    block(start, used, new Set()); return wants;
   }
   // Does this statement hold a `break` of the loop around it?
   function laneBreaks(n) {

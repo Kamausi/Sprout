@@ -1954,16 +1954,20 @@
       const AND = 78, ANDNOT = 79, OR = 80, NOT = 77, SELECT = 82, ANY = 83;
       const tmp = () => (pool.length ? pool.pop() : newLocal(V128)), tmps = () => hs.map(tmp), free = (ls) => { if (ls) pool.push(...ls); };
       // what is the same in every lane and every round is put in a vector once, before the lanes start
-      const steady = (key, make) => { if (!fixed.has(key)) fixed.set(key, { l: newLocal(V128), make }); get(fixed.get(key).l); };
+      const reads = new Set(), writes = new Set(), read = (l) => { reads.add(l); get(l); };
+      const steady = (key, make) => { if (!fixed.has(key)) fixed.set(key, { l: newLocal(V128), make }); read(fixed.get(key).l); };
       const num = (v, t) => steady(t + ':' + v, t === F64 ? () => { op(0x44, ...f64(v)); sd(20); } : () => { op(0x42, ...sleb64(v)); sd(18); });
       const typeOfRec = (r) => T.tys(r.type)[0], recKeys = ctx.wide.keys = ctx.wide.keys || new Map(), idOf = (r) => { if (!recKeys.has(r)) recKeys.set(r, recKeys.size); return recKeys.get(r); };
       const slotOf = (rec, id) => { if (!slots.has(rec)) { slots.set(rec, { l: hs.map(() => newLocal(V128)), t: typeOfRec(rec) }); home.set(rec, id); } return slots.get(rec); };
       const only = (b) => (b.kind === 'If' ? b : b.stmts[0].expr);
       let checks = false, uneven = false, ids = 0;
+      const even = new Map(), lets = new Map(), around = [];      // counters that are the same in every lane; what variables start as; the blocks being written, from the outside in
       const kind = (e) => T.tys(tyOf(e))[0];
       function vD(e, h, m) {          // as a float
         if (kind(e) === F64) { ve(e, h, m); return; }
         if (e.kind === 'Num') { num(Number(e.value), F64); return; }
+        if (e.kind === 'Ident' && even.has(e.rec)) { get(even.get(e.rec)); op(0xb9); sd(20); return; }
+        if (e.kind === 'Ident' && e.rec === s.rec) { get(ctx.v); op(0xb9); sd(20); sd(12, ...f64(2 * h), ...f64(2 * h + 1)); sd(240); return; }     // exact: no int here is beyond 2^53
         if (e.kind === 'Ident' && !slots.has(e.rec)) { steady('f' + (e.rec ? idOf(e.rec) : e.name), () => { as(e, F64); sd(20); }); return; }
         const x = tmp(); ve(e, h, m); set(x); get(x); sd(29, 0); op(0xb9); sd(20); get(x); sd(29, 1); op(0xb9); sd(34, 1); pool.push(x);
       }
@@ -1978,7 +1982,8 @@
           case 'Num': num(Number(e.value), kind(e)); return;
           case 'Bool': steady('b:' + !!e.value, () => { op(0x42, ...sleb64(e.value ? -1 : 0)); sd(18); }); return;
           case 'Ident': {
-            const sl = slots.get(e.rec); if (sl) { get(sl.l[h]); return; }
+            const sl = slots.get(e.rec); if (sl) { read(sl.l[h]); return; }
+            if (even.has(e.rec)) { get(even.get(e.rec)); sd(18); return; }
             const t = kind(e); steady('v' + (e.rec ? idOf(e.rec) : e.name), () => { if (t === I32) op(0x42, 0); expr(e); if (t === I32) { op(0xad, 0x7d); sd(18); } else sd(t === F64 ? 20 : 18); }); return;
           }
           case 'Unary': if (e.op === '-' && e.e.kind === 'Num') { num(-Number(e.e.value), kind(e)); return; } ve(e.e, h, m); sd(e.op === '!' ? NOT : 237); return;
@@ -1990,61 +1995,90 @@
         if (cmp || isF) { const v = isF ? vD : ve; v(e.l, h, m); v(e.r, h, m); sd(cmp ? cmp[isF ? 1 : 0] : { '+': 240, '-': 241, '*': 242, '/': 243 }[o]); return; }
         vInt(o, () => ve(e.l, h, m), () => ve(e.r, h, m), m);
       }
-      const store = (rec, h, m, id) => { const l = slots.get(rec).l[h]; if (m && home.get(rec) !== id) { get(l); get(m[h]); sd(SELECT); } set(l); };   // lanes that are done keep theirs
-      function vb(stmts, m, lp) {
-        const id = ++ids, mine = [];
-        for (const n of stmts) {
+      // Lanes that don't take part keep their value, if it matters where they go on (see laneWants).
+      const store = (rec, h, m) => {
+        const l = slots.get(rec).l[h]; writes.add(l);
+        if (m) for (let i = around.length - 1; i >= 0 && around[i].id !== home.get(rec); i--) if (around[i].wants.has(rec)) { get(l); get(m[h]); sd(SELECT); break; }
+        set(l);
+      };
+      function vb(b, m, lp) {
+        const id = ++ids, mine = []; around.push({ id, wants: plan.wants.get(b) });
+        for (const n of b.stmts) {
           vs(n, m, lp, id);
           if (lp && V.laneBreaks(n)) { const m2 = tmps(); hs.forEach((h) => { get(m[h]); get(lp.brk[h]); sd(ANDNOT); set(m2[h]); }); mine.push(m2); m = m2; }
         }
-        return [m, () => mine.forEach(free)];
+        around.pop(); return [m, () => mine.forEach(free)];
       }
-      const inner = (stmts, m, lp) => vb(stmts, m, lp)[1]();
+      const inner = (b, m, lp) => vb(b, m, lp)[1](), any = (m) => { hs.forEach((h, i) => { get(m[h]); if (i) sd(OR); }); sd(ANY); };
       function vs(n, m, lp, id) {
         switch (n.kind) {
-          case 'Let': { const sl = slotOf(n.rec, id); hs.forEach((h) => { (sl.t === F64 ? vD : ve)(n.value, h, m && m[h]); store(n.rec, h, m, id); }); return; }
+          case 'Let': {
+            lets.set(n.rec, n.value);
+            if (plan.same(n.value) && !plan.sets(n.rec)) { if (!slots.has(n.rec)) { slots.set(n.rec, { l: Array(H).fill(newLocal(V128)), t: typeOfRec(n.rec) }); home.set(n.rec, id); } (typeOfRec(n.rec) === F64 ? vD : ve)(n.value, 0, null); store(n.rec, 0, null); return; }     // the same in every lane
+            const sl = slotOf(n.rec, id); hs.forEach((h) => { (sl.t === F64 ? vD : ve)(n.value, h, m && m[h]); store(n.rec, h, m); }); return; }
           case 'Assign': {
             const rec = n.target.rec, sl = slots.get(rec);
             hs.forEach((h) => {
               const mh = m && m[h], old = () => get(sl.l[h]);
-              if (lp && lp.free === n) { old(); get(mh); sd(209); set(sl.l[h]); return; }      // a mask is -1 in the lanes still going
+              if (lp && lp.free === n) { old(); if (m) get(mh); else num(-1, I64); sd(209); set(sl.l[h]); writes.add(sl.l[h]); return; }      // a mask is -1 in the lanes still going
               if (n.op === '=') (sl.t === F64 ? vD : ve)(n.value, h, mh);
               else if (sl.t === F64) { old(); vD(n.value, h, mh); sd({ '+': 240, '-': 241, '*': 242 }[n.op[0]]); }
               else vInt(n.op[0], old, () => ve(n.value, h, mh), mh);
-              store(rec, h, m, id);
+              store(rec, h, m);
             }); return;
           }
           case 'Break': hs.forEach((h) => { get(lp.brk[h]); get(m[h]); sd(OR); set(lp.brk[h]); }); return;
           case 'ExprStmt': {
             const e = n.expr, c = tmps(), c2 = e.else && tmps();
             hs.forEach((h) => { ve(e.cond, h, m && m[h]); if (e.else) { tee(c[h]); sd(NOT); if (m) { get(m[h]); sd(AND); } set(c2[h]); if (m) { get(c[h]); get(m[h]); sd(AND); set(c[h]); } } else { if (m) { get(m[h]); sd(AND); } set(c[h]); } });
-            inner(e.then.stmts, c, lp); if (e.else) { if (e.else.kind === 'If') vs({ kind: 'ExprStmt', expr: e.else }, c2, lp, id); else inner(e.else.stmts, c2, lp); }
+            inner(e.then, c, lp); if (e.else) { if (e.else.kind === 'If') vs({ kind: 'ExprStmt', expr: e.else }, c2, lp, id); else inner(e.else, c2, lp); }
             free(c); free(c2); return;
           }
           case 'While': case 'For': {
-            const isFor = n.kind === 'For', act = tmps(), leaves = V.laneBreaks(n.body.stmts), brk = leaves && tmps(), l2 = { brk, free: isFor ? null : V.laneFreeStep(n) }; let top, iv;
-            hs.forEach((h) => { if (m) get(m[h]); else steady('b:true', () => { op(0x42, ...sleb64(-1)); sd(18); }); set(act[h]); if (leaves) { get(act[h]); get(act[h]); sd(81); set(brk[h]); } });
-            if (isFor) { top = tmps(); iv = slotOf(n.rec, -1); const lo = tmps(); hs.forEach((h) => { ve(n.iter.lo, h, m && m[h]); set(lo[h]); ve(n.iter.hi, h, m && m[h]); set(top[h]); }); hs.forEach((h) => { get(lo[h]); set(iv.l[h]); }); free(lo); }
+            const isFor = n.kind === 'For', leaves = V.laneBreaks(n.body.stmts), free1 = isFor ? null : V.laneFreeStep(n), k = isFor ? n.rec : free1 && free1.target.rec, out = {};
+            const split = (c) => (c.kind === 'Bin' && c.op === '&&' ? [...split(c.l), ...split(c.r)] : [c]);
+            // A limit that every lane comes to in the same round: one ordinary counter does for all of them.
+            const limit = isFor ? plan.same(n.iter.lo) && plan.same(n.iter.hi) && n.iter.hi : free1 && home.get(k) === id && plan.same(lets.get(k)) && plan.sets(k) === 1 && split(n.cond).map((c) => (c.op === '<' && c.l.kind === 'Ident' && c.l.rec === k && plan.same(c.r) ? c.r : null)).find((e) => e);
+            const tests = isFor ? [] : split(n.cond).filter((c) => !limit || c.r !== limit), masks = leaves || (isFor ? !limit : tests.length > 0);
+            const act = masks && tmps(), brk = leaves && tmps(), on = act || m; let top, iv, count, last1;
+            if (masks) { uneven = true; hs.forEach((h) => { if (m) get(m[h]); else steady('b:true', () => { op(0x42, ...sleb64(-1)); sd(18); }); set(act[h]); if (leaves) { get(act[h]); get(act[h]); sd(81); set(brk[h]); } }); }
+            if (limit) {
+              count = newLocal(I64); last1 = newLocal(I64);
+              if (isFor) { ve(n.iter.lo, 0, null); even.set(k, count); } else get(slots.get(k).l[0]); sd(29, 0); set(count); ve(limit, 0, null); sd(29, 0); set(last1);
+            } else if (isFor) { top = tmps(); const lo = tmps(); hs.forEach((h) => { ve(n.iter.lo, h, m && m[h]); set(lo[h]); ve(n.iter.hi, h, m && m[h]); set(top[h]); }); iv = slotOf(k, -1); hs.forEach((h) => { get(lo[h]); set(iv.l[h]); }); free(lo); }
+            // The test comes at the end of a round (and once before the first): V8 moves what's the same in every round out
+            // of a loop only if each round is sure to come to it.
+            block([], out); const leave = () => op(0x0d, ...uleb(depthTo(out)));
+            const test = () => {
+              if (limit) { get(count); get(last1); op(0x59); leave(); }
+              if (!masks) return;
+              hs.forEach((h) => { if (isFor && !limit) { get(iv.l[h]); get(top[h]); sd(216); get(act[h]); sd(AND); set(act[h]); } tests.forEach((c) => { ve(c, h, act[h]); get(act[h]); sd(AND); set(act[h]); }); });
+              any(act); op(0x45); leave();
+            };
+            const stop = () => { get(bad); sd(ANY); leave(); }, before1 = checks;      // a made-up number: stop, rather than loop on it
+            if (m && !masks) { any(m); op(0x45); leave(); }
+            test(); if (checks) stop(); checks = false;
             // Lanes that may stop at different times: every 64 rounds, count how many are busy. The count sits in a
             // loop around the hot one, because V8 makes much worse code for a loop that has it inside.
-            const count = !isFor || leaves || !plan.same(n.iter.lo) || !plan.same(n.iter.hi), out = {};
-            block([], out); if (count) { uneven = true; op(0x03, EMPTY); labels.push(null); }
-            op(0x03, EMPTY); labels.push(null); const leave = () => op(0x0d, ...uleb(depthTo(out)));
-            hs.forEach((h) => { if (isFor) { get(iv.l[h]); get(top[h]); sd(216); } else ve(n.cond, h, act[h]); get(act[h]); sd(AND); set(act[h]); });
-            hs.forEach((h, i) => { get(act[h]); if (i) sd(OR); }); sd(ANY); op(0x45); leave();
-            const at = code.length, [e2, done] = vb(n.body.stmts, act, l2);
-            if (isFor) hs.forEach((h) => { get(iv.l[h]); get(act[h]); sd(209); set(iv.l[h]); });
-            if (e2 !== act) hs.forEach((h) => { get(e2[h]); set(act[h]); }); done();
-            if (checks) { const rest = code.splice(at); get(bad); sd(ANY); leave(); for (const x of rest) code.push(x); }   // a made-up number: stop, rather than loop on it
+            if (masks) { op(0x03, EMPTY); labels.push(null); } op(0x03, EMPTY); labels.push(null); const r0 = [...reads], w0 = [...writes]; reads.clear(); writes.clear();
+            const [e2, done] = vb(n.body, on, { brk, free: free1 });
+            if (isFor && !limit) hs.forEach((h) => { get(iv.l[h]); get(act[h]); sd(209); set(iv.l[h]); });
+            if (limit) { get(count); op(0x42, 1, 0x7c); set(count); }
+            if (e2 !== on) hs.forEach((h) => { get(e2[h]); set(act[h]); }); done();
+            const at = code.length; test(); if (checks) { const rest = code.splice(at); stop(); for (const x of rest) code.push(x); } checks = checks || before1;
             backEdge(false);
-            if (count) {
+            if (masks) {
               get(ctx.tick); op(0x41, 1, 0x6a); tee(ctx.tick); op(0x41, ...sleb(63), 0x71, 0x0d, 0); end();
               hs.forEach((h, i) => { get(act[h]); sd(196); op(0x69); if (i) op(0x6a); });
-              op(0x41, 4, 0x6b, 0x41, 6, 0x74); get(ctx.credit); op(0x6a); tee(ctx.credit); op(0x41, 0, 0x4e, 0x0d, 0);
+              op(0x41, 4, 0x6b, 0x41, 6, 0x74); get(ctx.credit); op(0x6a); set(ctx.credit);
+              // V8 works out a value that never changes where it's used, even inside a loop. So these seem to change here
+              // (the credit isn't negative if the loop goes on, so what's added is nothing).
+              const pins = [...reads].filter((l) => !writes.has(l)); if (pins.length) { const z = tmp(); get(ctx.credit); op(0x41, 31, 0x75); sd(17); set(z); pins.forEach((l) => { get(l); get(z); sd(OR); set(l); }); pool.push(z); }
+              get(ctx.credit); op(0x41, 0, 0x4e, 0x0d, 0);
               op(0x41, ...sleb(-(2 ** 30))); set(ctx.credit); end();
             } else { op(0x0c, 0); end(); }
             end();
-            free(act); free(brk); free(top); return;
+            free(act); free(brk); free(top); r0.forEach((l) => reads.add(l)); w0.forEach((l) => writes.add(l)); return;
           }
         }
       }
@@ -2054,7 +2088,7 @@
       get(ctx.v); op(0x42, ...sleb64(W), 0x7c); tee(last); get(ctx.h); op(0x55, 0x04, EMPTY); labels.push(null); get(ctx.h); set(ctx.lim); op(0x0c, ...uleb(depthTo(skip))); end();
       const saved = code; code = [];
       const pv = slotOf(s.rec, 0); hs.forEach((h) => { get(ctx.v); sd(18); sd(12, ...[2 * h, 2 * h + 1].flatMap((x) => [x, 0, 0, 0, 0, 0, 0, 0])); sd(206); set(pv.l[h]); });
-      inner(plan.start, null, null);
+      inner({ stmts: plan.start }, null, null);
       const wide = code; code = saved;
       for (const { l, make } of fixed.values()) { make(); set(l); }
       if (checks) { sd(12, ...Array(16).fill(0)); set(bad); }

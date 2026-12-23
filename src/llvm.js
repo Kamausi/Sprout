@@ -1171,13 +1171,15 @@
         if (cmp) return { v: op2(isF ? `fcmp ${cmp[1]}` : `icmp ${cmp[0]}`, vt(a.t), a.v, b.v), t: 'i1' };
         return isF ? { v: op2(fop[e.op], vt('double'), a.v, b.v), t: 'double' } : { v: iop(e.op, a.v, b.v, m), t: 'i64' };
       }
-      let blockIds = 0;
+      let blockIds = 0; const around = [];      // the blocks being written, from the outside in
+      // Lanes that don't take part keep their value, if it matters where they go on (see laneWants).
+      const keeps = (rec) => { for (let i = around.length - 1; i >= 0 && around[i].id !== home.get(rec); i--) if (around[i].wants.has(rec)) return true; return false; };
       const store = (rec, x, m, blockId) => {
         const sl = slotOf(rec, blockId), v = sl.t === 'double' ? toD(x).v : x.v; let w = v;
-        if (m !== ALL && home.get(rec) !== blockId) { w = t(); emit(`${w} = select ${I1} ${m}, ${vt(sl.t)} ${v}, ${vt(sl.t)} ${vload(vt(sl.t), sl.p)}`); }   // lanes that are done keep theirs
+        if (m !== ALL && keeps(rec)) { w = t(); emit(`${w} = select ${I1} ${m}, ${vt(sl.t)} ${v}, ${vt(sl.t)} ${vload(vt(sl.t), sl.p)}`); }
         emit(`store ${vt(sl.t)} ${w}, ptr ${sl.p}`);
       };
-      function vb(stmts, m, lp) { const id = ++blockIds; for (const n of stmts) { vs(n, m, lp, id); if (lp && breaks(n)) m = andM(m, notM(vload(I1, lp.brk))); } return m; }
+      function vb(b, m, lp) { const id = ++blockIds; around.push({ id, wants: plan.wants.get(b) }); for (const n of b.stmts) { vs(n, m, lp, id); if (lp && breaks(n)) m = andM(m, notM(vload(I1, lp.brk))); } around.pop(); return m; }
       function vs(n, m, lp, id) {
         switch (n.kind) {
           case 'Let': { const x = ve(n.value, m); slotOf(n.rec, id); store(n.rec, x, m, id); return; }
@@ -1189,7 +1191,7 @@
             store(n.target.rec, x, m, id); return;
           }
           case 'Break': emit(`store ${I1} ${op2('or', I1, vload(I1, lp.brk), m)}, ptr ${lp.brk}`); return;
-          case 'ExprStmt': { const e = n.expr, c = ve(e.cond, m).v; vb(e.then.stmts, andM(m, c), lp); if (e.else) { const m2 = andM(m, notM(c)); if (e.else.kind === 'If') vs({ kind: 'ExprStmt', expr: e.else }, m2, lp, id); else vb(e.else.stmts, m2, lp); } return; }
+          case 'ExprStmt': { const e = n.expr, c = ve(e.cond, m).v; vb(e.then, andM(m, c), lp); if (e.else) { const m2 = andM(m, notM(c)); if (e.else.kind === 'If') vs({ kind: 'ExprStmt', expr: e.else }, m2, lp, id); else vb(e.else, m2, lp); } return; }
           case 'While': case 'For': {
             const act = alloca(I1), brk = alloca(I1), head = L('wide.head'), body = L('wide.body'), out = L('wide.end'), l2 = { brk, free: null }; let iv2, top;
             emit(`store ${I1} ${m}, ptr ${act}`); emit(`store ${I1} zeroinitializer, ptr ${brk}`);
@@ -1207,7 +1209,7 @@
               const kept = t(); emit(`${kept} = select i1 ${rich}, i64 ${l3}, i64 -1152921504606846976`); emit(`store i64 ${kept}, ptr ${budget}`);   // used up stays used up: a later inner loop can't earn it back go = op2('and', 'i1', some, rich);
             }
             const stopAt = F.body.length; emit(`br i1 ${go}, label %${body}, label %${out}`);
-            label(body); const e2 = vb(n.body.stmts, on, l2);
+            label(body); const e2 = vb(n.body, on, l2);
             if (n.kind === 'For') { const v = vload(vt('i64'), iv2.p), nx = op2('add', vt('i64'), v, lit('i64', 1)), w = t(); emit(`${w} = select ${I1} ${on}, ${vt('i64')} ${nx}, ${vt('i64')} ${v}`); emit(`store ${vt('i64')} ${w}, ptr ${iv2.p}`); }
             emit(`store ${I1} ${e2}, ptr ${act}`); emit(`br label %${head}`);
             if (checks) {     // a lane that overflowed has a made-up number in it: stop, rather than loop on it
@@ -1226,7 +1228,7 @@
       emit(`store ${I1} zeroinitializer, ptr ${bad}`);
       const base = splat('i64', a), pv = op2('add nsw', vt('i64'), base, `<${Array.from({ length: W }, (_, i) => `i64 ${i}`).join(', ')}>`);
       emit(`store ${vt('i64')} ${pv}, ptr ${slotOf(s.rec, 0).p}`);
-      vb(plan.start, ALL, null);
+      vb({ stmts: plan.start }, ALL, null);
       if (checks || uneven) {
         const broke = t(); emit(`${broke} = icmp slt i64 ${vload('i64', budget)}, 0`);
         emit(`br i1 ${checks ? op2('or', 'i1', broke, any(vload(I1, bad))) : broke}, label %${giveUp}, label %${each}, !prof !910`);

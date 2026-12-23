@@ -1,9 +1,9 @@
 // Random loops whose rounds native code runs several at a time (see src/lanes.js), against
 // JavaScript, to the last digit: inner loops that stop at different times, breaks, values that turn
 // into NaN or infinity, ints that overflow in one round of eight, and an ordered rest of the body that
-// adds up, prints, stores, breaks, continues, returns or fails. Needs clang.
+// adds up, prints, stores, breaks, continues, returns or fails. Needs clang (NATIVE=0 leaves native out, and is quick).
 //   node tests/lanes_fuzz.js [programs] [seed]        (each program holds 20 functions)
-const S = require('../src/load.js'), { buildNative } = require('../src/native.js');
+const S = require(process.env.SPROUT || '../src/load.js'), { buildNative } = require(process.env.SPROUT ? require('path').join(require('path').dirname(process.env.SPROUT), 'native.js') : '../src/native.js');
 const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process');
 const N = +(process.argv[2] || 30); let seed = +(process.argv[3] || 1), id = 0;
 const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; }, pick = (a) => a[rnd(a.length)];
@@ -14,19 +14,42 @@ function F(v, d) {        // a float expression
 }
 function I(v, d) { return d <= 0 || !rnd(3) ? (rnd(4) ? pick(v.i) : String(rnd(9))) : `(${I(v, d - 1)} ${pick(['+', '-'])} ${I(v, d - 1)})`; }
 function B(v, d) { const c = pick(['<', '<=', '>', '>=', '==', '!=']); return pick([() => `${F(v, d)} ${c} ${F(v, d)}`, () => `${F(v, d)} ${c} ${F(v, d)}`, () => `${I(v, d)} ${c} ${I(v, d)}`, () => (d > 0 ? `(${B(v, d - 1)} ${pick(['&&', '||'])} ${B(v, d - 1)})` : pick(v.b)), () => `!${pick(v.b)}`])(); }
+// Variables that are read in one place only, and counters that start, stop or go on at different places in each round.
+function corner(v, x) {
+  const l = 'c' + id++, w = { ...v, i: [...v.i, l] }, add = (y = F(w, 1)) => (rnd(3) ? `j += if ${y} > ${num()} { 1 } else { 2 }` : `a = a * 0.5 + ${y}`), set = () => `${x} = ${F(w, 1)}`;
+  const If = () => `if ${pick([() => B(v, 1), () => `i < ${rnd(40)}`, () => `i > ${rnd(40)}`])()}`, some = () => pick([() => B(w, 1), () => `${l} < i`, () => `${l} + i < ${8 + rnd(40)}`, () => `${l} + i != ${3 + rnd(30)}`])(), on = () => (rnd(2) ? ` && ${some()}` : '');
+  return pick([
+    () => `var ${set()}; var ${l} = 0; while ${l} < 6 && ${x} < ${F(v, 1)} { if ${some()} { ${set()} }; ${l} += 1 }; j += ${l}`,
+    () => `var ${x} = ${rnd(3)}; ${If()} { ${x} = ${rnd(6)} }; for ${l} in ${rnd(2) ? `${x}..5` : `0..${x}`} { ${add()}; j += 1 }`,
+    () => `var ${l} = ${pick(['i', 'i - 3', '2'])}; while ${l} < ${pick(['12', 'i + 4', 'i'])} { ${add()}; ${l} += 1 }`,
+    () => `var ${l} = 0; ${If()} { ${l} = 3 }; while ${l} < 9${on()} { ${add()}; ${l} += 1 }; j += ${l}`,
+    () => `var ${l} = 0; for ${x} in 0..3 { while ${l} < 9 && ${l} < ${x} + ${rnd(3)} { ${add()}; ${l} += 1 }; ${If()} { ${l} -= 1 }; j += 1 }; j += ${l}`,
+    () => `var ${l} = 0; for ${x} in 0..3 { while ${l} < 9 && ${l} + ${pick(['i', 'j'])} < ${x} + ${rnd(30)} { ${add()}; ${l} += 1 }; j += 1 }; j += ${l}`,
+    () => `${If()} { var ${l} = 0; while ${l} < 5 { ${add()}; ${l} += 1 }; j += ${l} }`,
+    () => `for ${l} in ${pick(['0', 'm - 9', 'big - 9'])}..${pick(['m', 'm - 9', 'big'])} { if ${l} > 40 { break }; ${add()} }`,
+    () => `let ${l} = 0; var ${set()}; ${If()} { ${set()} } else { ${add(x)} }`,
+    () => `let ${l} = 1; var ${set()}; ${If()} { ${set()} } else if ${some()} { ${set()} } else { ${set()} }; ${add(x)}`,
+    () => `var ${l} = 0; var ${set()}; while ${l} < 6${on()} { ${add(x)}; ${If()} { ${set()} }; ${l} += 1 }`,
+    () => `var ${l} = 0; var ${set()}; while ${l} < 6${on()} { ${l} += 1; ${If()} { ${set()} }; if ${some()} { break }; ${set()} }; ${add(x)}`,
+    () => `var ${l} = 0; var ${set()}; while ${l} < 6${on()} { ${l} += 1; ${set()} }; ${add(x)}`,
+    () => `var ${l} = 0; var ${set()}; while ${l} < 6 && ${some()} { ${l} += 1; ${If()} { ${set()}; ${add(x)} }; ${set()} }; ${add(x)}`,
+  ])();
+}
 function stmts(v, d, loop) {
   const o = [], n = 1 + rnd(3); v = { f: [...v.f], i: [...v.i], b: [...v.b], sf: [...v.sf], si: [...v.si], sb: [...v.sb] };
   for (let k = 0; k < n; k++) {
     const r = rnd(d > 0 ? 11 : 8), x = 'v' + id++;
+    if (!rnd(4)) { o.push(corner(v, x)); continue; }
     if (r === 0) { o.push(`let ${x} = ${F(v, 2)}`); v.f.push(x); } else if (r === 1) { o.push(`var ${x} = ${F(v, 1)}`); v.f.push(x); v.sf.push(x); }
     else if (r === 2 && v.si.length) o.push(`${pick(v.si)} ${pick(['=', '+=', '-='])} ${rnd(9) ? I(v, 1) : 'big'}`);
     else if (r === 3 && v.sb.length) o.push(`${pick(v.sb)} = ${B(v, 1)}`);
     else if (r < 6 && v.sf.length) o.push(`${pick(v.sf)} ${pick(['=', '=', '+=', '*=', '-='])} ${F(v, 2)}`);
     else if (r === 6 && loop) o.push(`if ${B(v, 1)} { ${pick(['break', 'break', stmts(v, 0, loop)])} }`);
-    else if (r === 7) o.push(`if ${B(v, 1)} { ${stmts(v, d - 1, loop)} } else { ${stmts(v, d - 1, loop)} }`);
+    else if (r === 7) o.push(`if ${B(v, 1)} { ${stmts(v, d - 1, loop)} }${rnd(3) ? '' : ` else if ${B(v, 1)} { ${stmts(v, d - 1, loop)} }`}${rnd(4) ? ` else { ${stmts(v, d - 1, loop)} }` : ''}`);
     else if (r > 7) { const l = 'k' + id++, w = { ...v, i: [...v.i, l] };
-      if (rnd(2)) o.push(`for ${l} in ${pick(['0', '1', pick(v.i)])}..${pick(['m', '7', pick(v.i)])} { if ${l} > 60 || ${l} < -60 { break }; ${stmts(w, d - 1, true)} }`);
-      else o.push(`var ${l} = 0; while ${l} < ${pick(['m', '9', 'm + 3'])}${rnd(2) ? ` && ${B(w, 1)}` : ''} { ${rnd(2) ? `${stmts(w, d - 1, true)}; ${l} += 1` : `${l} += ${1 + rnd(3)}; ${stmts(w, d - 1, true)}`} }`); }
+      if (!rnd(4)) o.push(`for ${l} in ${pick(['0', '1', 'm - 5'])}..${pick(['m', '7', 'm + 2'])} { ${stmts(w, d - 1, true)} }`);      // as many rounds for all of them
+      else if (rnd(2)) o.push(`for ${l} in ${pick(['0', '1', pick(v.i)])}..${pick(['m', '7', pick(v.i)])} { if ${l} > 60 || ${l} < -60 { break }; ${stmts(w, d - 1, true)} }`);
+      else o.push(`var ${l} = 0; while ${l} < ${pick(['m', '9', 'm + 3'])}${rnd(2) ? ` && ${B(w, 1)}` : ''} { ${rnd(2) ? `${stmts(w, d - 1, true)}; ${l} += 1` : `${l} += ${1 + rnd(3)}; ${stmts(w, d - 1, true)}`} }${pick(['', '', `; j += ${l}`, `; a = float(${l})`])}`); }
   }
   return o.length ? o.join('; ') : `let z${id++} = 0`;
 }
@@ -37,9 +60,9 @@ function program() {
   for (let k = 0; k < 20; k++) {
     const v = { f: ['a', 'b', 'p', 'fi'], sf: ['a', 'b'], i: ['j', 'i', 'm'], si: ['j'], b: ['c', 'true'], sb: ['c'] };
     const body = `let fi = float(i) * ${num()}\n    var a = ${F({ f: ['p', 'fi'], i: ['i', 'm'], b: ['true'] }, 1)}\n    var b = ${num()}\n    var j = ${pick(['0', 'i', '-3', 'big - i'])}\n    var c = ${pick(['true', 'false', 'i > 5'])}`;
-    const inner = `var q = 0; while q < ${pick(['m', 'm', '12'])}${rnd(3) ? ` && ${B(v, 1)}` : ''} { ${stmts(v, 1, true)}; a = a * ${num()} + fi; q += 1 }`;
-    out.push(`fn f${k}(n: int, m: int, p: float, big: int, out: [int]) -> float <fails> {\n  var tf = 0.0\n  var ti = 0\n  for i in ${pick(['0', '0', '3', '-9'])}..n {\n    ${body}\n    ${rnd(2) ? stmts(v, 1, false) + '\n    ' : ''}${inner}\n    ${rest()}\n  }\n  tf + float(ti)\n}`);
-    out.push(`let o${k} = array(70, 0)\nprint(${k}, f${k}(${pick([0, 5, 8, 16, 37, 64])}, ${pick([1, 7, 20])}, ${pick(['0.3', '-1.25', '2.0'])}, ${pick(['5', '5', '5', '9223372036854775800'])}, o${k}) or -77.0, seen)\nprint(o${k})`);
+    const inner = `var q = 0; while q < ${pick(['m', 'm', '12'])}${rnd(3) ? ` && ${B(v, 1)}` : ''} { ${stmts(v, 1, true)}; a = a * ${num()} + fi; q += 1 }${pick(['', '', '; j += q', '; b = float(q)', '; if q == m { j -= 1 }'])}`;
+    out.push(`fn f${k}(n: int, m: int, p: float, big: int, out: [int]) -> float <fails> {\n  var tf = 0.0\n  var ti = 0\n  for i in ${pick(['0', '0', '3', '-9'])}..n {\n    ${body}\n    ${rnd(2) ? stmts(v, 1, false) + '\n    ' : ''}${inner}\n    ${rest()}\n  }\n  out[69] = ti\n  tf + float(ti)\n}`);
+    out.push(`let o${k} = array(70, 0)\nprint(${k}, f${k}(${pick([0, 5, 8, 16, 37, 64])}, ${pick([1, 7, 20])}, ${pick(['0.3', '-1.25', '2.0'])}, ${pick(['5', '5', '5', '9007199254740975', '9223372036854775800'])}, o${k}) or -77.0, seen)\nprint(o${k})`);
   }
   return out;
 }
@@ -52,10 +75,13 @@ function program() {
     for (let at = 0; at < ok.length;) {            // an overflow ends the program: go on with the functions after it
       const src = [head, ...ok.slice(at)].join('\n'), c = S.compile(src, { official: true }), L = []; let stop = '';
       try { await S.run(src, { official: true, wasm: false, out: (x) => L.push(x) }); } catch (e) { stop = e.message; }
-      const rep = S.nativeReport(c.ast); if (!rep.ok) { console.log('not native: ' + rep.reason); process.exit(1); }
-      if (!at) { wide += (rep.ir.match(/^lanes\.body\d+:/gm) || []).length; fns += ok.length; }
-      buildNative(S, rep, exe, { portable: k % 2 === 1 });
-      const x = cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000 }), want = L.join('\n').trim() + '|' + stop, got = x.stdout.trim() + '|' + x.stderr.trim();
+      const want = L.join('\n').trim() + '|' + stop; let got = want, x = null; if (!at) fns += ok.length;
+      if (c.ast.wasm && c.ast.wasm.error) { bad++; console.log('WebAssembly: ' + c.ast.wasm.error); }
+      if (process.env.NATIVE !== '0') {
+        const rep = S.nativeReport(c.ast); if (!rep.ok) { console.log('not native: ' + rep.reason); process.exit(1); }
+        if (!at) wide += (rep.ir.match(/^lanes\.body\d+:/gm) || []).length;
+        buildNative(S, rep, exe, { portable: k % 2 === 1 }); x = cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000 }); got = x.stdout.trim() + '|' + x.stderr.trim();
+      }
       if (want !== got) { if (bad++ < 3) { const a = want.split('\n'), b = got.split('\n'), i = a.findIndex((l, j) => l !== b[j]); console.log(`MISMATCH at line ${i + 1}:\n js     ${a[i]}\n native ${b[i]} (exit ${x.status})`); fs.writeFileSync(`/tmp/lanes_bad${bad}.sp`, src); } break; }
       for (const [name, o] of [['mixed', {}], ['all-wasm', { wasm: 'always' }]]) {        // the same loops as WebAssembly
         const M = []; let end = ''; try { const r = await S.run(src, { official: true, out: (l) => M.push(l), ...o }); if (!at && r.wasm) wasm += r.wasm.wide || 0; } catch (e) { end = e.message; }
