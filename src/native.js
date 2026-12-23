@@ -33,7 +33,7 @@ function runtimeObject(runtime, portable, check) {
 function buildNative(S, report, out, { portable = false, check = false } = {}) {
   const FLAGS = flags(portable), rt = runtimeObject(S.C_RUNTIME, portable, check), tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sprout-'));
   try {
-    fs.writeFileSync(path.join(tmp, 'p.ll'), report.ir);
+    fs.writeFileSync(path.join(tmp, 'p.ll'), check ? report.ir.replace('@sprout_.pools = internal constant i1 1', '@sprout_.pools = internal constant i1 0') : report.ir);
     const r = cp.spawnSync('clang', [...FLAGS, '-o', out, path.join(tmp, 'p.ll'), rt.obj, '-lm', ...(report.libs || []).map((l) => '-l' + l)], { encoding: 'utf8' });
     if (r.status !== 0) fail('building the program', r);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); rt.done(); }

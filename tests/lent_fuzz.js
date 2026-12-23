@@ -37,7 +37,7 @@ const TYPES = Object.keys(MAKE), SOME = ['str', 'str', 'str', '[str]', 'P', 'P',
 // ---- what code can use ----
 // vars: { name, type, set: it can be given another value, part: so can its fields, ref: handed over by reference }
 // can: a failure is caught. deep, loops: how deep it is. ret: what the function returns
-let fns, count; const name = (p) => p + count++, inner = (c, more = {}) => ({ ...c, vars: [...c.vars], deep: c.deep + 1, ...more });
+let fns, count, arenas; const name = (p) => p + count++, inner = (c, more = {}) => ({ ...c, vars: [...c.vars], deep: c.deep + 1, ...more });
 // every place where a value of type t is, or (change) can be put: { at, fails }
 function places(c, t, change) {
   const out = [];
@@ -79,7 +79,7 @@ function ex(t, c, d = 2) {
   if (have.length) for (let i = 0; i < 6; i++) some.push(() => either(c, pick(have), t, d));
   if (d > 0) {
     const f = usable(c).filter((x) => x.ret === t); if (f.length && c.busy) some.push(() => call(c, pick(f), d) || sure(c, t, d), () => call(c, pick(f), d) || sure(c, t, d));
-    some.push(() => `(if ${cond(c)} { ${ex(t, c, d - 1)} } else { ${ex(t, c, d - 1)} })`);
+    some.push(() => `(if ${cond(c)} { ${ex(t, c, d - 1)} } else { ${ex(t, c, d - 1)} })`, () => (often(50) ? `(if ${cond(c)} { ${ex(t, c, d - 1)} } else { ${ex(t, c, d - 1)} })` : `(try { ${ex(t, { ...c, can: true }, d - 1)} } else { ${ex(t, c, d - 1)} })`));
     const l = places(c, `[${t}]`).filter((p) => !p.fails || c.can); if (l.length && t !== 'int' && c.busy) some.push(() => (c.can && often(60) ? `pop(${pick(l).at})` : `(pop(${pick(l).at}) or ${sure(c, t, d)})`));
     if (t === 'int') some.push(() => `(${ex('int', c, d - 1)} + ${ex('int', c, 0)}) % 50`);
     if (listOf(t) && often(50)) { const m = places(c, t).filter((p) => !p.fails); if (m.length) some.push(() => `(slice(${pick(m).at}, ${rnd(2)}, ${1 + rnd(2)}) or ${sure(c, t, d)})`, () => `concat(${pick(m).at}, ${MAKE[t]}(${rnd(9)}))`); }
@@ -133,7 +133,7 @@ function st(c) {
     }
     all.push(() => `if ${cond(c)} ${block(inner(c), few())} else ${block(inner(c), few())}`);
     all.push(() => `try ${block(inner(c, { can: true }), 1 + few())} else ${block(inner(c), few())}`);
-    if (often(30)) all.push(() => `arena ${block(inner(c), 1 + few())}`);
+    if (arenas && often(50)) all.push(() => `arena ${block(inner(c), 1 + few())}`);
   }
   if (c.can) all.push(() => `if ${cond(c)} { ${often(50) ? show(c) + '; ' : ''}fail }`);
   if (c.loop) all.push(() => `if ${cond(c)} { ${often(50) ? show(c) + '; ' : ''}${pick(['break', 'continue'])} }`);
@@ -146,10 +146,12 @@ function st(c) {
 // ---- programs ----
 // a promise about what a parameter still is when the function is over
 const ends = (f) => { const l = f.params.filter((p) => !p.inout && ['str', '[str]', 'P', 'Q'].includes(p.type)); if (!l.length || !often(25)) return ''; const p = pick(l), x = { str: 'len(#)', '[str]': 'len(#)', P: 'len(#.name)', Q: 'len(#.p.name) + len(#.s)' }[p.type].replace(/#/g, p.name); return ` ensures ${x} >= 0`; };
-const errorsOf = (src) => S.compile(src, { wasm: false }).errors;
+// a module with types that are called like the program's own, and print alike, but have other things in them
+const modules = { shapes: 'enum Kind { Flat, Deep(s: str, n: int, more: Kind) }\nstruct Point { name: str, kind: Kind }\nfn make(n: int) -> Point { Point { name: "shape " + n + ", long enough for a block", kind: kinds(n) } }\nfn kinds(n: int) -> Kind { if n == 0 { Kind.Flat } else { Kind.Deep("a kind of shape, number " + n, n, kinds(n - 1)) } }' };
+const errorsOf = (src) => S.compile(src, { wasm: false, modules }).errors;
 const GLOBALS = [['gs', 'str'], ['gl', '[str]'], ['gll', '[[str]]'], ['gp', 'P'], ['gq', 'Q'], ['gt', 'T'], ['gps', '[P]'], ['gts', '[T]'], ['gms', 'map[str]'], ['gmp', 'map[P]'], ['gmt', 'map[T]']];
 function program(why) {
-  fns = []; count = 0; const globals = GLOBALS.filter(() => often(55)); if (!globals.length) globals.push(GLOBALS[5]);
+  fns = []; count = 0; arenas = often(30); const globals = GLOBALS.filter(() => often(55)); if (!globals.length) globals.push(GLOBALS[5]);
   const lines = [HEAD, ...globals.map(([n, t], i) => `var ${n} = ${MAKE[t]}(${i})`), `fn reset(k: int) { ${globals.map(([n, t], i) => `${n} = ${MAKE[t]}(k + ${i})`).join('; ')} }`];
   const vars = globals.map(([n, t]) => ({ name: n, type: t, set: true, part: true, global: true }));
   // changes one thing or another, and gives 0, 1 or 2
@@ -178,11 +180,12 @@ function program(why) {
   const good = (l) => !errorsOf([...stubs, ...l].join('\n')).length;
   return [...lines, ...(good(body) ? body : body.filter((l) => good([l])))].join('\n');
 }
-function globalChange(c) { const v = pick(c.vars), of = listOf(v.type) || mapOf(v.type); return !of || often(50) ? `${v.name} = ${MAKE[v.type]}(k)` : listOf(v.type) ? pick([`let z = pop(${v.name}) or ${MAKE[of]}(k)`, `try { ${v.name}[k % 2] = ${MAKE[of]}(k) } else { }`, `push(${v.name}, ${MAKE[of]}(k))`]) : pick([`remove(${v.name}, "a")`, `${v.name}["a"] = ${MAKE[of]}(k)`]); }
+function globalChange(c) { const v = pick(c.vars), of = listOf(v.type) || mapOf(v.type); return !of || often(50) ? `${v.name} = ${MAKE[v.type]}(k)` : listOf(v.type) ? pick([`let z = pop(${v.name}) or ${MAKE[of]}(k)`, `try { ${v.name}[k % 2] = ${MAKE[of]}(k) } else { }`, `if len(${v.name}) < 9 { push(${v.name}, ${MAKE[of]}(k)) }`]) : pick([`remove(${v.name}, "a")`, `${v.name}["a"] = ${MAKE[of]}(k)`]); }
 
 // ---- one small program for each rule in lent.js, and for what llvm.js does with such a variable ----
 // In names, _ becomes the number of the case. What's kept in a variable at the top or made there stays until the end, so everything happens in functions.
 const NEW = 'var g_ = mkl(1)\nfn new_(k: int) -> int { g_ = mkl(k); k }\n', NEWP = 'var g_ = mkp(1)\nfn new_(k: int) -> int { g_ = mkp(k); k }\n';
+// (Where a program has an `arena`, the runtime makes all of its boxes. So the cases run a second time, together with those that have one.)
 const CASES = [
   // what may take away what a variable stands for
   ['a global gets another text', `var g_ = mks(1)\nfn f_() -> int { let a = g_; g_ = mks(2); let b = mks(3); print(a, b); len(a) }\nprint(f_())`],
@@ -249,29 +252,58 @@ const CASES = [
   ['the pieces of a text', `fn f_(s: str) -> int { for x in split(s, " ") { if len(x) > 3 { return len(x) }; let b = mks(3); print(x, b) }; for c in s { let b = mks(3); print(c, len(b)); if c == " " { break } }; 0 }\nprint(f_("a bb cccc ddddd"))\nprint(f_("a b"))`],
   ['let go of after its last use, but not before the last use of what was read out of it', `fn f_() -> int { var n = 0; for i in 0..3 { let q = mkq(i); let p = q.p; let a = p.name; let b = mks(i + 9); let c = mkq(i + 5); print(a, b, c.s); n += len(a) }; n }\nprint(f_())`],
   ['one step after the other through a tree', `fn f_(t: T) -> int { var at = t; var n = 0; while n < 20 { n += 1; match at { Leaf => { break }, Word(s) => { print(s); break }, Two(l, r) => { at = l; print(r) }, Many(ts, p, u) => { at = u; print(p.name) } } }; n }\nvar g_ = mkt(28)\nprint(f_(g_), f_(mkt(24)))\nfn h_() -> int { var at = mkt(28); var n = 0; while n < 20 { n += 1; match at { Leaf => { break }, Word(s) => { break }, Two(l, r) => { at = r; print(l) }, Many(ts, p, u) => { at = u; print(ts) } } }; n }\nprint(h_())`],
+  // boxes: made, copied and let go of by code of their own (boxes.js)
+  ['a case with nothing in it, kept and let go of over and over', `fn f_() -> int { var n = 0; for i in 0..40 { var xs = [T.Leaf, T.Leaf, T.Two(T.Leaf, T.Leaf)]; var t = T.Leaf; if i % 2 == 0 { t = T.Two(t, T.Leaf) }; t = T.Leaf; try { xs[0] = T.Leaf; xs[2] = T.Two(T.Leaf, t) } else { }; n += size(xs[2] or T.Leaf) }; print(T.Leaf, T.Two(T.Leaf, mkt(5))); n }\nprint(f_())`],
+  ['each case has a size of its own', `enum E_ { No, D(v: [int], m: map[int], b: bool, x: float, e: E_, z: bytes), A(n: int), B(s: str, n: int), C(l: E_, r: E_, s: str), F(a: str, b: str, c: str, d: str, e: str, f: str, g: str, h: str, i: str, j: str, k: str, l: str, m: str, n: E_), G(a: str, b: int, c: str, d: str, e: str, f: str, g: str, h: str, i: str, j: str, k: str, l: str, m: str, n: E_, o: E_) }
+fn mk_(k: int) -> E_ { let s = "text " + k + ", long enough for a block"; if k % 7 == 0 { E_.No } else if k % 7 == 1 { E_.A(k) } else if k % 7 == 2 { E_.B(s, k) } else if k % 7 == 3 { E_.C(mk_(k / 2), mk_(k / 3), s) } else if k % 7 == 4 { var m: map[int] = dict(); m[s] = k; E_.D([k, 1], m, k > 9, 1.5, mk_(k / 2), bytes_of(s)) } else if k % 7 == 5 { E_.F(s, "b", s + 1, "d", "e", "f", "g", "h", "i", "j", "k", "l", s, mk_(k / 2)) } else { E_.G(s, k, s + 2, "d", "e", "f", "g", "h", "i", "j", "k", "l", s, mk_(k / 2), mk_(k / 3)) } }
+fn f_() -> int { var xs = [mk_(1)]; for i in 0..60 { let e = mk_(i); try { xs[0] = mk_(i * 5 % 23) } else { }; if i % 9 == 0 { print(e, xs) } }; 1 }\nprint(f_())`],
+  ['a box that was used before has nothing left of what was in it', `struct V_ { x: int, y: float }\nstruct A_ { s: str, v: V_, b: bool }\nstruct B_ { a: bool, xs: [int], t: T, n: int }\nfn a_(k: int) -> A_ { A_ { s: mks(k), v: V_ { x: k, y: 0.5 }, b: k > 3 } }\nfn b_(k: int) -> B_ { B_ { a: k > 3, xs: [k], t: mkt(k), n: 0 } }\nfn f_() -> int { var n = 0; for i in 0..9 { let a = a_(i); let b = b_(i); let c = a_(i + 1); if i % 4 == 0 { print(a, b, c) }; n += b.n + a.v.x }; for i in 0..9 { n += len(a_(i).s) + b_(i).n }; n }\nprint(f_())`],
+  ['more in it than there are free ones for', `struct B_ { a: str, b: str, c: str, d: str, e: str, f: str, g: str, h: str, i: str, j: str, k: str, l: int, m: str, n: str, o: [str], p: P }\nfn mk_(k: int) -> B_ { let s = "text " + k + ", long enough for a block"; B_ { a: s, b: s, c: "c", d: s, e: s, f: s, g: s, h: s, i: s, j: s, k: s, l: k, m: s, n: s + 1, o: [s], p: mkp(k) } }\nfn f_() -> int { var n = 0; for i in 0..5 { let a = mk_(i); var b = a; b.p.n = 50; b.a = "new"; b.l += 1; if i == 3 { print(a, b) }; n += a.l + b.l + a.p.n }; n }\nprint(f_())`],
+  ['a copy has structs of its own, and shares the rest', `struct V_ { x: int, y: float }\nstruct B_ { s: str, v: V_, t: T, p: P, xs: [int], m: map[int], b: bool, z: bytes, q: Q }\nfn mk_(k: int) -> B_ { var m: map[int] = dict(); m[mks(k)] = k; B_ { s: mks(k), v: V_ { x: k, y: 0.5 }, t: mkt(k), p: mkp(k), xs: [k, k], m: m, b: k > 1, z: bytes_of(mks(k)), q: mkq(k) } }\nvar g_ = mk_(2)\nfn f_() -> int { var a = g_; a.p.n = 50; a.p.name = "new"; a.v.x = 9; a.q.p.n = 60; a.b = false; a.t = T.Leaf; a.s = mks(7); try { a.xs[0] = 99; a.z[0] = 65 } else { }; a.m["more"] = 5; print(a, g_); a.v.x + g_.v.x }\nprint(f_(), f_(), g_)\nfn h_() -> int { var n = 0; for i in 0..4 { let b = mk_(i); var c = b; c.q.kids = mklp(3); c.q.p.tags = mkl(4); n += len(c.q.kids) + len(b.q.kids); if i == 2 { print(b, c) } }; n }\nprint(h_())`],
+  ['two types that have each other in them', `enum A_ { No, One(b: B_, s: str), Few(l: A_, r: A_) }\nenum B_ { None, Some(n: int, a: A_, p: R_) }\nstruct R_ { s: str, a: A_ }\nfn mk_(n: int) -> A_ { if n == 0 { A_.No } else if n % 3 == 0 { A_.Few(mk_(n / 2), mk_(n - 1)) } else { A_.One(if n % 5 == 0 { B_.None } else { B_.Some(n, mk_(n - 1), R_ { s: mks(n), a: mk_(n / 3) }) }, mks(n)) } }\nfn f_() -> int { var a = mk_(9); let b = mk_(7); a = A_.Few(b, b); let c = mk_(8); print(a, c); 1 }\nprint(f_())`],
+  ['a struct changed in a try and then let go of there, before it fails', `var none_: [int] = []\nfn f_(n: int) -> int { try { var q = mkp(3); q.name = mks(5); q.tags = mkl(6); q = mkp(4); let r = mkp(5); print(q, r); none_[n] } else { let r = mkp(6); print(r); 0 } }\nprint(f_(3), f_(4))\nvar g_ = mkq(1)\nfn h_(n: int) -> int { try { g_.p.name = mks(5); g_.p = mkp(9); g_ = mkq(4); g_.p.n = 7; let r = mkq(5); print(g_, r); none_[n] } else { print(g_); 0 } }\nprint(h_(3), h_(4), g_)`],
+  ['the same for one in a tree', `var none_: [int] = []\nfn mk_(k: int) -> P { var p = mkp(k); p.name = mks(k + 5); p.tags = mkl(k + 2); p }\nfn f_(n: int) -> int { try { var t = T.Many([], mk_(3), T.Leaf); t = T.Two(t, T.Many(mkl(3), mk_(4), T.Leaf)); t = mkt(28); let r = mkp(5); print(t, r); none_[n] } else { let r = mkp(6); print(r); 0 } }\nprint(f_(3), f_(4))`],
+  ['a tree let go of in a try, which fails', `var none_: [int] = []\nvar g_ = mkt(28)\nfn f_(n: int) -> int { var t = mkt(23); try { g_ = mkt(24); t = T.Two(t, g_); let u = mkt(33); t = u; g_ = mkt(5); print(t, u); none_[n] } else { let v = mkt(17); print(g_, t, v); 0 } }\nprint(f_(3), f_(4), g_)`],
+  ['two types that are called the same, in two files', `import shapes\nenum Kind { Flat, Deep(xs: [int], a: Kind, b: Kind) }\nstruct Point { name: str, kind: Kind }\nfn make(n: int) -> Point { Point { name: "own " + n + ", long enough for a block", kind: kinds(n) } }\nfn kinds(n: int) -> Kind { if n == 0 { Kind.Flat } else { Kind.Deep([n, n], kinds(n - 1), kinds(n / 2)) } }\nfn f_() -> int { var n = 0; for i in 0..6 { let a = make(i); let b = shapes.make(i); var c = a; c.name = "new"; var d = b; d.name = "new"; let l = [a, make(i + 1)]; let m = [b, shapes.make(i + 1)]; if i == 3 { print(a, b, c, d, l, m) }; n += len(a.name) + len(b.name) }; n }\nprint(f_())`],
+  // what goes into one is worked out before there is one
+  ['a later part of a new one fails', `var none_: [T] = []\nfn f_(n: int) -> int { var k = 0; for i in 0..3 { try { let t = T.Many(mkl(1), mkp(2), none_[n]); print(t) } else { k += 1 }; try { let p = P { name: mks(3), tags: mkl(i), n: size(none_[n]) }; print(p) } else { k += 1 } }; k }\nprint(f_(3))\nfn h_(n: int) -> T <fails> { T.Two(mkt(n), T.Two(mkt(n + 1), none_[n])) }\nfn i_() -> int { try { size(h_(4)) } else { 0 } }\nprint(i_())`],
+  ['the code leaves in the middle of a new one', `fn f_(n: int) -> int { for i in 0..5 { let t = T.Two(mkt(n), if i > 3 { return 7 } else { mkt(i) }); let p = P { name: mks(3), tags: if i == 1 { continue } else { mkl(i) }, n: i }; print(t, p); let u = T.Many(mkl(i), mkp(i), if i == 2 { break } else { T.Leaf }); print(u) }; 0 }\nprint(f_(4))\nfn h_(n: int) -> int { for i in 0..9 { let t = T.Two(mkt(n), if i > 1 { return 7 } else { mkt(i) }); print(t) }; 0 }\nprint(h_(4))`],
+  ['a later part of a new one changes what an earlier one was read out of', `var g_ = mkt(28)\nvar p_ = mkp(1)\nfn new_(k: int) -> int { g_ = mkt(k); p_ = mkp(k); k }\nfn f_() -> int { let t = T.Two(g_, if new_(24) > 1 { mkt(3) } else { T.Leaf }); let q = P { name: p_.name, tags: p_.tags, n: new_(5) }; let u = T.Many(p_.tags, p_, if new_(9) > 1 { g_ } else { T.Leaf }); let z = mkt(28); print(t, q, u, z); 1 }\nprint(f_(), f_())`],
+  // a value that comes out of an if, a match and so on is handed over with its reference
+  ['made on one side, and somebody else\'s on the other', `var g_ = mkt(28)\nvar none_: [T] = []\nfn new_(k: int) -> int { g_ = mkt(k); k }\nfn f_(n: int) -> int { let t = if n > 1 { mkt(n) } else { g_ }; let a = new_(3); let u = match t { Leaf => g_, Word(s) => T.Word(s + "!"), Two(l, r) => l, Many(ts, p, u) => T.Two(u, u) }; let b = new_(9); let w = none_[n] or mkt(7); let x = try { let y = mkt(12); none_[n] } else { mkt(8) }; let z = { let y = mkt(23); if n > 2 { y } else { g_ } }; let c = new_(2); let d = mkt(33); print(t, u, w, x, z, d); size(t) }\nprint(f_(0), f_(24), f_(27), f_(3), f_(6))`],
+  ['the same for structs: whoever gets it can change it', `var g_ = mkp(1)\nvar none_: [P] = []\nfn f_(n: int) -> int { var a = if n > 1 { mkp(n) } else { g_ }; a.n = 50; var b = match mkt(n) { Leaf => g_, Word(s) => P { name: s, tags: [], n: 1 }, Two(l, r) => mkp(3), Many(ts, p, u) => p }; b.n += 100; var c = none_[n] or g_; c.name = "new"; var d = try { none_[n] } else { mkp(6) }; d.n = 7; var e = if n > 1 { mkp(n) } else { P { name: mks(n), tags: g_.tags, n: 2 } }; e.n += 1; print(a, b, c, d, e, g_); a.n }\nprint(f_(0), f_(1), f_(2), f_(3))\nfn h_(n: int) -> P { if n > 1 { mkp(n) } else { g_ } }\nfn i_(n: int) -> P { match mkt(n) { Leaf => g_, Word(s) => mkp(n), Two(l, r) => { return g_ }, Many(ts, p, u) => p } }\nfn j_() -> int { var n = 0; for i in 0..4 { var a = h_(i); a.n += 50; var b = i_(i); b.name = "new"; print(a, b); n += a.n }; n }\nprint(j_(), g_)`],
+  ['what a function gives back, out of what it made itself', `fn f_(n: int) -> str { let xs = mkl(n); if n > 2 { xs[0] or "" } else { let p = mkp(n); match mkt(n) { Leaf => p.name, Word(s) => s, Two(l, r) => p.name + "!", Many(ts, q, u) => q.name } } }\nfn h_(n: int) -> [str] { let q = mkq(n); if n > 1 { q.p.tags } else { try { q.kids[7].tags } else { q.kids[1].tags or [] } } }\nfn i_() -> int { var n = 0; for i in 0..5 { let a = f_(i); let b = h_(i); let c = mkq(i + 3); print(a, b, c.s); n += len(a) + len(b) }; n }\nprint(i_())`],
+  ['in an arena, with what comes from outside it and what goes out', `var g_ = mkt(28)\nvar none_: [int] = []\nfn f_(n: int) -> int { var keep = T.Leaf; var xs = [T.Leaf]; arena { let t = T.Two(mkt(n), g_); keep = t; var p = P { name: mks(3), tags: mkl(2), n: 1 }; push(xs, T.Many([mks(n)], p, t)); let u = if n > 1 { T.Two(t, t) } else { g_ }; let q = p; p.name = mks(9); p.tags = mkl(5); print(t, p, q, u) }; g_ = mkt(9); let z = mkt(28); print(keep, xs, z); size(keep) }\nprint(f_(4), f_(0))\nfn h_(n: int) -> int { try { arena { let t = T.Many(mkl(1), mkp(2), T.Two(mkt(n), if none_[n] > 1 { T.Leaf } else { mkt(3) })); print(t) }; 1 } else { 0 } }\nprint(h_(3))`],
 ];
 
 (async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lent-')), exe = path.join(dir, 'x'), why = {}; let ran = 0, wrong = 0, long = 0, notNative = 0, lent = 0;
   const TOO_LONG = new Error('too long');
-  const js = async (src) => { const L = []; let n = 0; try { await S.run(src, { wasm: false, steps: 300000, out: (s) => { L.push(s); n += s.length; if (n > 400000) throw TOO_LONG; }, host: { $tooLong() { throw TOO_LONG; } } }); } catch (e) { if (e === TOO_LONG) return null; L.push(e.message); } return L.join('\n').trim(); };
+  const js = async (src) => { const L = []; let n = 0; try { await S.run(src, { wasm: false, modules, steps: 100000, out: (s) => { L.push(s); n += s.length; if (n > 400000) throw TOO_LONG; }, host: { $tooLong() { throw TOO_LONG; } } }); } catch (e) { if (e === TOO_LONG) return null; L.push(e.message); } return L.join('\n').trim(); };
   const cases = CASES.map(([what, code], i) => ({ what, src: `print("---- ${i}")\n` + code.replace(/\b([A-Za-z]\w*)_\b/g, `$1${i}`) }));
   for (const k of cases) { const e = errorsOf(`${HEAD}\n${k.src}`); if (e.length) { wrong++; console.log(`WRONG: case "${k.what}": ${e[0].message}`); } }
-  // ran -1: the cases
-  for (ran = -1; ran < N;) {
-    const src = ran < 0 ? [HEAD, ...cases.map((k) => k.src)].join('\n') : program(why); if (!src) continue;
+  // ran -2 and -1: the cases, without an arena and with one
+  for (ran = -2; ran < N;) {
+    const src = ran < 0 ? [HEAD, ...cases.filter((k) => ran > -2 || !k.src.includes('arena {')).map((k) => k.src)].join('\n') : program(why); if (!src) continue;
     const want = await js(src); if (want === null) { if (++long > 3 * N + 9) break; continue; }
-    ran++; const c = S.compile(src, { wasm: false }), r = S.nativeReport(c.ast); if (!r.ok) { notNative++; fs.writeFileSync(`/tmp/lent_not${notNative}.sp`, src); console.log(`not native: ${r.reason}`); continue; }
+    ran++; const c = S.compile(src, { wasm: false, modules }), r = S.nativeReport(c.ast); if (!r.ok) { notNative++; fs.writeFileSync(`/tmp/lent_not${notNative}.sp`, src); console.log(`not native: ${r.reason}`); continue; }
     if (S.lentVars) { const of = S.lentVars({ counted: (t) => !['int', 'float', 'bool', 'void'].includes(t.k), structs: c.ast.structs, enums: c.ast.enums }); for (const f of c.ast.body) if (f.kind === 'Fn') lent += of(f).size; }
     const tell = (what, got) => {
       const x = want.split('\n'), y = got.split('\n'), i = x.findIndex((l, j) => l !== y[j]), file = `/tmp/lent_bad${wrong}.sp`; fs.writeFileSync(file, src);
       if (wrong++ < 3) console.log(`WRONG ${what}, ${ran > 0 ? `program ${ran}` : `case "${(cases[+(/^---- (\d+)$/.exec(x.slice(0, i + 1).reverse().find((l) => /^---- \d+$/.test(l)) || '') || [0, 0])[1]] || {}).what}"`} (in ${file}), line ${i + 1}:\n  want ${(x[i] || '').slice(0, 300)}\n  got  ${(y[i] || '').slice(0, 300)}`);
     };
+    const far = [...r.ir.matchAll(/@sprout_pool, i64 (\d+)/g)].find((m) => +m[1] > S.POOLED); if (far) tell(`a box of ${far[1]} slots in a row that isn't there`, '');
     // as it is, and with everything that's let go of turned into garbage
     for (const [what, o, start] of [...(process.env.QUICK ? [] : [['native', {}, () => cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000, maxBuffer: 1e9 })]]), ['native, garbage', { portable: true, check: true }, () => (mem ? cp.spawnSync('valgrind', ['-q', '--error-exitcode=9', '--leak-check=full', '--errors-for-leak-kinds=definite', exe], { encoding: 'utf8', timeout: 100000, maxBuffer: 1e9 }) : cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000, maxBuffer: 1e9, env: gone() }))]]) {
       try { buildNative(S, r, exe, o); } catch (e) { tell('native doesn\'t build: ' + e.message.split('\n').slice(0, 3).join(' '), ''); break; }
       const x = start(), got = (x.stdout.trim() + '\n' + x.stderr.trim()).trim(); if (got !== want) { tell(`${what}${x.signal ? ` (${x.signal})` : ''}`, got); break; }
     }
+  }
+  // rows of a million pieces, with little room for calls inside each other, and little memory (Linux only)
+  if (process.platform === 'linux' && !process.env.QUICK) {
+    const src = fs.readFileSync(path.join(__dirname, '../examples/long_rows.sp'), 'utf8'), out = []; await S.run(src, { wasm: false, out: (s) => out.push(s) });
+    buildNative(S, S.nativeReport(S.compile(src, { wasm: false }).ast), exe); const x = cp.spawnSync('bash', ['-c', `ulimit -s 1024; ulimit -v 300000; exec ${exe}`], { encoding: 'utf8', timeout: 60000 });
+    if (x.stdout.trim() !== out.join('\n').trim()) { wrong++; console.log(`WRONG: long rows (${x.signal || x.status}): ${x.stderr.slice(0, 200)}`); }
   }
   fs.rmSync(dir, { recursive: true, force: true });
   if (process.env.SHOW) console.log(why);
