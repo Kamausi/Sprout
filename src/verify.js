@@ -757,8 +757,9 @@
           const to = place(a.e);
           if (!to.root || !st.env.has(to.root)) no('an inout argument that isn\'t a local isn\'t verifiable yet', a);
           if (outs.some((o) => o.root === to.root)) no('two inout arguments from one variable aren\'t verifiable yet', a);
-          outs.push({ ...to, i, t }); return ev(a.e, st);
+          outs.push({ ...to, i, t }); return null;
         });
+        for (const o of outs) args[o.i] = ev(e.args[o.i].e, st);      // (looked up last: the others may have changed it)
         if (st.spec && outs.length) no('inout in a contract', e);
         if (st.spec && writes(g) !== 'none') no(`'${g.name}' changes arrays, so it can't be used in a contract`, e);
         if (st.failConds && (g.sig.effects || []).includes('fails')) st.undetermined = true;

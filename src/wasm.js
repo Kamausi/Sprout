@@ -542,18 +542,6 @@
             const path = (x) => x.kind === 'Field' ? [...path(x.obj), x.name] : [x.rec], mine = path(a.e);
             e.args.forEach((b, j) => { if (j < i && b.kind === 'Ref' && !rootIsMem(b.e)) { const other = path(b.e); if (mine.every((x, k) => k >= other.length || x === other[k])) throw new Skip(`'${c.name}' takes the same struct by reference twice`, e); } });
           });
-          // On JavaScript a struct is passed as itself, so the call finds what a later argument made of it: f(&p, g(&p)).
-          // Here a copy goes in, which is made last, after the other arguments. That's no use if it may be another struct by then.
-          e.late = null;
-          e.args.forEach((a, i) => {
-            const t = g.params[i].type, x = a.kind === 'Ref' ? a.e : a, later = e.args.slice(i + 1);
-            if (!T.isStruct(t) || !later.length || !(a.kind === 'Ref' || V.needsCopy(a))) return;
-            const root = (y) => (y.kind === 'Field' ? root(y.obj) : y.kind === 'Ident' && !y.rec.byRef ? y.rec : null), r = root(x);
-            const other = (y) => !!r && !r.inout && sets(y, r), holder = (n) => n !== t.name && T.within({ k: 'struct', name: n }, t).length > 0;
-            const changed = later.some((y) => V.mayChange(y, t, T.decls)); if (!changed && !later.some(other)) return;
-            if (!r || later.some((y) => other(y) || (x.kind === 'Field' && [...(V.structsWritten(y) || [])].some(holder)))) throw new Skip(`'${c.name}' takes a struct that a later argument may replace`, e);
-            (e.late = e.late || new Set()).add(i);
-          });
           return;
         }
         case 'If':
@@ -829,6 +817,9 @@
     };
     const memPlace = (addr, leaves) => ({ base: { addr }, off: 0, leaves });
     const isPlace = (e) => e.kind === 'Ident' || e.kind === 'Index' || (e.kind === 'Field' && isPlace(e.obj));
+    // working this out changes nothing, and can't fail or go beyond the ints that fit
+    const idle = (e) => e.kind === 'Num' || e.kind === 'Bool' || e.kind === 'Ident' || (e.kind === 'Field' && idle(e.obj)) || (e.kind === 'Unary' && idle(e.e) && (e.op === '!' || tyOf(e).k === 'float'))
+      || (e.kind === 'Bin' && idle(e.l) && idle(e.r) && (!e.idiv || surely(e)) && (!intBin(e, ['+', '-', '*']) || size(env.R.bin(e.op, e.l, e.r)) < SAFE));
 
     // Emit e converted to the wanted types (only int -> float widening is ever needed).
     function as(e, want) {
@@ -1387,18 +1378,17 @@
         if (t === I64) toSafeInt();     // floor, round
         return;
       }
-      const g = crec(c).fn, refs = [], late = e.late;
-      if (!late && (g === f && self ? placeSelf(e) : canPlace(g) && (inPlace(g, e.args), true))) { const rt = T.tys(g.sig.ret); if (rt.length === 1 && rt[0] === I64 && t === F64) op(0xb9); return; }
-      const before = late && e.args.map((a, i) => {       // (a struct that a later argument may change: see `late` above)
-        if (late.has(i)) return null;
-        const ls = temps(T.tys(g.params[i].type)), at = a.kind === 'Ref' ? place(a.e) : null; if (at) readPlace(at); else as(a, T.tys(g.params[i].type)); popTo(ls);
-        return { locals: ls, place: at };
+      const g = crec(c).fn, refs = [];
+      if (g === f && self ? placeSelf(e) : canPlace(g) && (inPlace(g, e.args), true)) { const rt = T.tys(g.sig.ret); if (rt.length === 1 && rt[0] === I64 && t === F64) op(0xb9); return; }
+      // `&place`: what leads to it is worked out in its turn, but it's looked up when all the others are known, as the place of an
+      // assignment is: the function finds what they made of it
+      const ready = e.args.some((a, i) => a.kind === 'Ref' && !e.args.slice(i + 1).every(idle)) && e.args.map((a, i) => {
+        if (a.kind === 'Ref') return { place: place(a.e) };
+        const ls = temps(T.tys(g.params[i].type)); as(a, T.tys(g.params[i].type)); popTo(ls); return { locals: ls };
       });
       e.args.forEach((a, i) => {
-        const pts = T.tys(g.params[i].type);
-        if (before && before[i]) { if (before[i].place) refs.push(before[i].place); before[i].locals.forEach((l) => get(l)); }
-        else if (a.kind === 'Ref') { const p = place(a.e); refs.push(p); readPlace(p); }
-        else as(a, pts);
+        if (a.kind === 'Ref') { const p = ready ? ready[i].place : place(a.e); refs.push(p); readPlace(p); }
+        else if (ready) ready[i].locals.forEach((l) => get(l)); else as(a, T.tys(g.params[i].type));
       });
       // two array elements by reference: if they're the same one, JavaScript runs this
       const mems = refs.filter(p => p.base && p.base.addr !== undefined), from = (p, more) => { get(p.base.addr); op(0x41, ...sleb(p.off + more), 0x6a); };

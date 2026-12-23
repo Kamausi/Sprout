@@ -912,22 +912,25 @@
   // The same question for a value of one type: could running this code write to a field of such a struct,
   // or of one stored inside it? Follows the calls it makes; code it can't see counts as writing to all.
   // (Lists inside a struct are shared by its copies anyway, so writes to those don't matter here.)
+  // Putting a new struct in the place of another counts too, and so does taking one off a list: a function that
+  // runs as WebAssembly fills in the struct that JavaScript has there. `puts` holds the types of those.
   const written = new WeakMap(), HIDDEN = new Set(['Sync', 'Race', 'Rush', 'Branch', 'Spawn', 'Unsafe']);
   function structsWritten(node) {
     if (written.has(node)) return written.get(node);
-    const out = new Set(), seen = new Set(), todo = [node]; let all = false;
-    const hits = (t) => { if (!t || t.k === 'any') all = true; else if (t.k === 'struct') out.add(t.name); };
+    const out = new Set(), seen = new Set(), todo = [node]; let all = false; out.puts = new Set();
+    const hits = (t, put) => { if (!t || t.k === 'any') all = true; else if (t.k === 'struct') { out.add(t.name); if (put) out.puts.add(t.name); } };
     const walk = (n) => {
       if (all || !n || typeof n !== 'object') return;
       if (Array.isArray(n)) { n.forEach(walk); return; }
       if (HIDDEN.has(n.kind)) { all = true; return; }
       if (n.kind === 'Assign') {
         const g = n.target;
-        if (g.kind === 'Ident') hits(g.rec && g.rec.type); else { hits(g.obj && g.obj.ty); if (g.kind === 'Index') hits(g.ty); }
+        if (g.kind === 'Ident') hits(g.rec && g.rec.type, true); else { hits(g.obj && g.obj.ty); hits(g.ty, true); }
       } else if (n.kind === 'Call') {
         const c = n.callee, r = c.kind === 'Ident' ? c.rec : c.modRec;
         if (((c.ty && c.ty.effects) || []).includes('suspends')) all = true;
-        else if (!c.builtin) {
+        else if (c.builtin) { if (c.name === 'pop') { const l = n.args[0] && n.args[0].ty; hits(l && (l.k === 'any' ? l : l.of), true); } }
+        else {
           if (!r || r.kind !== 'fn' || !r.fn || !r.fn.body) all = true;
           else if (!seen.has(r.fn)) { seen.add(r.fn); todo.push(r.fn.body); }
         }
@@ -943,16 +946,19 @@
     if (!mayHoldStruct(type)) return false;
     const w = structsWritten(node);
     if (!w || type.k === 'any') return !w || w.size > 0;
-    const seen = new Set();
-    const has = (t) => {
+    const inside = (t, hit, seen = new Set()) => {       // is it a struct that `hit` says yes to, or does it have one in it?
       if (!t || t.k === 'any') return w.size > 0;
       if (t.k !== 'struct' || seen.has(t.name)) return false;
       seen.add(t.name);
       const st = structs.get(t.name);
-      return w.has(t.name) || !st || st.fields.some(f => has(f.type));
+      return hit(t.name) || !st || st.fields.some(f => inside(f.type, hit, seen));
     };
-    return has(type);
+    return inside(type, (name) => w.has(name)) || [...w.puts].some((name) => inside({ k: 'struct', name }, (x) => x === type.name));
   };
+  // Values are worked out from left to right, and a struct is what it is at that moment: f(p, change(&p)) hands over p as it
+  // was. For each of these values: is it a struct that somebody else has, which the code of a later one may change? (`&p` isn't a
+  // value: the function finds p as the later ones left it.)
+  V.changedLater = (nodes, structs) => nodes.map((a, i) => i < nodes.length - 1 && a.kind !== 'Ref' && V.needsCopy(a) && nodes.slice(i + 1).some((b) => V.mayChange(b, a.ty, structs || new Map())));
   // ---- loops that can never end ----
   // For a `while` loop: the outer variables that decide what a round does and whether another one
   // follows. If a whole round leaves every one of them as it was, the next round must be identical,

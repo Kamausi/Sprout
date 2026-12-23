@@ -320,6 +320,7 @@
           return;
         case 'Call': {
           for (const a of e.args) ex(a.kind === 'Ref' ? a.e : a, s);
+          e.args.forEach((a, i) => { if (a.kind === 'Ref') for (const b of e.args.slice(i + 1)) again(a.e, b, s); });      // `&place` is looked up when all are known
           const c = e.callee, moved = e.args.length > 1 && e.args.some((a, i) => i && touches(a, e.args.slice(0, i)));
           if (moved) become(s, fresh(s.dead));       // what's handed over isn't what the names stand for by now
           if (!c.builtin) { called(s, e); return; }

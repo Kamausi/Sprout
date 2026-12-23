@@ -100,7 +100,7 @@ const $bits = (x) => (typeof x === 'bigint' ? Number(BigInt.asIntN(32, x)) : x);
 const $div = (a, b) => { if (b === 0) throw $FAIL; return Math.trunc(a / b); };
 const $mod = (a, b) => { if (b === 0) throw $FAIL; return a % b; };
 const $eq = (a, b) => {
-  if (a === b) return true;
+  if (a === b && !(a && a.$s && a.$v === undefined)) return true;      // (a struct is no more than its fields: with a NaN in one it isn't equal to anything)
   if ((Array.isArray(a) && Array.isArray(b)) || (a instanceof Uint8Array && b instanceof Uint8Array)) return a.length === b.length && a.every((x, i) => $eq(x, b[i]));
   if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && $eq(v, b.get(k)));
   if (a && b && typeof a === 'object' && a.$s && a.$s === b.$s && a.$v === b.$v) return Object.keys(a).every(k => k[0] === '$' || $eq(a[k], b[k]));
@@ -269,6 +269,8 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
       return out;
     }
     const each = (nodes, f) => inOrder(nodes.map((n, i) => () => f(n, i)));
+    // the same, for values that are looked at when all of them are known: a struct that a later one changes is copied first
+    const values = (nodes, f) => { const later = V.changedLater(nodes, prog.structs); return each(nodes, (n, i) => (later[i] ? `$cp(${f(n, i)})` : f(n, i))); };
 
     // The transaction pattern used by if/try/or:  run `body`; on failure roll back, run `onFail`.
     // Code that can't write anything has nothing to roll back: a failure in it just jumps to
@@ -462,6 +464,17 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     const small = (e) => (e.kind === 'Num' && Number.isSafeInteger(Number(e.value))) || (e.kind === 'Ident' && !!e.rec && !!e.rec.counter) || (e.kind === 'Call' && !!e.callee.builtin && e.callee.name === 'len');
     const num = (x, e) => (small(e) ? x : `(Number(${x}) + 0)`);
     const cpRet = (e) => V.needsCopyOnReturn(e) ? `$cp(${expr(e)})` : expr(e);
+    // A place that holds a struct. What leads to it (the last list on the way, and the index) is worked out once, here;
+    // gives JavaScript that looks up which struct is there now.
+    function structAt(e) {
+      if (e.kind === 'Field' && !e.modRec) { const o = structAt(e.obj); return () => `${o()}.${e.name}`; }
+      if (e.kind === 'Index') {
+        const a = fresh('a'), i = fresh('i'), [ao, ai] = each([e.obj, e.idx], expr); emit(`const ${a} = ${ao}, ${i} = ${ai};`);
+        return () => `${held(e, dense(e) ? '$ia' : mapped(e) ? '$im' : '$idx')}(${a}, ${i})`;
+      }
+      const v = expr(e); if (e.kind === 'Ident' || e.kind === 'Field') return () => v;
+      const o = fresh('o'); emit(`const ${o} = ${v};`); return () => o;
+    }
     function assign(s) {
       const t = s.target;
       const intOp = { '+': '$iadd', '-': '$isub', '*': '$imul' }[s.op[0]];
@@ -493,9 +506,15 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         } else if (mapped(t)) emit(`$sm(${a}, ${i}, ${rhs(`$im(${a}, ${i})`)});`);
         else emit(`$set(${a}, ${i}, ${rhs(`$idx(${a}, ${i})`)});`);
       } else {
-        const o = fresh('o');
-        emit(`const ${o} = ${expr(t.obj)};`);
-        emit(`$setf(${o}, ${JSON.stringify(t.name)}, ${rhs(`${o}.${t.name}`)});`);
+        // the struct is looked up when the value is known: its code may have put another one in that place
+        const at = structAt(t.obj), name = JSON.stringify(t.name);
+        if (s.op === '=') {
+          if (readOnly(s.value) && (sure(t.obj) || (sure(s.value) && !stops(s.value)))) { emit(`$setf(${at()}, ${name}, ${rhs(null)});`); return; }
+          const v = fresh('v'); emit(`const ${v} = ${rhs(null)};`); emit(`$setf(${at()}, ${name}, ${v});`); return;
+        }
+        const o = fresh('o'), v = fresh('v');
+        emit(`const ${o} = ${at()};`); emit(`const ${v} = ${rhs(`${o}.${t.name}`)};`);
+        emit(`$setf(${readOnly(s.value) ? o : at()}, ${name}, ${v});`);
       }
     }
 
@@ -596,12 +615,18 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
       return `${fn}(${v})`;
     }
     function callArgs(e) {
-      if (!e.checks) return each(e.args, expr);
-      return each(e.args, (a, i) => {
-        const c = e.checks.find(x => x.i === i);
-        if (!c) return expr(a);
-        return `$ck(${expr(a)}, ${checker(c.t)}, ${JSON.stringify(e.checkFn)}, ${i + 1}, ${JSON.stringify(c.name || 'arg')}, ${JSON.stringify(article(V.showType(c.t)))}, ${JSON.stringify(e.file ? `${e.line} of ${e.file}` : String(e.line))})`;
-      });
+      const typed = (js, i) => {
+        const c = (e.checks || []).find(x => x.i === i);
+        return c ? `$ck(${js}, ${checker(c.t)}, ${JSON.stringify(e.checkFn)}, ${i + 1}, ${JSON.stringify(c.name || 'arg')}, ${JSON.stringify(article(V.showType(c.t)))}, ${JSON.stringify(e.file ? `${e.line} of ${e.file}` : String(e.line))})` : js;
+      };
+      // `&place`: what leads to it is worked out in its turn, but which struct is there is looked up when all the others are
+      // known, just as for an assignment: the function finds what they made of it
+      const last = e.args.map((a, i) => a.kind === 'Ref' && e.args.slice(i + 1).some((b) => !sure(b) || stops(b)));
+      if (!last.some(Boolean)) return values(e.args, (a, i) => typed(expr(a), i));
+      const at = [], later = V.changedLater(e.args, prog.structs);
+      const out = inOrder(e.args.map((a, i) => () => { if (last[i]) { at[i] = structAt(a.e); return 'null'; } const x = typed(expr(a), i); return later[i] ? `$cp(${x})` : x; }));
+      const known = out.map((x) => { if (settled(x)) return x; const k = fresh('k'); emit(`const ${k} = ${x};`); return k; });
+      return known.map((x, i) => (at[i] ? typed(at[i](), i) : x));
     }
     const checker = (t) => { const key = 'fn:' + V.showType(t); if (!checkers.has(key)) { const n = `$ck${checkers.size}`; checkers.set(key, ''); checkers.set(key, `function ${n}(v) { return ${typeTest(t, 'v')}; }`); } return checkers.get(key).match(/function (\$\w+)/)[1]; };
     const article = (n) => n.startsWith('[') ? 'an array ' + n : /^(map|fn)/.test(n) ? n : (/^[aeiouAEIOU]/.test(n) ? 'an ' : 'a ') + n;
@@ -641,6 +666,9 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
       }
       return false;
     };
+    // Could working this out stop the program? (An int that gets too large; asked of what can't fail.)
+    const stops = (e) => (e.kind === 'Bin' ? ('+-*'.includes(e.op) && !(e.ty && (e.ty.k === 'float' || e.ty.k === 'str'))) || stops(e.l) || stops(e.r)
+      : e.kind === 'Unary' ? e.op === '-' || stops(e.e) : e.kind === 'Field' ? stops(e.obj) : e.kind === 'Call' && e.args.some(stops));
     function lookup(e, r, miss) {   // r = the element, or run what miss() emits
       const o = fresh('o'), i = fresh('i'), safe = sure(e.obj) && sure(e.idx), f = safe ? null : fresh('f');
       const none = safe ? miss : () => emit(`${f} = true;`);
@@ -680,7 +708,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             const v = fresh('r'); emit(`let ${v} = ${l};`); emit(`if (${e.op === '&&' ? v : '!' + v}) {`); ind++; pushLines(pre); emit(`${v} = ${r};`); ind--; emit('}');
             return v;
           }
-          const [a, b] = each([e.l, e.r], expr);
+          const [a, b] = values([e.l, e.r], expr);
           const P = specMode ? '$s' : '$i', at = specMode ? '' : `, ${e.line}`;
           if (e.idiv) return e.op === '/' ? `${held(e, P + 'div')}(${a}, ${b}${at})` : `${held(e, '$imod')}(${a}, ${b})`;
           if (isInt(e.l) && isInt(e.r)) {
@@ -722,7 +750,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           if (e.callee.builtin) {
             const n = e.callee.name;
             if (n === 'print') {       // every argument first, left to right, and only then their text
-              let vals = each(e.args, expr);
+              let vals = values(e.args, expr);
               if (e.args.length > 1 && e.args.slice(1).some(a => !readOnly(a))) vals = vals.map(x => { if (settled(x)) return x; const c = fresh('k'); emit(`const ${c} = ${x};`); return c; });
               return `$b.print(${vals.map((x, i) => { const k = e.args[i].ty && e.args[i].ty.k; return k === 'float' ? `$showf(${x})` : k === 'str' ? x : `$show(${x})`; }).join(', ')})`;
             }

@@ -167,6 +167,7 @@
         case 'Bin': ex(e.l); ex(e.r); if ((e.op === '/' || e.op === '%') && e.ty && e.ty.k === 'int' && !o.sure(e)) failPoint(); return;
         case 'Call': {
           for (const a of e.args) ex(a.kind === 'Ref' ? a.e : a);
+          for (const a of e.args) if (a.kind === 'Ref') walk(a.e, (x) => { if (x.kind === 'Index' && !o.sure(x)) failPoint(); });      // looked up again, when all are known
           const c = e.callee;
           if (c.builtin) {
             const fx = effects(c) || ['fails', 'mut'];

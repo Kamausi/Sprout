@@ -50,6 +50,85 @@ if (/[a-z]/.test(arg)) {
   } else { process.on('exit', say); process.argv = [process.argv[0], path.join(__dirname, arg + '.js'), ...process.argv.slice(3)]; require(process.argv[1]); }
 } else main();
 
+// One small function for each rule of undo.js and places.js that random programs seldom depend on
+function fixed() { return `
+struct V { x: int, y: int }
+struct Box { xs: [int] }
+var cur = 0
+var count = 1
+fn no(z: int) -> int <fails> { if z == 0 { fail }; z }
+fn half(v: inout V) <fails> { v.x = 5; fail }
+fn same(xs: [int]) -> [int] { xs }
+fn keepit(xs: [int], all: [[int]]) { push(all, xs) }
+fn shorter(bs: [V], ys: [int]) -> int <fails> { ys[0] = 8; let b = pop(bs); b.x }
+fn far() { cur = 9 }
+fn wide(v: inout V) { v.x = 9 }
+fn two(a: int, b: int) -> int { a * 100 + b }
+fn more(v: inout V, n: int) -> int { v.x += n; v.x }
+
+fn secondRound(xs: [int], ys: [int]) { try { for i in 0..4 { let a = xs[i]; ys[i] = a + 10 } } else { } }
+fn division(ys: [int], z: int) -> int { var q = 0; try { ys[0] = 5; q = 10 / z } else { }; q }
+fn builtin(ys: [int], zs: [int]) -> int { var q = 0; try { ys[0] = 5; q = pop(zs) } else { }; q }
+fn callFails(ys: [int], z: int) -> int { var q = 0; try { ys[0] = 5; q = no(z) } else { }; q }
+fn lookedUp(bs: [V], ys: [int]) { try { bs[1].x = shorter(bs, ys) } else { } }
+fn handedOver(bs: [V], ys: [int]) -> int { if len(bs) > 1 { try { more(&bs[1], shorter(bs, ys)) } else { -1 } } else { -2 } }
+fn otherSide(xs: [int], ys: [int]) -> int { var q = 0; try { ys[0] = 5; q = xs[9] or xs[8] } else { }; q }
+fn noKey(ys: [int], m: map[int]) { try { ys[0] = 5; m["zz"] += 1 } else { } }
+fn given() -> int { var v = V { x: 1, y: 2 }; try { half(&v) } else { }; v.x }
+
+fn inList() -> int { let a = [1, 2]; let all = [a]; try { a[0] = 9; fail } else { }; all[0][0] or -1 }
+fn inStruct() -> int { let a = [1, 2]; let b = Box { xs: a }; try { a[0] = 9; fail } else { }; b.xs[0] or -1 }
+fn twoNames() -> int { let a = [1, 2]; let b = a; try { a[0] = 9; fail } else { }; b[0] or -1 }
+fn outOfList(all: [[int]]) -> int { try { let a = all[0]; try { a[0] = 9; fail } else { }; all[0][0] } else { -1 } }
+fn outOfStruct(b: Box) -> int { let a = b.xs; try { a[0] = 9; fail } else { }; b.xs[0] or -1 }
+fn pushed(all: [[int]]) -> int { let a = [1, 2]; push(all, a); try { a[0] = 9; fail } else { }; all[len(all) - 1][0] or -1 }
+fn popped(all: [[int]]) -> int { try { let c = all[0]; push(all, c); let a = pop(all); try { a[0] = 9; fail } else { }; all[0][0] } else { -1 } }
+fn kept(all: [[int]]) -> int { let a = [1, 2]; keepit(a, all); try { a[0] = 9; fail } else { }; all[len(all) - 1][0] or -1 }
+fn givenBack(b: [int]) -> int { let a = same(b); try { a[0] = 9; fail } else { }; b[0] or -1 }
+fn inField(b: inout Box) -> int { let a = [1, 2]; b.xs = a; try { a[0] = 9; fail } else { }; b.xs[0] or -1 }
+fn oneByOne(all: [[int]]) -> int { for a in all { try { a[0] = 9; fail } else { } }; all[0][0] or -1 }
+fn wentThrough() -> int { let a = [1, 2]; let b = same(a); try { a[0] = 9; fail } else { }; b[0] or -1 }
+
+fn itsElse() -> int { let a = [1, 2]; var r = 0; try { a[0] = 9; fail } else { r = a[0] or -1 }; r }
+fn caught() -> int { let a = [1, 2]; try { try { a[0] = 9; fail } else { fail } } else { }; a[0] or -1 }
+fn nextRound() -> int { let a = [1, 2]; var r = 0; for i in 0..3 { r = r * 10 + (a[0] or 0); try { a[0] = 9; fail } else { } }; r }
+fn afterwards() -> int { let a = [1, 2]; try { a[0] = 9; fail } else { }; a[0] or -1 }
+fn inLoop(xs: [int], ys: [int], n: int) { for i in 0..n { try { ys[i] = 9; if xs[i] == 2 { fail } } else { } } }
+
+fn field() -> int { var v = V { x: 1, y: 2 }; try { v.x = 9; fail } else { }; v.x }
+fn text(z: int) -> str { var s = "a"; try { s = s + "b" + str(10 / z) } else { }; s }
+fn global() -> int { count = 1; try { count = 5; fail } else { }; count }
+
+fn changedGlobal(xs: [int]) -> int { cur = 0; if cur < len(xs) { far(); xs[cur] or -1 } else { -2 } }
+fn changedStruct(xs: [int]) -> int { var v = V { x: 0, y: 0 }; if v.x < len(xs) { wide(&v); xs[v.x] or -1 } else { -2 } }
+fn laterPop(xs: [int]) -> int { let i = len(xs) - 1; if i >= 0 { two((pop(xs) or 0), xs[i] or 7) } else { -2 } }
+fn drop(xs: [int], n: int) -> int { for i in 0..n { let x = pop(xs) or 0; count += x }; n }
+fn otherList(xs: [int]) -> int { var a = xs; let b = a; if len(b) > 1 { let n = drop(a, if count > 0 { a = [5, 5, 5]; 2 } else { 0 }); n * 100 + (b[1] or 7) } else { -2 } }
+fn goesOn(xs: [int]) -> int { var i = 0; var r = 0; if len(xs) > 0 { for k in 0..4 { r = r * 10 + (xs[i] or 7); if k == 1 { i = 99; continue }; i = 0 } }; r }
+fn stops(xs: [int]) -> int { var i = 0; if len(xs) > 0 { for k in 0..4 { if k == 2 { i = 99; break } }; xs[i] or 7 } else { -2 } }
+fn failedCond(xs: [int], ys: [int], i: int, j: int) -> int { if i >= 0 { if ys[j] > 0 || i >= len(xs) { -5 } else { xs[i] or 7 } } else { -2 } }
+
+let ys = [0, 0, 0, 0]
+secondRound([1, 2, 3], ys); print(ys)
+print(division(ys, 0), ys, builtin(ys, []), ys, callFails(ys, 0), ys)
+let bs = [V { x: 1, y: 1 }, V { x: 2, y: 2 }]
+lookedUp(bs, ys); print(bs, ys)
+print(handedOver(bs, ys), bs, ys)
+print(otherSide([1], ys), ys)
+let m: map[int] = dict()
+noKey(ys, m); print(ys, m)
+print(given())
+let all = [[1, 2], [3]]
+var box = Box { xs: [1, 5] }
+print(inList(), inStruct(), twoNames(), outOfList(all), outOfStruct(box), pushed(all), popped(all), kept(all), all)
+print(givenBack([1, 3]), inField(&box), box, oneByOne(all), all, wentThrough())
+print(itsElse(), caught(), nextRound(), afterwards())
+let zs = [1, 2, 3, 2]
+inLoop([1, 2, 1, 1], zs, 4); print(zs)
+print(field(), text(0), text(5), global())
+print(changedGlobal([1, 2]), changedStruct([1, 2]), laterPop([4, 5]), otherList([4, 5]), goesOn([1, 2]), stops([1, 2]), failedCond([1, 2], [0], 5, 9))
+`; }
+
 // ---- random programs ----
 function main() {
   const { buildNative } = require('../src/native.js'), N = +(process.argv[2] || 60); let seed = +(process.argv[3] || 1);
@@ -114,8 +193,8 @@ function main() {
   (async () => {
     const native = process.env.NATIVE !== '0', memory = !!process.env.VALGRIND, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'places-')), exe = path.join(dir, 'p'), show = (l) => l.join('\n').trim();
     let bad = 0, skipped = 0, fine = 0, failed = 0, onWasm = 0, off = 0, long = 0;
-    for (let k = 0; k < N; k++) {
-      let src = program(); const tells = (e) => !!e && !/declared but never used/.test(e.message);
+    for (let k = -1; k < N; k++) {
+      let src = k < 0 ? fixed() : program(); const tells = (e) => !!e && !/declared but never used/.test(e.message);
       // leave out the functions that don't compile (and whatever calls them)
       for (let more = true; more;) { more = false; const c = S.compile(src, { wasm: false }), e = c.errors.filter(tells)[0]; if (!e) break; const at = src.split('\n').slice(0, e.line).join('\n').match(/fn (f\d|go\d_\d)\((?![\s\S]*\nfn )/); if (!at) { console.log(`not a program: ${e.message} (line ${e.line})`); if (process.env.SHOW) console.log(src); src = null; break; }
         const f = at[1].slice(0, at[1][0] === 'f' ? 2 : 9), gone = f[0] === 'f' ? f : f; if (process.env.SHOW) console.log(`${gone}: ${e.message}: ${src.split('\n')[e.line - 1]}`);
