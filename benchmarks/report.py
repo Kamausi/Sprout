@@ -110,6 +110,10 @@ def cell(l, p, v): return fmt(v) if v else f"over {MM['limit']} s" if str(MR[l][
 for l, r in rows: w(f'| {l} | ' + ' | '.join(cell(l, p, r[p]) for p in PROGS) + ' |')
 w('')
 w('A dash: the language has no way to say it (SQL has no arrays, Fortran no built-in sort or map), or it was left out (Octave).\n')
+if MM.get('julia_inside'):
+    J = MM['julia_inside']; ahead = [p for p in PROGS if J.get(p) and J[p] < ms(p, 'Sprout native')]
+    w('Julia compiles as it starts, so most of its times are that. **Its work alone**, the best of 5 runs once compiled: ' + ', '.join(f'{p} {fmt(J[p])}' for p in PROGS if J.get(p)) + ' ms. '
+      + ('Even so, native Sprout with its startup is faster on all of them.' if not ahead else f"That is faster than native Sprout with its startup on {', '.join(ahead)}, and slower on the rest.") + '\n')
 nat = lambda p: ms(p, 'Sprout native'); web = lambda p: ms(p, 'Sprout mixed (Wasm)')
 beats = lambda f: {l: [p for p in PROGS if MR[l][p].get('ms') and MR[l][p]['ms'] < 0.95 * f(p)] for l in MR}
 bn, bw = beats(nat), beats(web)

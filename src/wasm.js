@@ -2132,7 +2132,28 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
   // Sorting numbers without comparing them: 11 bits at a time from the lowest, into a copy and back,
   // skipping digits that are the same in every number. Numbers here are pairs of 32-bit halves, starting at I[at].
   zeros: (at, n) => { let r = 0; const I = $wa.I; for (let q = at, e = at + 2 * n; q < e; q += 2) { const h = I[q + 1], u = h & 0x7fffffff; if (h < 0 && u === 0 && I[q] === 0) r |= 1; else if (u > 0x7ff00000 || (u === 0x7ff00000 && I[q] !== 0)) r |= 2; } return r; },   // 1: has -0.0, 2: has NaN
+  // Long lists of ints that lie within 2^32 of each other: 4 bytes each are enough, counted from the smallest.
+  // Share them out by their top 8 bits first; then each share fits the processor's cache, and two rounds of 12 bits sort it.
+  narrow: (at, n) => {
+    const I = $wa.I, e = at + 2 * n; let lo = Infinity, hi = -Infinity;
+    for (let q = at; q < e; q += 2) { const v = I[q + 1] * 4294967296 + (I[q] >>> 0); if (v < lo) lo = v; if (v > hi) hi = v; }
+    if (hi - lo > 4294967295 || lo < -9007199254740991 || hi > 9007199254740991) return false;
+    const h = Math.floor(lo / 4294967296), l = lo - h * 4294967296, s = Math.max(0, 24 - Math.clz32(hi - lo)), k = new Int32Array(257), f = new Int32Array(n);
+    for (let q = at; q < e; q += 2) k[(I[q] - l >>> s) + 1]++;
+    let big = 0; for (let x = 0; x < 256; x++) { if (k[x + 1] > big) big = k[x + 1]; k[x + 1] += k[x]; }
+    const g = k.slice(), t = new Int32Array(big), c = new Int32Array(8192);
+    for (let q = at; q < e; q += 2) { const v = I[q] - l; f[g[v >>> s]++] = v; }
+    for (let x = 0; x < 256; x++) if (k[x + 1] > k[x]) $wa.share(I, at, f, t, k[x], k[x + 1], c, l, h);
+    return true;
+  },
+  share: (I, at, f, t, a, e, c, l, h) => {
+    c.fill(0); for (let i = a; i < e; i++) { const v = f[i]; c[v & 4095]++; c[4096 + (v >>> 12 & 4095)]++; }
+    let u = 0, w = at + 2 * a; for (let x = 0; x < 4096; x++) { let m = c[x]; c[x] = u; u += m; m = c[4096 + x]; c[4096 + x] = w; w += 2 * m; }
+    for (let i = a; i < e; i++) { const v = f[i]; t[c[v & 4095]++] = v; }
+    const n = e - a; for (let i = 0; i < n; i++) { const v = t[i], y = 4096 + (v >>> 12 & 4095), o = c[y], z = v + l | 0; c[y] = o + 2; I[o] = z; I[o + 1] = (z >>> 0) < l ? h + 1 : h; }
+  },
   radix: (at, n, fl) => {
+    if (!fl && n >= 50000 && $wa.narrow(at, n)) return;
     const c = new Int32Array(6 * 2048), e = at + 2 * n, I = $wa.I;
     for (let q = at; q < e; q += 2) {
       let l = I[q], h = I[q + 1]; if (fl && h < 0) { l = ~l; h = ~h; } else h ^= 0x80000000;   // so that negative ones come first

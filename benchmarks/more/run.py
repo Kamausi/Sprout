@@ -5,14 +5,14 @@
     python3 run.py [ROUNDS]         time them, taking turns (default 5; slow ones run once)
 
 Languages whose tools aren't installed are left out and listed. Tools are looked for on PATH, or in
-SWIFTC, KOTLINC and DART. Only a run that prints the expected answer counts. Writes results.json."""
+SWIFTC, KOTLINC, DART and JULIA. Only a run that prints the expected answer counts. Writes results.json."""
 import json, os, re, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 H = os.path.dirname(os.path.abspath(__file__)); B = os.path.dirname(H); BIN = '/tmp/sprout-bench-more'
 PROGRAMS = ['fib', 'sieve', 'mandelbrot', 'nbody', 'quicksort', 'sort', 'words']
 EXPECT = {'fib': '2178309', 'sieve': '1270607', 'mandelbrot': '254537', 'nbody': '[-169075164, -169026286]', 'quicksort': '278624831', 'sort': '278624831', 'words': '242500917'}
 ENV = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT='1', DOTNET_NOLOGO='1', DOTNET_TieredPGO='1'); ENV.pop('JAVA_TOOL_OPTIONS', None)
-SWIFTC, KOTLINC, DART = (os.environ.get(k) or shutil.which(k.lower()) or '' for k in ('SWIFTC', 'KOTLINC', 'DART'))
+SWIFTC, KOTLINC, DART, JULIA = (os.environ.get(k) or shutil.which(k.lower()) or '' for k in ('SWIFTC', 'KOTLINC', 'DART', 'JULIA'))
 LIMIT, SLOW = 100, 3   # seconds: give up after LIMIT; run a program slower than SLOW only once
 def sh(cmd, timeout=600, cwd=None): return subprocess.run(cmd, capture_output=True, text=True, env=ENV, timeout=timeout, cwd=cwd)
 def dotnet(ext, out, extra=''):
@@ -31,6 +31,7 @@ LANGS = {
     'Kotlin': (KOTLINC, lambda: sh([KOTLINC, F('kt'), '-include-runtime', '-nowarn', '-d', f'{BIN}/kt.jar']), ['java', '-jar', f'{BIN}/kt.jar'], {}),
     'Swift': (SWIFTC, lambda: sh([SWIFTC, '-O', '-o', f'{BIN}/swift', F('swift')]), [f'{BIN}/swift'], {}),
     'Dart': (DART, lambda: sh([DART, 'compile', 'exe', F('dart'), '-o', f'{BIN}/dart']), [f'{BIN}/dart'], {}),
+    'Julia': (JULIA, None, [JULIA, '-O3', F('jl')], {}),
     'Fortran': ('gfortran', lambda: sh(['gfortran', '-O2', '-ffree-line-length-none', '-march=native', '-ffp-contract=off', '-J', BIN, '-o', f'{BIN}/f90', F('f90')]), [f'{BIN}/f90'], {'sort': 'no sort in the language', 'words': 'no map in the language'}),
     'Object Pascal': ('fpc', lambda: sh(['fpc', '-O3', '-v0', f'-FU{BIN}', f'-o{BIN}/pas', F('pas')]), [f'{BIN}/pas'], {}),
     'PHP': ('php', None, ['php', '-d', 'opcache.enable_cli=1', '-d', 'opcache.jit=tracing', '-d', 'opcache.jit_buffer_size=64M', F('php')], {}),
@@ -77,9 +78,12 @@ def main():
     if check or only: return
     def version(cmd):
         r = sh(cmd); return next((x.strip() for x in (r.stdout + r.stderr).splitlines() if re.search(r'\d+\.\d+', x)), '?')[:90]
-    V = {'C++': ['clang++', '--version'], 'C#': ['dotnet', '--version'], 'Kotlin': [KOTLINC, '-version'], 'Swift': [SWIFTC, '--version'], 'Dart': [DART, '--version'], 'Fortran': ['gfortran', '--version'], 'Object Pascal': ['fpc', '-iV'],
+    inside = {}   # Julia compiles as it starts: also the time of the work alone, the best of 5 once it's compiled
+    if 'Julia' in have:
+        for p in PROGRAMS: m = re.search(r'inside: ([\d.]+)', sh(command('Julia', p) + ['inside']).stderr); inside[p] = float(m[1]) if m else None
+    V = {'Julia': [JULIA, '--version'], 'C++': ['clang++', '--version'], 'C#': ['dotnet', '--version'], 'Kotlin': [KOTLINC, '-version'], 'Swift': [SWIFTC, '--version'], 'Dart': [DART, '--version'], 'Fortran': ['gfortran', '--version'], 'Object Pascal': ['fpc', '-iV'],
          'PHP': ['php', '-v'], 'Perl': ['perl', '-v'], 'Ruby': ['ruby', '-v'], 'Lua': ['lua5.4', '-v'], 'LuaJIT': ['luajit', '-v'], 'R': ['Rscript', '--version'], 'Octave': ['octave-cli', '--version'], 'SQL (SQLite)': ['sqlite3', '--version']}
-    json.dump({'meta': {'rounds': rounds, 'limit': LIMIT, 'missing': missing, 'versions': {l: version(V[l]) for l in have if l in V}},
+    json.dump({'meta': {'julia_inside': inside, 'rounds': rounds, 'limit': LIMIT, 'missing': missing, 'versions': {l: version(V[l]) for l in have if l in V}},
                'results': {l: {p: {'ms': round(best[l, p], 1)} if (l, p) in best else {'why': LANGS[l][3].get(p) or bad.get((l, p))} for p in PROGRAMS} for l in have}},
               open(f'{H}/results.json', 'w'), indent=1)
 if __name__ == '__main__': main()

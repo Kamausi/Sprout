@@ -22,11 +22,18 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Done most recently
 
+- **Speed against Julia, Blood, Rust and C** is what Blake wants first: Sprout should lead on every benchmark. Six changes, each checked by breaking its conditions on purpose (`examples/fast_loops.sp`, `tests/scan_fuzz.js`, `tests/sort.js`):
+  - *Looking for a place in a list* (`while a[i] < p { i += 1 }`, `planScan` in `src/lanes.js`): four places are tested at once, eight with vectors when searches are long. Quicksort now beats C.
+  - *Something big for each flag that's on* (`if on[i] { ...a loop or call... }`, `planSkip`): eight flags that are off are passed over with one test.
+  - *Sorting numbers*: 4 bytes each when they lie within 2^32 of each other, shared out by the top 8 bits so each share fits the cache, then 12 bits at a time (`RADIX` in `src/llvm.js`, `$wa.narrow` in `src/wasm.js`).
+  - *Small inner loops over lists* get a copy without vectors for under 16 rounds (`smallNest`). LLVM's vectors read back what had just been written one number at a time, and the processor makes that wait: nbody lost 15-20% to it.
+  - *Short strings* come from a list of free blocks, their hash takes eight bytes at a time, and `str(0)` to `str(255)` are made once.
+  - Blocks of 4 MB and up ask the system for big pages.
 - **Built web files hold only what the program uses** (`src/shrink.js`, `pack` in `src/wasm.js`): the smallest `--web` module went from 15.4 to 1.8 KB zipped, a small page from 11 to 5.5, the town module from 211 to 162. The compiled part is written as characters, not base64, which zips up to a fifth smaller and makes the file itself up to 15% bigger.
 - **Fixed: a failed call into a `--web` build or `Sprout.open` left its changes to a map behind.** `tests/shrink.js` checks it.
 - **Web pages written in Sprout** (`std/checked/page.sp`, `src/page.js`, [docs/pages.md](docs/pages.md)): `while page.next() { ... }` describes the page each turn, and only what differs is changed. `sprout build app.sp --page` makes one HTML file. The playground shows it live as you type, in a sandboxed frame (`preview` in `V.webPage`). It covers elements, inputs, keys, fetching and 2D drawing. `tests/page.js` runs 35 checks in Chromium. Not there yet: a preview in the playground, WebGPU, sound, storage, addresses within a page, and pages in more than one `.sp` file haven't been tried.
 - **Compared with Blood 0.0.19** (`benchmarks/blood.py`, `docs/benchmarks.md`). Its compiler is public now, but nothing in its repository is `navcat.blood`. Its installer needs `--version 0.0.19` where GitHub's API is blocked, and its WebAssembly output needs clang 20, though its README says 16.
-- **Sorting is about 2.5 times faster in WebAssembly** (`$wa.radix` in `src/wasm.js`): 3 million numbers went from 350 to 125-140 ms. Blood takes 75. Other digit sizes gained nothing natively.
+- **Sorting is about 2.5 times faster in WebAssembly** (`$wa.radix` in `src/wasm.js`): 3 million numbers went from 350 to 125-140 ms. Blood takes 75.
 - **A library function used only inside `fn() { ... }` was left out of the program**, which then stopped (`examples/53.sp`).
 - **Functions handed over are now checked** (`fnFits` in `src/checker.js`, `examples/54.sp`): argument count, types, result and effects. Before, a function that fails, waits or prints could go where one that doesn't was expected.
 - A tester that calls WebAssembly should pass `wasm: 'always'`; otherwise calls that copy a lot move to JavaScript, depending on the time they take, and nothing is tested.
@@ -84,6 +91,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Next, in order
 
+0. **The web column against Blood:** Sprout is behind on `words` (190 ms against 155), `sort` (110 against 73, though only about 80 once it's warm: the sort is JavaScript working on WebAssembly's memory, so writing it in WebAssembly is the next thing to try), and slightly on `fib` and `nbody`.
 0. **More of the page library:** storage, then WebGPU. After that: a debugger, and the package commands.
 0. **Where Blood is ahead:** lists of strings can't be in a `--web` build at all, and sorting on the web. Its property tests with shrinking are worth having too.
 1. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
@@ -93,7 +101,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Already settled: don't redo
 
-- **Quicksort against C (about 1.2×).** Removing *every* check by hand gains only 7%, less than half the gap, and compiler flags don't help. Proving bounds (Pentagons, octagons) can't close it. Details in `docs/algorithms.md`.
+- **Taking checks out of quicksort.** Removing *every* check by hand gains only 7%. What closed the gap with C was testing several places at once (`planScan`).
 - **Running only two rounds at a time** with WebAssembly-sized vectors gained nothing in a native trial. Eight at a time does.
 
 - **Storing ints in 4 bytes instead of 8** in lists. In a C trial of the map's hottest loops it gained 0 to 20% on the ones that walk big lists, so a few percent of the whole, for a check on every write.

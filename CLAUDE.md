@@ -24,7 +24,7 @@ One source file goes lexer → parser → names → checker, then to a backend. 
 | `src/shrink.js` | Leaves out of a built web file the parts of the runtime the program doesn't use. Reads only JavaScript the compiler wrote. In `live.js`, a line ending in `//@list` (or `any`, `struct`, ...) is kept only for programs with that kind of data |
 | `src/page.js`, `std/checked/page.sp` | Web pages written in Sprout (`sprout build --page`): the outside half and the library. `pageHost` is copied as text into every page, so it can use nothing from outside itself |
 | `src/llvm.js` | Native backend: LLVM IR, plus the C runtime in `C_RUNTIME`. Unsupported code gives a reason (`no(...)`) |
-| `src/lanes.js` | Which float loops can run eight rounds side by side; shared by `llvm.js` and `wasm.js` |
+| `src/lanes.js` | Which loops can do several rounds at once: float loops (`planLanes`), loops that look for a place in a list (`planScan`), and loops that do something big for each flag that's on (`planSkip`); shared by `llvm.js` and `wasm.js` |
 | `src/fastloops.js` | Which array indexes can be checked once before a loop, so a copy of it runs unchecked; shared by `llvm.js` and `wasm.js` |
 | `src/native.js` | Runs clang; caches the compiled runtime in `~/.cache/sprout` |
 | `src/verify.js`, `src/smt.js` | The prover and its solver |
@@ -61,6 +61,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 |---|---|
 | `tests/order_fuzz.js` | assignment, calls, reference counting (`VALGRIND=1` also checks memory) |
 | `tests/lanes_fuzz.js` | `lanes.js`, or float loops in either backend |
+| `tests/scan_fuzz.js` | `planScan` or `planSkip` in `lanes.js`, `scanAhead` or `skipAhead` in either backend (`NATIVE=0` runs only WebAssembly) |
 | `tests/fastloops_fuzz.js` | `fastloops.js`, or loops over arrays in either backend (`NATIVE=0` runs only WebAssembly, and is quick) |
 | `tests/contracts_fuzz.js` | contracts, `old(...)`, or how `return`, `break` and `continue` leave a `try` |
 | `tests/nested_fuzz.js` | how arrays go in and out of WebAssembly, arrays inside structs, enums or arrays, `sort` there |
@@ -70,7 +71,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/loops_fuzz.js` | the never-ending-loop check |
 | `tests/live.js` | `live.js`, or how WebAssembly lays out memory (`node --expose-gc tests/live.js` also checks that memory is let go) |
 | `tests/shrink.js` | `shrink.js`, `live.js`, or the runtimes in `jsgen.js` and `wasm.js` (four at once: `0 4`, `1 4`, `2 4`, `3 4`) |
-| `tests/sort.js` | `sort` in WebAssembly |
+| `tests/sort.js` | `sort` in WebAssembly or natively (`NATIVE=0` leaves native out) |
 | `tests/page.js` | `page.js` or `page.sp` (needs Playwright) |
 | `tests/preview.js` | the playground's page preview, or `previewSide` in `page.js` (build the playground first; needs Playwright; give it a folder for pictures) |
 | `tests/lsp.js` | `editor.js`, `lsp.js`, or the syntax (new syntax needs a case in `index` in `editor.js`) |

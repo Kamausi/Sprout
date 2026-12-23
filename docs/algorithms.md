@@ -27,4 +27,4 @@ What Sprout is built on, and what looks worth building next. Nothing here is cop
 
 ## Looked at, and not worth it
 
-- **Proving array bounds with relations between variables** ([Pentagons](https://www.microsoft.com/en-us/research/wp-content/uploads/2009/01/pentagons.pdf), [octagons](https://arxiv.org/abs/cs/0703084)) to speed up quicksort. Measured first: taking *every* check out of our quicksort by hand saves 7%, less than half its distance from C, and the checks in its two scans depend on what the array holds, which these methods can't see. LLVM already merges the rest.
+- **Proving array bounds with relations between variables** ([Pentagons](https://www.microsoft.com/en-us/research/wp-content/uploads/2009/01/pentagons.pdf), [octagons](https://arxiv.org/abs/cs/0703084)) to speed up quicksort. Measured first: taking *every* check out of our quicksort by hand saves 7%, less than half its distance from C, and the checks in its two scans depend on what the array holds, which these methods can't see. LLVM already merges the rest. What did work was testing several places of a scan at once, which saves the wrongly guessed branches instead of the checks.
