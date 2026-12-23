@@ -1,0 +1,15 @@
+[31, 40, 40, 40, 51, 52, 52, 41] ["eat", "walk", "sing", "read", "write", "think", "sleep", "cook"]
+eat
+walk
+read
+sing
+cook
+write
+think
+sleep
+nothing
+true [Spot{x: 2, name: "two"}, Spot{x: 1, name: "one"}, Spot{x: 3, name: "three, a longer one"}] ["b, which is longer than most", "a"]
+false [Spot{x: 2, name: "two"}, Spot{x: 1, name: "one"}, Spot{x: 3, name: "three, a longer one"}] ["b, which is longer than most", "a"]
+false false [Spot{x: 2, name: "two"}, Spot{x: 1, name: "one"}, Spot{x: 3, name: "three, a longer one"}] ["b, which is longer than most", "a"]
+3 [0, 1, 2, 3] 200 -100 900 [0, 1, 2, 3]
+yxyx-x [7, 7, 7, 9] [0, 8] yx!! [0, 8]

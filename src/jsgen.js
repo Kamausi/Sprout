@@ -555,6 +555,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           return;
         }
         case 'Try': {
+          if (V.mustHold) emit(V.mustHold(e, ''));
           transaction(() => valueOf(e.body, target), () => valueOf(e.else, target), e.body);
           return;
         }
@@ -623,6 +624,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
       // `&place`: what leads to it is worked out in its turn, but which struct is there is looked up when all the others are
       // known, just as for an assignment: the function finds what they made of it
       const last = e.args.map((a, i) => a.kind === 'Ref' && e.args.slice(i + 1).some((b) => !sure(b) || stops(b)));
+      if (V.mustHold && last.some(Boolean)) e.args.forEach((a, i) => { last[i] = a.kind === 'Ref'; });      // (a tester looks at what's known about each: from left to right)
       if (!last.some(Boolean)) return values(e.args, (a, i) => typed(expr(a), i));
       const at = [], later = V.changedLater(e.args, prog.structs);
       const out = inOrder(e.args.map((a, i) => () => { if (last[i]) { at[i] = structAt(a.e); return 'null'; } const x = typed(expr(a), i); return later[i] ? `$cp(${x})` : x; }));

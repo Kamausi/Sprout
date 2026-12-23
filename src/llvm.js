@@ -140,8 +140,32 @@
     // Both do the same thing. Anything the analysis isn't sure of keeps its checks in both copies.
     let planned = false;              // inside a slow copy: don't plan its inner loops again
     let fast = null;                  // while emitting a fast copy: {ok: index nodes, fresh, scopes, nsw}
+    const vouched = new Set();        // while emitting the copy of a try that needs no undo log: the places in it that were tested before it
     const laneFns = new Set();        // vector intrinsics to declare
     const scopeMeta = []; let scopeId = 1000;
+    // What a test in front of a loop or a try is made of (see fastloops.js). all(): the i1 that says everything held.
+    function tester(arrOf) {
+      let ok = 'true'; const and = (c) => { const r = t(); emit(`${r} = and i1 ${ok}, ${c}`); ok = r; };
+      const seen = new Set(), need = (key, c) => { if (!seen.has(key)) { seen.add(key); and(c()); } };
+      const cmp = (op, a, b) => { const r = t(); emit(`${r} = icmp ${op} i64 ${a}, ${b}`); return r; };
+      const w = {
+        start(rec) { const r = t(); emit(`${r} = load i64, ptr ${slot(rec, 'i64')}`); return r; },
+        len: (rec) => (rec.packed ? bitLen(rec) : alen(arrOf(rec))),
+        op(o, a, b) {   // exact, or the copy is off
+          if (o === 'min' || o === 'max') { if (a === b) return a; const c = cmp(o === 'min' ? 'slt' : 'sgt', a, b), r = t(); emit(`${r} = select i1 ${c}, i64 ${a}, i64 ${b}`); return r; }
+          if (/^-?\d+$/.test(a) && /^-?\d+$/.test(b)) { const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y; if (z >= -(2n ** 63n) && z < 2n ** 63n) return String(z); }
+          const p2 = t(), r = t(), f = t(), g = t();
+          emit(`${p2} = call { i64, i1 } @llvm.${{ '+': 'sadd', '-': 'ssub', '*': 'smul' }[o]}.with.overflow.i64(i64 ${a}, i64 ${b})`);
+          emit(`${r} = extractvalue { i64, i1 } ${p2}, 0`); emit(`${f} = extractvalue { i64, i1 } ${p2}, 1`); emit(`${g} = xor i1 ${f}, true`); and(g);
+          return r;
+        },
+        atLeast1(v) { if (/^[1-9]\d*$/.test(v)) return; need('q' + v, () => cmp('sge', v, '1')); },
+        atLeast0(v) { if (/^\d+$/.test(v)) return; need('p' + v, () => cmp('sge', v, '0')); },
+      };
+      const lens = new Map(), len = (rec) => { if (!lens.has(rec)) lens.set(rec, w.len(rec)); return lens.get(rec); };
+      const inside = ({ n, lo: from, hi: to }) => { const lo = from(w), hi = to(w); w.atLeast0(lo); need(`${hi}<${len(n.obj.rec)}`, () => cmp('slt', hi, len(n.obj.rec))); };
+      return { w, and, cmp, len, inside, all: () => ok };
+    }
     function planFast(s) {
       const plan = V.planFast(s, { plain: (t) => !cnt(t), flat, risks, within: V.places(prog, F.fn).within, fixed: (rec) => names.has(rec) || !!rec.global }); if (!plan || (!plan.known.length && plan.s === s)) return null;
       const { known, nsw, logs, writes: W, arrays: all } = plan, arrs = new Map(), logged = W.filter((rec) => !rec.packed && !quiet(rec)), whole = logs && logged.length && plan.covers && plan.rounds;
@@ -152,28 +176,7 @@
         start() { if (whole) for (const rec of logged) call('void', '@sprout_arr_whole', `ptr ${arrOf(rec)}`); },
         // emit the test; returns the i1 that says the fast copy may run
         test() {
-          let ok = 'true'; const and = (c) => { const r = t(); emit(`${r} = and i1 ${ok}, ${c}`); ok = r; };
-          const seen = new Set(), need = (key, c) => { if (!seen.has(key)) { seen.add(key); and(c()); } };
-          const cmp = (op, a, b) => { const r = t(); emit(`${r} = icmp ${op} i64 ${a}, ${b}`); return r; };
-          const w = {
-            start(rec) { const r = t(); emit(`${r} = load i64, ptr ${slot(rec, 'i64')}`); return r; },
-            len: (rec) => (rec.packed ? bitLen(rec) : alen(arrOf(rec))),
-            op(o, a, b) {   // exact, or the fast copy is off
-              if (o === 'min' || o === 'max') { if (a === b) return a; const c = cmp(o === 'min' ? 'slt' : 'sgt', a, b), r = t(); emit(`${r} = select i1 ${c}, i64 ${a}, i64 ${b}`); return r; }
-              if (/^-?\d+$/.test(a) && /^-?\d+$/.test(b)) { const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y; if (z >= -(2n ** 63n) && z < 2n ** 63n) return String(z); }
-              const p2 = t(), r = t(), f = t(), g = t();
-              emit(`${p2} = call { i64, i1 } @llvm.${{ '+': 'sadd', '-': 'ssub', '*': 'smul' }[o]}.with.overflow.i64(i64 ${a}, i64 ${b})`);
-              emit(`${r} = extractvalue { i64, i1 } ${p2}, 0`); emit(`${f} = extractvalue { i64, i1 } ${p2}, 1`); emit(`${g} = xor i1 ${f}, true`); and(g);
-              return r;
-            },
-            atLeast1(v) { if (/^[1-9]\d*$/.test(v)) return; need('q' + v, () => cmp('sge', v, '1')); },
-            atLeast0(v) { if (/^\d+$/.test(v)) return; need('p' + v, () => cmp('sge', v, '0')); },
-          };
-          const lens = new Map(), len = (rec) => { if (!lens.has(rec)) lens.set(rec, rec.packed ? bitLen(rec) : alen(arrOf(rec))); return lens.get(rec); };
-          for (const { n, lo: from, hi: to } of known) {
-            const lo = from(w), hi = to(w); w.atLeast0(lo);
-            need(`${hi}<${len(n.obj.rec)}`, () => cmp('slt', hi, len(n.obj.rec)));
-          }
+          const { w, and, cmp, len, inside, all: held } = tester(arrOf); known.forEach(inside);
           const moving = plan.finish(w);
           if (logs && logged.length) {
             const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, D = (v) => ins(`sitofp i64 ${v} to double`), mul = (a, b) => ins(`fmul double ${a}, ${b}`);
@@ -197,7 +200,7 @@
           }
           // `all` may hold two names of one array when neither is written: harmless, reads don't conflict
           this.info = { ok: new Set(known.map((k) => k.n.idx)), fresh: new Set(logs ? W : []), scopes: W.length ? lists : new Map(), nsw, moving };
-          return ok;
+          return held();
         },
       };
     }
@@ -330,7 +333,7 @@
     // owner: the `try`, `or` or `if` that takes over when something in `node` fails
     function risks(owner, node, sure) {
       const f = F.fn, own = f && V.ownLists(f), lost = f && V.lostLists(f).get(owner);
-      return V.risks(node, { ...about(f), calls: deeds, sure: (e) => surely(e) || (!!fast && fast.ok.has(e.idx)) || !!(sure && sure(e)), lost: (r) => !!lost && own.has(r) && lost.has(own.get(r)) });
+      return V.risks(node, { ...about(f), calls: deeds, sure: (e) => surely(e) || vouched.has(e) || (!!fast && fast.ok.has(e.idx)) || !!(sure && sure(e)), lost: (r) => !!lost && own.has(r) && lost.has(own.get(r)) });
     }
     // Writes to a list that only this function can see, and that no open region of its own has to put back, need no log.
     // (whole: nor has any of them anything else to put back)
@@ -475,7 +478,7 @@
     const flagPtr = (objNode, a, i) => { let k = i; if (packed(objNode)) { k = t(); emit(`${k} = lshr i64 ${i}, 3`); } const p = scoped(elt(t()), objNode); emit(`${p} = getelementptr i8, ptr ${adata(a)}, i64 ${k}`); return p; };
     const loadFlag = (objNode, p, i) => (packed(objNode) ? loadBit(p, i) : loadBool(p));
 
-    const inBounds = (i, arr, idxNode, objNode) => { if (!(fast && fast.ok.has(idxNode)) && !about(F.fn).at.has(idxNode)) checkBounds(i, lenOf(objNode, arr), idxNode); };
+    const inBounds = (i, arr, idxNode, objNode) => { if (!(fast && fast.ok.has(idxNode)) && !vouched.has(idxNode) && !about(F.fn).at.has(idxNode)) checkBounds(i, lenOf(objNode, arr), idxNode); };
     const scoped = (p, objNode) => { const m = fast && objNode.kind === 'Ident' && fast.scopes.get(objNode.rec); if (m) eltScope.set(p, m); return p; };
     // xs[i] on a named array of plain values, where neither part can itself fail
     const cantFail = (e) => e.kind === 'Num' || (e.kind === 'Ident' && e.ty && e.ty.k === 'int') || (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && cantFail(e.l) && cantFail(e.r));
@@ -1269,7 +1272,17 @@
       label(elseL); if (e.else) { if (into) blockInto(e.else, into, rt); else block(e.else); } if (!F.term) emit(`br label %${endL}`);
       label(endL);
     }
+    // If a test before it shows that nothing in it can fail once it wrote something, a copy of it runs that needs no undo log.
     function tryStmt(e, into, rt) {
+      const plan = F.arenas.length ? null : V.planTry(e, { risks, sure: (n) => surely(n) || vouched.has(n) || (!!fast && fast.ok.has(n.idx)), within: V.places(prog, F.fn).within, fixed: (rec) => !isRef(rec) && (names.has(rec) || !!rec.global) });
+      if (!plan) { tryAs(e, into, rt); return; }
+      const arrs = new Map(), arrOf = (rec) => { if (!arrs.has(rec)) { const r = t(); emit(`${r} = load ptr, ptr ${slot(rec, 'ptr')}`); arrs.set(rec, r); } return arrs.get(rec); };
+      const test = tester(arrOf), f = L('try.quick'), g = L('try.whole'), done = L('try.done'), had = plan.known.flatMap(({ n }) => [n, n.idx]).filter((x) => !vouched.has(x)); plan.known.forEach(test.inside);
+      emit(`br i1 ${test.all()}, label %${f}, label %${g}`); label(f); for (const x of had) vouched.add(x);
+      try { tryAs(e, into, rt); } finally { for (const x of had) vouched.delete(x); }
+      if (!F.term) emit(`br label %${done}`); label(g); tryAs(e, into, rt); if (!F.term) emit(`br label %${done}`); label(done);
+    }
+    function tryAs(e, into, rt) {
       const failL = L('try.fail'), endL = L('try.end');
       region(e, failL, e.body, () => { if (into) blockInto(e.body, into, rt); else block(e.body); if (!F.term) regionOk(failL); });
       if (!F.term) emit(`br label %${endL}`);

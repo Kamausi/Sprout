@@ -261,5 +261,25 @@
       },
     };
   }
-  Object.assign(V, { planFast, readOnly, PURE_KINDS });
+  // A `try` that has to undo what it wrote only because places in lists may not be there. If a test just before it shows that they are,
+  // nothing in it can fail after it wrote something: a copy of it then needs no undo log. What the caller gives is as for planFast:
+  // risks, within (for `owner` too), fixed; and sure(e): e can't fail anyway. Returns null, or { known } as planFast does.
+  function planTry(e, o) {
+    const was = o.risks(e, e.body); if (!was.mem && !was.maps) return null;
+    let size = 0; walk(e.body, () => { size++; }); if (size > 800 || V.resizes(e.body)) return null;
+    const given = V.givenByCalls(e.body), changed = new Set(), root = (x) => { while (x.kind === 'Field') x = x.obj; return x.kind === 'Ident' ? x.rec : null; }; if (!given) return null;
+    walk(e.body, (n) => {
+      if (n.kind === 'Assign') changed.add(root(n.target)); if (n.kind === 'Ref') changed.add(root(n.e));
+      if (n.kind === 'Let' || n.kind === 'For' || n.bind) changed.add(n.rec); if (n.kind === 'Match') n.arms.forEach((a) => ((a.pat && a.pat.recs) || []).forEach((r) => changed.add(r)));
+    });
+    const steady = (rec, len, before) => !!rec.type && rec.type.k === (len ? 'arr' : 'int') && (!o.fixed || o.fixed(rec)) && (before || (!changed.has(rec) && !given.has(rec)));
+    const once = (f) => { let v = null; return (w) => (v === null ? (v = f(w)) : v); }, known = [];
+    walk(e.body, (n) => {
+      if (n.kind !== 'Index' || n.obj.kind !== 'Ident' || !n.obj.ty || n.obj.ty.k !== 'arr' || o.sure(n) || !steady(n.obj.rec, true)) return;
+      const r = o.within(n, steady, e); if (r) known.push({ n, lo: once(r.lo), hi: once(r.hi) });
+    });
+    if (!known.length || known.length > 40) return null;
+    const all = new Set(known.map((k) => k.n)), now = o.risks(e, e.body, (n) => all.has(n)); return now.mem || now.maps ? null : { known };
+  }
+  Object.assign(V, { planFast, planTry, readOnly, PURE_KINDS });
 })(globalThis.Sprout = globalThis.Sprout || {});

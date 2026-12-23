@@ -11,39 +11,50 @@ const S = require('../src/load.js'), fs = require('fs'), os = require('os'), pat
 const HELP = `const $wrong = (what) => { throw new Error('places.js was wrong: ' + what); };
 const $must = (f, at) => (...a) => { try { return f(...a); } catch (e) { if (e === $FAIL) $wrong(at + ' failed'); throw e; } };
 const $big = (a) => BigInt(a), $most = (a, b) => (a > b ? a : b), $least = (a, b) => (a < b ? a : b);
-const $near = (f, at, w) => (a, i) => { const x = w(); if (x && !($big(i) >= x[0] && $big(i) <= x[1])) $wrong(at + ' is ' + i + ', not between ' + x[0] + ' and ' + x[1]); return f(a, i); };\n`;
-const seen = { sure: 0, near: 0, other: 0, own: 0, lost: 0 };
+const $near = (f, at, w) => (a, i) => { const x = w(); if (x && !($big(i) >= x[0] && $big(i) <= x[1])) $wrong(at + ' is ' + i + ', not between ' + x[0] + ' and ' + x[1]); if (x && x.length > 2 && $big(a.length) !== x[2]) $wrong(at + ': the list has another length than before the try'); return f(a, i); };
+const $begin = (l) => { const all = l.every((x) => x && x[0] >= 0n && x[1] < x[2]); globalThis.$tries[all ? 0 : 1]++; return l; };\n`;
+const seen = { sure: 0, near: 0, other: 0, own: 0, lost: 0, tries: 0 }; globalThis.$tries = [0, 0];
 let dice = 7; const chance = (n) => { dice = (dice * 48271) % 2147483647; return dice % n; };
 const toJS = S.toJS; S.toJS = (ast, steps) => {
   const about = new Map(), fns = []; if (!ast.structs && !ast.body) return toJS(ast, steps);
   const walk = (n, f) => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) walk(x, f); return; } if (n.kind) f(n); for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee', 'stuck'].includes(k)) walk(n[k], f); };
   for (const x of ast.body) { if (x.kind === 'Fn') fns.push(x); if (x.kind === 'Import' && x.module) for (const y of x.module.body) if (y.kind === 'Fn' && y.rec && y.rec.reachable) fns.push(y); }
   for (const fn of [...fns, null]) {
-    const p = S.places(ast, fn); walk(fn ? fn.body : ast.body.filter((x) => x.kind !== 'Fn' && x.kind !== 'Import'), (n) => { if (['Index', 'Bin', 'Call'].includes(n.kind)) about.set(n, p); });
+    const p = S.places(ast, fn); walk(fn ? fn.body : ast.body.filter((x) => x.kind !== 'Fn' && x.kind !== 'Import'), (n) => { if (['Index', 'Bin', 'Call', 'Try'].includes(n.kind)) about.set(n, p); });
     if (fn) { seen.own += new Set(S.ownLists(fn).values()).size; for (const l of S.lostLists(fn).values()) seen.lost += l.size; }
   }
+  // What has to hold before a `try` for the places in it to be there (planTry in fastloops.js): worked out when it begins, looked at in each of those places
+  const planned = new Map(), both = (ok, x) => (ok.length ? `!(${ok.join(' && ')}) ? null : ${x}` : x);
+  const emitter = (ok) => ({ start: (r) => `$big(${r.js})`, len: (r) => `$big(${r.js}.length)`, op: (o, a, b) => (o === 'max' ? `$most($big(${a}), $big(${b}))` : o === 'min' ? `$least($big(${a}), $big(${b}))` : `($big(${a}) ${o} $big(${b}))`), atLeast0: (v) => ok.push(`$big(${v}) >= 0n`) });
+  const before = (e, p) => {
+    const plan = S.planTry(e, { risks: (owner, node, sure) => ({ mem: !sure, maps: false }), sure: () => false, within: p.within, fixed: (r) => !!r.js && !r.byRef && !r.inout }); if (!plan) return '';
+    const name = `$try${++seen.tries}`; plan.known.forEach(({ n }, k) => { if (!planned.has(n)) planned.set(n, []); planned.get(n).push(`${name}[${k}]`); });
+    return `const ${name} = $begin([${plan.known.map(({ n, lo, hi }) => { const ok = [], W = emitter(ok), a = lo(W), b = hi(W); return both(ok, `[$big(${a}), $big(${b}), ${W.len(n.obj.rec)}]`); }).join(', ')}]);`;
+  };
   S.mustHold = (e, f) => {
     const p = about.get(e), at = JSON.stringify(`line ${e.line}, column ${e.col || '?'}`); if (!p) return f;
+    if (e.kind === 'Try') return before(e, p);
+    for (const x of planned.get(e) || []) f = `$near(${f}, ${at}, () => ${x})`;
     if (p.sure.has(e)) { seen.sure++; return `$must(${f}, ${at})`; }
     if (e.kind !== 'Index' || !e.obj.ty || e.obj.ty.k === 'map') return f;
     for (let k = 0; k < 4; k++) {          // from any of the variables: what's known holds whichever are used
       const kept = new Map(), w = p.within(e, (r) => { if (!kept.has(r)) kept.set(r, chance(4) < k); return kept.get(r); }); if (!w) continue;
-      const ok = [], W = { start: (r) => `$big(${r.js})`, len: (r) => `$big(${r.js}.length)`, op: (o, a, b) => (o === 'max' ? `$most($big(${a}), $big(${b}))` : o === 'min' ? `$least($big(${a}), $big(${b}))` : `($big(${a}) ${o} $big(${b}))`), atLeast0: (v) => ok.push(`$big(${v}) >= 0n`) };
-      const lo = w.lo(W), hi = w.hi(W); seen.near++; return `$near(${f}, ${at}, () => ${ok.length ? `!(${ok.join(' && ')}) ? null : ` : ''}[$big(${lo}), $big(${hi})])`;
+      const ok = [], W = emitter(ok), lo = w.lo(W), hi = w.hi(W); seen.near++; return `$near(${f}, ${at}, () => ${both(ok, `[$big(${lo}), $big(${hi})]`)})`;
     }
     seen.other++; return f;
   };
   try { return HELP + toJS(ast, steps); } finally { S.mustHold = null; }
 };
-const say = () => console.log(`claims: ${seen.sure} places that are always there, ${seen.near} between two bounds, ${seen.other} neither; ${seen.own} lists of a function's own, ${seen.lost} times one that a failure leaves alone`);
+const say = () => console.log(`claims: ${seen.sure} places that are always there, ${seen.near} between two bounds, ${seen.other} neither; ${seen.own} lists of a function's own, ${seen.lost} times one that a failure leaves alone; ${seen.tries} \`try\`s that a test can vouch for: it held ${globalThis.$tries[0]} times, and ${globalThis.$tries[1]} times it didn't`);
 
 const arg = process.argv[2] || '';
 if (/[a-z]/.test(arg)) {
   if (arg.endsWith('.sp')) {
     (async () => {
       let bad = 0; for (const f of process.argv.slice(2)) {
-        const src = fs.readFileSync(f, 'utf8'), out = []; const c = S.compile(src, { wasm: false, official: true, readFile: (p) => { try { return fs.readFileSync(path.join(path.dirname(f), p)); } catch { return null; } } }); if (c.errors.length) continue;
-        try { await new (Object.getPrototypeOf(async () => {}).constructor)('$host', c.js.includes('$host') ? c.js : c.js)({ print: (x) => out.push(x), exports: {}, fs: { read: () => null } }); } catch (e) { if (/places\.js was wrong/.test(String(e && e.message))) { bad++; console.log(`${f}: ${e.message}`); } }
+        const out = []; let r = null;
+        try { r = await S.run(fs.readFileSync(f, 'utf8'), { wasm: false, official: true, out: (x) => out.push(x), readFile: (p) => { try { return fs.readFileSync(path.join(path.dirname(f), p)); } catch { return null; } } }); if (r.errors.length) console.log(`${f} isn't a program: ${r.errors[0].message}`); }
+        catch (e) { const m = String((e && e.message) || e); if (/places\.js was wrong/.test(m)) bad++; console.log(`${f}${/places\.js was wrong/.test(m) ? '' : ` stopped after ${out.length} lines`}: ${m.slice(0, 160)}`); }
       }
       say(); process.exit(bad ? 1 : 0);
     })();
@@ -132,6 +143,48 @@ print(field(), text(0), text(5), global())
 print(changedGlobal([1, 2]), changedStruct([1, 2]), laterPop([4, 5]), otherList([4, 5]), goesOn([1, 2]), stops([1, 2]), failedCond([1, 2], [0], 5, 9))
 `; }
 
+// The same for the test in front of a `try` (planTry in fastloops.js): one for each of its rules
+function tested() { return `
+var cur = 0
+fn far() { cur = 9 }
+fn twoPlaces(xs: [int], i: int, j: int) -> int { try { xs[i] = 5; xs[j] = 6; 1 } else { 0 } }
+fn tooMuch(xs: [int], n: int, j: int) -> int { try { xs[0] = 5; for k in 0..n { xs[k + j] = 6 }; 1 } else { 0 } }
+fn tooFar(xs: [int], n: int, w: int) -> int { try { xs[0] = 5; for k in 0..n { xs[k * w] = 6 }; 1 } else { 0 } }
+fn popsOne(xs: [int]) -> int { try { xs[0] = 5; let a = pop(xs); xs[1] = a; 1 } else { 0 } }
+fn otherList(xs: [int], ys: [int]) -> int { var a = xs; try { a[0] = 5; a = ys; a[2] = 6; 1 } else { 0 } }
+fn movesOn(xs: [int], k: int) -> int { var i = k; try { xs[0] = 5; i += 1; xs[i] = 6; i } else { -1 } }
+fn callMoves(xs: [int]) -> int { cur = 0; try { xs[0] = 5; far(); xs[cur] = 6; 1 } else { 0 } }
+fn again(xs: [int], n: int) -> int { var i = 0; var r = 0; for k in 0..n { try { xs[i] = 7; i += 1; xs[i] = 8; if k % 2 == 0 { continue }; r += 1 } else { r += 100; i = 0 } }; r * 10 + i }
+fn inOther(xs: [int], ys: [int], k: int) -> int { var i = k; try { ys[0] = 5; i += 1; try { xs[0] = 1; i += 1; xs[i] = 2 } else { ys[0] = 6 }; ys[1] = 7; i } else { -1 } }
+fn madeInside(xs: [int], ys: [int], n: int, all: bool) -> int { var r = 0; for i in 0..n { try { ys[0] = 5; try { let k = ys[1]; xs[0] = 1; xs[k] = 2 } else { ys[0] = 4 }; ys[1] = 9; if all { ys[i + 1] = 6 }; r += 1 } else { r += 100 } }; r }
+fn byText(xs: [int], ys: [int], s: str) -> int { var k = 0; try { ys[0] = 5; while k < len(s) { xs[k] = 7; k += 1 }; k } else { -1 } }
+fn below(xs: [int], i: int) -> int { try { xs[0] = 5; xs[i - 1] = 6; 1 } else { 0 } }
+fn gives(xs: [int], i: int, j: int) -> int { let r = try { xs[i] = 1; xs[j] = 2; xs[i] * 10 + xs[j] } else { -1 }; r }
+fn leaves(xs: [int], i: int, j: int) -> int { try { xs[i] = 1; xs[j] = 2; return 5 } else { }; 6 }
+fn stopsEarly(xs: [int], n: int) -> int { var r = 0; for k in 0..n { try { xs[k] = 1; if k == 2 { break }; xs[k + 1] = 2 } else { r += 1 } }; r }
+fn flags(n: int, i: int, j: int) -> int { let on = array(n, false); try { on[i] = true; on[j] = true } else { }; var c = 0; for x in on { if x { c += 1 } }; c }
+fn never(xs: [int], i: int) -> int { try { xs[i] = 5; if i == 1 { fail }; xs[i + 1] = 6; 1 } else { 0 } }
+fn fresh() -> [int] { [1, 2, 3] }
+let a = fresh()
+print(twoPlaces(a, 1, 2), a, twoPlaces(a, 0, 3), a, twoPlaces(a, 0, -1), a)
+print(tooMuch(a, 2, 1), a, tooFar(a, 2, 2), a, tooFar(a, 2, -2), a, tooFar(a, 1099511627776, 1073741824), a)
+print(tooMuch(a, 4611686018427387904, 4611686018427387905), a)
+print(popsOne([1, 2]), popsOne([1, 2, 3]))
+let b = [1, 2]
+print(otherList(a, b), a, b, otherList(b, a), a, b)
+print(movesOn(b, 0), b, movesOn(b, 1), b, callMoves(b), b)
+print(again(fresh(), 7), again([1], 3), again([1, 2, 3, 4, 5, 6, 7, 8, 9], 6))
+let c = fresh()
+let d = fresh()
+print(inOther(c, d, 0), c, d, inOther(c, d, 1), c, d, inOther(b, c, 0), b, c)
+let e = [0, 1]
+print(madeInside(c, e, 2, false), c, e, madeInside(c, d, 3, true), c, d)
+print(byText(b, d, "abc"), b, d, byText([1], d, "\\u{1}\\u{0}\\u{0}"), d)
+print(below(b, 1), b, below(b, 0), b, below(b, 3), b)
+print(gives(a, 0, 2), a, gives(a, 0, 3), a, leaves(a, 1, 2), a, leaves(a, 1, 3), a)
+print(stopsEarly(fresh(), 5), stopsEarly([1, 2], 5), flags(5, 1, 2), flags(5, 1, 5), never(fresh(), 0), never(fresh(), 1), never(fresh(), 2))
+`; }
+
 // ---- random programs ----
 function main() {
   const { buildNative } = require('../src/native.js'), N = +(process.argv[2] || 60); let seed = +(process.argv[3] || 1);
@@ -156,6 +209,14 @@ function main() {
     lists.push(a); if (kind === 'var') owned.push(a); return `${kind} ${a} = ${e}`;
   };
   const block = (d, n = 1 + rnd(3), more) => within(() => { const l = []; for (let k = 0; k < n; k++) l.push(act(d)); if (more) l.push(more()); return l.join('\n'); });
+  // what a `try` does that a test in front of it can often vouch for: places worked out from numbers that are known when it begins
+  const easy = () => { const l = xs(); return `${l}[${pick([v, v, v, () => `${v()} + 1`, () => `${v()} - 1`, num, () => `len(${l}) - 1`, () => `${v()} + ${v()}`, () => `${v()} * 2`])()}]`; };
+  const steps = (d, n = 2 + rnd(3)) => within(() => Array.from({ length: n }, () => pick([() => `${easy()} = ${pick([num(), v(), 't % 10'])}`, () => `${easy()} = ${easy()}`, () => `${easy()} += 1`, () => { const a = easy(), b = easy(), c = name('a'); return `let ${c} = ${a}; ${a} = ${b}; ${b} = ${c}`; }, () => sum(easy()),
+    () => (vars.length ? `${pick(vars)} ${pick(['+=', '-=', '='])} ${pick(['1', '1', '2', v()])}` : 't += 1'), () => newInt('var', pick([v(), num()])), () => `if ${v()} ${pick(['<', '>', '==', '>='])} ${pick([v(), num(), `len(${xs()})`])} { ${steps(0, 1)} }`, () => `if ${v()} == ${num()} { ${leave()} }`,
+    ...(d ? [() => { const a = name('i'), l = xs(); return within(() => { ints.push(a); inLoop = true; return `for ${a} in ${pick(['0', '0', '1'])}..${pick(['n', `len(${l})`, `len(${l}) - 1`, v()])} { ${steps(d - 1, 1 + rnd(2))}; ${l}[${pick([a, a, `${a} - 1`])}] = ${easy()} }`; }); },
+      () => { const a = name('k'), l = xs(); return `var ${a} = ${pick([v(), '0', `len(${l}) - 1`])}\nwhile ${a} > 0 {\nlet up${a} = (${a} - 1) / 2\nif ${l}[up${a}] <= ${l}[${a}] { break }\nlet x${a} = ${l}[up${a}]; ${l}[up${a}] = ${l}[${a}]; ${l}[${a}] = x${a}\n${a} = up${a}\n}`; },
+      () => { const a = name('k'), l = xs(); return `var ${a} = ${pick(['0', '0', v()])}\nwhile true {\nvar c${a} = 2 * ${a} + 1\nif c${a} >= len(${l}) { break }\nif c${a} + 1 < len(${l}) && ${l}[c${a} + 1] < ${l}[c${a}] { c${a} += 1 }\nif ${l}[${a}] <= ${l}[c${a}] { break }\nlet x${a} = ${l}[c${a}]; ${l}[c${a}] = ${l}[${a}]; ${l}[${a}] = x${a}\n${a} = c${a}\n}`; },
+      () => `try {\n${steps(d - 1)}\n} else { ${steps(0, 1)} }`] : [])])()).join('\n'));
   const leave = () => pick([...(inLoop ? ['break', 'continue'] : []), 'return t', ...(canFail ? ['fail'] : [])]);
   function act(d) {
     const l = xs(), i = v(), deep = d > 0 ? [
@@ -167,6 +228,7 @@ function main() {
       () => `if ${cond()} {\n${block(d - 1)}\n}`,
       () => { const a = v(); return `if ${a} >= 0 && ${a} ${pick(['< len(' + l + ')', `< len(${l}) - 1`, `<= len(${l}) - 1`])} {\n${block(rnd(2) ? d - 1 : 0, 1 + rnd(2), () => uses(l, pick([a, a, `${a} + 1`])))}\n}`; },
       ...Array(3).fill(() => { const was = canFail; canFail = true; const b = block(d - 1, 2 + rnd(3), rnd(2) ? null : () => `if ${cond()} { fail }`); canFail = was; return `try {\n${b}\n} else {\n${block(d - 1, 1)}\n}`; }),
+      ...Array(2).fill(() => `try {\n${steps(d - 1)}\n} else {\n${steps(0, 1)}\n}`),
       () => { const a = name('i'); return `if let ${a} = ${l}[${ix(l)}] {\n${within(() => { ints.push(a); return block(d - 1); })}\n} else {\n${block(d - 1, 1)}\n}`; },
     ] : [];
     return pick([() => uses(l, ix(l)), () => uses(l, ix(l)), () => uses(l, i), () => sum(val()), () => newInt('let', rnd(3) ? ix(l) : `len(${l}) - 1`), () => newInt('var', rnd(3) ? ix(l) : `len(${l})`), newList, newList,
@@ -195,9 +257,9 @@ function main() {
   }
   (async () => {
     const native = process.env.NATIVE !== '0', memory = !!process.env.VALGRIND, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'places-')), exe = path.join(dir, 'p'), show = (l) => l.join('\n').trim();
-    let bad = 0, skipped = 0, fine = 0, failed = 0, onWasm = 0, off = 0, long = 0;
-    for (let k = -1; k < N; k++) {
-      let src = k < 0 ? fixed() : program(); const tells = (e) => !!e && !/declared but never used/.test(e.message);
+    let bad = 0, skipped = 0, fine = 0, failed = 0, onWasm = 0, off = 0, long = 0, tests = 0; const planTry = S.planTry; S.planTry = (e, o) => { const p = planTry(e, o); if (p && !S.mustHold) tests++; return p; };
+    for (let k = -2; k < N; k++) {
+      let src = k === -2 ? tested() : k < 0 ? fixed() : program(); const tells = (e) => !!e && !/declared but never used/.test(e.message);
       // leave out the functions that don't compile (and whatever calls them)
       for (let more = true; more;) { more = false; const c = S.compile(src, { wasm: false }), e = c.errors.filter(tells)[0]; if (!e) break; const at = src.split('\n').slice(0, e.line).join('\n').match(/fn (f\d|go\d_\d)\((?![\s\S]*\nfn )/); if (!at) { console.log(`not a program: ${e.message} (line ${e.line})`); if (process.env.SHOW) console.log(src); src = null; break; }
         const f = at[1].slice(0, at[1][0] === 'f' ? 2 : 9), gone = f[0] === 'f' ? f : f; if (process.env.SHOW) console.log(`${gone}: ${e.message}: ${src.split('\n')[e.line - 1]}`);
@@ -220,7 +282,7 @@ function main() {
       const out = x.stdout.trim() + '|' + (memory && x.status === 9 ? 'memory: ' : '') + x.stderr.trim(); if (out !== want) report('native', out, want);
     }
     fs.rmSync(dir, { recursive: true, force: true }); say();
-    console.log(`places: ${N} programs (${skipped} functions left out, ${long} programs that went on for too long), ${fine} calls gave a result and ${failed} failed; ${onWasm} functions in WebAssembly, ${off} not; ${bad} wrong`);
+    console.log(`places: ${N} programs (${skipped} functions left out, ${long} programs that went on for too long), ${fine} calls gave a result and ${failed} failed; ${onWasm} functions in WebAssembly, ${off} not; ${tests} times a \`try\` with a test in front; ${bad} wrong`);
     process.exit(bad ? 1 : 0);
   })();
 }

@@ -701,11 +701,12 @@
     const pushFrom = (ls) => ls.forEach(get);
 
     const whose = () => (placed.length ? placed[placed.length - 1].fn : f);      // the function whose code is being written out: f, or one that's put in place of its call
+    const vouched = new Set();          // while writing the copy of a try that needs no undo log: the places in it that were tested before it
     const surely = (e) => env.about(whose()).sure(e);                             // this index, division or pop can't fail
     // What a failure in `node` has to put back: `owner` is the `try`, `or` or `if` that takes over then
     function risks(owner, node, sure = nest && ((e) => nest.ok.has(e))) {
       const g = whose(), own = V.ownLists(g), lost = V.lostLists(g).get(owner);
-      return V.risks(node, { ...env.about(g), sure: (e) => surely(e) || !!(sure && sure(e)), calls: env.deeds, lost: (r) => !!lost && own.has(r) && lost.has(own.get(r)) });
+      return V.risks(node, { ...env.about(g), sure: (e) => surely(e) || vouched.has(e) || !!(sure && sure(e)), calls: env.deeds, lost: (r) => !!lost && own.has(r) && lost.has(own.get(r)) });
     }
     // Writes to a list that only this function can see, and that no open `try` of its own has to put back, need no log.
     const open = [], quiet = (rec) => { const g = whose(), at = !!rec && V.ownLists(g).get(rec); return !!at && open.every((c) => c.fn !== g || !c.mem || (!!c.lost && c.lost.has(at))); };
@@ -766,7 +767,7 @@
     // before the access, keeps the address right even if the array moved since. ----
     function place(e) {
       if (e.kind === 'Index' && packed(e.obj)) {
-        const rec = e.obj.rec, hd = nest && nest.arrays.get(rec), tested = !!nest && nest.ok.has(e), sure = tested || surely(e), il = newLocal(I64), addr = newLocal(I32);
+        const rec = e.obj.rec, hd = nest && nest.arrays.get(rec), tested = !!nest && nest.ok.has(e), sure = tested || vouched.has(e) || surely(e), il = newLocal(I64), addr = newLocal(I32);
         if (tested) expr(e.idx); else exact(e.idx); set(il);
         return { flag: { addr, il }, base: { addr, resolve() {
           if (!sure) { get(il); get(flagLen(rec)); op(0x54, 0x45, 0x04, EMPTY); labels.push(null); failNow(); end(); }
@@ -786,7 +787,7 @@
         return p.locals ? { locals: p.locals.slice(a, b), leaves: p.leaves.slice(a, b) } : { base: p.base, off: p.off + 8 * a, leaves: p.leaves.slice(a, b), quiet: p.quiet };
       }
       if (e.kind === 'Index') {
-        const hd = e.obj.kind === 'Ident' && nest && nest.arrays.get(e.obj.rec), tested = !!nest && nest.ok.has(e), sure = tested || surely(e), still = e.obj.kind === 'Ident' && quiet(e.obj.rec);
+        const hd = e.obj.kind === 'Ident' && nest && nest.arrays.get(e.obj.rec), tested = !!nest && nest.ok.has(e), sure = tested || vouched.has(e) || surely(e), still = e.obj.kind === 'Ident' && quiet(e.obj.rec);
         if (hd) {   // the array stays where it is for the whole nest
           const il = newLocal(I64), addr = newLocal(I32), stride = arrStride(e.obj.ty); if (tested) expr(e.idx); else exact(e.idx); set(il);
           return { base: { addr, resolve() {
@@ -1432,7 +1433,21 @@
       if (e.else) { op(0x05); if (valued) valueBlockBody(e.else, ts); else stmts(e.else); }
       end();
     }
+    // If a test before it shows that nothing in it can fail once it wrote something, a copy of it runs that needs no undo log.
     function tryx(e, ts) {
+      const plan = bopts.noFast ? null : V.planTry(e, { risks, sure: (n) => surely(n) || vouched.has(n) || (!!nest && nest.ok.has(n)), within: V.places(env.prog, whose()).within, fixed: (rec) => !!rec.wasmConst || (!rec.byRef && slot.has(rec) && !!slot.get(rec).locals) });
+      if (!plan) { tryAs(e, ts); return; }
+      const lens = new Map(), test = tester((rec) => {
+        const hd = nest && nest.arrays.get(rec); if (hd) return hd.len; if (rec.packed) return flagLen(rec);
+        if (!lens.has(rec)) { const l = newLocal(I64); get(slot.get(rec).locals[0]); op(0x28, 2, 0, 0xad); set(l); lens.set(rec, l); } return lens.get(rec);
+      });
+      plan.known.forEach(test.inside); const had = plan.known.map((k) => k.n).filter((n) => !vouched.has(n)), names = new Set(slot.keys());
+      get(test.ok); op(0x04, ...bt(ts)); labels.push(null); for (const n of had) vouched.add(n);
+      try { tryAs(e, ts); } finally { for (const n of had) vouched.delete(n); }
+      for (const rec of [...slot.keys()]) if (!names.has(rec)) slot.delete(rec);      // the other copy has its own
+      op(0x05); tryAs(e, ts); end();
+    }
+    function tryAs(e, ts) {
       const valued = ts.length > 0;
       const mark = {};
       block(valued ? ts : [], 'done');
@@ -1563,6 +1578,37 @@
     // Inside a failure context, the fast copy can still run when the loops do enough rounds to pay for
     // recording the arrays they write, whole, before they start.
     let nest = null, memDepth = 0;   // the nest being emitted; failure contexts open here that log writes
+    // What a test in front of a loop or a try is made of (see fastloops.js). ok: the local that says everything held. lenOf(variable): a local with its length
+    function tester(lenOf) {
+      const ok = newLocal(I32); op(0x41, 1); set(ok);
+      const and = () => { get(ok); op(0x71); set(ok); };   // i32 on the stack: one more thing that must hold
+      const seen = new Set(), need = (key, test) => { if (!seen.has(key)) { seen.add(key); test(); and(); } };
+      const put = (v) => { if (typeof v === 'string') op(0x42, ...sleb64(v)); else get(v); };
+      const w = {
+        start(rec) { return rec.wasmConst ? String(rec.wasmConst.value) : slot.get(rec).locals[0]; },
+        len: lenOf,
+        op(o, a, b) {   // within the range JavaScript keeps exact, or the fast copy is off
+          if (o === 'min' || o === 'max') { if (a === b) return a; const v = newLocal(I64); put(a); put(b); put(a); put(b); op(o === 'min' ? 0x53 : 0x55, 0x1b); set(v); return v; }
+          if (typeof a === 'string' && typeof b === 'string') {
+            const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y;
+            if (z >= -BigInt(SAFE) && z <= BigInt(SAFE)) return String(z);
+            op(0x41, 0); and(); return '0';
+          }
+          const v = newLocal(I64);
+          if (o === '*') { put(a); op(0xb9); put(b); op(0xb9, 0xa2, 0x99, 0x44, ...f64(SAFE), 0x65); and(); }
+          put(a); put(b); op({ '+': 0x7c, '-': 0x7d, '*': 0x7e }[o]); set(v);
+          if (o !== '*') { get(v); op(0x42, ...sleb64(SAFE), 0x7c, 0x42, ...sleb64(2 * SAFE), 0x58); and(); }
+          return v;
+        },
+        atLeast1(v) { if (typeof v === 'string' && Number(v) >= 1) return; need(`1 ${typeof v} ${v}`, () => { put(v); op(0x42, 1, 0x59); }); },
+        atLeast0(v) { if (typeof v === 'string' && Number(v) >= 0) return; need(`0 ${typeof v} ${v}`, () => { put(v); op(0x42, 0, 0x59); }); },
+      };
+      const inside = ({ n, lo, hi }) => {
+        const from = lo(w), to = hi(w), len = lenOf(n.obj.rec); w.atLeast0(from);
+        need(`< ${typeof to} ${to} ${len}`, () => { put(to); get(len); op(0x53); });
+      };
+      return { ok, w, and, put, inside };
+    }
     const NONE = new Set();
     function checkedOnce(s) {
       if (nest || bopts.noFast) return false;
@@ -1588,33 +1634,7 @@
       const writes = plan.writes.filter((rec) => !rec.packed && !quiet(rec)), wrote = plan.wrote && !(plan.covers && !writes.length);   // (a write to a packed list never has to be undone)
       const whole = wrote && plan.covers && plan.rounds;
       if (!plan.known.length && !wrote && plan.s === s) { emitWith(slow); return true; }
-      const ok = newLocal(I32); op(0x41, 1); set(ok);
-      const and = () => { get(ok); op(0x71); set(ok); };   // i32 on the stack: one more thing that must hold
-      const seen = new Set(), need = (key, test) => { if (!seen.has(key)) { seen.add(key); test(); and(); } };
-      const put = (v) => { if (typeof v === 'string') op(0x42, ...sleb64(v)); else get(v); };
-      const w = {
-        start(rec) { return rec.wasmConst ? String(rec.wasmConst.value) : slot.get(rec).locals[0]; },
-        len: (rec) => at(rec).len,
-        op(o, a, b) {   // within the range JavaScript keeps exact, or the fast copy is off
-          if (o === 'min' || o === 'max') { if (a === b) return a; const v = newLocal(I64); put(a); put(b); put(a); put(b); op(o === 'min' ? 0x53 : 0x55, 0x1b); set(v); return v; }
-          if (typeof a === 'string' && typeof b === 'string') {
-            const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y;
-            if (z >= -BigInt(SAFE) && z <= BigInt(SAFE)) return String(z);
-            op(0x41, 0); and(); return '0';
-          }
-          const v = newLocal(I64);
-          if (o === '*') { put(a); op(0xb9); put(b); op(0xb9, 0xa2, 0x99, 0x44, ...f64(SAFE), 0x65); and(); }
-          put(a); put(b); op({ '+': 0x7c, '-': 0x7d, '*': 0x7e }[o]); set(v);
-          if (o !== '*') { get(v); op(0x42, ...sleb64(SAFE), 0x7c, 0x42, ...sleb64(2 * SAFE), 0x58); and(); }
-          return v;
-        },
-        atLeast1(v) { if (typeof v === 'string' && Number(v) >= 1) return; need(`1 ${typeof v} ${v}`, () => { put(v); op(0x42, 1, 0x59); }); },
-        atLeast0(v) { if (typeof v === 'string' && Number(v) >= 0) return; need(`0 ${typeof v} ${v}`, () => { put(v); op(0x42, 0, 0x59); }); },
-      };
-      for (const { n, lo, hi } of plan.known) {
-        const from = lo(w), to = hi(w), len = at(n.obj.rec).len; w.atLeast0(from);
-        need(`< ${typeof to} ${to} ${len}`, () => { put(to); get(len); op(0x53); });
-      }
+      const { ok, w, and, put, inside } = tester((rec) => at(rec).len); plan.known.forEach(inside);
       const moving = plan.finish(w);
       if (wrote) {
         if (!plan.covers) { gget(G_NEW); op(0x45); }   // no failure context

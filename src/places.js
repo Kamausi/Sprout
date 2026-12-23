@@ -47,6 +47,7 @@
 
     // ---- names for numbers ----
     // A variable, or a field of one, is a path: '3' or '3.width'. An atom: 'v' and a path (its value), or '#' and a path (its length).
+    // ('v3@0': what variable 3 was just before try 0, for as long as that try runs.)
     // A sum: Map of products of atoms -> how many times; '' holds the constant. A term: the name of a sum without its constant.
     const ids = new Map(), recs = [], id = (r) => { if (!ids.has(r)) { ids.set(r, recs.length); recs.push(r); } return String(ids.get(r)); };
     const pathOf = (e) => {
@@ -78,7 +79,7 @@
     const named = (name, m, atoms) => {
       let t = numbered.get(name); if (t !== undefined) return t;
       t = terms.length; if (t >= 2 ** 15) throw TOO_MUCH; numbered.set(name, t);
-      const a = atoms.length === 1 && name === atoms[0] ? name : null, r = !name ? [0, 0] : !a ? NONE : a[0] === '#' ? [0, 2 ** 48] : (/^v\d+$/.test(a) && R.all.get(recs[+a.slice(1)])) || NONE;
+      const a = atoms.length === 1 && name === atoms[0] ? name : null, r = !name ? [0, 0] : !a ? NONE : a[0] === '#' ? [0, 2 ** 48] : (/^v\d+(@|$)/.test(a) && R.all.get(recs[parseInt(a.slice(1), 10)])) || NONE;
       terms.push({ sum: m, atoms, atom: a, low: r[0], high: r[1], in: new Map() }); return t;
     };
     const ONE = named('', num(0), []);        // no atom at all: the constant is all there is
@@ -291,11 +292,27 @@
           yes = copy(yes); no = copy(no); run(e.then, yes, to); if (e.else) run(e.else, no, to);
           become(s, both(yes, no)); return;
         }
-        case 'Or': case 'Try': { const b = copy(s); tries++; run(e.kind === 'Or' ? e.l : e.body, s, to); tries--; run(e.kind === 'Or' ? e.r : e.else, b, to); become(s, both(copy(s), b)); return; }
+        case 'Or': case 'Try': {
+          const b = copy(s), was = e.kind === 'Try' ? before(e, s) : null; tries++; run(e.kind === 'Or' ? e.l : e.body, s, to); tries--; if (was) drop(s, (t) => terms[t].atoms.some((a) => a.endsWith(was)));
+          run(e.kind === 'Or' ? e.r : e.else, b, to); become(s, both(copy(s), b)); return;
+        }
         case 'Block': run(e, s, to); return;
         case 'Match': { ex(e.subj, s); const ways = e.arms.map((a) => { const w = copy(s); for (const r of (a.pat && a.pat.recs) || []) if (r) forget(w, id(r)); run(a.body, w, to); return w; }); become(s, all(ways) || s); return; }
       }
       ex(e, s); if (to && !s.dead) to(e, s);
+    }
+    // The whole numbers that a try gives another value, as they are when it begins, if it writes to a list: `within` can then say what has to hold
+    // before the try for the places in it to be there. -> how their names end
+    const begins = new Map();
+    function before(e, s) {
+      if (!begins.has(e)) {
+        const made = new Set(names(e.body)), l = new Set(); let writes = false;
+        walk(e.body, (n) => { if (n.kind !== 'Assign') return; if (n.target.kind === 'Index') writes = true; if (n.target.kind === 'Ident' && isInt(n.target)) { const p = pathOf(n.target); if (p !== null && !made.has(p)) l.add(p); } });
+        begins.set(e, { end: '@' + begins.size, l: writes && l.size <= 6 ? [...l] : [] });
+      }
+      const { end, l } = begins.get(e); if (l.length) drop(s, (t) => terms[t].atoms.some((a) => a.endsWith(end)));      // (from the last time round)
+      for (const p of l) { const v = one('v' + p), was = one('v' + p + end); learn(s, v, was, 0); learn(s, was, v, 0); }
+      return l.length ? end : null;
     }
     function run(b, s, to) {
       if (b.kind !== 'Block') { value(b, s, to); return; }
@@ -430,14 +447,15 @@
       return out.filter((x) => fine(x.m));
     }
     // steady(variable, len): does it keep its value, or its length? w: gives start(variable) and len(variable), op(o, a, b) that's exact, and atLeast0(v) (see fastloops.js)
-    result.within = (e, steady) => {
+    // owner: a try that e is in, when it's asked what has to hold just before it. What variables were then may be used too: steady(variable, false, true).
+    result.within = (e, steady, owner) => {
       const x = near.get(e); if (!x) return null;
-      const known = new Map(), firm = (a) => { if (!known.has(a)) known.set(a, /^[v#]\d+$/.test(a) && steady(recs[+a.slice(1)], a[0] === '#')); return known.get(a); };
+      const known = new Map(), end = owner && begins.has(owner) ? begins.get(owner).end : null, firm = (a) => { if (!known.has(a)) known.set(a, /^[v#]\d+$/.test(a) ? steady(recs[+a.slice(1)], a[0] === '#') : end !== null && a.endsWith(end) && steady(recs[parseInt(a.slice(1), 10)], false, true)); return known.get(a); };
       const get = (l, up) => { try { work = 0; return l.flatMap((m) => bound(x.s, m, up, firm)).slice(0, 4); } catch (err) { if (err !== TOO_MUCH) throw err; return []; } };
       const lo = get(x.low, false), hi = get(x.most, true); if (!lo.length || !hi.length) return null;
       const total = (w, m) => {
         let r = null; for (const [k, c] of m) {
-          if (k === '') continue; let v = k.split('*').map((a) => (a[0] === '#' ? w.len(recs[+a.slice(1)]) : w.start(recs[+a.slice(1)]))).reduce((a, b) => w.op('*', a, b)); if (Math.abs(c) !== 1) v = w.op('*', v, String(Math.abs(c)));
+          if (k === '') continue; let v = k.split('*').map((a) => (a[0] === '#' ? w.len(recs[+a.slice(1)]) : w.start(recs[parseInt(a.slice(1), 10)]))).reduce((a, b) => w.op('*', a, b)); if (Math.abs(c) !== 1) v = w.op('*', v, String(Math.abs(c)));
           r = r === null ? (c < 0 ? w.op('-', '0', v) : v) : w.op(c < 0 ? '-' : '+', r, v);
         }
         const c = m.get(''); return r === null ? String(c) : c ? w.op(c < 0 ? '-' : '+', r, String(Math.abs(c))) : r;
@@ -456,6 +474,11 @@
       const g = ownFn(n.callee), d = g && doesTo(g); if (d && (d.longer || d.shorter)) hit = true;
     });
     return hit;
+  };
+  // The global variables that calls in this can give another value: a set, or null if it could be any
+  V.givenByCalls = (node) => {
+    const out = new Set(); let odd = false; walk(node, (n) => { if (isOdd(n)) odd = true; if (n.kind !== 'Call' || n.callee.builtin) return; const g = ownFn(n.callee), d = g && doesTo(g); if (d && d.odd) odd = true; if (d) for (const r of d.globals) out.add(r); });
+    return odd ? null : out;
   };
   const found = new WeakMap();
   // for one function of a program, or for the code outside functions (fn: null)
