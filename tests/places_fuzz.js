@@ -1,0 +1,144 @@
+// What the compiler knows about places in lists (src/places.js: "this one is always there") and about failures (src/undo.js: "nobody
+// looks at this list any more"). Random programs full of indexes that are nearly always right, lists under two names, lists that grow and
+// shrink, and `try`s that fail halfway. Every claim is checked as the program runs as JavaScript; WebAssembly and native must then print the same.
+//   node tests/places_fuzz.js [programs] [seed]                 NATIVE=0 leaves native out, VALGRIND=1 also checks memory
+//   node tests/places_fuzz.js fails_fuzz 40 7                   checks the claims about another tester's programs (tests/fails_fuzz.js 40 7)
+//   node tests/places_fuzz.js examples/life.sp                  or about one file
+'use strict';
+const S = require('../src/load.js'), fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process');
+
+// ---- the claims, checked where they're made ----
+const HELP = `const $wrong = (what) => { throw new Error('places.js was wrong: ' + what); };
+const $must = (f, at) => (...a) => { try { return f(...a); } catch (e) { if (e === $FAIL) $wrong(at + ' failed'); throw e; } };
+const $big = (a) => BigInt(a), $most = (a, b) => (a > b ? a : b), $least = (a, b) => (a < b ? a : b);
+const $near = (f, at, w) => (a, i) => { const x = w(); if (x && !($big(i) >= x[0] && $big(i) <= x[1])) $wrong(at + ' is ' + i + ', not between ' + x[0] + ' and ' + x[1]); return f(a, i); };\n`;
+const seen = { sure: 0, near: 0, other: 0, own: 0, lost: 0 };
+let dice = 7; const chance = (n) => { dice = (dice * 48271) % 2147483647; return dice % n; };
+const toJS = S.toJS; S.toJS = (ast, steps) => {
+  const about = new Map(), fns = []; if (!ast.structs && !ast.body) return toJS(ast, steps);
+  const walk = (n, f) => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) walk(x, f); return; } if (n.kind) f(n); for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee', 'stuck'].includes(k)) walk(n[k], f); };
+  for (const x of ast.body) { if (x.kind === 'Fn') fns.push(x); if (x.kind === 'Import' && x.module) for (const y of x.module.body) if (y.kind === 'Fn' && y.rec && y.rec.reachable) fns.push(y); }
+  for (const fn of [...fns, null]) {
+    const p = S.places(ast, fn); walk(fn ? fn.body : ast.body.filter((x) => x.kind !== 'Fn' && x.kind !== 'Import'), (n) => { if (['Index', 'Bin', 'Call'].includes(n.kind)) about.set(n, p); });
+    if (fn) { seen.own += new Set(S.ownLists(fn).values()).size; for (const l of S.lostLists(fn).values()) seen.lost += l.size; }
+  }
+  S.mustHold = (e, f) => {
+    const p = about.get(e), at = JSON.stringify(`line ${e.line}, column ${e.col || '?'}`); if (!p) return f;
+    if (p.sure.has(e)) { seen.sure++; return `$must(${f}, ${at})`; }
+    if (e.kind !== 'Index' || !e.obj.ty || e.obj.ty.k === 'map') return f;
+    for (let k = 0; k < 4; k++) {          // from any of the variables: what's known holds whichever are used
+      const kept = new Map(), w = p.within(e, (r) => { if (!kept.has(r)) kept.set(r, chance(4) < k); return kept.get(r); }); if (!w) continue;
+      const ok = [], W = { start: (r) => `$big(${r.js})`, len: (r) => `$big(${r.js}.length)`, op: (o, a, b) => (o === 'max' ? `$most($big(${a}), $big(${b}))` : o === 'min' ? `$least($big(${a}), $big(${b}))` : `($big(${a}) ${o} $big(${b}))`), atLeast0: (v) => ok.push(`$big(${v}) >= 0n`) };
+      const lo = w.lo(W), hi = w.hi(W); seen.near++; return `$near(${f}, ${at}, () => ${ok.length ? `!(${ok.join(' && ')}) ? null : ` : ''}[$big(${lo}), $big(${hi})])`;
+    }
+    seen.other++; return f;
+  };
+  try { return HELP + toJS(ast, steps); } finally { S.mustHold = null; }
+};
+const say = () => console.log(`claims: ${seen.sure} places that are always there, ${seen.near} between two bounds, ${seen.other} neither; ${seen.own} lists of a function's own, ${seen.lost} times one that a failure leaves alone`);
+
+const arg = process.argv[2] || '';
+if (/[a-z]/.test(arg)) {
+  if (arg.endsWith('.sp')) {
+    (async () => {
+      let bad = 0; for (const f of process.argv.slice(2)) {
+        const src = fs.readFileSync(f, 'utf8'), out = []; const c = S.compile(src, { wasm: false, official: true, readFile: (p) => { try { return fs.readFileSync(path.join(path.dirname(f), p)); } catch { return null; } } }); if (c.errors.length) continue;
+        try { await new (Object.getPrototypeOf(async () => {}).constructor)('$host', c.js.includes('$host') ? c.js : c.js)({ print: (x) => out.push(x), exports: {}, fs: { read: () => null } }); } catch (e) { if (/places\.js was wrong/.test(String(e && e.message))) { bad++; console.log(`${f}: ${e.message}`); } }
+      }
+      say(); process.exit(bad ? 1 : 0);
+    })();
+  } else { process.on('exit', say); process.argv = [process.argv[0], path.join(__dirname, arg + '.js'), ...process.argv.slice(3)]; require(process.argv[1]); }
+} else main();
+
+// ---- random programs ----
+function main() {
+  const { buildNative } = require('../src/native.js'), N = +(process.argv[2] || 60); let seed = +(process.argv[3] || 1);
+  const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; }, pick = (a) => a[rnd(a.length)];
+  let names = 0, ints, vars, lists, owned, structs, inLoop, before, canFail, wild; const name = (p) => p + names++;
+  const within = (f) => { const was = [ints, vars, lists, owned, structs, inLoop]; ints = [...ints]; vars = [...vars]; lists = [...lists]; owned = [...owned]; structs = [...structs]; try { return f(); } finally { [ints, vars, lists, owned, structs, inLoop] = was; } };
+  const v = () => pick(ints), xs = () => pick(lists), num = () => pick(['0', '1', '1', '2', '3']);
+  // a number that's likely to be a place in list l
+  const ix = (l, d = 1) => pick([v, v, v, () => `${v()} - 1`, () => `${v()} + 1`, () => `len(${l}) - ${pick(['1', '1', '2'])}`, () => `(${v()} + ${v()}) / 2`, () => `${v()} / 2`, num, () => `len(${l}) - 1 - ${v()}`,
+    ...(d ? [() => `${v()} * ${pick(['w', 'g.w', 'n'])} + ${v()}`, () => `2 * ${v()} + 1`, () => `min(${ix(l, 0)}, len(${l}) - 1)`, () => `max(${ix(l, 0)}, 0)`, () => `(${ix(l, 0)}) % ${pick([`max(len(${l}), 1)`, '3', v()])}`, () => `(if ${v()} == 0 { ${ix(l, 0)} } else { ${ix(l, 0)} })`, () => `(${v()} + ${v()} - ${v()})`, () => `(${ix(l, 0)}) >> 1`] : [])])();
+  const cond = (d = 1) => { const l = xs(); return pick([() => `${v()} < len(${l})`, () => `${v()} < ${v()}`, () => `${v()} > 0`, () => `${v()} >= 0`, () => `${v()} + 1 < len(${l})`, () => `${v()} != ${v()}`, () => `${v()} <= ${v()}`, () => `len(${l}) > ${num()}`, () => `${v()} == ${num()}`, () => `len(${l}) == len(${xs()})`, () => `t % 3 == ${num()}`, () => `${v()} >= ${v()} - 1`,
+    ...(d ? [() => `${cond(0)} && ${cond(0)}`, () => `${cond(0)} || ${cond(0)}`, () => `!(${cond(0)})`, () => { const a = v(), b = xs(); return `${a} >= 0 && ${a} < len(${b})${rnd(2) ? ` && ${b}[${a}] ${pick(['>', '<', '!='])} ${num()}` : ''}`; }, () => { const a = v(), b = xs(); return `${a} > 0 && ${b}[${a} - 1] > ${num()}`; }] : [])])(); };
+  const val = () => { const l = xs(); return pick([() => `${l}[${ix(l)}]`, () => `${l}[${ix(l)}]`, () => `(${l}[${ix(l)}] or ${num()})`, v, () => `t % 10`, () => `len(${l})`, () => String(rnd(9)), () => (before.length ? `(${call()} or ${num()})` : '1')])(); };
+  const call = () => { const f = pick(before); return `${f.name}(${xs()}, ${xs()}, ${v()}, ${pick([v(), 'w', '2'])}, &${pick(structs)})`; };
+  const sum = (e) => `t = (t * 3 + ${e}) % 10007`;
+  // code that uses a place once it's known to be one
+  const uses = (l, i) => pick([() => sum(`${l}[${i}]`), () => `${l}[${i}] = ${val()} % 100`, () => `${l}[${i}] += ${num()}`, () => { const j = ix(l); return `${sum(`${l}[${i}]`)}; ${l}[${j}] = ${l}[${i}]`; }, () => { const a = name('a'); return `let ${a} = ${l}[${i}]; ${l}[${i}] = ${l}[${ix(l)}]; ${l}[${ix(l)}] = ${a}`; }])();
+  const newInt = (kind, e) => { const a = name(kind === 'let' ? 'i' : 'k'); const s = `${kind} ${a} = ${e}`; ints.push(a); if (kind === 'var') vars.push(a); return s; };
+  const newList = () => {
+    const a = name('l'), n = pick(['n', 'n', 'len(xs)', 'w * 3', 'n + 1', '4', v()]), kind = pick(['let', 'var', 'var']);
+    const e = pick([() => `array(${rnd(6) ? `max(${n}, ${num()})` : n}, ${num()})`, () => `array(${n}, 1)`, () => `[${Array.from({ length: 1 + rnd(4) }, () => rnd(9)).join(', ')}]`, xs, ...(wild ? [() => `concat(${xs()}, ${xs()})`, () => { const l = xs(); return `slice(${l}, ${num()}, len(${l}))`; }] : []), () => (before.length ? `(make(${v()}) or [1, 2])` : '[5]')])();
+    lists.push(a); if (kind === 'var') owned.push(a); return `${kind} ${a} = ${e}`;
+  };
+  const block = (d, n = 1 + rnd(3), more) => within(() => { const l = []; for (let k = 0; k < n; k++) l.push(act(d)); if (more) l.push(more()); return l.join('\n'); });
+  const leave = () => pick([...(inLoop ? ['break', 'continue'] : []), 'return t', ...(canFail ? ['fail'] : [])]);
+  function act(d) {
+    const l = xs(), i = v(), deep = d > 0 ? [
+      () => { const a = name('i'), hi = pick(['n', `len(${l})`, `len(${l}) - 1`, 'n - 1', v(), '3']); const lo = pick(['0', '0', '0', '1', v()]); return within(() => { ints.push(a); inLoop = true; return `for ${a} in ${lo}..${hi} {\n${block(d - 1, undefined, () => uses(pick([l, l, xs()]), pick([a, a, `${a} - 1`, `${a} + 1`])))}\n}`; }); },
+      () => { const a = name('k'), up = rnd(2), hi = pick(['n', `len(${l})`, `len(${l}) - 1`]), step = pick(['1', '1', '2']); return `var ${a} = ${up ? pick(['0', '0', '1', v()]) : pick([hi, `len(${l}) - 1`])}\nwhile ${up ? `${a} < ${hi}` : `${a} > ${pick(['0', '0', '1'])}`} {\n${within(() => { ints.push(a); inLoop = false; return block(d - 1, undefined, () => uses(l, pick([a, `${a} - 1`]))); })}\n${a} ${up ? '+' : '-'}= ${step}\n}`; },
+      () => { const a = name('k'), b = name('k'), m = name('i'); return `var ${a} = 0\nvar ${b} = ${pick([`len(${l})`, `len(${l}) - 1`, 'n'])}\nwhile ${a} < ${b} {\n let ${m} = (${a} + ${b}${pick(['', '', ' + 1'])}) / 2\n if (${l}[${m}] or 0) > ${num()} { ${a} = ${m} + 1 } else { ${b} = ${m}${rnd(9) ? '' : ' - 1'} }\n${within(() => { ints.push(a, b, m); inLoop = false; return rnd(2) ? uses(l, pick([a, b, m])) : ''; })}\n fuel -= 1; if fuel < 0 { ${pick(['return t', 'break'])} }\n}`; },
+      () => { let c = cond(); while (c.includes('[')) c = cond(); return within(() => { inLoop = true; return `while ${c} && fuel > 0 {\n fuel -= 1\n${block(d - 1)}\n}`; }); },
+      () => `if ${cond()} {\n${block(d - 1)}\n}${rnd(2) ? ` else {\n${block(d - 1)}\n}` : ''}`,
+      () => `if ${cond()} {\n${block(d - 1)}\n}`,
+      () => { const a = v(); return `if ${a} >= 0 && ${a} ${pick(['< len(' + l + ')', `< len(${l}) - 1`, `<= len(${l}) - 1`])} {\n${block(rnd(2) ? d - 1 : 0, 1 + rnd(2), () => uses(l, pick([a, a, `${a} + 1`])))}\n}`; },
+      ...Array(3).fill(() => { const was = canFail; canFail = true; const b = block(d - 1, 2 + rnd(3), rnd(2) ? null : () => `if ${cond()} { fail }`); canFail = was; return `try {\n${b}\n} else {\n${block(d - 1, 1)}\n}`; }),
+      () => { const a = name('i'); return `if let ${a} = ${l}[${ix(l)}] {\n${within(() => { ints.push(a); return block(d - 1); })}\n} else {\n${block(d - 1, 1)}\n}`; },
+    ] : [];
+    return pick([() => uses(l, ix(l)), () => uses(l, ix(l)), () => uses(l, i), () => sum(val()), () => newInt('let', rnd(3) ? ix(l) : `len(${l}) - 1`), () => newInt('var', rnd(3) ? ix(l) : `len(${l})`), newList, newList,
+      () => (vars.length ? `${pick(vars)} ${pick(['+=', '-=', '='])} ${pick(['1', '1', v(), num()])}` : 't += 1'), () => (vars.length ? `${pick(vars)} = ${ix(l)}` : 't += 1'), () => (owned.length ? `${pick(owned)} = ${xs()}` : 't += 2'), () => { if (owned.length < 2) return 't += 3'; const a = pick(owned), b = pick(owned), c = name('l'); return `let ${c} = ${a}; ${a} = ${b}; ${b} = ${c}`; },
+      () => `if len(${l}) < 40 { push(${l}, ${val()} % 50) }`, () => `if let x = pop(${l}) { ${sum('x')} }`, () => `t += pop(${l})`, () => `if ${cond()} { ${leave()} }`, () => `if ${v()} >= len(${l}) { ${leave()} }`, () => `if len(${l}) == 0 { ${leave()} }`,
+      () => (before.length ? sum(`(${call()} or 7)`) : 't += 4'), () => (before.length ? sum(call()) : 't += 5'), () => `${pick(structs)}.${pick(['w', 'h'])} ${pick(['=', '+='])} ${pick(['1', 'n', v()])}`, () => { const a = name('s'), e = pick([`G { w: ${v()}, h: ${num()} }`, pick(structs)]); structs.push(a); return `var ${a} = ${e}`; },
+      ...(!wild ? [] : [() => pick([`keep = ${l}`, `box.xs = ${l}`, `push(all, ${l})`, `cur = ${v()}`, `cur += 1`, `poke(${l})`, `print(${l}[${ix(l)}])`]), () => `t += slice(${l}, ${num()}, ${pick([v(), `len(${l})`])})[0]`, () => `t += cur; if cur >= 0 && cur < len(${l}) { ${uses(l, 'cur')} }`]), () => `t += ${v()} ${pick(['/', '%'])} ${pick([v(), `len(${l})`])}`,
+      () => (rnd(3) ? sum(`${l}[${ix(l)}]`) : `sort(${l})`), ...deep, ...deep])();
+  }
+  function program() {
+    before = []; names = 0;
+    const src = ['struct G { w: int, h: int }', 'struct Box { xs: [int] }', 'var keep = [1, 2, 3]', 'var box = Box { xs: [4, 5] }', 'var all = [[1], [2, 3]]', 'var cur = 1',
+      'fn poke(a: [int]) <fails> { if len(a) > 2 { a[1] = 7 } else { push(a, 6); fail } }', 'fn make(k: int) -> [int] <fails> { let a = array(k, 2); if k > 1 { a[1] = k } else { fail }; a }'];
+    for (let k = 0; k < 6; k++) {
+      ints = ['i', 'n', 'w', 'g.w', 'g.h', 't']; vars = []; lists = ['xs', 'ys', 'xs', 'ys']; owned = []; structs = ['g']; inLoop = false; canFail = true;
+      wild = !rnd(4); const body = Array.from({ length: 2 + rnd(3) }, () => act(3));
+      if (rnd(3)) { const a = name('l'), m = pick(['n', 'len(xs)', 'w * n', '5']); body.unshift(`let ${a} = array(max(${m}, 1), 0)`); }
+      src.push(`fn f${k}(xs: [int], ys: [int], n: int, w: int, g: inout G) -> int <fails> {\nvar t = 0\nvar fuel = 60\nlet i = ${pick(['0', 'n - 1', 'w', 'len(xs) / 2'])}\n${body.join('\n')}\n${pick(['t', 't', 't + len(xs)', 'xs[0] + t', 't + g.w'])}\n}`); before.push({ name: `f${k}` });
+    }
+    src.push('fn show(a: [int], b: [int], g: G) { print(a, b, g.w, g.h, keep, box.xs, all, cur) }');
+    for (let k = 0; k < 6; k++) for (let j = 0; j < 4; j++) {
+      const len = () => pick([0, 1, 2, 3, 4, 5, 6, 8]), list = () => `[${Array.from({ length: len() }, () => rnd(7)).join(', ')}]`, n = pick(['len(a)', 'len(a)', 'min(len(a), len(b))', '2', '0', '4']), same = !rnd(6);
+      src.push(`fn go${k}_${j}() {\nvar a: [int] = ${list()}\nvar b: [int] = ${same ? 'a' : list()}\nvar g = G { w: ${rnd(4)}, h: ${rnd(4)} }\nprint("f${k}", f${k}(a, b, ${n}, ${pick(['1', '2', 'len(b)'])}, &g) or -1)\nshow(a, b, g)\nkeep = [1, 2, 3]\nbox.xs = [4, 5]\nall = [[1], [2, 3]]\ncur = 1\n}\ngo${k}_${j}()`);
+    }
+    return src.join('\n');
+  }
+  (async () => {
+    const native = process.env.NATIVE !== '0', memory = !!process.env.VALGRIND, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'places-')), exe = path.join(dir, 'p'), show = (l) => l.join('\n').trim();
+    let bad = 0, skipped = 0, fine = 0, failed = 0, onWasm = 0, off = 0, long = 0;
+    for (let k = 0; k < N; k++) {
+      let src = program(); const tells = (e) => !!e && !/declared but never used/.test(e.message);
+      // leave out the functions that don't compile (and whatever calls them)
+      for (let more = true; more;) { more = false; const c = S.compile(src, { wasm: false }), e = c.errors.filter(tells)[0]; if (!e) break; const at = src.split('\n').slice(0, e.line).join('\n').match(/fn (f\d|go\d_\d)\((?![\s\S]*\nfn )/); if (!at) { console.log(`not a program: ${e.message} (line ${e.line})`); if (process.env.SHOW) console.log(src); src = null; break; }
+        const f = at[1].slice(0, at[1][0] === 'f' ? 2 : 9), gone = f[0] === 'f' ? f : f; if (process.env.SHOW) console.log(`${gone}: ${e.message}: ${src.split('\n')[e.line - 1]}`);
+        src = src.split(/\n(?=fn |go\d)/).map((p) => (new RegExp(`^fn ${gone}\\(`).test(p) ? `fn ${gone}(xs: [int], ys: [int], n: int, w: int, g: inout G) -> int <fails> { if n > 2 { xs[n] = 1 }; n }` : p)).join('\n'); skipped++; more = true; }
+      if (!src) continue;
+      const run = async (o) => { const L = []; let stop = ''; try { await S.run(src, { ...o, out: (s) => L.push(s) }); } catch (e) { stop = String(e && e.message || e); } return show(L) + '|' + stop; };
+      const report = (what, got, want) => { bad++; const file = path.join(os.tmpdir(), `places_${what.replace(/\W/g, '')}_${bad}.sp`); fs.writeFileSync(file, src); if (bad > 6) return; const a = want.split('\n'), b = got.split('\n'), i = a.findIndex((x, j) => x !== b[j]); console.log(`${what}: ${file}\n  JavaScript  ${(a[i] || '').slice(0, 200)}\n  ${what}  ${(b[i] || '').slice(0, 200)}`); };
+      // the reference: JavaScript, stopped when a program goes on for too long
+      const c0 = S.compile(src, { wasm: false, steps: 3e5 }), L = []; let stop = '';
+      try { await new Function('$out', '$host', '$fs', c0.js)((x) => L.push(x), { $tooLong() { throw new Error('too long'); } }, { read: () => null }); } catch (e) { stop = String(e && e.message || e); }
+      if (stop === 'too long') { long++; if (process.env.SHOW) console.log('too long:', L.slice(-1)[0], src); continue; }
+      const want = show(L) + '|' + stop; if (/places\.js was wrong/.test(want)) { report('claim', want, ''); continue; }
+      fine += (want.match(/^f\d (?!-1$)/gm) || []).length; failed += (want.match(/^f\d -1$/gm) || []).length;
+      const w = S.compile(src, { wasm: 'always' }).wasm; if (w.error) { report('generator', w.error, ''); continue; } onWasm += w.fns.length; off += w.skipped.length; if (process.env.SHOW) for (const s of w.skipped) console.log('on JavaScript:', s.name || s, s.reason || '');
+      const got = await run({ wasm: 'always' }); if (got !== want) report('WebAssembly', got, want);
+      if (!native) continue;
+      const rep = S.nativeReport(S.compile(src, { wasm: false }).ast); if (!rep.ok) { report('native', rep.reason, ''); continue; }
+      buildNative(S, rep, exe, { portable: memory, check: memory });
+      const x = memory ? cp.spawnSync('valgrind', ['-q', '--error-exitcode=9', '--leak-check=full', exe], { encoding: 'utf8' }) : cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000 });
+      const out = x.stdout.trim() + '|' + (memory && x.status === 9 ? 'memory: ' : '') + x.stderr.trim(); if (out !== want) report('native', out, want);
+    }
+    fs.rmSync(dir, { recursive: true, force: true }); say();
+    console.log(`places: ${N} programs (${skipped} functions left out, ${long} programs that went on for too long), ${fine} calls gave a result and ${failed} failed; ${onWasm} functions in WebAssembly, ${off} not; ${bad} wrong`);
+    process.exit(bad ? 1 : 0);
+  })();
+}

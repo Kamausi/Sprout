@@ -1,0 +1,266 @@
+// What a failure has to put back: only what was written before something could still fail, and only what somebody can look at
+// afterwards. Shared by the native and WebAssembly backends.
+(function (V) {
+  'use strict';
+  const NOT = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee', 'stuck']), SKIP = new Set([...NOT, 'invariants', 'decreases', 'requires', 'ensures', 'clause']);
+  const walk = (n, f, skip = SKIP) => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) walk(x, f, skip); return; } if (n.kind && f(n) === false) return; for (const k in n) if (!skip.has(k)) walk(n[k], f, skip); };
+  const recOf = (c) => (!c || c.builtin ? null : c.kind === 'Ident' ? c.rec : c.modRec);
+  const ownFn = (e) => { const r = recOf(e.callee); return r && r.kind === 'fn' && r.fn && r.fn.body ? r.fn : null; };
+  const effects = (c) => (Object.hasOwn(V.BUILTINS, c.name) ? V.BUILTINS[c.name][2] || [] : null);
+  const isList = (t) => !!t && t.k === 'arr', plain = (t) => !!t && ['int', 'float', 'bool', 'str', 'bytes', 'void'].includes(t.k);
+  // Code that may run at another moment than where it stands
+  const ODD = new Set(['Lambda', 'Fn', 'Arena', 'Unsafe', 'Sync', 'Race', 'Rush', 'Branch', 'Spawn', 'Comptime']);
+  // a function, and every function it can get to
+  const reached = (fn, done) => { const all = [], seen = new Set(), go = (f) => { if (seen.has(f) || done(f)) return; seen.add(f); all.push(f); walk(f.body, (n) => { if (n.kind === 'Call') { const g = ownFn(n); if (g) go(g); } }); }; go(fn); return all; };
+
+  // ---- lists that only one function can see ----
+  // A list made by a function, that's never stored anywhere, nor handed to a function that keeps it: only the function's own
+  // variables lead to it. Variables that may stand for the same list are one group.
+  const NEW = new Set(['array', 'split', 'keys', 'values', 'concat', 'slice']);      // these give back a new list
+  const facts = new WeakMap();          // function -> { kept: which parameters it keeps (or gives back), own: variable -> its group }
+  function look(fn, kept) {              // kept(g, i): does function g keep its parameter i?
+    const up = new Map(), group = (r) => { let x = r; while (up.has(x) && up.get(x) !== x) x = up.get(x); return x; };
+    const gone = new Set(), other = new Set(), back = new Set();
+    const mine = (r) => { if (!r || r.kind || r.global || !isList(r.type)) return false; if (!up.has(r)) up.set(r, r); return true; };
+    // where a value goes: into a list variable, or it's only looked at, somebody else holds it from then on, or the function gives it back
+    const LOOK = 'look', KEPT = 'kept', BACK = 'back';
+    const to = (r) => (mine(r) ? r : r && plain(r.type) ? LOOK : KEPT), unknown = (dest) => { if (typeof dest === 'object') other.add(dest); };
+    const everything = (n) => walk(n, (x) => { if (x.kind === 'Ident' && mine(x.rec)) gone.add(x.rec); }, NOT);
+    function ex(e, dest) {
+      if (!e || typeof e !== 'object') return; if (Array.isArray(e)) { for (const x of e) ex(x, dest); return; }
+      switch (e.kind) {
+        case 'Num': case 'Str': case 'Bool': case 'Null': case 'Quant': case 'Old': return;
+        case 'Ident':
+          if (!mine(e.rec)) unknown(dest); else if (typeof dest === 'object') up.set(group(e.rec), group(dest)); else if (dest !== LOOK) (dest === KEPT ? gone : back).add(e.rec);
+          return;
+        case 'Index': ex(e.obj, LOOK); ex(e.idx, LOOK); unknown(dest); return;
+        case 'Field': ex(e.obj, LOOK); unknown(dest); return;
+        case 'Array': ex(e.items, KEPT); return;
+        case 'StructLit': for (const f of e.fields) ex(f.value, KEPT); return;
+        case 'EnumLit': ex(e.args, KEPT); return;
+        case 'Bin': ex(e.l, LOOK); ex(e.r, LOOK); unknown(dest); return;
+        case 'Unary': case 'Ref': ex(e.e, LOOK); return;
+        case 'If': ex(e.cond, e.bind ? to(e.rec) : LOOK); block(e.then, dest); if (e.else) block(e.else, dest); return;
+        case 'Or': ex(e.l, dest); block(e.r, dest); return;
+        case 'Try': block(e.body, dest); block(e.else, dest); return;
+        case 'Block': block(e, dest); return;
+        case 'Match': ex(e.subj, LOOK); for (const a of e.arms) { for (const r of (a.pat && a.pat.recs) || []) if (mine(r)) other.add(r); block(a.body, dest); } return;
+        case 'Call': {
+          const c = e.callee, g = ownFn(e);
+          if (c.builtin) { e.args.forEach((a, i) => ex(a, i && (c.name === 'push' || c.name === 'array') ? KEPT : LOOK)); if (!NEW.has(c.name)) unknown(dest); return; }
+          e.args.forEach((a, i) => ex(a, g && !kept(g, i) ? LOOK : KEPT)); unknown(dest); return;
+        }
+      }
+      everything(e); unknown(dest);
+    }
+    function block(b, dest) {
+      if (b.kind !== 'Block') { ex(b, dest); return; }
+      b.stmts.forEach((x, i) => (i === b.stmts.length - 1 && x.kind === 'ExprStmt' ? ex(x.expr, dest) : st(x)));
+    }
+    function st(n) {
+      switch (n.kind) {
+        case 'Let': ex(n.value, to(n.rec)); return;
+        case 'ExprStmt': ex(n.expr, LOOK); return;
+        case 'Assign': {
+          const g = n.target; if (g.kind === 'Ident') { ex(n.value, g.rec && (g.rec.byRef || g.rec.inout) ? KEPT : to(g.rec)); return; }
+          ex(g.obj, LOOK); if (g.idx) ex(g.idx, LOOK); ex(n.value, KEPT); return;
+        }
+        case 'Return': if (n.value) ex(n.value, BACK); return;
+        case 'While': ex(n.cond, LOOK); block(n.body, LOOK); return;
+        case 'For': if (n.iter.kind === 'Range') { ex(n.iter.lo, LOOK); ex(n.iter.hi, LOOK); } else ex(n.iter, LOOK); if (mine(n.rec)) other.add(n.rec); block(n.body, LOOK); return;
+        case 'Fail': case 'Break': case 'Continue': case 'Assert': return;
+      }
+      everything(n);
+    }
+    const params = fn.params.map((p) => p.rec); for (const r of params) if (mine(r)) other.add(r);
+    block(fn.body, BACK);
+    const bad = new Set([...gone, ...other].map(group)), lost = new Set([...gone, ...back].map(group)), own = new Map();
+    for (const r of up.keys()) if (!bad.has(group(r))) own.set(r, group(r));
+    return { kept: new Set(params.map((r, i) => i).filter((i) => (up.has(params[i]) ? lost.has(group(params[i])) : !params[i] || !plain(params[i].type)))), own };
+  }
+  // Functions call each other, and themselves: start with none that keeps anything, and go on until nothing changes
+  function learn(fn) {
+    if (facts.has(fn)) return facts.get(fn);
+    const all = reached(fn, (f) => facts.has(f)), now = new Map(), kept = (g, i) => { const x = facts.get(g) || now.get(g); return !!x && x.kept.has(i); };
+    for (let more = true; more;) { more = false; for (const f of all) { const was = now.get(f), x = look(f, kept); now.set(f, x); if (!was || was.kept.size !== x.kept.size) more = true; } }
+    for (const f of all) facts.set(f, now.get(f));
+    return facts.get(fn);
+  }
+  const ownLists = (fn) => learn(fn).own;
+
+  // ---- what nobody looks at any more once something has failed ----
+  // For each `try`, `or` and `if` whose condition can fail: the groups of a function's own lists that are never looked at after
+  // it failed. Whatever was written to them can stay.
+  const ends = new WeakMap(), NONE = new Set();
+  function lostLists(fn) {
+    if (ends.has(fn)) return ends.get(fn);
+    const own = ownLists(fn), out = new Map(), groups = new Set(own.values()); ends.set(fn, out); if (!own.size) return out;
+    const names = new Map(), named = (n) => { if (!n) return NONE; if (!names.has(n)) { const s = new Set(); walk(n, (x) => { if (x.kind === 'Ident' && own.has(x.rec)) s.add(own.get(x.rec)); }, NOT); names.set(n, s); } return names.get(n); };
+    const and = (...l) => { const s = new Set(); for (const x of l) for (const g of x) s.add(g); return s; };
+    // the groups that live only within a loop's body: every round has new ones
+    const within = (b) => { const made = new Set(), s = new Set(groups); walk(b, (x) => { if (x.kind === 'Let' && own.has(x.rec)) made.add(x.rec); }); for (const [r, g] of own) if (!made.has(r)) s.delete(g); return s; };
+    const leaves = (b, caught) => {      // does this block always leave the function? caught: a failure is dealt with in this function
+      const l = b && (b.kind === 'Block' ? b.stmts[b.stmts.length - 1] : { kind: 'ExprStmt', expr: b }); if (!l) return false;
+      if (l.kind === 'Return') return true; if (l.kind === 'Fail') return !caught; if (l.kind !== 'ExprStmt') return false;
+      const e = l.expr; return e.kind === 'Block' ? leaves(e, caught) : e.kind === 'If' ? !!e.else && leaves(e.then, caught) && leaves(e.else, caught) : e.kind === 'Match' ? !e.mayMiss && e.arms.every((a) => leaves(a.body, caught)) : false;
+    };
+    const fails = (node, handler, later, caught) => { const read = and(named(handler), leaves(handler, caught) ? NONE : later); out.set(node, new Set([...groups].filter((g) => !read.has(g)))); };
+    // later: what may still be looked at after this piece of code
+    function go(n, later, caught) {
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach((x, i) => go(x, and(later, ...n.slice(i + 1).map(named)), caught)); return; }
+      switch (n.kind) {
+        case 'Block': go(n.stmts, later, caught); return;
+        case 'ExprStmt': go(n.expr, later, caught); return;
+        case 'Let': case 'Return': go(n.value, later, caught); return;
+        case 'While': case 'For': {
+          const mine = within(n.body), whole = [n.cond, n.iter, n.invariants, n.decreases].map(named), again = and(later, ...whole, [...named(n.body)].filter((g) => !mine.has(g)));
+          go(n.cond || n.iter, and(again, named(n.body)), caught); go(n.body, again, caught); return;
+        }
+        case 'Try': fails(n, n.else, later, caught); go(n.body, and(later, named(n.else)), true); go(n.else, later, caught); return;
+        case 'Or': fails(n, n.r, later, caught); go(n.l, and(later, named(n.r)), true); go(n.r, later, caught); return;
+        case 'If':
+          if (n.bind || n.condFails) fails(n, n.else, later, caught);
+          go(n.cond, and(later, named(n.then), named(n.else)), caught || !!n.bind || !!n.condFails); go(n.then, later, caught); go(n.else, later, caught); return;
+        case 'Match': go(n.subj, and(later, ...n.arms.map((a) => named(a.body))), caught); for (const a of n.arms) go(a.body, later, caught); return;
+      }
+      const all = and(later, named(n)); for (const k in n) if (!SKIP.has(k)) go(n[k], all, caught);      // any of its parts may come last
+    }
+    go(fn.body, NONE, false);
+    return out;
+  }
+
+  // ---- what a failure has to put back ----
+  // Only what was written before something could still fail: `xs[i] = v` on its own fails before it writes anything.
+  // o:  sure(e)    this index, division or pop can't fail
+  //     calls(e)   a call of one of the program's functions: { writes, maps, fails, dirty }. dirty: it can fail after it wrote something
+  //     maps       changing a map counts as writing memory (otherwise it's reported apart)
+  //     memory(r)  a variable that lives in memory
+  //     boxed(e)   a field that lives in memory, though its struct is a variable
+  //     lost(r)    a list variable: whatever is written to its list can stay
+  //     given(r)   an inout parameter, when it's asked what calling the function does: whoever calls it knows what it handed over
+  // Returns what was written when something can fail: { mem: memory, maps, locals: variables, given }, whether it can fail at all (fails), and
+  // whether it writes memory or changes maps at all (writes, changes).
+  function risks(node, o) {
+    const r = { mem: false, maps: false, given: false, locals: new Set(), fails: false, writes: false, changes: false };
+    let given = false, handled = 0; const locals = new Set();
+    const failPoint = () => { if (handled) return; r.fails = true; if (r.writes) r.mem = true; if (r.changes) r.maps = true; if (given) r.given = true; for (const x of locals) r.locals.add(x); };
+    const write = () => { r.writes = true; }, change = () => { if (o.maps) write(); else r.changes = true; };
+    const root = (e) => (e.kind === 'Ident' ? e.rec : e.kind === 'Field' ? root(e.obj) : null);
+    const inMemory = (e) => (e.kind === 'Ident' ? !!e.rec && (!!e.rec.byRef || !!(o.memory && o.memory(e.rec))) : e.kind === 'Field' ? inMemory(e.obj) || !!(o.boxed && o.boxed(e)) : true);
+    const canStay = (e) => !!o.lost && e.kind === 'Ident' && !!e.rec && o.lost(e.rec);
+    const wrote = (t) => {
+      if (t.kind === 'Index' && canStay(t.obj)) return;
+      if (o.given && t.kind !== 'Index' && root(t) && o.given(root(t))) given = true; else if (inMemory(t)) write(); else locals.add(root(t));
+    };
+    const inner = (f) => { handled++; try { f(); } finally { handled--; } };
+    const body = (b) => { if (b.kind === 'Block') b.stmts.forEach(st); else ex(b); };
+    // what a loop's body wrote may be there when the next round fails
+    const twice = (f) => { const had = [r.writes, r.changes, given, locals.size]; f(); if (r.writes !== had[0] || r.changes !== had[1] || given !== had[2] || locals.size !== had[3]) f(); };
+    function ex(e) {
+      if (!e || typeof e !== 'object') return;
+      if (Array.isArray(e)) { e.forEach(ex); return; }
+      switch (e.kind) {
+        case 'Ident': case 'Num': case 'Bool': case 'Str': case 'Null': return;
+        case 'Index': ex(e.obj); ex(e.idx); if (!o.sure(e)) failPoint(); return;
+        case 'Bin': ex(e.l); ex(e.r); if ((e.op === '/' || e.op === '%') && e.ty && e.ty.k === 'int' && !o.sure(e)) failPoint(); return;
+        case 'Call': {
+          for (const a of e.args) ex(a.kind === 'Ref' ? a.e : a);
+          const c = e.callee;
+          if (c.builtin) {
+            const fx = effects(c) || ['fails', 'mut'];
+            if (fx.includes('fails') && !o.sure(e)) failPoint();
+            if (c.name === 'remove') change(); else if (fx.includes('mut') && !canStay(e.args[0])) write();
+            return;
+          }
+          const g = o.calls(e); if (g.fails || e.checks) failPoint();
+          for (const a of e.args) if (a.kind === 'Ref') wrote(a.e);
+          if (g.writes) write(); if (g.maps) change(); if (g.fails && g.dirty) failPoint();
+          return;
+        }
+        case 'If':
+          if (e.bind || e.condFails) inner(() => ex(e.cond)); else ex(e.cond);
+          body(e.then); if (e.else) body(e.else); return;
+        case 'Try': inner(() => body(e.body)); body(e.else); return;
+        case 'Or': inner(() => ex(e.l)); body(e.r); return;
+        case 'Block': body(e); return;
+        case 'Match': ex(e.subj); if (e.mayMiss) failPoint(); for (const a of e.arms) body(a.body); return;
+        case 'Quant': case 'Old': return;
+        case 'Unary': ex(e.e); return;
+        case 'Field': ex(e.obj); return;
+        case 'StructLit': for (const f of e.fields) ex(f.value); return;
+        case 'EnumLit': ex(e.args); return;
+        case 'Array': ex(e.items); return;
+        case 'Range': ex(e.lo); ex(e.hi); return;
+      }
+      for (const k in e) if (!SKIP.has(k)) ex(e[k]);      // (closures, arenas and so on: whatever is in them, and then as if they wrote and failed)
+      if (e.kind) { write(); failPoint(); }
+    }
+    function st(s) {
+      switch (s.kind) {
+        case 'Let': ex(s.value); return;
+        case 'ExprStmt': ex(s.expr); return;
+        case 'Assign': {
+          const t = s.target;
+          if (t.kind === 'Index') { ex(t.obj); ex(t.idx); } else if (t.kind === 'Field') ex(t.obj);
+          ex(s.value);
+          if (t.kind === 'Index' && t.obj.ty && t.obj.ty.k === 'map') { if (s.op !== '=') failPoint(); change(); return; }   // `m[k] += 1` fails when k isn't there
+          if (t.kind === 'Index' && !o.sure(t)) failPoint();
+          if (t.kind !== 'Ident') walk(t.obj, (x) => { if (x.kind === 'Index' && !o.sure(x)) failPoint(); });      // looked up again, after the value
+          wrote(t); return;
+        }
+        case 'Return': ex(s.value); return;
+        case 'Fail': failPoint(); return;
+        case 'Break': case 'Continue': case 'Assert': return;
+        case 'While': ex(s.cond); twice(() => { body(s.body); ex(s.cond); }); return;
+        case 'For':
+          if (s.iter.kind === 'Range') { ex(s.iter.lo); ex(s.iter.hi); } else ex(s.iter);
+          if (o.maps && s.iter.ty && s.iter.ty.k === 'map') write();   // the map knows it's being walked
+          twice(() => body(s.body)); return;
+      }
+      write(); failPoint();
+    }
+    const go = (n) => { if (Array.isArray(n)) n.forEach(go); else if (n.kind === 'Block') body(n); else if (['Let', 'ExprStmt', 'Assign', 'Return', 'Fail', 'While', 'For', 'Break', 'Continue', 'Assert'].includes(n.kind)) st(n); else ex(n); };
+    go(node); return r;
+  }
+  // What calling a function does, seen from outside: gives calls(e) for `risks`. about(fn): what `risks` wants to know about that function's code.
+  // Nobody outside sees what a function writes to lists of its own.
+  function callDeeds(about) {
+    const done = new Map(), ALL = { writes: true, maps: true, fails: true, dirty: true };
+    const of = (fn) => {
+      if (done.has(fn)) return done.get(fn);
+      const all = reached(fn, (f) => done.has(f)), now = new Map(all.map((f) => [f, { writes: false, maps: false, fails: false, dirty: false }]));
+      const calls = (e) => { const g = ownFn(e); return (g && (done.get(g) || now.get(g))) || ALL; };
+      for (let more = true; more;) {
+        more = false;
+        for (const f of all) {
+          const own = ownLists(f), r = risks(f.body, { ...about(f), calls, lost: (x) => own.has(x), given: (x) => !!x.inout }), was = now.get(f), is = { writes: r.writes, maps: r.changes, fails: r.fails, dirty: r.mem || r.maps || r.given };
+          if (Object.keys(is).some((k) => is[k] !== was[k])) { more = true; now.set(f, is); }
+        }
+      }
+      for (const f of all) done.set(f, now.get(f)); return done.get(fn);
+    };
+    return (e) => { const g = ownFn(e); return g ? of(g) : ALL; };
+  }
+
+  // The same code without the `try`s that can't fail: what's in them stands there on its own. `fails(body)`: can it?
+  // Expressions stay the very same objects.
+  function withoutTries(s, fails) {
+    let changed = false;
+    const block = (b) => ({ ...b, stmts: b.stmts.flatMap((x) => {
+      if (x.kind === 'ExprStmt' && x.expr.kind === 'Try' && !fails(x.expr.body)) { changed = true; return block(x.expr.body).stmts; }
+      return [stmt(x)];
+    }) });
+    const cond = (e) => { const c = { ...e, then: block(e.then) }; if (e.else) c.else = e.else.kind === 'If' ? cond(e.else) : block(e.else); return c; };
+    const stmt = (x) => {
+      const was = changed; changed = false; let y = x;
+      if (x.kind === 'For' || x.kind === 'While') y = { ...x, body: block(x.body) };
+      else if (x.kind === 'ExprStmt' && x.expr.kind === 'If') y = { ...x, expr: cond(x.expr) };
+      else if (x.kind === 'ExprStmt' && x.expr.kind === 'Block') y = { ...x, expr: block(x.expr) };
+      else if (x.kind === 'ExprStmt' && x.expr.kind === 'Try') y = { ...x, expr: { ...x.expr, body: block(x.expr.body) } };
+      if (!changed) y = x; changed = changed || was; return y;
+    };
+    return stmt(s);
+  }
+  Object.assign(V, { ownLists, lostLists, risks, callDeeds, withoutTries });
+})(globalThis.Sprout = globalThis.Sprout || {});

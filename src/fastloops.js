@@ -22,7 +22,7 @@
     return true;
   }
   const CONTRACT = new Set(['invariants', 'decreases', 'clause']);   // these only read, and a forall in one has a variable of its own
-  const NESTED = new Set(['Try', 'Lambda', 'Match', 'Arena', 'Unsafe', 'Sync', 'Race', 'Spawn', 'Ref', 'Fn']);
+  const NESTED = new Set(['Lambda', 'Match', 'Arena', 'Unsafe', 'Sync', 'Race', 'Spawn', 'Ref', 'Fn']);
 
   // Work out the smallest and largest value every array index in a loop nest can take, from values
   // that don't change while it runs. One test before the loop then picks an unchecked copy or the
@@ -32,19 +32,52 @@
   //   plain(type)  an element of this type can be written without anything else to do (no reference counts)
   //   flat         structs are plain values: literals and `a[i].x = ...` are fine
   //   fixed(rec)   this variable's value can be read before the loop (default: yes)
+  //   within(e, steady)   ends for the index of e that can't be worked out here (places.js)
+  //   risks(owner, node, sure)   what a failure in node has to put back (undo.js); sure(e): e can't fail. Without this, no `try`
+  //                may be in the nest. With it, the unchecked copy leaves out every `try` that can't fail once its indexes are tested
   // Returns null, or:
   //   known    [{ n: index node, lo(w), hi(w) }]: functions that work out the ends with the emitter w
   //   arrays   every array indexed by name that is the same array throughout; writes: which arrays are written
   //   covers   every write goes to an element of one of `writes`, so recording those arrays can undo the nest
   //   rounds   the range loops that every round goes through, one inside the other: [{ lo, hi }] as above
   //            (at most this many rounds; null when it isn't known, or something could leave early)
+  //   s        the nest for the unchecked copy
   //   finish(w)  what the counting loops need tested; returns the ones that always move
   //   nsw      (filled in as the ends are worked out) operations that can't overflow in the unchecked copy
   // w has: start(rec), the variable's value now; len(rec); op(o, a, b), exact or the test fails, where
   // o is + - * or 'min' or 'max';
   // atLeast0(v), atLeast1(v). Values are whatever the backend uses, except that constants are strings.
-  function planFast(s, o) {
-    const NO = {}, assigned = new Set(), sets = new Map(), whiles = [], counters = new Map(), loops = new Map(), lets = new Map(), acc = [], writes = new Set();
+  // The loops directly inside s, and the variables made between the two.
+  function directly(s) {
+    const loops = [], recs = new Set(), add = (r) => { if (r) recs.add(r); };
+    (function look(n) {
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(look); return; }
+      if (n.kind === 'For' || n.kind === 'While') { if (n !== s) { loops.push(n); return; } }
+      if (n.kind === 'For' || n.kind === 'Let' || n.bind) add(n.rec);
+      if (n.kind === 'Match') n.arms.forEach((a) => (a.pat.recs || []).forEach(add));
+      for (const k in n) if (!SKIP.has(k) && !CONTRACT.has(k)) look(n[k]);
+    })(s);
+    return { loops, recs };
+  }
+  // A loop that gives its lists other names every round (`let t = prev; prev = cur; cur = t`) can promise nothing about them,
+  // but the loops inside it can. Where those know more of their own indexes, there's no plan for the loop around them.
+  function planFast(s, o) { return choose(s, o).plan; }
+  function choose(s, o) {
+    const p = bare(s, o), { loops, recs } = directly(s), count = p ? p.known.length : 0; if (!loops.length) return { plan: p, count };
+    const o2 = { ...o, fixed: (rec) => recs.has(rec) || !o.fixed || o.fixed(rec) }, inside = new Set();
+    let theirs = 0; for (const t of loops) { theirs += choose(t, o2).count; walk(t, (n) => inside.add(n)); }
+    return !p || p.known.filter((k) => inside.has(k.n)).length < theirs ? { plan: null, count: theirs } : { plan: p, count };
+  }
+  function bare(s, o) {
+    const p = plan(s, o); if (!p || !p.tries) return p;
+    const known = new Set(p.known.map((k) => k.n)), sure = (e) => known.has(e), t = V.withoutTries(s, (body) => o.risks(null, body, sure).fails), q = t === s ? p : plan(t, o); if (!q) return null;
+    const still = new Set(q.known.map((k) => k.n)); for (const n of known) if (!still.has(n)) return null;
+    let undoes = false; walk(q.s, (n) => { if (n.kind === 'Try') { const r = o.risks(n, n.body, sure); if (r.mem || r.maps) undoes = true; } });
+    return undoes ? null : q;
+  }
+  function plan(s, o) {
+    let tries = 0; const NO = {}, assigned = new Set(), sets = new Map(), whiles = [], counters = new Map(), loops = new Map(), lets = new Map(), acc = [], writes = new Set();
     let size = 0, logs = true;
     const scan = (n) => {
       if (!n || typeof n !== 'object') return;
@@ -70,6 +103,7 @@
         }
         case 'Index': if (n.obj.kind === 'Ident' && n.obj.ty && n.obj.ty.k === 'arr') acc.push(n); break;
         case 'While': whiles.push(n); break;
+        case 'Try': if (!o.risks) throw NO; tries++; break;
         default: if (NESTED.has(n.kind)) throw NO;
       }
       for (const k in n) if (!SKIP.has(k) && !CONTRACT.has(k)) scan(n[k]);
@@ -208,7 +242,8 @@
       }
       return null;
     }
-    const known = acc.map((n) => ({ n, r: steady(n.obj.rec) ? range(n.idx, around.get(n) || null) : null })).filter((x) => x.r).map(({ n, r }) => ({ n, lo: r.lo, hi: r.hi }));
+    const firm = (rec, len) => steady(rec) && !!rec.type && rec.type.k === (len ? 'arr' : 'int');
+    const known = acc.map((n) => ({ n, r: steady(n.obj.rec) ? range(n.idx, around.get(n) || null) || (o.within ? o.within(n, firm) : null) : null })).filter((x) => x.r).map(({ n, r }) => ({ n, lo: once(r.lo), hi: once(r.hi) }));
     let rounds = [], leaves = false;
     walk(s, (n) => { if (['Break', 'Continue', 'Return', 'Fail'].includes(n.kind)) leaves = true; });
     for (let at = s; at && rounds;) {
@@ -217,7 +252,7 @@
       at = at.body.stmts.find((x) => x.kind === 'For' || x.kind === 'While');
     }
     return {
-      covers: logs && [...writes].every(steady), rounds: leaves ? null : rounds,
+      s, tries, covers: logs && [...writes].every(steady), rounds: leaves ? null : rounds,
       known, nsw, logs, steady, writes: [...writes].filter(steady), wrote: writes.size > 0 || !logs, arrays: [...new Set(acc.map((n) => n.obj.rec).filter(steady))],
       finish(w) {
         const moving = new Set();

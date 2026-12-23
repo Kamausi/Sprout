@@ -483,10 +483,10 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           // same order as $set: a plain `=` evaluates its value first, `+=` reads the element first
           const v = fresh('v');
           if (s.op === '=') emit(`const ${v} = ${rhs(null)};`);
-          emit(`if (!(${i} >= 0 && ${i} < ${a}.length)) throw $FAIL;`);
+          emit(V.mustHold ? `${held(t, '$ia')}(${a}, ${i});` : `if (!(${i} >= 0 && ${i} < ${a}.length)) throw $FAIL;`);
           if (s.op !== '=') {
             emit(`const ${v} = ${rhs(`${a}[${i}]`)};`);
-            if (!readOnly(s.value)) emit(`if (!(${i} < ${a}.length)) throw $FAIL;`);   // the value's code may have popped it
+            if (!readOnly(s.value)) emit(V.mustHold ? `${held(t, '$ia')}(${a}, ${i});` : `if (!(${i} < ${a}.length)) throw $FAIL;`);   // the value's code may have popped it
           }
           emit(`if ($D && ${a}.$tx !== $TX) $lg(${a}, ${i});`);
           emit(`${a}[${i}] = ${v};`);
@@ -628,7 +628,9 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     const mapped = (e) => !!(e.obj && e.obj.ty && e.obj.ty.k === 'map' && e.idx.ty && e.idx.ty.k === 'str');
     // `xs[i] or d`, `if m[k]`: one test on a typed array or map instead of an exception. Reading the array
     // and the index may fail too (`xs[ys[i]]`, `xs[i % n]`), and that's the same failure.
-    const direct = (e) => e.kind === 'Index' && (dense(e) || mapped(e)) && readOnly(e.obj) && readOnly(e.idx);
+    const direct = (e) => !V.mustHold && e.kind === 'Index' && (dense(e) || mapped(e)) && readOnly(e.obj) && readOnly(e.idx);
+    // For tests/places_fuzz.js, which looks whether what places.js says about e holds: gives what to call instead of f
+    const held = (e, f) => (V.mustHold ? V.mustHold(e, f) : f);
     const sure = (e) => {   // can't fail
       switch (e.kind) {
         case 'Ident': case 'Num': case 'Str': case 'Bool': return true;
@@ -680,7 +682,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           }
           const [a, b] = each([e.l, e.r], expr);
           const P = specMode ? '$s' : '$i', at = specMode ? '' : `, ${e.line}`;
-          if (e.idiv) return e.op === '/' ? `${P}div(${a}, ${b}${at})` : `$imod(${a}, ${b})`;
+          if (e.idiv) return e.op === '/' ? `${held(e, P + 'div')}(${a}, ${b}${at})` : `${held(e, '$imod')}(${a}, ${b})`;
           if (isInt(e.l) && isInt(e.r)) {
             if (e.op === '+') return `${P}add(${a}, ${b}${at})`;
             if (e.op === '-') return `${P}sub(${a}, ${b}${at})`;
@@ -701,7 +703,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           }
           return `(${a} ${e.op} ${b})`;
         }
-        case 'Index': return `${dense(e) ? '$ia' : mapped(e) ? '$im' : '$idx'}(${each([e.obj, e.idx], expr).join(', ')})`;
+        case 'Index': return `${held(e, dense(e) ? '$ia' : mapped(e) ? '$im' : '$idx')}(${each([e.obj, e.idx], expr).join(', ')})`;
         case 'Quant': {
           const v = declare(e.rec), lo = fresh('lo'), hi = fresh('hi');
           const body = expr(e.body);
@@ -736,7 +738,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             if (n === 'embed_bytes') return `$b64(${JSON.stringify(e.embedded)})`;
             if (n === 'push') return `$b.push(${each(e.args, (a, i) => (i ? cpVal(a) : expr(a))).join(', ')})`;
             if (suspends(ft)) return `(await $b.${n}($t, ${callArgs(e).join(', ')}))`;
-            return `$b.${n}(${callArgs(e).join(', ')})`;
+            return `${held(e, `$b.${n}`)}(${callArgs(e).join(', ')})`;
           }
           const callee = expr(e.callee);
           const args = callArgs(e);

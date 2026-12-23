@@ -309,7 +309,9 @@
     const strs = new Map();
     const texts = new Map(); let textEnd = HEAP0;   // the text in the program -> where it lies
     const textAt = (s) => { if (!texts.has(s)) { texts.set(s, { at: textEnd, bytes: V.wasmText.constant(s) }); textEnd += texts.get(s).bytes.length; } return texts.get(s).at; };
-    const env = { TOf, R: V.ranges(prog), simd: opts.simd !== false && hasSimd(), anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
+    // what's known about a function's code: places that are always there (places.js), and what a failure has to put back (undo.js)
+    const known = new Map(), about = (g) => { if (!known.has(g)) known.set(g, { sure: (e) => V.places(prog, g).sure.has(e), maps: TOf(g).text }); return known.get(g); };
+    const env = { TOf, about, deeds: V.callDeeds(about), R: V.ranges(prog), simd: opts.simd !== false && hasSimd(), anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
     const helperTypes = {
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], newzero: [[I32, I32], [I32]], refill: [[I32, I32, I32], []], log64: [[I32], []], log32: [[I32], []],
       unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], hold: [[I32, I32], [I32]], top: [[], [I32]], guard: [[], []],
@@ -624,79 +626,6 @@
   const usesAny = (n, recs) => !!n && typeof n === 'object' && (Array.isArray(n) ? n.some(x => usesAny(x, recs))
     : (n.kind === 'Ident' && recs.has(n.rec)) || Object.keys(n).some(k => !NOT_CODE.has(k) && usesAny(n[k], recs)));
 
-  // What a failure context has to undo: walk its body in the order it runs (loop bodies twice) and
-  // note every write that something later in the context could fail after.
-  function risks(node, T) {
-    const r = { mem: false, locals: new Set(), js: false };   // js: it changes a map, so JavaScript's undo log must cover it
-    let mem = false; const locals = new Set(); let handled = 0;
-    const failPoint = () => { if (handled) return; if (mem) r.mem = true; locals.forEach(x => r.locals.add(x)); };
-    const rootRec = (e) => e.kind === 'Ident' ? e.rec : e.kind === 'Field' ? rootRec(e.obj) : null;
-    const memRoot = (e) => e.kind === 'Index' || (e.kind === 'Ident' && e.rec.byRef) || (e.kind === 'Field' && memRoot(e.obj));
-    const wrote = (t) => { if (memRoot(t)) mem = true; else locals.add(rootRec(t)); };
-    const inner = (fn) => { handled++; try { fn(); } finally { handled--; } };
-    const ex = (e) => {
-      if (!e || typeof e !== 'object') return;
-      switch (e.kind) {
-        case 'Index': ex(e.obj); ex(e.idx); failPoint(); return;
-        case 'Bin': ex(e.l); ex(e.r); if (e.idiv && !(e.r.kind === 'Num' && e.r.value !== 0)) failPoint(); return;
-        case 'Call': {
-          e.args.forEach(a => { if (a.kind === 'Ref') { ex(a.e); } else ex(a); });
-          const c = e.callee;
-          if (c.builtin) {
-            if (c.name === 'push' || c.name === 'sort') mem = true;
-            if (c.name === 'pop') { failPoint(); mem = true; }
-            if (c.name === 'remove') { if (T.text) mem = true; else r.js = true; }
-            if (c.name === 'slice' || (SCALLS[c.name] && SCALLS[c.name][3])) failPoint();
-            return;
-          }
-          const g = crec(c) && crec(c).fn;
-          e.args.forEach(a => { if (a.kind === 'Ref') wrote(a.e); });
-          if (g && g.wasmInfo ? g.wasmInfo.mutates : true) mem = true;
-          if (g && g.wasmInfo && g.wasmInfo.maps) r.js = true;
-          if (g && g.sig.effects.includes('fails')) failPoint();
-          return;
-        }
-        case 'If':
-          if (e.bind || e.condFails) inner(() => ex(e.cond)); else ex(e.cond);
-          blk(e.then); if (e.else) blk(e.else); return;
-        case 'Try': inner(() => blk(e.body)); blk(e.else); return;
-        case 'Or': inner(() => ex(e.l)); ex(e.r); return;
-        case 'Block': blk(e); return;
-        case 'Unary': ex(e.e); return;
-        case 'Field': ex(e.obj); return;
-        case 'StructLit': e.fields.forEach(f => ex(f.value)); return;
-        case 'EnumLit': e.args.forEach(ex); return;
-        case 'Match': ex(e.subj); e.arms.forEach(a => { if (a.body.kind === 'Block') blk(a.body); else ex(a.body); }); return;
-        case 'Array': e.items.forEach(ex); return;
-      }
-    };
-    const st = (s) => {
-      switch (s.kind) {
-        case 'Let': ex(s.value); return;
-        case 'Assign': {
-          const t = s.target;
-          if (t.kind === 'Index') { ex(t.obj); ex(t.idx); } else if (t.kind === 'Field') ex(t.obj);
-          ex(s.value);
-          if (t.kind === 'Index' && t.obj.ty && t.obj.ty.k === 'map') { if (s.op !== '=') failPoint(); if (T.text) mem = true; else r.js = true; return; }   // `m[k] += 1` fails when k isn't there
-          if (t.kind === 'Index' || (t.kind === 'Field' && memRoot(t))) failPoint();
-          wrote(t); return;
-        }
-        case 'Return': ex(s.value); return;
-        case 'Fail': failPoint(); return;
-        case 'Assert': return;
-        case 'While': for (let k = 0; k < 2; k++) { ex(s.cond); blk(s.body); } return;
-        case 'For':
-          if (s.iter.kind === 'Range') { ex(s.iter.lo); ex(s.iter.hi); } else ex(s.iter);
-          if (T.text && s.iter.ty && s.iter.ty.k === 'map') mem = true;   // the map knows it's being walked
-          blk(s.body); blk(s.body); return;
-        case 'ExprStmt': ex(s.expr); return;
-      }
-    };
-    const blk = (b) => b && b.stmts.forEach(st);
-    if (node.kind === 'Block') blk(node); else ex(node);
-    return r;
-  }
-
   // Can calls to g be replaced by its body? Only for a short one with no loops, contracts to check, inout
   // parameters or failures it handles itself.
   const SMALL = 48, NOT_SMALL = new Set(['While', 'For', 'Try', 'Or', 'Old', 'Quant', 'Match', 'Assert', 'Ref', 'Str']);
@@ -783,6 +712,15 @@
     const popTo = (ls) => { for (let i = ls.length - 1; i >= 0; i--) set(ls[i]); };
     const pushFrom = (ls) => ls.forEach(get);
 
+    const whose = () => (placed.length ? placed[placed.length - 1].fn : f);      // the function whose code is being written out: f, or one that's put in place of its call
+    const surely = (e) => env.about(whose()).sure(e);                             // this index, division or pop can't fail
+    // What a failure in `node` has to put back: `owner` is the `try`, `or` or `if` that takes over then
+    function risks(owner, node, sure = nest && ((e) => nest.ok.has(e))) {
+      const g = whose(), own = V.ownLists(g), lost = V.lostLists(g).get(owner);
+      return V.risks(node, { ...env.about(g), sure: (e) => surely(e) || !!(sure && sure(e)), calls: env.deeds, lost: (r) => !!lost && own.has(r) && lost.has(own.get(r)) });
+    }
+    // Writes to a list that only this function can see, and that no open `try` of its own has to put back, need no log.
+    const open = [], quiet = (rec) => { const g = whose(), at = !!rec && V.ownLists(g).get(rec); return !!at && open.every((c) => c.fn !== g || !c.mem || (!!c.lost && c.lost.has(at))); };
     // A call's type comes from the callee (a recursive call can be typed 'any' before the checker
     // has seen the function's end).
     const tyOf = (e) => e.wasmTy || (e.kind === 'Call' && !e.callee.builtin && crec(e.callee) && crec(e.callee).fn ? crec(e.callee).fn.sig.ret : e.ty);
@@ -809,9 +747,11 @@
     };
     const arrStride = (t) => t.of.k === 'bool' ? 1 : T.flat(t.of).length * 8;
     // element address of a[i]: fails when i is out of range
-    const elemAddr = (arrLocal, idxLocal, stride, a) => {
-      get(idxLocal); get(arrLocal); op(0x28, 2, 0, 0xad, 0x54);   // i <u len
-      op(0x45, 0x04, EMPTY); labels.push(null); failNow(); end();
+    const elemAddr = (arrLocal, idxLocal, stride, a, sure) => {
+      if (!sure) {
+        get(idxLocal); get(arrLocal); op(0x28, 2, 0, 0xad, 0x54);   // i <u len
+        op(0x45, 0x04, EMPTY); labels.push(null); failNow(); end();
+      }
       get(arrLocal); op(0x28, 2, 8); get(idxLocal); op(0xa7, 0x41, ...sleb(stride), 0x6c, 0x6a); set(a);
     };
     // Ints held in locals and memory are within 2^53, so a few steps of arithmetic can't leave 64 bits: an
@@ -838,8 +778,8 @@
     // before the access, keeps the address right even if the array moved since. ----
     function place(e) {
       if (e.kind === 'Index' && packed(e.obj)) {
-        const rec = e.obj.rec, hd = nest && nest.arrays.get(rec), sure = nest && nest.ok.has(e), il = newLocal(I64), addr = newLocal(I32);
-        if (sure) expr(e.idx); else exact(e.idx); set(il);
+        const rec = e.obj.rec, hd = nest && nest.arrays.get(rec), tested = !!nest && nest.ok.has(e), sure = tested || surely(e), il = newLocal(I64), addr = newLocal(I32);
+        if (tested) expr(e.idx); else exact(e.idx); set(il);
         return { flag: { addr, il }, base: { addr, resolve() {
           if (!sure) { get(il); get(flagLen(rec)); op(0x54, 0x45, 0x04, EMPTY); labels.push(null); failNow(); end(); }
           if (hd) get(hd.data); else { get(recSlot(rec).locals[0]); op(0x28, 2, 8); } get(il); op(0x42, 3, 0x88, 0xa7, 0x6a); set(addr);
@@ -855,20 +795,20 @@
       }
       if (e.kind === 'Field') {
         const p = place(e.obj), [a, b] = T.fieldRange(e.obj.ty, e.name);
-        return p.locals ? { locals: p.locals.slice(a, b), leaves: p.leaves.slice(a, b) } : { base: p.base, off: p.off + 8 * a, leaves: p.leaves.slice(a, b) };
+        return p.locals ? { locals: p.locals.slice(a, b), leaves: p.leaves.slice(a, b) } : { base: p.base, off: p.off + 8 * a, leaves: p.leaves.slice(a, b), quiet: p.quiet };
       }
       if (e.kind === 'Index') {
-        const hd = e.obj.kind === 'Ident' && nest && nest.arrays.get(e.obj.rec);
+        const hd = e.obj.kind === 'Ident' && nest && nest.arrays.get(e.obj.rec), tested = !!nest && nest.ok.has(e), sure = tested || surely(e), still = e.obj.kind === 'Ident' && quiet(e.obj.rec);
         if (hd) {   // the array stays where it is for the whole nest
-          const il = newLocal(I64), addr = newLocal(I32), stride = arrStride(e.obj.ty), sure = nest.ok.has(e); if (sure) expr(e.idx); else exact(e.idx); set(il);
+          const il = newLocal(I64), addr = newLocal(I32), stride = arrStride(e.obj.ty); if (tested) expr(e.idx); else exact(e.idx); set(il);
           return { base: { addr, resolve() {
             if (!sure) { get(il); get(hd.len); op(0x54, 0x45, 0x04, EMPTY); labels.push(null); failNow(); end(); }
             get(hd.data); get(il); op(0xa7, 0x41, ...sleb(stride), 0x6c, 0x6a); set(addr);
-          } }, off: 0, leaves: elemLeaves(e.obj.ty) };
+          } }, off: 0, leaves: elemLeaves(e.obj.ty), quiet: still };
         }
         const al = newLocal(I32), il = newLocal(I64), addr = newLocal(I32), stride = arrStride(e.obj.ty);
         expr(e.obj); set(al); exact(e.idx); set(il);
-        return { base: { addr, resolve() { elemAddr(al, il, stride, addr); } }, off: 0, leaves: elemLeaves(e.obj.ty) };
+        return { base: { addr, resolve() { elemAddr(al, il, stride, addr, sure); } }, off: 0, leaves: elemLeaves(e.obj.ty), quiet: still };
       }
       throw new Error('wasm: place ' + e.kind);
     }
@@ -885,7 +825,7 @@
         const { addr, il } = p.flag, k = newLocal(I32); get(il); op(0xa7, 0x41, 7, 0x71); set(k);
         get(addr); get(addr); op(0x2d, 0, 0); op(0x41, ...sleb(-2)); get(k); op(0x77, 0x71); get(vals[0]); get(k); op(0x74, 0x72, 0x3a, 0, 0); return;
       }
-      p.leaves.forEach((l, i) => storeLeaf(p.base.addr, p.off + 8 * i, l.k, vals[i], !(nest && nest.noLog)));
+      p.leaves.forEach((l, i) => storeLeaf(p.base.addr, p.off + 8 * i, l.k, vals[i], !(nest && nest.noLog) && !p.quiet));
     };
     const memPlace = (addr, leaves) => ({ base: { addr }, off: 0, leaves });
     const isPlace = (e) => e.kind === 'Ident' || e.kind === 'Index' || (e.kind === 'Field' && isPlace(e.obj));
@@ -990,7 +930,7 @@
           const mark = {};
           block(ts, 'done');
           block([], mark);
-          context(e.l, mark, () => { as(e.l, ts); }, () => op(0x0c, ...uleb(depthTo('done'))));
+          context(e, e.l, mark, () => { as(e.l, ts); }, () => op(0x0c, ...uleb(depthTo('done'))));
           as(e.r, ts); end(); return;
         }
       }
@@ -999,8 +939,8 @@
     // A failure context: `run` emits the body (its failures branch to `failLabel`, a block the caller
     // opened); `ok` emits the success exit (a br out). Writes the body might need undone are undone
     // when it fails, before the code after failLabel's block runs.
-    function context(node, failLabel, run, ok) {
-      const r = risks(node, T);
+    function context(owner, node, failLabel, run, ok) {
+      const r = risks(owner, node), js = r.maps;      // js: it changes a map that JavaScript keeps, so JavaScript's undo log must cover it
       const saved = [...r.locals].filter(rec => rec && slot.has(rec) && slot.get(rec).locals).flatMap(rec => slot.get(rec).locals);
       const copies = saved.map(l => { const c = newLocal(localType(l)); get(l); set(c); return c; });
       let mark = null, jmark = null;
@@ -1012,14 +952,15 @@
         op(0x41, 0, 0x41, 0, 0x36, 2, HELD_LEN);
         gget(G_D); op(0x41, 1, 0x6a); gset(G_D); outerMarks[memDepth++] = [om, on];
       }
-      if (r.js) { jmark = newLocal(F64); call(IMP.tx_enter); set(jmark); jsDepth++; }
-      failAt.set(failLabel, loopCtx.length); fails.push(failLabel); try { run(); } finally { fails.pop(); if (r.js) jsDepth--; }
-      if (r.js) call(IMP.tx_ok);
+      if (js) { jmark = newLocal(F64); call(IMP.tx_enter); set(jmark); jsDepth++; }
+      const g = whose(); open.push({ fn: g, mem: r.mem, lost: V.lostLists(g).get(owner) });
+      failAt.set(failLabel, loopCtx.length); fails.push(failLabel); try { run(); } finally { fails.pop(); open.pop(); if (js) jsDepth--; }
+      if (js) call(IMP.tx_ok);
       if (r.mem) { memOk(memDepth - 1); memDepth--; }
       ok();
       end();   // closes failLabel's block: the failure path continues here
       if (r.mem) { get(mark); call(H.unwind); gget(G_D); op(0x41, 1, 0x6b); gset(G_D); markBack(memDepth); }
-      if (r.js) { get(jmark); call(IMP.tx_undo); }
+      if (js) { get(jmark); call(IMP.tx_undo); }
       saved.forEach((l, i) => { get(copies[i]); set(l); });
     }
     const ptypes = f.params.flatMap(p => T.tys(p.type));
@@ -1281,7 +1222,7 @@
       if (c === null) {
         const a = newLocal(I64), b = newLocal(I64), l = () => get(a), r = () => get(b), [from, to] = env.R.of(e.r);
         expr(e.l); set(a); expr(e.r); set(b);
-        if (from <= 0 && to >= 0) { r(); op(0x50, 0x04, EMPTY); labels.push(null); failNow(); end(); }
+        if (from <= 0 && to >= 0 && !surely(e)) { r(); op(0x50, 0x04, EMPTY); labels.push(null); failNow(); end(); }
         if (lo >= 0 && top < W && from >= 0 && to < W) { half(l, r); return; }
         if (hi < 0 || to < 0) { l(); r(); op(DIV); return; }
         l(); r(); op(0x84); n(32); op(0x88, 0x50, 0x04, I64); labels.push(null); half(l, r); op(0x05); l(); r(); op(DIV); end(); return;
@@ -1387,7 +1328,7 @@
           const p = newLocal(I32), quick = leaves.length <= 3;
           if (quick) {   // there's room, and the list is newer than the last thing a failure could undo
             const len = newLocal(I32);
-            get(a); op(0x28, 2, 0); tee(len); get(a); op(0x28, 2, 4, 0x49); get(a); gget(G_NEW); op(0x4f, 0x71, 0x04, EMPTY); labels.push(null);
+            get(a); op(0x28, 2, 0); tee(len); get(a); op(0x28, 2, 4, 0x49); if (!(args[0].kind === 'Ident' && quiet(args[0].rec))) { get(a); gget(G_NEW); op(0x4f, 0x71); } op(0x04, EMPTY); labels.push(null);
             get(a); get(len); op(0x41, 1, 0x6a, 0x36, 2, 0);
             get(a); op(0x28, 2, 8); get(len); op(0x41, ...sleb(stride), 0x6c, 0x6a); set(p);
             leaves.forEach((l, k) => storeLeaf(p, 8 * k, l.k, vals[k], false)); op(0x05);
@@ -1414,8 +1355,8 @@
           const at = args[0].ty, stride = arrStride(at);
           const a = newLocal(I32), len = newLocal(I32), p = newLocal(I32);
           expr(args[0]); set(a);
-          get(a); op(0x28, 2, 0); tee(len); op(0x45, 0x04, EMPTY); labels.push(null); failNow(); end();
-          get(a); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(a); call(H.log32); end();
+          get(a); op(0x28, 2, 0); if (surely(e)) set(len); else { tee(len); op(0x45, 0x04, EMPTY); labels.push(null); failNow(); end(); }
+          if (!(args[0].kind === 'Ident' && quiet(args[0].rec))) { get(a); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(a); call(H.log32); end(); }
           get(a); get(len); op(0x41, 1, 0x6b); tee(len); op(0x36, 2, 0);
           get(a); op(0x28, 2, 8); get(len); op(0x41, ...sleb(stride), 0x6c, 0x6a); set(p);
           readPlace(memPlace(p, elemLeaves(at))); return;
@@ -1477,7 +1418,7 @@
         block(ts, 'end');
         block([], mark);
         const rs = recSlot(e.rec);
-        context(e.cond, mark, () => { as(e.cond, T.tys(e.rec.type)); popTo(rs.locals); }, () => {
+        context(e, e.cond, mark, () => { as(e.cond, T.tys(e.rec.type)); popTo(rs.locals); }, () => {
           if (valued) valueBlockBody(e.then, ts); else stmts(e.then);
           op(0x0c, ...uleb(depthTo('end')));
         });
@@ -1494,7 +1435,7 @@
         const c = newLocal(I32), mark = {}, out = {};
         op(0x41, 0); set(c);
         block([], out); block([], mark);
-        context(e.cond, mark, () => { expr(e.cond); set(c); }, () => op(0x0c, ...uleb(depthTo(out))));
+        context(e, e.cond, mark, () => { expr(e.cond); set(c); }, () => op(0x0c, ...uleb(depthTo(out))));
         end(); get(c);
       } else expr(e.cond);
       op(0x04, ...bt(ts)); labels.push(null);
@@ -1507,7 +1448,7 @@
       const mark = {};
       block(valued ? ts : [], 'done');
       block([], mark);
-      context(e.body, mark, () => { if (valued) valueBlockBody(e.body, ts); else stmts(e.body); }, () => op(0x0c, ...uleb(depthTo('done'))));
+      context(e, e.body, mark, () => { if (valued) valueBlockBody(e.body, ts); else stmts(e.body); }, () => op(0x0c, ...uleb(depthTo('done'))));
       if (valued) valueBlockBody(e.else, ts); else stmts(e.else);
       end();
     }
@@ -1636,7 +1577,7 @@
     const NONE = new Set();
     function checkedOnce(s) {
       if (nest || bopts.noFast) return false;
-      const plan = V.planFast(s, { plain: () => true, flat: true, fixed: (rec) => !!rec.wasmConst || (!rec.byRef && slot.has(rec) && !!slot.get(rec).locals) });
+      const plan = V.planFast(s, { plain: () => true, flat: true, risks, within: V.places(env.prog, whose()).within, fixed: (rec) => !!rec.wasmConst || (!rec.byRef && slot.has(rec) && !!slot.get(rec).locals) });
       if (!plan) return false;
       const arrays = new Map(), at = (rec) => {
         if (!arrays.has(rec)) {
@@ -1649,15 +1590,15 @@
       V.laneWalk(s, (n) => { if (n.kind === 'For' && T.isArr(n.iter.ty) && n.iter.kind === 'Ident' && plan.steady(n.iter.rec)) at(n.iter.rec); });
       if (!arrays.size) return false;
       const slow = { arrays, ok: NONE, nsw: NONE, moving: NONE, noLog: false };
-      const emitWith = (info) => {
+      const emitWith = (info, code = s) => {
         const had = new Set(slot.keys()); nest = info;
-        try { stmt(s); } finally { nest = null; }
+        try { stmt(code); } finally { nest = null; }
         for (const rec of [...slot.keys()]) if (!had.has(rec)) slot.delete(rec);   // the other copy has its own
       };
       env.nests = (env.nests || 0) + 1;
-      const writes = plan.writes.filter((rec) => !rec.packed), wrote = plan.wrote && !(plan.covers && !writes.length);   // (a write to a packed list never has to be undone)
+      const writes = plan.writes.filter((rec) => !rec.packed && !quiet(rec)), wrote = plan.wrote && !(plan.covers && !writes.length);   // (a write to a packed list never has to be undone)
       const whole = wrote && plan.covers && plan.rounds;
-      if (!plan.known.length && !wrote) { emitWith(slow); return true; }
+      if (!plan.known.length && !wrote && plan.s === s) { emitWith(slow); return true; }
       const ok = newLocal(I32); op(0x41, 1); set(ok);
       const and = () => { get(ok); op(0x71); set(ok); };   // i32 on the stack: one more thing that must hold
       const seen = new Set(), need = (key, test) => { if (!seen.has(key)) { seen.add(key); test(); and(); } };
@@ -1697,7 +1638,7 @@
         and();
       }
       const pairs = new Map(), sure = new Set(plan.known.map((k) => k.n));   // loops that can do two rounds at once, if the lists they use are different ones
-      if (!bopts.noSimd && hasSimd()) V.laneWalk(s, (n) => {
+      if (!bopts.noSimd && hasSimd()) V.laneWalk(plan.s, (n) => {
         const p = n.kind === 'For' && V.planPairs(n, (rec) => !rec.byRef && !rec.inout && !rec.global && (T.isArr(rec.type) ? arrays.has(rec) && elemLeaves(rec.type).length === 1 : true));
         if (!p || !p.places.every((x) => x.nodes.every((y) => sure.has(y)))) return;
         let apart = null;
@@ -1709,7 +1650,7 @@
       if (whole) {
         writes.forEach(rec => { get(at(rec).data); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(slot.get(rec).locals[0]); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); end(); });
       }
-      emitWith({ arrays, ok: sure, nsw: plan.nsw, moving, noLog: true, pairs });
+      emitWith({ arrays, ok: sure, nsw: plan.nsw, moving, noLog: true, pairs }, plan.s);
       op(0x05); emitWith({ ...slow, second: true }); end();
       return true;
     }
