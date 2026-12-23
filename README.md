@@ -171,7 +171,7 @@ gpu.queue.writeBuffer(buffer, 0, Float32Array.from(world.positions.view()))
 | `examples/` | Example programs; `examples/verify/` are the contract examples, `examples/web/` a web page with a crowd in it |
 | `playground/` | `build.py` makes `index.html` from `template.html` and the sources |
 | [`docs/algorithms.md`](docs/algorithms.md) | The published methods Sprout uses, and the ones worth adding next |
-| `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript, Python, Blood and 16 more languages; `report.py` writes `docs/benchmarks.md` |
+| `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript, Python, Blood and 17 more languages; `report.py` writes `docs/benchmarks.md` |
 | `tools/` | Helpers for working on Sprout: compare a program across backends, time builds, check the playground |
 | `tests/` | `run.js` checks every example, every proof and the standard library; `std_property.js` runs the library on random input with every contract checked; `loops_fuzz.js` checks that no loop that would end is ever stopped; `fastloops_fuzz.js` checks the unchecked loop copies (native and WebAssembly) against JavaScript, `lanes_fuzz.js` its side-by-side float loops, `order_fuzz.js` the order things happen in, `contracts_fuzz.js` contracts checked as they run, `nested_fuzz.js` arrays inside structs, enums and other arrays, `fails_fuzz.js` failures that are caught and undone, `maps_fuzz.js` maps, `numbers_fuzz.js` ints mixed with floats, `floats.js` how floats print, `sort.js` long sorts, `page.js` web pages in a real browser; `prover_fuzz.js` looks for anything the prover claims that isn't true; `library.js` checks `rand`, `stats` and `matrix` against independent answers |
 
