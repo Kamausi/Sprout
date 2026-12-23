@@ -2238,6 +2238,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           return;
         }
         case 'Try': {
+          if (V.mustHold) emit(V.mustHold(e, ''));
           transaction(() => valueOf(e.body, target), () => valueOf(e.else, target), e.body);
           return;
         }
@@ -2306,6 +2307,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
       // `&place`: what leads to it is worked out in its turn, but which struct is there is looked up when all the others are
       // known, just as for an assignment: the function finds what they made of it
       const last = e.args.map((a, i) => a.kind === 'Ref' && e.args.slice(i + 1).some((b) => !sure(b) || stops(b)));
+      if (V.mustHold && last.some(Boolean)) e.args.forEach((a, i) => { last[i] = a.kind === 'Ref'; });      // (a tester looks at what's known about each: from left to right)
       if (!last.some(Boolean)) return values(e.args, (a, i) => typed(expr(a), i));
       const at = [], later = V.changedLater(e.args, prog.structs);
       const out = inOrder(e.args.map((a, i) => () => { if (last[i]) { at[i] = structAt(a.e); return 'null'; } const x = typed(expr(a), i); return later[i] ? `$cp(${x})` : x; }));
@@ -3629,6 +3631,182 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
   }
   Object.assign(V, { ownLists, lostLists, risks, callDeeds, withoutTries });
 })(globalThis.Sprout = globalThis.Sprout || {});
+// Variables that only look at what somebody else has. `let row = grid[i]` needs no reference of its own as long as nothing takes that row
+// out of the grid while `row` is still used: the grid has one. The same goes for what a `match` or a loop hands out, and for parameters,
+// which whoever makes the call has. For the native backend, which counts references.
+//
+// Goes through a function backwards and keeps which variables are used further on. Where something may let go of what one of those stands
+// for, that one needs a reference of its own after all.
+(function (V) {
+  'use strict';
+  const NOT = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee', 'stuck']);
+  const walk = (n, f) => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) walk(x, f); return; } if (n.kind) f(n); for (const k in n) if (!NOT.has(k)) walk(n[k], f); };
+  const ownFn = (e) => { const c = e.callee, r = c.builtin ? null : c.kind === 'Ident' ? c.rec : c.modRec; return r && r.kind === 'fn' && r.fn && r.fn.body ? r.fn : null; };
+  const effects = (c) => (Object.hasOwn(V.BUILTINS, c.name) ? V.BUILTINS[c.name][2] || [] : null);
+  // Code that may run at another moment than where it stands, or that this can't see
+  const ODD = new Set(['Lambda', 'Fn', 'Unsafe', 'Sync', 'Race', 'Rush', 'Branch', 'Spawn', 'Comptime']);
+  const ANY = '?';
+
+  // o:  counted(type)    are references to values of this type counted?
+  //     structs, enums   what they're made of
+  // Returns lent(fn): a Map from each variable of the function that needs no reference to the variables it's read out of, all the way up.
+  V.lentVars = function (o) {
+    const key = (t) => (!t || t.k === 'any' ? ANY : t.k === 'arr' || t.k === 'map' ? `${t.k}(${key(t.of)})` : t.name ? `${t.k} ${t.name}` : t.k);
+    // everything that can go when a value of this type goes: the types of what's in it, and its own
+    const insides = new Map(), inside = (type) => {
+      const k = key(type); if (insides.has(k)) return insides.get(k);
+      const s = new Set(), go = (t) => {
+        const x = key(t); if (x.includes(ANY)) s.add(ANY); if (x === ANY || !o.counted(t) || s.has(x)) return; s.add(x);
+        if (t.k === 'arr' || t.k === 'map') { if (t.k === 'map') s.add('str'); go(t.of); return; }
+        const d = t.k === 'struct' ? o.structs.get(t.name) : t.k === 'enum' ? o.enums.get(t.name) : null;
+        if (d) for (const f of d.fields || d.variants.flatMap((v) => v.fields)) go(f.type); else if (t.k === 'struct' || t.k === 'enum') s.add(ANY);
+      };
+      go(type); insides.set(k, s); return s;
+    };
+    const NONE = new Set(), ALL = new Set([ANY]);
+    // What this one step takes out of places that aren't variables of the function itself. (Not what a function it calls does.)
+    function takes(n) {
+      if (n.kind === 'Assign') { const g = n.target; return g.kind === 'Ident' ? (!g.rec || g.rec.global || g.rec.inout || g.rec.byRef ? inside(g.rec && g.rec.type) : NONE) : g.kind === 'Index' ? (g.obj.ty && g.obj.ty.k === 'bytes' ? NONE : inside(g.obj.ty && g.obj.ty.of)) : inside(g.ty); }
+      if (n.kind === 'Call' && n.callee.builtin) {
+        const t = n.args[0] && n.args[0].ty, fx = effects(n.callee), name = n.callee.name;
+        if (name === 'pop') return inside(t && t.of); if (name === 'remove') return new Set(['str', ...inside(t && t.of)]);
+        return !fx || fx.includes('suspends') || fx.includes('unsafe') || (fx.includes('mut') && name !== 'push' && name !== 'sort') ? ALL : NONE;
+      }
+      return (n.kind === 'Call' && !ownFn(n)) || ODD.has(n.kind) ? ALL : NONE;
+    }
+    // a list that only this function can see: nobody else misses what's taken out of it
+    const listOf = (n) => { const l = n.kind === 'Assign' ? (n.target.kind === 'Index' ? n.target.obj : null) : n.kind === 'Call' && n.callee.builtin && n.callee.name === 'pop' ? n.args[0] : null; return l && l.kind === 'Ident' ? l.rec : null; };
+    // the same for calling a function, with all that it calls
+    const calls = new Map();
+    function taken(fn) {
+      if (calls.has(fn)) return calls.get(fn);
+      const out = new Set(), seen = new Set([fn]), todo = [fn];
+      while (todo.length) {
+        const f = todo.pop(), own = V.ownLists(f);
+        walk(f.body, (n) => {
+          if (n.kind === 'Call') { const g = ownFn(n); if (g && !seen.has(g)) { seen.add(g); todo.push(g); } }
+          if (!own.has(listOf(n))) for (const x of takes(n)) out.add(x);
+        });
+      }
+      calls.set(fn, out); return out;
+    }
+
+    // The variables that a value is read out of, if it's read straight from a place: `a` for `a.b[i].c`. Null for anything else.
+    function from(e) {
+      if (e.kind === 'Ident') return e.rec && !e.rec.kind && !e.constPI && !e.constInt ? [e.rec] : null;
+      if (e.kind === 'Field') return e.modRec ? null : from(e.obj);
+      if (e.kind === 'Index') return e.obj.ty && (e.obj.ty.k === 'arr' || e.obj.ty.k === 'map') ? from(e.obj) : null;
+      if (e.kind === 'Str' || (e.kind === 'EnumLit' && !e.args.length)) return [];      // it's there as long as the program runs
+      if (e.kind === 'Or') { const a = from(e.l), r = e.r.kind === 'Block' && e.r.stmts.length === 1 && e.r.stmts[0].kind === 'ExprStmt' ? e.r.stmts[0].expr : e.r, b = a && from(r); return b && [...a, ...b]; }
+      return null;
+    }
+    // `for x in split(s, ",")` makes one text a round, and never a list of them
+    const pieces = (e) => e.kind === 'Call' && !!e.callee.builtin && e.callee.name === 'split';
+    // something new, or a piece of it: nobody else has it, and it's kept until the statement it's in is over
+    const isNew = (e) => ['Call', 'Array', 'StructLit', 'EnumLit'].includes(e.kind) || (((e.kind === 'Field' && !e.modRec) || (e.kind === 'Index' && !!e.obj.ty && (e.obj.ty.k === 'arr' || e.obj.ty.k === 'map'))) && isNew(e.obj));
+
+    const known = new Map();
+    function lent(fn) {
+      if (known.has(fn)) return known.get(fn);
+      const out = new Map(); known.set(fn, out);
+      let odd = false; walk(fn.body, (n) => { if (ODD.has(n.kind)) odd = true; }); if (odd) return out;
+      const own = V.ownLists(fn), root = (e) => { while (e.kind === 'Field' && !e.modRec) e = e.obj; return e.kind === 'Ident' ? e.rec : null; };
+      const written = new Set(); walk(fn.body, (n) => { if (n.kind === 'Assign') written.add(root(n.target)); if (n.kind === 'Ref') written.add(root(n.e)); });
+
+      // ---- which ones it could be ----
+      const may = new Map();      // variable -> { key, up: what it's read out of, all the way up, copy: it must not see changes to the struct }
+      const offer = (rec, up) => {
+        const same = !!rec && (!!rec.inout || !!rec.byRef); if (!rec || !up || rec.global || rec.packed || !rec.type || !o.counted(rec.type) || key(rec.type).includes(ANY) || (written.has(rec) && !same)) return;
+        const all = new Set(); for (const r of up) { all.add(r); if (may.has(r)) for (const x of may.get(r).up) all.add(x); }
+        may.set(rec, { key: key(rec.type), up: all, copy: !same && rec.type.k === 'struct' });
+      };
+      for (const p of fn.params) offer(p.rec, []);
+      walk(fn.body, (n) => {
+        if (n.kind === 'Let') offer(n.rec, from(n.value));
+        else if (n.kind === 'If' && n.bind) offer(n.rec, from(n.cond));
+        else if (n.kind === 'For' && n.iter.ty && (n.iter.ty.k === 'arr' || n.iter.ty.k === 'map') && !pieces(n.iter)) offer(n.rec, from(n.iter) || (isNew(n.iter) ? [] : null));      // (the loop itself keeps the list)
+        else if (n.kind === 'Match') { const up = from(n.subj) || (isNew(n.subj) ? [] : null); for (const a of n.arms) for (const r of (a.pat && a.pat.recs) || []) offer(r, up); }
+      });
+      if (!may.size) return out;
+
+      // ---- backwards ----
+      // live: which of them are used further on. later: the same for whoever deals with a failure here. loops: for a `break` or `continue`.
+      let live = new Set(); const later = [], loops = [], needs = new Set(), or = (a, b) => { const s = new Set(a); for (const x of b) s.add(x); return s; };
+      const uses = (n) => { const s = new Set(); walk(n, (x) => { if (x.kind === 'Ident' && may.has(x.rec)) s.add(x.rec); }); return s; };
+      // Something lets go of values of these types (types), of what the variable `rec` had, or changes a struct (n). list: only out of this list
+      function gone(n, types, rec, list) {
+        const group = own.get(list), hit = (r) => {
+          if (needs.has(r)) return; const m = may.get(r);
+          if ((rec && m.up.has(rec)) || ((types.has(ANY) || types.has(m.key)) && (!group || [...m.up].some((x) => own.get(x) === group))) || (m.copy && V.mayChange(n, r.type, o.structs))) needs.add(r);
+        };
+        live.forEach(hit); for (const l of later) l.forEach(hit);
+      }
+      // What's read straight from a variable is used until all the parts of an expression are known
+      const direct = (parts) => { for (const e of parts) { const up = e && e.kind && from(e.kind === 'Ref' ? e.e : e); if (up) for (const r of up) if (may.has(r)) live.add(r); } };
+      const parts = (l) => { direct(l); for (let i = l.length - 1; i >= 0; i--) ex(l[i]); };
+      const body = (b) => { if (b.kind === 'Block') for (let i = b.stmts.length - 1; i >= 0; i--) st(b.stmts[i]); else ex(b); };
+      function ex(e) {
+        switch (e.kind) {
+          case 'Num': case 'Str': case 'Bool': case 'Null': return;
+          case 'Ident': if (may.has(e.rec)) live.add(e.rec); return;
+          case 'Quant': case 'Old': live = or(live, uses(e)); return;
+          case 'Unary': case 'Ref': ex(e.e); return;
+          case 'Field': if (!e.modRec) ex(e.obj); return;
+          case 'Index': parts([e.obj, e.idx]); return;
+          case 'Bin': if (e.op === '&&' || e.op === '||') { const l = new Set(live); ex(e.r); live = or(live, l); ex(e.l); } else parts([e.l, e.r]); return;
+          case 'Array': parts(e.items); return;
+          case 'StructLit': parts(e.fields.map((f) => f.value)); return;
+          case 'EnumLit': parts(e.args); return;
+          case 'Range': parts([e.lo, e.hi]); return;
+          case 'Call': { const g = ownFn(e); gone(e, g ? taken(g) : takes(e), null, g ? null : listOf(e)); parts(e.args); return; }
+          case 'If': {
+            const l = new Set(live), fails = !!e.bind || !!e.condFails; if (e.else) body(e.else); const no = live; live = l; body(e.then); live = or(live, no);
+            if (fails) later.push(no); ex(e.cond); if (fails) later.pop(); if (e.bind) live.delete(e.rec); return;      // (what it stands for is there from when it's read, in the condition)
+          }
+          case 'Or': case 'Try': {
+            const l = new Set(live); body(e.kind === 'Or' ? e.r : e.else); const no = live; live = l;
+            later.push(no); body(e.kind === 'Or' ? e.l : e.body); later.pop(); live = or(live, no); return;
+          }
+          case 'Block': body(e); return;
+          case 'Arena': body(e.body); return;
+          case 'Match': {
+            const l = live, recs = e.arms.flatMap((a) => (a.pat && a.pat.recs) || []); let all = new Set();
+            for (const a of e.arms) { live = new Set(l); body(a.body); all = or(all, live); }
+            live = all; if (!from(e.subj)) for (const r of recs) live.delete(r); ex(e.subj); for (const r of recs) live.delete(r); return;
+          }
+        }
+        throw new Error(`lent.js doesn't know ${e.kind}`);
+      }
+      function st(n) {
+        switch (n.kind) {
+          case 'Struct': case 'Enum': case 'Extern': return;
+          case 'ExprStmt': ex(n.expr); return;
+          case 'Let': ex(n.value); live.delete(n.rec); return;
+          case 'Assign': {
+            const g = n.target; gone(n, takes(n), g.kind === 'Ident' ? g.rec : null, listOf(n));
+            parts([...(g.kind === 'Index' ? [g.obj, g.idx] : [g.kind === 'Field' ? g.obj : g]), n.value]); return;      // (`p = v` writes to the struct that a `p` handed over as `&place` stands for)
+          }
+          case 'Return': live = new Set(atEnd); if (n.value) ex(n.value); return;
+          case 'Fail': live = new Set(); return;
+          case 'Break': case 'Continue': live = new Set(loops[loops.length - 1]); return;
+          case 'Assert': live = or(live, uses(n.clause)); return;
+          case 'While': case 'For': {
+            const made = new Set([n.rec]); walk(n.body, (x) => { if (x.kind === 'Let' || x.kind === 'For' || x.kind === 'If') made.add(x.rec); if (x.kind === 'Match') for (const a of x.arms) for (const r of (a.pat && a.pat.recs) || []) made.add(r); });
+            const again = new Set(live); for (const r of uses([n.cond, n.body, n.invariants, n.decreases])) if (!made.has(r)) again.add(r);      // whatever a round uses, the next one does too
+            live = new Set(again); loops.push(again); body(n.body); loops.pop(); live = new Set(again);
+            if (n.cond) { ex(n.cond); live = or(live, again); } else if (n.iter.kind === 'Range') parts([n.iter.lo, n.iter.hi]); else ex(n.iter); return;
+          }
+        }
+        throw new Error(`lent.js doesn't know ${n.kind}`);
+      }
+      const atEnd = uses((fn.ensures || []).filter((c) => !c.proven)); live = new Set(atEnd);
+      body(fn.body);
+      for (const [r, m] of may) if (!needs.has(r)) out.set(r, m.up);
+      return out;
+    }
+    return lent;
+  };
+})(globalThis.Sprout = globalThis.Sprout || {});
 // What's always there: which places in lists a program can look at without asking first, because it did already, or because a
 // loop or an `if` keeps the number below the list's length. Shared by the native and WebAssembly backends.
 //
@@ -3678,6 +3856,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
 
     // ---- names for numbers ----
     // A variable, or a field of one, is a path: '3' or '3.width'. An atom: 'v' and a path (its value), or '#' and a path (its length).
+    // ('v3@0': what variable 3 was just before try 0, for as long as that try runs.)
     // A sum: Map of products of atoms -> how many times; '' holds the constant. A term: the name of a sum without its constant.
     const ids = new Map(), recs = [], id = (r) => { if (!ids.has(r)) { ids.set(r, recs.length); recs.push(r); } return String(ids.get(r)); };
     const pathOf = (e) => {
@@ -3709,7 +3888,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     const named = (name, m, atoms) => {
       let t = numbered.get(name); if (t !== undefined) return t;
       t = terms.length; if (t >= 2 ** 15) throw TOO_MUCH; numbered.set(name, t);
-      const a = atoms.length === 1 && name === atoms[0] ? name : null, r = !name ? [0, 0] : !a ? NONE : a[0] === '#' ? [0, 2 ** 48] : (/^v\d+$/.test(a) && R.all.get(recs[+a.slice(1)])) || NONE;
+      const a = atoms.length === 1 && name === atoms[0] ? name : null, r = !name ? [0, 0] : !a ? NONE : a[0] === '#' ? [0, 2 ** 48] : (/^v\d+(@|$)/.test(a) && R.all.get(recs[parseInt(a.slice(1), 10)])) || NONE;
       terms.push({ sum: m, atoms, atom: a, low: r[0], high: r[1], in: new Map() }); return t;
     };
     const ONE = named('', num(0), []);        // no atom at all: the constant is all there is
@@ -3922,11 +4101,27 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
           yes = copy(yes); no = copy(no); run(e.then, yes, to); if (e.else) run(e.else, no, to);
           become(s, both(yes, no)); return;
         }
-        case 'Or': case 'Try': { const b = copy(s); tries++; run(e.kind === 'Or' ? e.l : e.body, s, to); tries--; run(e.kind === 'Or' ? e.r : e.else, b, to); become(s, both(copy(s), b)); return; }
+        case 'Or': case 'Try': {
+          const b = copy(s), was = e.kind === 'Try' ? before(e, s) : null; tries++; run(e.kind === 'Or' ? e.l : e.body, s, to); tries--; if (was) drop(s, (t) => terms[t].atoms.some((a) => a.endsWith(was)));
+          run(e.kind === 'Or' ? e.r : e.else, b, to); become(s, both(copy(s), b)); return;
+        }
         case 'Block': run(e, s, to); return;
         case 'Match': { ex(e.subj, s); const ways = e.arms.map((a) => { const w = copy(s); for (const r of (a.pat && a.pat.recs) || []) if (r) forget(w, id(r)); run(a.body, w, to); return w; }); become(s, all(ways) || s); return; }
       }
       ex(e, s); if (to && !s.dead) to(e, s);
+    }
+    // The whole numbers that a try gives another value, as they are when it begins, if it writes to a list: `within` can then say what has to hold
+    // before the try for the places in it to be there. -> how their names end
+    const begins = new Map();
+    function before(e, s) {
+      if (!begins.has(e)) {
+        const made = new Set(names(e.body)), l = new Set(); let writes = false;
+        walk(e.body, (n) => { if (n.kind !== 'Assign') return; if (n.target.kind === 'Index') writes = true; if (n.target.kind === 'Ident' && isInt(n.target)) { const p = pathOf(n.target); if (p !== null && !made.has(p)) l.add(p); } });
+        begins.set(e, { end: '@' + begins.size, l: writes && l.size <= 6 ? [...l] : [] });
+      }
+      const { end, l } = begins.get(e); if (l.length) drop(s, (t) => terms[t].atoms.some((a) => a.endsWith(end)));      // (from the last time round)
+      for (const p of l) { const v = one('v' + p), was = one('v' + p + end); learn(s, v, was, 0); learn(s, was, v, 0); }
+      return l.length ? end : null;
     }
     function run(b, s, to) {
       if (b.kind !== 'Block') { value(b, s, to); return; }
@@ -4061,14 +4256,15 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       return out.filter((x) => fine(x.m));
     }
     // steady(variable, len): does it keep its value, or its length? w: gives start(variable) and len(variable), op(o, a, b) that's exact, and atLeast0(v) (see fastloops.js)
-    result.within = (e, steady) => {
+    // owner: a try that e is in, when it's asked what has to hold just before it. What variables were then may be used too: steady(variable, false, true).
+    result.within = (e, steady, owner) => {
       const x = near.get(e); if (!x) return null;
-      const known = new Map(), firm = (a) => { if (!known.has(a)) known.set(a, /^[v#]\d+$/.test(a) && steady(recs[+a.slice(1)], a[0] === '#')); return known.get(a); };
+      const known = new Map(), end = owner && begins.has(owner) ? begins.get(owner).end : null, firm = (a) => { if (!known.has(a)) known.set(a, /^[v#]\d+$/.test(a) ? steady(recs[+a.slice(1)], a[0] === '#') : end !== null && a.endsWith(end) && steady(recs[parseInt(a.slice(1), 10)], false, true)); return known.get(a); };
       const get = (l, up) => { try { work = 0; return l.flatMap((m) => bound(x.s, m, up, firm)).slice(0, 4); } catch (err) { if (err !== TOO_MUCH) throw err; return []; } };
       const lo = get(x.low, false), hi = get(x.most, true); if (!lo.length || !hi.length) return null;
       const total = (w, m) => {
         let r = null; for (const [k, c] of m) {
-          if (k === '') continue; let v = k.split('*').map((a) => (a[0] === '#' ? w.len(recs[+a.slice(1)]) : w.start(recs[+a.slice(1)]))).reduce((a, b) => w.op('*', a, b)); if (Math.abs(c) !== 1) v = w.op('*', v, String(Math.abs(c)));
+          if (k === '') continue; let v = k.split('*').map((a) => (a[0] === '#' ? w.len(recs[+a.slice(1)]) : w.start(recs[parseInt(a.slice(1), 10)]))).reduce((a, b) => w.op('*', a, b)); if (Math.abs(c) !== 1) v = w.op('*', v, String(Math.abs(c)));
           r = r === null ? (c < 0 ? w.op('-', '0', v) : v) : w.op(c < 0 ? '-' : '+', r, v);
         }
         const c = m.get(''); return r === null ? String(c) : c ? w.op(c < 0 ? '-' : '+', r, String(Math.abs(c))) : r;
@@ -4087,6 +4283,11 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       const g = ownFn(n.callee), d = g && doesTo(g); if (d && (d.longer || d.shorter)) hit = true;
     });
     return hit;
+  };
+  // The global variables that calls in this can give another value: a set, or null if it could be any
+  V.givenByCalls = (node) => {
+    const out = new Set(); let odd = false; walk(node, (n) => { if (isOdd(n)) odd = true; if (n.kind !== 'Call' || n.callee.builtin) return; const g = ownFn(n.callee), d = g && doesTo(g); if (d && d.odd) odd = true; if (d) for (const r of d.globals) out.add(r); });
+    return odd ? null : out;
   };
   const found = new WeakMap();
   // for one function of a program, or for the code outside functions (fn: null)
@@ -5198,7 +5399,27 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       },
     };
   }
-  Object.assign(V, { planFast, readOnly, PURE_KINDS });
+  // A `try` that has to undo what it wrote only because places in lists may not be there. If a test just before it shows that they are,
+  // nothing in it can fail after it wrote something: a copy of it then needs no undo log. What the caller gives is as for planFast:
+  // risks, within (for `owner` too), fixed; and sure(e): e can't fail anyway. Returns null, or { known } as planFast does.
+  function planTry(e, o) {
+    const was = o.risks(e, e.body); if (!was.mem && !was.maps) return null;
+    let size = 0; walk(e.body, () => { size++; }); if (size > 800 || V.resizes(e.body)) return null;
+    const given = V.givenByCalls(e.body), changed = new Set(), root = (x) => { while (x.kind === 'Field') x = x.obj; return x.kind === 'Ident' ? x.rec : null; }; if (!given) return null;
+    walk(e.body, (n) => {
+      if (n.kind === 'Assign') changed.add(root(n.target)); if (n.kind === 'Ref') changed.add(root(n.e));
+      if (n.kind === 'Let' || n.kind === 'For' || n.bind) changed.add(n.rec); if (n.kind === 'Match') n.arms.forEach((a) => ((a.pat && a.pat.recs) || []).forEach((r) => changed.add(r)));
+    });
+    const steady = (rec, len, before) => !!rec.type && rec.type.k === (len ? 'arr' : 'int') && (!o.fixed || o.fixed(rec)) && (before || (!changed.has(rec) && !given.has(rec)));
+    const once = (f) => { let v = null; return (w) => (v === null ? (v = f(w)) : v); }, known = [];
+    walk(e.body, (n) => {
+      if (n.kind !== 'Index' || n.obj.kind !== 'Ident' || !n.obj.ty || n.obj.ty.k !== 'arr' || o.sure(n) || !steady(n.obj.rec, true)) return;
+      const r = o.within(n, steady, e); if (r) known.push({ n, lo: once(r.lo), hi: once(r.hi) });
+    });
+    if (!known.length || known.length > 40) return null;
+    const all = new Set(known.map((k) => k.n)), now = o.risks(e, e.body, (n) => all.has(n)); return now.mem || now.maps ? null : { known };
+  }
+  Object.assign(V, { planFast, planTry, readOnly, PURE_KINDS });
 })(globalThis.Sprout = globalThis.Sprout || {});
 // Text, and maps with text for keys, in WebAssembly memory: the functions compiled code calls to work on
 // them. wasm.js says which functions keep their text here; the others hold JavaScript strings.
@@ -6215,11 +6436,12 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     const pushFrom = (ls) => ls.forEach(get);
 
     const whose = () => (placed.length ? placed[placed.length - 1].fn : f);      // the function whose code is being written out: f, or one that's put in place of its call
+    const vouched = new Set();          // while writing the copy of a try that needs no undo log: the places in it that were tested before it
     const surely = (e) => env.about(whose()).sure(e);                             // this index, division or pop can't fail
     // What a failure in `node` has to put back: `owner` is the `try`, `or` or `if` that takes over then
     function risks(owner, node, sure = nest && ((e) => nest.ok.has(e))) {
       const g = whose(), own = V.ownLists(g), lost = V.lostLists(g).get(owner);
-      return V.risks(node, { ...env.about(g), sure: (e) => surely(e) || !!(sure && sure(e)), calls: env.deeds, lost: (r) => !!lost && own.has(r) && lost.has(own.get(r)) });
+      return V.risks(node, { ...env.about(g), sure: (e) => surely(e) || vouched.has(e) || !!(sure && sure(e)), calls: env.deeds, lost: (r) => !!lost && own.has(r) && lost.has(own.get(r)) });
     }
     // Writes to a list that only this function can see, and that no open `try` of its own has to put back, need no log.
     const open = [], quiet = (rec) => { const g = whose(), at = !!rec && V.ownLists(g).get(rec); return !!at && open.every((c) => c.fn !== g || !c.mem || (!!c.lost && c.lost.has(at))); };
@@ -6280,7 +6502,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     // before the access, keeps the address right even if the array moved since. ----
     function place(e) {
       if (e.kind === 'Index' && packed(e.obj)) {
-        const rec = e.obj.rec, hd = nest && nest.arrays.get(rec), tested = !!nest && nest.ok.has(e), sure = tested || surely(e), il = newLocal(I64), addr = newLocal(I32);
+        const rec = e.obj.rec, hd = nest && nest.arrays.get(rec), tested = !!nest && nest.ok.has(e), sure = tested || vouched.has(e) || surely(e), il = newLocal(I64), addr = newLocal(I32);
         if (tested) expr(e.idx); else exact(e.idx); set(il);
         return { flag: { addr, il }, base: { addr, resolve() {
           if (!sure) { get(il); get(flagLen(rec)); op(0x54, 0x45, 0x04, EMPTY); labels.push(null); failNow(); end(); }
@@ -6300,7 +6522,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         return p.locals ? { locals: p.locals.slice(a, b), leaves: p.leaves.slice(a, b) } : { base: p.base, off: p.off + 8 * a, leaves: p.leaves.slice(a, b), quiet: p.quiet };
       }
       if (e.kind === 'Index') {
-        const hd = e.obj.kind === 'Ident' && nest && nest.arrays.get(e.obj.rec), tested = !!nest && nest.ok.has(e), sure = tested || surely(e), still = e.obj.kind === 'Ident' && quiet(e.obj.rec);
+        const hd = e.obj.kind === 'Ident' && nest && nest.arrays.get(e.obj.rec), tested = !!nest && nest.ok.has(e), sure = tested || vouched.has(e) || surely(e), still = e.obj.kind === 'Ident' && quiet(e.obj.rec);
         if (hd) {   // the array stays where it is for the whole nest
           const il = newLocal(I64), addr = newLocal(I32), stride = arrStride(e.obj.ty); if (tested) expr(e.idx); else exact(e.idx); set(il);
           return { base: { addr, resolve() {
@@ -6946,7 +7168,21 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       if (e.else) { op(0x05); if (valued) valueBlockBody(e.else, ts); else stmts(e.else); }
       end();
     }
+    // If a test before it shows that nothing in it can fail once it wrote something, a copy of it runs that needs no undo log.
     function tryx(e, ts) {
+      const plan = bopts.noFast ? null : V.planTry(e, { risks, sure: (n) => surely(n) || vouched.has(n) || (!!nest && nest.ok.has(n)), within: V.places(env.prog, whose()).within, fixed: (rec) => !!rec.wasmConst || (!rec.byRef && slot.has(rec) && !!slot.get(rec).locals) });
+      if (!plan) { tryAs(e, ts); return; }
+      const lens = new Map(), test = tester((rec) => {
+        const hd = nest && nest.arrays.get(rec); if (hd) return hd.len; if (rec.packed) return flagLen(rec);
+        if (!lens.has(rec)) { const l = newLocal(I64); get(slot.get(rec).locals[0]); op(0x28, 2, 0, 0xad); set(l); lens.set(rec, l); } return lens.get(rec);
+      });
+      plan.known.forEach(test.inside); const had = plan.known.map((k) => k.n).filter((n) => !vouched.has(n)), names = new Set(slot.keys());
+      get(test.ok); op(0x04, ...bt(ts)); labels.push(null); for (const n of had) vouched.add(n);
+      try { tryAs(e, ts); } finally { for (const n of had) vouched.delete(n); }
+      for (const rec of [...slot.keys()]) if (!names.has(rec)) slot.delete(rec);      // the other copy has its own
+      op(0x05); tryAs(e, ts); end();
+    }
+    function tryAs(e, ts) {
       const valued = ts.length > 0;
       const mark = {};
       block(valued ? ts : [], 'done');
@@ -7077,6 +7313,37 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     // Inside a failure context, the fast copy can still run when the loops do enough rounds to pay for
     // recording the arrays they write, whole, before they start.
     let nest = null, memDepth = 0;   // the nest being emitted; failure contexts open here that log writes
+    // What a test in front of a loop or a try is made of (see fastloops.js). ok: the local that says everything held. lenOf(variable): a local with its length
+    function tester(lenOf) {
+      const ok = newLocal(I32); op(0x41, 1); set(ok);
+      const and = () => { get(ok); op(0x71); set(ok); };   // i32 on the stack: one more thing that must hold
+      const seen = new Set(), need = (key, test) => { if (!seen.has(key)) { seen.add(key); test(); and(); } };
+      const put = (v) => { if (typeof v === 'string') op(0x42, ...sleb64(v)); else get(v); };
+      const w = {
+        start(rec) { return rec.wasmConst ? String(rec.wasmConst.value) : slot.get(rec).locals[0]; },
+        len: lenOf,
+        op(o, a, b) {   // within the range JavaScript keeps exact, or the fast copy is off
+          if (o === 'min' || o === 'max') { if (a === b) return a; const v = newLocal(I64); put(a); put(b); put(a); put(b); op(o === 'min' ? 0x53 : 0x55, 0x1b); set(v); return v; }
+          if (typeof a === 'string' && typeof b === 'string') {
+            const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y;
+            if (z >= -BigInt(SAFE) && z <= BigInt(SAFE)) return String(z);
+            op(0x41, 0); and(); return '0';
+          }
+          const v = newLocal(I64);
+          if (o === '*') { put(a); op(0xb9); put(b); op(0xb9, 0xa2, 0x99, 0x44, ...f64(SAFE), 0x65); and(); }
+          put(a); put(b); op({ '+': 0x7c, '-': 0x7d, '*': 0x7e }[o]); set(v);
+          if (o !== '*') { get(v); op(0x42, ...sleb64(SAFE), 0x7c, 0x42, ...sleb64(2 * SAFE), 0x58); and(); }
+          return v;
+        },
+        atLeast1(v) { if (typeof v === 'string' && Number(v) >= 1) return; need(`1 ${typeof v} ${v}`, () => { put(v); op(0x42, 1, 0x59); }); },
+        atLeast0(v) { if (typeof v === 'string' && Number(v) >= 0) return; need(`0 ${typeof v} ${v}`, () => { put(v); op(0x42, 0, 0x59); }); },
+      };
+      const inside = ({ n, lo, hi }) => {
+        const from = lo(w), to = hi(w), len = lenOf(n.obj.rec); w.atLeast0(from);
+        need(`< ${typeof to} ${to} ${len}`, () => { put(to); get(len); op(0x53); });
+      };
+      return { ok, w, and, put, inside };
+    }
     const NONE = new Set();
     function checkedOnce(s) {
       if (nest || bopts.noFast) return false;
@@ -7102,33 +7369,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       const writes = plan.writes.filter((rec) => !rec.packed && !quiet(rec)), wrote = plan.wrote && !(plan.covers && !writes.length);   // (a write to a packed list never has to be undone)
       const whole = wrote && plan.covers && plan.rounds;
       if (!plan.known.length && !wrote && plan.s === s) { emitWith(slow); return true; }
-      const ok = newLocal(I32); op(0x41, 1); set(ok);
-      const and = () => { get(ok); op(0x71); set(ok); };   // i32 on the stack: one more thing that must hold
-      const seen = new Set(), need = (key, test) => { if (!seen.has(key)) { seen.add(key); test(); and(); } };
-      const put = (v) => { if (typeof v === 'string') op(0x42, ...sleb64(v)); else get(v); };
-      const w = {
-        start(rec) { return rec.wasmConst ? String(rec.wasmConst.value) : slot.get(rec).locals[0]; },
-        len: (rec) => at(rec).len,
-        op(o, a, b) {   // within the range JavaScript keeps exact, or the fast copy is off
-          if (o === 'min' || o === 'max') { if (a === b) return a; const v = newLocal(I64); put(a); put(b); put(a); put(b); op(o === 'min' ? 0x53 : 0x55, 0x1b); set(v); return v; }
-          if (typeof a === 'string' && typeof b === 'string') {
-            const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y;
-            if (z >= -BigInt(SAFE) && z <= BigInt(SAFE)) return String(z);
-            op(0x41, 0); and(); return '0';
-          }
-          const v = newLocal(I64);
-          if (o === '*') { put(a); op(0xb9); put(b); op(0xb9, 0xa2, 0x99, 0x44, ...f64(SAFE), 0x65); and(); }
-          put(a); put(b); op({ '+': 0x7c, '-': 0x7d, '*': 0x7e }[o]); set(v);
-          if (o !== '*') { get(v); op(0x42, ...sleb64(SAFE), 0x7c, 0x42, ...sleb64(2 * SAFE), 0x58); and(); }
-          return v;
-        },
-        atLeast1(v) { if (typeof v === 'string' && Number(v) >= 1) return; need(`1 ${typeof v} ${v}`, () => { put(v); op(0x42, 1, 0x59); }); },
-        atLeast0(v) { if (typeof v === 'string' && Number(v) >= 0) return; need(`0 ${typeof v} ${v}`, () => { put(v); op(0x42, 0, 0x59); }); },
-      };
-      for (const { n, lo, hi } of plan.known) {
-        const from = lo(w), to = hi(w), len = at(n.obj.rec).len; w.atLeast0(from);
-        need(`< ${typeof to} ${to} ${len}`, () => { put(to); get(len); op(0x53); });
-      }
+      const { ok, w, and, put, inside } = tester((rec) => at(rec).len); plan.known.forEach(inside);
       const moving = plan.finish(w);
       if (wrote) {
         if (!plan.covers) { gget(G_NEW); op(0x45); }   // no failure context
@@ -9417,6 +9658,179 @@ ${safe(js)}
   const found = new WeakMap();
   V.flatStructs = (prog) => { if (!found.has(prog)) found.set(prog, find(prog)); return found.get(prog); };
 })(globalThis.Sprout = globalThis.Sprout || {});
+// Structs and enum values that live in a box of their own, for the native backend: the code that makes one, copies one and lets go of one,
+// written out for each type.
+//
+// A box: how many places have it, what it is, and then its slots, 8 bytes each. (A count below zero is never changed: such a box is part
+// of the program, or lives in an arena.) "What it is" points to a text, for printing and comparing (`desc` in llvm.js). Right before that
+// text stands the function that lets go of whatever is in such a box and then of the box, so the runtime can do that too.
+(function (V) {
+  'use strict';
+  const POOLED = 14;      // boxes of up to this many slots come from lists of free ones, `sprout_pool`. The first word of a free one points to the next
+  V.POOLED = POOLED;
+
+  // o:  structs, enums   what they're made of
+  //     letter(type)     how a value of this type is counted: 's' a text, 'S' a box, 'a', 'm', 'y' a list, map or bytes; null: it isn't
+  //     layout(fields)   -> { at, n }: the slot that each field starts at, and how many there are
+  //     quoted(text)     -> [bytes, how LLVM writes them]
+  //     arena            does the program have an `arena`? Then the runtime makes the boxes
+  V.boxCode = function (o) {
+    const out = [], done = new Map(), once = (name, make) => { if (!done.has(name)) { done.set(name, name); const text = make(name); if (text) out.push(text); } return name; };
+    const same = (a, b) => a.k === b.k && a.name === b.name, fieldsOf = (t) => (t.k === 'struct' ? structOf(t).fields : enumOf(t).variants.flatMap((v) => v.fields));
+    const structOf = (t) => o.structs.get(t.name), enumOf = (t) => o.enums.get(t.name), slotsIn = (fields) => Math.max(1, o.layout(fields).n);
+    // the types of the boxes that stand in the slots of a box of this type (not what's in lists and maps)
+    const inside = (t) => fieldsOf(t).map((f) => f.type).filter((x) => o.letter(x) === 'S');
+    const reaches = (from, to) => { const seen = new Set(), go = (t) => inside(t).some((x) => { if (same(x, to)) return true; if (seen.has(x.name)) return false; seen.add(x.name); return go(x); }); return go(from); };
+
+    // One place more, and one less: was that the last one?
+    const more = () => once('@sprout_.more', (me) => `define internal void ${me}(ptr %p) nounwind {
+  %n = icmp eq ptr %p, null
+  br i1 %n, label %end, label %some
+some:
+  %c = getelementptr inbounds i8, ptr %p, i64 -16
+  %r = load i64, ptr %c
+  %m = icmp slt i64 %r, 0
+  br i1 %m, label %end, label %up
+up:
+  %k = add nsw i64 %r, 1
+  store i64 %k, ptr %c
+  ret void
+end:
+  ret void
+}`);
+    const less = () => once('@sprout_.less', (me) => `define internal i1 ${me}(ptr %p) nounwind alwaysinline {
+  %c = getelementptr inbounds i8, ptr %p, i64 -16
+  %r = load i64, ptr %c
+  %m = icmp sgt i64 %r, 1
+  br i1 %m, label %down, label %few
+down:
+  %k = add nsw i64 %r, -1
+  store i64 %k, ptr %c
+  ret i1 0
+few:
+  %o = icmp eq i64 %r, 1
+  ret i1 %o
+}`);
+    // A new box, with nothing in its slots yet: whoever makes it fills them at once. When there's no free one the runtime makes more.
+    const make = (n) => (o.arena || n > POOLED ? null : once(`@sprout_.box.${n}`, (me) => `define internal ptr ${me}(ptr %d) nounwind alwaysinline {
+  %l = getelementptr inbounds ptr, ptr @sprout_pool, i64 ${n}
+  %b = load ptr, ptr %l
+  %e = icmp eq ptr %b, null
+  br i1 %e, label %none, label %some, !prof !910
+none:
+  %m = call ptr @sprout_struct_new(i64 ${n}, ptr %d)
+  ret ptr %m
+some:
+  %x = load ptr, ptr %b
+  store ptr %x, ptr %l
+  store i64 1, ptr %b
+  %w = getelementptr inbounds i8, ptr %b, i64 8
+  store ptr %d, ptr %w
+  %p = getelementptr inbounds i8, ptr %b, i64 16
+  ret ptr %p
+}`));
+    // and back again. (@sprout_.pools is false in a build for valgrind: see SPROUT_NO_POOL.)
+    const give = (n) => once(`@sprout_.give.${n > POOLED ? 'big' : n}`, (me) => (n > POOLED ? `define internal void ${me}(ptr %p) nounwind alwaysinline {
+  %b = getelementptr inbounds i8, ptr %p, i64 -16
+  call void @sprout_box_free(ptr %b)
+  ret void
+}` : `define internal void ${me}(ptr %p) nounwind alwaysinline {
+  %b = getelementptr inbounds i8, ptr %p, i64 -16
+  %k = load i1, ptr @sprout_.pools
+  br i1 %k, label %pool, label %free
+pool:
+  %l = getelementptr inbounds ptr, ptr @sprout_pool, i64 ${n}
+  %x = load ptr, ptr %l
+  store ptr %x, ptr %b
+  store ptr %b, ptr %l
+  ret void
+free:
+  call void @sprout_box_free(ptr %b)
+  ret void
+}`));
+
+    // Lets go of what's in a box, and of the box, when nobody has it any more and no failure needs it. Boxes of the same type in it
+    // wait for their turn in a row, linked through their counts, so that a list of a million pieces doesn't need a million calls inside each
+    // other. (A type that comes back by way of another one goes through the runtime, which sees to that.)
+    function gone(type) {
+      return once(`@sprout_.gone.${type.name}`, (me) => {
+        const lines = []; let k = 0, now = 'entry'; const w = (x) => lines.push(`  ${x}`), t = () => `%t${k++}`, at = (l) => { lines.push(`${l}:`); now = l; }, label = () => `l${k++}`;
+        const again = inside(type).some((x) => same(x, type)), ends = [];
+        // the counted fields of a box, from this slot on
+        const empty = (fields, from) => {
+          let row = '%row'; const places = o.layout(fields).at;
+          fields.forEach((f, i) => {
+            const c = o.letter(f.type); if (!c) return;
+            const p = t(), v = t(); w(`${p} = getelementptr inbounds i64, ptr %p, i64 ${places[i] + from}`); w(`${v} = load ptr, ptr ${p}`);
+            if (c === 's') { w(`call void @sprout_.drop(ptr ${v})`); return; }
+            if (c !== 'S' || (!same(f.type, type) && reaches(f.type, type))) { w(`call void @sprout_.free(ptr ${v}, i8 ${c.charCodeAt(0)})`); return; }
+            if (type.k === 'enum' && f.type.k === 'struct') { w(`call void ${free(f.type)}(ptr ${v})`); return; }      // (see `free`)
+            const last = t(), go = label(), next = label(), was = now; w(`${last} = call i1 ${less()}(ptr ${v})`); w(`br i1 ${last}, label %${go}, label %${next}`); at(go);
+            if (same(f.type, type)) { const q = t(), r = t(); w(`${q} = getelementptr inbounds i8, ptr ${v}, i64 -16`); w(`store ptr ${row}, ptr ${q}`); w(`br label %${next}`); at(next); w(`${r} = phi ptr [ ${v}, %${go} ], [ ${row}, %${was} ]`); row = r; }
+            else { w(`call void ${gone(f.type)}(ptr ${v})`); w(`br label %${next}`); at(next); }
+          });
+          w(`call void ${give(Math.max(1, o.layout(fields).n + from))}(ptr %p)`); ends.push([row, now]); w('br label %over');
+        };
+        at('entry'); w('br label %round'); at('round');
+        w(`%p = phi ptr [ %first, %entry ]${again ? ', [ %next, %more ]' : ''}`); if (again) w('%row = phi ptr [ null, %entry ], [ %rest, %more ]');
+        if (type.k === 'struct') empty(structOf(type).fields, 0);
+        else {
+          const cases = enumOf(type).variants.map((v, i) => [v, i]).filter(([v]) => v.fields.length); w('%case = load i64, ptr %p'); w(`switch i64 %case, label %none [ ${cases.map(([, i]) => `i64 ${i}, label %case${i}`).join(' ')} ]`);
+          for (const [v, i] of cases) { at(`case${i}`); empty(v.fields, 1); }
+          at('none'); w('unreachable');      // (a case without fields is part of the program)
+        }
+        at('over');
+        if (again) {
+          w(`%next = phi ptr ${ends.map(([v, l]) => `[ ${v}, %${l} ]`).join(', ')}`); w('%end = icmp eq ptr %next, null'); w('br i1 %end, label %out, label %more');
+          at('more'); w('%link = getelementptr inbounds i8, ptr %next, i64 -16'); w('%rest = load ptr, ptr %link'); w('br label %round'); at('out');
+        }
+        w('ret void');
+        return [`define internal void ${me}(ptr %first) nounwind {`, ...lines, '}'].join('\n');
+      });
+    }
+    // One place less has this box, or none (null). A struct that's let go of in a `try` waits until that's over, because undoing may write
+    // to its fields: the runtime sees to that. Nothing in an enum value is ever changed, so those don't wait.
+    const free = (type) => once(`@sprout_.free.${type.name}`, (me) => `define internal void ${me}(ptr %p) nounwind {
+  %n = icmp eq ptr %p, null
+  br i1 %n, label %end, label %some
+some:
+  %l = call i1 ${less()}(ptr %p)
+  br i1 %l, label %last, label %end
+last:
+${type.k === 'enum' ? '' : `  %d = load i64, ptr @sprout_tx_depth, !tbaa !903
+  %z = icmp eq i64 %d, 0
+  br i1 %z, label %now, label %later
+later:
+  call void @sprout_release(ptr %p, i8 83)
+  ret void
+now:
+`}  call void ${gone(type)}(ptr %p)
+  ret void
+end:
+  ret void
+}`);
+    // What a box is. key: a name for it, text: what the runtime wants to know
+    function what(key, type, text) {
+      if (!done.has(key)) { const [n, bytes] = o.quoted(text), g = `@.box.${done.size}`; done.set(key, `getelementptr inbounds (i8, ptr ${g}, i64 8)`); out.push(`${g} = private constant { ptr, [${n} x i8] } { ptr ${gone(type)}, [${n} x i8] c"${bytes}" }, align 16`); }
+      return done.get(key);
+    }
+    // A copy of a struct: the structs in it are copied too, everything else in it is shared. d: what it is
+    const copy = (type, whatOf) => (o.arena || slotsIn(structOf(type).fields) > POOLED ? null : once(`@sprout_.copy.${type.name}`, (me) => {
+      const fields = structOf(type).fields, { at, n } = o.layout(fields), lines = []; let k = 0; const w = (x) => lines.push(`  ${x}`), t = () => `%t${k++}`, slot = (b, i) => { const p = t(); w(`${p} = getelementptr inbounds i64, ptr ${b}, i64 ${i}`); return p; };
+      w(`%b = call ptr ${make(Math.max(1, n))}(ptr ${whatOf(type)})`);
+      fields.forEach((f, i) => {
+        const c = o.letter(f.type);
+        if (!c) { for (let j = at[i]; j < (i + 1 < fields.length ? at[i + 1] : n); j++) { const v = t(); w(`${v} = load i64, ptr ${slot('%p', j)}`); w(`store i64 ${v}, ptr ${slot('%b', j)}`); } return; }
+        const v = t(), from = slot('%p', at[i]); w(`${v} = load ptr, ptr ${from}`); let x = v;
+        if (f.type.k === 'struct') { x = t(); const sub = copy(f.type, whatOf); w(sub ? `${x} = call ptr ${sub}(ptr ${v})` : `${x} = call ptr @sprout_struct_clone(ptr ${v})`); }
+        else if (c === 's') w(`call void @sprout_.keep(ptr ${v})`); else if (c === 'S') w(`call void ${more()}(ptr ${v})`); else w(`call void @sprout_retain(ptr ${v}, i8 ${c.charCodeAt(0)})`);
+        w(`store ptr ${x}, ptr ${slot('%b', at[i])}`);
+      });
+      return [`define internal ptr ${me}(ptr %p) nounwind {`, ...lines, '  ret ptr %b', '}'].join('\n');
+    }));
+    return { make, more, free, what, copy, text: () => out };
+  };
+})(globalThis.Sprout = globalThis.Sprout || {});
 
 
 // Sprout -> LLVM IR backend.
@@ -9559,8 +9973,32 @@ ${safe(js)}
     // Both do the same thing. Anything the analysis isn't sure of keeps its checks in both copies.
     let planned = false;              // inside a slow copy: don't plan its inner loops again
     let fast = null;                  // while emitting a fast copy: {ok: index nodes, fresh, scopes, nsw}
+    const vouched = new Set();        // while emitting the copy of a try that needs no undo log: the places in it that were tested before it
     const laneFns = new Set();        // vector intrinsics to declare
     const scopeMeta = []; let scopeId = 1000;
+    // What a test in front of a loop or a try is made of (see fastloops.js). all(): the i1 that says everything held.
+    function tester(arrOf) {
+      let ok = 'true'; const and = (c) => { const r = t(); emit(`${r} = and i1 ${ok}, ${c}`); ok = r; };
+      const seen = new Set(), need = (key, c) => { if (!seen.has(key)) { seen.add(key); and(c()); } };
+      const cmp = (op, a, b) => { const r = t(); emit(`${r} = icmp ${op} i64 ${a}, ${b}`); return r; };
+      const w = {
+        start(rec) { const r = t(); emit(`${r} = load i64, ptr ${slot(rec, 'i64')}`); return r; },
+        len: (rec) => (rec.packed ? bitLen(rec) : alen(arrOf(rec))),
+        op(o, a, b) {   // exact, or the copy is off
+          if (o === 'min' || o === 'max') { if (a === b) return a; const c = cmp(o === 'min' ? 'slt' : 'sgt', a, b), r = t(); emit(`${r} = select i1 ${c}, i64 ${a}, i64 ${b}`); return r; }
+          if (/^-?\d+$/.test(a) && /^-?\d+$/.test(b)) { const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y; if (z >= -(2n ** 63n) && z < 2n ** 63n) return String(z); }
+          const p2 = t(), r = t(), f = t(), g = t();
+          emit(`${p2} = call { i64, i1 } @llvm.${{ '+': 'sadd', '-': 'ssub', '*': 'smul' }[o]}.with.overflow.i64(i64 ${a}, i64 ${b})`);
+          emit(`${r} = extractvalue { i64, i1 } ${p2}, 0`); emit(`${f} = extractvalue { i64, i1 } ${p2}, 1`); emit(`${g} = xor i1 ${f}, true`); and(g);
+          return r;
+        },
+        atLeast1(v) { if (/^[1-9]\d*$/.test(v)) return; need('q' + v, () => cmp('sge', v, '1')); },
+        atLeast0(v) { if (/^\d+$/.test(v)) return; need('p' + v, () => cmp('sge', v, '0')); },
+      };
+      const lens = new Map(), len = (rec) => { if (!lens.has(rec)) lens.set(rec, w.len(rec)); return lens.get(rec); };
+      const inside = ({ n, lo: from, hi: to }) => { const lo = from(w), hi = to(w); w.atLeast0(lo); need(`${hi}<${len(n.obj.rec)}`, () => cmp('slt', hi, len(n.obj.rec))); };
+      return { w, and, cmp, len, inside, all: () => ok };
+    }
     function planFast(s) {
       const plan = V.planFast(s, { plain: (t) => !cnt(t), flat, risks, within: V.places(prog, F.fn).within, fixed: (rec) => names.has(rec) || !!rec.global }); if (!plan || (!plan.known.length && plan.s === s)) return null;
       const { known, nsw, logs, writes: W, arrays: all } = plan, arrs = new Map(), logged = W.filter((rec) => !rec.packed && !quiet(rec)), whole = logs && logged.length && plan.covers && plan.rounds;
@@ -9571,28 +10009,7 @@ ${safe(js)}
         start() { if (whole) for (const rec of logged) call('void', '@sprout_arr_whole', `ptr ${arrOf(rec)}`); },
         // emit the test; returns the i1 that says the fast copy may run
         test() {
-          let ok = 'true'; const and = (c) => { const r = t(); emit(`${r} = and i1 ${ok}, ${c}`); ok = r; };
-          const seen = new Set(), need = (key, c) => { if (!seen.has(key)) { seen.add(key); and(c()); } };
-          const cmp = (op, a, b) => { const r = t(); emit(`${r} = icmp ${op} i64 ${a}, ${b}`); return r; };
-          const w = {
-            start(rec) { const r = t(); emit(`${r} = load i64, ptr ${slot(rec, 'i64')}`); return r; },
-            len: (rec) => (rec.packed ? bitLen(rec) : alen(arrOf(rec))),
-            op(o, a, b) {   // exact, or the fast copy is off
-              if (o === 'min' || o === 'max') { if (a === b) return a; const c = cmp(o === 'min' ? 'slt' : 'sgt', a, b), r = t(); emit(`${r} = select i1 ${c}, i64 ${a}, i64 ${b}`); return r; }
-              if (/^-?\d+$/.test(a) && /^-?\d+$/.test(b)) { const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y; if (z >= -(2n ** 63n) && z < 2n ** 63n) return String(z); }
-              const p2 = t(), r = t(), f = t(), g = t();
-              emit(`${p2} = call { i64, i1 } @llvm.${{ '+': 'sadd', '-': 'ssub', '*': 'smul' }[o]}.with.overflow.i64(i64 ${a}, i64 ${b})`);
-              emit(`${r} = extractvalue { i64, i1 } ${p2}, 0`); emit(`${f} = extractvalue { i64, i1 } ${p2}, 1`); emit(`${g} = xor i1 ${f}, true`); and(g);
-              return r;
-            },
-            atLeast1(v) { if (/^[1-9]\d*$/.test(v)) return; need('q' + v, () => cmp('sge', v, '1')); },
-            atLeast0(v) { if (/^\d+$/.test(v)) return; need('p' + v, () => cmp('sge', v, '0')); },
-          };
-          const lens = new Map(), len = (rec) => { if (!lens.has(rec)) lens.set(rec, rec.packed ? bitLen(rec) : alen(arrOf(rec))); return lens.get(rec); };
-          for (const { n, lo: from, hi: to } of known) {
-            const lo = from(w), hi = to(w); w.atLeast0(lo);
-            need(`${hi}<${len(n.obj.rec)}`, () => cmp('slt', hi, len(n.obj.rec)));
-          }
+          const { w, and, cmp, len, inside, all: held } = tester(arrOf); known.forEach(inside);
           const moving = plan.finish(w);
           if (logs && logged.length) {
             const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, D = (v) => ins(`sitofp i64 ${v} to double`), mul = (a, b) => ins(`fmul double ${a}, ${b}`);
@@ -9616,7 +10033,7 @@ ${safe(js)}
           }
           // `all` may hold two names of one array when neither is written: harmless, reads don't conflict
           this.info = { ok: new Set(known.map((k) => k.n.idx)), fresh: new Set(logs ? W : []), scopes: W.length ? lists : new Map(), nsw, moving };
-          return ok;
+          return held();
         },
       };
     }
@@ -9637,13 +10054,15 @@ ${safe(js)}
     }
     // as the runtime keeps a text: UTF-8, and half of a pair (an emoji cut in two) in three bytes
     const utf8 = (s) => [...s].flatMap((c) => { const x = c.codePointAt(0); return x >= 0xD800 && x < 0xE000 ? [0xE0 | x >> 12, 0x80 | x >> 6 & 63, 0x80 | x & 63] : [...new TextEncoder().encode(c)]; });
+    const quoted = (text) => {      // -> how many bytes it takes, and how LLVM writes them: zeros up to 16, and 16 more that can be read
+      const bytes = [...text, ...Array(((Math.max(text.length, 15) + 16) & ~15) + 16 - text.length).fill(0)];
+      return [bytes.length, bytes.map(b => (b >= 32 && b < 127 && b !== 34 && b !== 92) ? String.fromCharCode(b) : '\\' + b.toString(16).padStart(2, '0')).join('')];
+    };
     function strConst(s) {
       if (!strings.has(s)) {
-        const text = utf8(s), bytes = [...text, ...Array(((Math.max(text.length, 15) + 16) & ~15) + 16 - text.length).fill(0)];      // zeros up to 16, and 16 more that can be read
-        const enc = bytes.map(b => (b >= 32 && b < 127 && b !== 34 && b !== 92) ? String.fromCharCode(b) : '\\' + b.toString(16).padStart(2, '0')).join('');
+        const text = utf8(s), [n, enc] = quoted(text), g = `@.str.${strings.size}`;
         // Same layout as runtime strings: { rc (-1: never freed), bytes, UTF-16 length, hash, room, born }, then the text.
-        const g = `@.str.${strings.size}`;
-        globals.push(`${g} = private global { i64, i64, i64, i64, i64, i64, [${bytes.length} x i8] } { i64 -1, i64 ${text.length}, i64 ${s.length}, i64 0, i64 1, i64 0, [${bytes.length} x i8] c"${enc}" }, align 16`);
+        globals.push(`${g} = private global { i64, i64, i64, i64, i64, i64, [${n} x i8] } { i64 -1, i64 ${text.length}, i64 ${s.length}, i64 0, i64 1, i64 0, [${n} x i8] c"${enc}" }, align 16`);
         strings.set(s, `getelementptr inbounds (i8, ptr ${g}, i64 48)`);
       }
       return strings.get(s);
@@ -9685,15 +10104,17 @@ ${safe(js)}
     // Storing into a local's slot is written out (what sprout_set does: retain, store, release the old
     // value) rather than called: the slot's address then never leaves the function, so LLVM keeps the
     // variable in a register and can lift loads of the array it names out of loops.
-    const retains = (v, c) => (c === 115 ? ['@sprout_.keep', `ptr ${v}`] : ['@sprout_retain', `ptr ${v}, i8 ${c}`]);
-    const drops = (v, c) => (c === 115 ? ['@sprout_.drop', `ptr ${v}`] : ['@sprout_.free', `ptr ${v}, i8 ${c}`]);
+    const slotTypes = new Map();      // slot -> the type of what it holds
+    const always = (v) => /^getelementptr inbounds \(i8, ptr @\.(str|case)\./.test(v);      // part of the program: never counted
+    const retain = (v, c) => { if (!always(v)) rawCall('void', ...(c === 115 ? ['@sprout_.keep', `ptr ${v}`] : c === 83 ? [boxes.more(), `ptr ${v}`] : ['@sprout_retain', `ptr ${v}, i8 ${c}`])); };
+    const release = (v, c, type) => rawCall('void', ...(c === 115 ? ['@sprout_.drop', `ptr ${v}`] : c === 83 && type ? [boxes.free(type), `ptr ${v}`] : ['@sprout_.free', `ptr ${v}, i8 ${c}`]));
     const call = (rt, fn, args) => {
-      const m = fn === '@sprout_set' && /^ptr (%\S+), ptr (\S+), i8 (\d+), i1 ([01])$/.exec(args);
+      const m = fn === '@sprout_set' && /^ptr (%\S+), ptr (\S+|getelementptr inbounds \([^()]*\)), i8 (\d+), i1 ([01])$/.exec(args);
       if (!m) return rawCall(rt, fn, args);
       const [, sl, v, c, own] = m, old = t();
-      if (own === '0') rawCall('void', ...retains(v, +c));
+      if (own === '0') retain(v, +c);
       emit(`${old} = load ptr, ptr ${sl}`); emit(`store ptr ${v}, ptr ${sl}`);
-      rawCall('void', ...drops(old, +c));
+      release(old, +c, slotTypes.get(sl));
       return null;
     };
     const rawCall = (rt, fn, args) => { if (rt === 'void') { emit(`call void ${fn}(${args})`); return null; } const r = t(); emit(`${r} = call ${rt} ${fn}(${args})`); return r; };
@@ -9706,8 +10127,8 @@ ${safe(js)}
         return g;
       }
       if (!names.has(rec)) {
-        const n = nameOf(rec, '%v.'); F.entry.push(`  ${n} = alloca ${type}`); rec.region = F.region;
-        if (cnt(rec.type) && !(F.borrowed && F.borrowed.has(rec))) { F.entry.push(`  store ptr null, ptr ${n}`); if (F.counted) F.counted.push({ s: n, c: cc(rec.type), rec }); }
+        const n = nameOf(rec, '%v.'); F.entry.push(`  ${n} = alloca ${type}`); rec.region = F.region; slotTypes.set(n, rec.type);
+        if (cnt(rec.type) && !lent(rec)) { F.entry.push(`  store ptr null, ptr ${n}`); if (F.counted) F.counted.push({ s: n, c: cc(rec.type), rec }); }
       }
       return names.get(rec);
     };
@@ -9746,10 +10167,14 @@ ${safe(js)}
       if (!facts.has(f)) { const sure = V.places(prog, f).sure; facts.set(f, { sure: (e) => sure.has(e), at: new Set([...sure].filter((e) => e.kind === 'Index').map((e) => e.idx)), maps: true, memory: (r) => !!r.global || (!!r.inout && !flat(r.type)), boxed: (e) => !flat(e.ty || (e.rec && e.rec.type)) }); }
       return facts.get(f);
     }, deeds = V.callDeeds(about), surely = (e) => about(F.fn).sure(e);
+    // A variable that needs no reference of its own (lent.js): what it stands for is somebody else's
+    const lentOf = V.lentVars({ counted: (type) => !!cnt(type), structs: structDefs, enums: enumDefs }), lent = (rec) => !!F.borrowed && F.borrowed.has(rec);
+    // a variable gets its value where it's declared
+    const begin = (rec, sl, x) => { if (!cnt(rec.type) || lent(rec)) { emit(`store ptr ${x.v}, ptr ${sl}`); return; } setSlot(sl, x, rec.type, false); declared(rec, sl); };
     // owner: the `try`, `or` or `if` that takes over when something in `node` fails
     function risks(owner, node, sure) {
       const f = F.fn, own = f && V.ownLists(f), lost = f && V.lostLists(f).get(owner);
-      return V.risks(node, { ...about(f), calls: deeds, sure: (e) => surely(e) || (!!fast && fast.ok.has(e.idx)) || !!(sure && sure(e)), lost: (r) => !!lost && own.has(r) && lost.has(own.get(r)) });
+      return V.risks(node, { ...about(f), calls: deeds, sure: (e) => surely(e) || vouched.has(e) || (!!fast && fast.ok.has(e.idx)) || !!(sure && sure(e)), lost: (r) => !!lost && own.has(r) && lost.has(own.get(r)) });
     }
     // Writes to a list that only this function can see, and that no open region of its own has to put back, need no log.
     // (whole: nor has any of them anything else to put back)
@@ -9845,6 +10270,8 @@ ${safe(js)}
       const st = structDefs.get(type.name), k = st.fields.findIndex((f) => f.name === name); if (k < 0) no(`${type.name} has no field '${name}'`, n);
       return { k, at: layout(st.fields).at[k], type: st.fields[k].type };
     }
+    const boxes = V.boxCode({ structs: structDefs, enums: enumDefs, letter: cnt, layout, quoted: (text) => quoted(utf8(text)), arena: usesArena });
+    const whatIs = (type, vi, n) => boxes.what(vi === undefined ? type.name : `${type.name}.${vi}`, type, vi === undefined ? desc(type, n) : caseDesc(type.name, vi, n));
     const step = (p, k) => { if (!k) return p; const r = t(); if (eltPtrs.has(p)) { elt(r); if (eltScope.has(p)) eltScope.set(r, eltScope.get(p)); } emit(`${r} = getelementptr inbounds i64, ptr ${p}, i64 ${k}`); return r; };
     // A flat struct put together from its fields (of(type, slot, k): the value of the k-th), and one field of it.
     function build(type, of) {
@@ -9894,7 +10321,7 @@ ${safe(js)}
     const flagPtr = (objNode, a, i) => { let k = i; if (packed(objNode)) { k = t(); emit(`${k} = lshr i64 ${i}, 3`); } const p = scoped(elt(t()), objNode); emit(`${p} = getelementptr i8, ptr ${adata(a)}, i64 ${k}`); return p; };
     const loadFlag = (objNode, p, i) => (packed(objNode) ? loadBit(p, i) : loadBool(p));
 
-    const inBounds = (i, arr, idxNode, objNode) => { if (!(fast && fast.ok.has(idxNode)) && !about(F.fn).at.has(idxNode)) checkBounds(i, lenOf(objNode, arr), idxNode); };
+    const inBounds = (i, arr, idxNode, objNode) => { if (!(fast && fast.ok.has(idxNode)) && !vouched.has(idxNode) && !about(F.fn).at.has(idxNode)) checkBounds(i, lenOf(objNode, arr), idxNode); };
     const scoped = (p, objNode) => { const m = fast && objNode.kind === 'Ident' && fast.scopes.get(objNode.rec); if (m) eltScope.set(p, m); return p; };
     // xs[i] on a named array of plain values, where neither part can itself fail
     const cantFail = (e) => e.kind === 'Num' || (e.kind === 'Ident' && e.ty && e.ty.k === 'int') || (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && cantFail(e.l) && cantFail(e.r));
@@ -9921,7 +10348,7 @@ ${safe(js)}
     // at(r): r is the same place, written elsewhere in the program, and this look-up is that one: it checks what that one has to.
     function placeAt(e, later, hold, keep) {
       if (e.kind === 'Ref') return placeAt(e.e, later, hold, keep);
-      const log = (p, k, n) => txLogs(0, p, 0, n), none = () => {}, mine = (x) => x.kind === 'Ident' && !!x.rec && !x.rec.global;       // (mine: nobody else can put another list there)
+      const log = (p, k, n) => txLogs(0, p, 0, n), none = () => {}, mine = (x) => x.kind === 'Ident' && !!x.rec && !x.rec.global && !lent(x.rec);       // (mine: nobody else can put another list there)
       if (e.kind === 'Ident') {
         if (!flat(e.rec && e.rec.type)) return { at: () => elt(expr(e).v), log };
         // our own variable, or an inout parameter: whoever wants it put back has a copy of it
@@ -9954,7 +10381,7 @@ ${safe(js)}
       return { hold(v, type) { const h = countedSlot(type); call('void', '@sprout_set', `ptr ${h}, ptr ${v}, i8 ${cc(type)}, i1 0`); hs.push([h, type]); }, drop() { if (!F.term) for (const [h, type] of hs) call('void', '@sprout_set', `ptr ${h}, ptr null, i8 ${cc(type)}, i1 1`); } };
     }
 
-    const clone = (v, type) => call('ptr', '@sprout_struct_clone', `ptr ${v}, ptr ${strConst(desc(type))}`);
+    const clone = (v, type) => { ty(type); return call('ptr', boxes.copy(type, whatIs) || '@sprout_struct_clone', `ptr ${v}`); };
     // Values worked out one after the other, each as it was at that moment: a struct that a later one changes is copied, and what a
     // later one could free is held.
     function inTurn(es) {
@@ -9967,7 +10394,7 @@ ${safe(js)}
     }
     // Copies come back owned (+1).
     const cp = (node, x) => (!x.own && V.needsCopy(node) && node.ty.k === 'struct' && !flat(node.ty)) ? { v: clone(x.v, node.ty), t: x.t, own: true } : x;
-    const cpRet = (node, x) => (!x.own && V.needsCopyOnReturn(node) && node.ty.k === 'struct' && !flat(node.ty)) ? { v: clone(x.v, node.ty), t: x.t, own: true } : x;
+    const cpRet = (node, x) => (!x.own && (V.needsCopyOnReturn(node) || (node.kind === 'Ident' && lent(node.rec))) && node.ty.k === 'struct' && !flat(node.ty)) ? { v: clone(x.v, node.ty), t: x.t, own: true } : x;
 
     // ---------------- reference counting (structs, arrays, maps and strings)
     // Every place that holds a struct, array, map or string (variable, field, element, undo-log entry) owns
@@ -9975,8 +10402,27 @@ ${safe(js)}
     // return, a copy) is parked in a per-site slot that is released when the site runs again or
     // the function returns.
     // (HELD: a text that a failure may have to bring back, as long as it was then. See sprout_str_hold.)
+    // A struct or enum value in a box of its own. What goes into it is worked out first, so nobody ever has one that's half done.
+    function contents(cells) {
+      return cells.map(({ at, type, value }, i) => {
+        const tt = ty(type, value); let x = storable(value);
+        if (x.own && cells.slice(i + 1).some((c) => leaves(c.value))) x = { v: fresh(x.v, type), t: x.t };      // (what's let go of if a later one fails)
+        return { at, type, own: x.own, v: conv(x.v, x.t, tt, value) };
+      });
+    }
+    const newBox = (n, what) => { const make = boxes.make(n); return make ? call('ptr', make, `ptr ${what}`) : call('ptr', '@sprout_struct_new', `i64 ${n}, ptr ${what}`); };
+    function filled(box, cells) {
+      for (const { at, type, own, v } of cells) {
+        if (usesArena && cnt(type)) { call('void', '@sprout_field_init', `ptr ${box}, i64 ${at}, ptr ${v}, i8 ${cc(type)}, i1 ${own ? 1 : 0}`); continue; }
+        if (!own) retainV(v, type); putRaw(step(elt(box), at), type, v);
+      }
+      return { v: box, t: 'ptr', own: true };
+    }
+    // Can the code jump away from the middle of this?
+    const leaves = (n) => { let away = risks(null, n).fails; walkNodes(n, (x) => { if (['Return', 'Break', 'Continue'].includes(x.kind)) away = true; }); return away; };
+
     const HELD = 107, letGo = (sl, c) => (c === HELD ? call('void', '@sprout_str_unheld', `ptr ${sl}`) : call('void', '@sprout_set', `ptr ${sl}, ptr null, i8 ${c}, i1 1`));
-    function countedSlot(type, c = cc(type)) { const s2 = alloca('ptr'); F.entry.push(`  store ptr null, ptr ${s2}`); if (F.counted) F.counted.push({ s: s2, c }); if (c !== HELD) mayHold(s2, c); return s2; }
+    function countedSlot(type, c = cc(type)) { const s2 = alloca('ptr'); slotTypes.set(s2, type); F.entry.push(`  store ptr null, ptr ${s2}`); if (F.counted) F.counted.push({ s: s2, c }); if (c !== HELD) mayHold(s2, c); return s2; }
     function fresh(v, type) { if (!cnt(type) || v == null) return v; const s2 = countedSlot(type); call('void', '@sprout_set', `ptr ${s2}, ptr ${v}, i8 ${cc(type)}, i1 1`); return v; }
     function expr(e) { const x = exprRaw(e); return x.own ? { v: fresh(x.v, e.ty), t: x.t } : x; }
     // The value to store somewhere: copied if it's a struct someone else can see; may be owned.
@@ -9989,7 +10435,7 @@ ${safe(js)}
       const fn = rec.global ? (F.arenas.length && !outerVar(rec) ? '@sprout_set_logged_keep' : '@sprout_set_logged') : outerVar(rec) ? '@sprout_set_out' : '@sprout_set';
       call('void', fn, `ptr ${sl}, ptr ${x.v}, i8 ${cc(rec.type)}, i1 ${x.own ? 1 : 0}`);
     }
-    const retainV = (v, type) => { if (cnt(type)) call('void', ...retains(v, cc(type))); };
+    const retainV = (v, type) => { if (cnt(type)) retain(v, cc(type)); };
     // Return through the function's exit block, which releases every counted slot.
     function retVia(x, type) {
       if (x && x.v != null) { if (cnt(type) && !x.own) retainV(x.v, type); emit(`store ${F.ret} ${x.v}, ptr ${F.retSlot}`); }
@@ -10003,14 +10449,15 @@ ${safe(js)}
     const kinds = new Map(), mayHold = (sl, c) => { kinds.set(sl, c); F.live.push(sl); F.had.push(sl); }, declared = (rec, sl) => { if (cnt(rec.type)) mayHold(sl, cc(rec.type)); };
     const letGoOf = (slots) => {
       if (!F.term) for (const sl of new Set(slots)) {
-        const x = t(); emit(`${x} = load ptr, ptr ${sl}`); emit(`store ptr null, ptr ${sl}`); rawCall('void', ...drops(x, kinds.get(sl)));
+        const x = t(); emit(`${x} = load ptr, ptr ${sl}`); emit(`store ptr null, ptr ${sl}`); release(x, kinds.get(sl), slotTypes.get(sl));
       }
     };
     const doneSince = (n, always) => { const l = F.live.splice(n); if (always || F.loops.length) letGoOf(l); };
     // statement number -> the text variables of these statements that aren't used after it
     function lastUses(stmts) {
       const at = new Map(), out = new Map();
-      stmts.forEach((s, i) => { if (s.kind === 'Let' && cnt(s.rec.type)) at.set(s.rec, i); if (at.size) walkNodes(s, (n) => { if (n.kind === 'Ident' && at.has(n.rec)) at.set(n.rec, i); }); });
+      const used = (rec, i) => { if (at.has(rec)) at.set(rec, i); if (lent(rec) && F.lent.has(rec)) for (const r of F.lent.get(rec)) if (at.has(r)) at.set(r, i); };      // (what's lent is there for as long as what it was read out of)
+      stmts.forEach((s, i) => { if (s.kind === 'Let' && cnt(s.rec.type) && !lent(s.rec)) at.set(s.rec, i); if (at.size) walkNodes(s, (n) => { if (n.kind === 'Ident') used(n.rec, i); }); });
       for (const [rec, i] of at) { if (!out.has(i)) out.set(i, []); out.get(i).push(rec); } return out;
     }
 
@@ -10144,12 +10591,13 @@ ${safe(js)}
             label(end); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt };
           }
           const failL = L('or.fail'), end = L('or.end');
-          region(e, failL, e.l, () => { const a = expr(e.l); emit(`store ${rt} ${conv(a.v, a.t, rt, e)}, ptr ${sl}`); regionOk(failL); });
+          const own = handsOver(e, sl);
+          region(e, failL, e.l, () => { giveTo(e.l, sl, rt, e); regionOk(failL); });
           emit(`br label %${end}`);
-          handler(failL); const b = expr(e.r); emit(`store ${rt} ${conv(b.v, b.t, rt, e)}, ptr ${sl}`); emit(`br label %${end}`);
-          label(end); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt };
+          handler(failL); giveTo(e.r, sl, rt, e); emit(`br label %${end}`);
+          label(end); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt, own };
         }
-        case 'If': { const rt = ty(e.ty, e); const sl = alloca(rt); ifStmt(e, sl, rt); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt }; }
+        case 'If': { const rt = ty(e.ty, e), sl = alloca(rt), own = handsOver(e, sl); ifStmt(e, sl, rt); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt, own }; }
         case 'Arena': {
           const rt = ty(e.ty, e);
           if (rt === 'void') { arenaBlock(e, null); return { v: null, t: 'void' }; }
@@ -10157,9 +10605,9 @@ ${safe(js)}
           const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt, own: !!cnt(e.ty) };
         }
         case 'Block': case 'Unsafe': case 'Try': {
-          const rt = ty(e.ty, e); const sl = alloca(rt);
+          const rt = ty(e.ty, e), sl = alloca(rt), own = handsOver(e, sl);
           if (e.kind === 'Try') tryStmt(e, sl, rt); else blockInto(e.kind === 'Unsafe' ? e.body : e, sl, rt);
-          const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt };
+          const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt, own };
         }
         case 'Field': {
           if (e.modRec) no(`module functions can't be used as values natively`, e);
@@ -10171,21 +10619,13 @@ ${safe(js)}
           ty(e.ty, e);
           const v = enumDefs.get(e.en).variants[e.idx];
           if (!v.fields.length) return { v: caseConst(e.en, e.idx, e), t: 'ptr' };
-          const { at, n } = layout(v.fields), box = call('ptr', '@sprout_struct_new', `i64 ${n + 1}, ptr ${strConst(caseDesc(e.en, e.idx, e))}`);
-          fresh(box, e.ty);
-          emit(`store i64 ${e.idx}, ptr ${box}`);
-          v.fields.forEach((f, k) => {
-            const ft = ty(f.type, e); const x = storable(e.args[k]);
-            if (usesArena && cnt(f.type)) { call('void', '@sprout_field_init', `ptr ${box}, i64 ${at[k] + 1}, ptr ${x.v}, i8 ${cc(f.type)}, i1 ${x.own ? 1 : 0}`); return; }
-            if (!x.own) retainV(x.v, f.type);
-            putRaw(step(elt(box), at[k] + 1), f.type, conv(x.v, x.t, ft, e.args[k]));
-          });
-          return { v: box, t: 'ptr' };
+          const { at, n } = layout(v.fields), cells = contents(v.fields.map((f, k) => ({ at: at[k] + 1, type: f.type, value: e.args[k] }))), box = newBox(n + 1, whatIs(e.ty, e.idx, e));
+          emit(`store i64 ${e.idx}, ptr ${box}`); return filled(box, cells);
         }
         case 'Match': {
           const rt = ty(e.ty, e);
           if (rt === 'void') { matchStmt(e, null); return { v: null, t: 'void' }; }
-          const sl = alloca(rt); matchStmt(e, sl, rt); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt };
+          const sl = alloca(rt), own = handsOver(e, sl); matchStmt(e, sl, rt); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt, own };
         }
         case 'StructLit': {
           const st = structDefs.get(e.name); if (!st) no(`unknown struct '${e.name}'`, e);
@@ -10193,16 +10633,8 @@ ${safe(js)}
             const t0 = ty(e.ty, e), vals = []; for (const g of e.fields) { const f = fieldAt(e.ty, g.name, e), x = storable(g.value); vals[f.k] = conv(x.v, x.t, ty(f.type, e), g.value); }
             return { v: build(e.ty, (f, at, k) => vals[k]), t: t0 };
           }
-          const { at, n } = layout(st.fields), box = call('ptr', '@sprout_struct_new', `i64 ${Math.max(1, n)}, ptr ${strConst(desc(e.ty))}`);
-          fresh(box, e.ty);   // parked first, so a failing field can't leak it
-          e.fields.forEach((g) => {   // in the order they're written
-            const k = st.fields.findIndex((x) => x.name === g.name), f = st.fields[k], ft = ty(f.type, e);
-            const x = storable(g.value);
-            if (usesArena && cnt(f.type)) { call('void', '@sprout_field_init', `ptr ${box}, i64 ${at[k]}, ptr ${x.v}, i8 ${cc(f.type)}, i1 ${x.own ? 1 : 0}`); return; }
-            if (!x.own) retainV(x.v, f.type);
-            putRaw(step(elt(box), at[k]), f.type, conv(x.v, x.t, ft, g.value));
-          });
-          return { v: box, t: 'ptr' };
+          const { at, n } = layout(st.fields), cells = contents(e.fields.map((g) => { const k = st.fields.findIndex((x) => x.name === g.name); return { at: at[k], type: st.fields[k].type, value: g.value }; }));      // in the order they're written
+          return filled(newBox(Math.max(1, n), whatIs(e.ty, undefined, e)), cells);
         }
       }
       return no(`${e.kind === 'Lambda' ? 'closures' : e.kind === 'Sync' || e.kind === 'Race' || e.kind === 'Spawn' ? 'concurrency' : e.kind} isn't native yet`, e);
@@ -10677,9 +11109,9 @@ ${safe(js)}
           const x = expr(e.cond);
           if (e.bind) {
             const bt = ty(e.rec.type, e); if (bt === 'void') { regionOk(failL); emit(`br label %${thenL}`); return; }   // it only matters that it didn't fail
-            const xc = cp(e.cond, x); e.rec.arenaLevel = F.arenas.length;
-            if (cnt(e.rec.type)) setSlot(slot(e.rec, bt), xc, e.rec.type, false); else emit(`store ${bt} ${conv(xc.v, xc.t, bt, e)}, ptr ${slot(e.rec, bt)}`);
-            regionOk(failL); doneSince(n); declared(e.rec, slot(e.rec, bt)); emit(`br label %${thenL}`); }
+            const own = cnt(e.rec.type) && !lent(e.rec), xc = lent(e.rec) ? x : cp(e.cond, x); e.rec.arenaLevel = F.arenas.length;
+            if (own) setSlot(slot(e.rec, bt), xc, e.rec.type, false); else emit(`store ${bt} ${conv(xc.v, xc.t, bt, e)}, ptr ${slot(e.rec, bt)}`);
+            regionOk(failL); doneSince(n); if (own) declared(e.rec, slot(e.rec, bt)); emit(`br label %${thenL}`); }
           else { regionOk(failL); doneSince(n); emit(`br i1 ${x.v}, label %${thenL}, label %${elseL}`); }
         });
         handler(failL); emit(`br label %${elseL}`);
@@ -10688,7 +11120,17 @@ ${safe(js)}
       label(elseL); if (e.else) { if (into) blockInto(e.else, into, rt); else block(e.else); } if (!F.term) emit(`br label %${endL}`);
       label(endL);
     }
+    // If a test before it shows that nothing in it can fail once it wrote something, a copy of it runs that needs no undo log.
     function tryStmt(e, into, rt) {
+      const plan = F.arenas.length ? null : V.planTry(e, { risks, sure: (n) => surely(n) || vouched.has(n) || (!!fast && fast.ok.has(n.idx)), within: V.places(prog, F.fn).within, fixed: (rec) => !isRef(rec) && (names.has(rec) || !!rec.global) });
+      if (!plan) { tryAs(e, into, rt); return; }
+      const arrs = new Map(), arrOf = (rec) => { if (!arrs.has(rec)) { const r = t(); emit(`${r} = load ptr, ptr ${slot(rec, 'ptr')}`); arrs.set(rec, r); } return arrs.get(rec); };
+      const test = tester(arrOf), f = L('try.quick'), g = L('try.whole'), done = L('try.done'), had = plan.known.flatMap(({ n }) => [n, n.idx]).filter((x) => !vouched.has(x)); plan.known.forEach(test.inside);
+      emit(`br i1 ${test.all()}, label %${f}, label %${g}`); label(f); for (const x of had) vouched.add(x);
+      try { tryAs(e, into, rt); } finally { for (const x of had) vouched.delete(x); }
+      if (!F.term) emit(`br label %${done}`); label(g); tryAs(e, into, rt); if (!F.term) emit(`br label %${done}`); label(done);
+    }
+    function tryAs(e, into, rt) {
       const failL = L('try.fail'), endL = L('try.end');
       region(e, failL, e.body, () => { if (into) blockInto(e.body, into, rt); else block(e.body); if (!F.term) regionOk(failL); });
       if (!F.term) emit(`br label %${endL}`);
@@ -10713,11 +11155,10 @@ ${safe(js)}
           p.recs.forEach((r, k) => {
             if (!r) return;
             const ft = ty(v.fields[k].type, a), val = getRaw(step(elt(x.v), layout(v.fields).at[k] + 1), v.fields[k].type); r.arenaLevel = F.arenas.length;
-            declared(r, slot(r, ft)); if (cnt(r.type)) setSlot(slot(r, ft), { v: val, own: false }, r.type, false); else emit(`store ${ft} ${val}, ptr ${slot(r, ft)}`);
+            if (cnt(r.type) && !lent(r)) { declared(r, slot(r, ft)); setSlot(slot(r, ft), { v: val, own: false }, r.type, false); } else emit(`store ${ft} ${val}, ptr ${slot(r, ft)}`);
           });
         }
-        if (a.body.kind === 'Block') { if (into) blockInto(a.body, into, rt); else block(a.body); }
-        else if (into) { const y = expr(a.body); if (!F.term && y.v !== null) emit(`store ${rt} ${conv(y.v, y.t, rt, a.body)}, ptr ${into}`); }
+        if (into) giveTo(a.body, into, rt, a.body); else if (a.body.kind === 'Block') block(a.body);
         else if (['If', 'Try'].includes(a.body.kind)) stmt({ kind: 'ExprStmt', expr: a.body, line: a.line });
         else expr(a.body);
         if (!F.term) emit(`br label %${endL}`);
@@ -10725,18 +11166,31 @@ ${safe(js)}
       label(dflt); emit('unreachable');
       label(endL);
     }
-    function blockInto(b, into, rt) {
-      b.stmts.forEach((s, i) => {
-        if (i === b.stmts.length - 1 && s.kind === 'ExprStmt') {
-          const k = s.expr.kind;
-          if (k === 'If') { ifStmt(s.expr, into, rt); return; }
-          if (k === 'Try') { tryStmt(s.expr, into, rt); return; }
-          if (k === 'Match') { matchStmt(s.expr, into, rt); return; }
-          if (k === 'Block' || k === 'Unsafe') { blockInto(k === 'Unsafe' ? s.expr.body : s.expr, into, rt); return; }
-          const x = expr(s.expr); if (!F.term && x.v !== null) emit(`store ${rt} ${conv(x.v, x.t, rt, s)}, ptr ${into}`);
-        } else stmt(s);
-      });
+    function blockInto(b, into, rt) { b.stmts.forEach((s, i) => { if (i === b.stmts.length - 1 && s.kind === 'ExprStmt') giveTo(s.expr, into, rt, s); else stmt(s); }); }
+    // The value of e goes into this slot
+    function giveTo(e, into, rt, n) {
+      switch (e.kind) {
+        case 'If': ifStmt(e, into, rt); return;
+        case 'Try': tryStmt(e, into, rt); return;
+        case 'Match': matchStmt(e, into, rt); return;
+        case 'Block': blockInto(e, into, rt); return;
+        case 'Unsafe': blockInto(e.body, into, rt); return;
+      }
+      const copy = takers.get(into), x = copy ? copy(e, exprRaw(e)) : expr(e); if (F.term || x.v === null) return;
+      if (copy && !x.own) retainV(x.v, e.ty); emit(`store ${rt} ${conv(x.v, x.t, rt, n)}, ptr ${into}`);
     }
+    // Slots that get a reference together with the value, and what copies a struct on the way there. A value that comes out of an `if` or a
+    // `match` does so if that may have made it: then it needn't be kept somewhere else until the function is over.
+    const takers = new Map(), endOf = (b) => { const s = b && b.kind === 'Block' ? b.stmts[b.stmts.length - 1] : null; return !b || b.kind !== 'Block' ? b : s && s.kind === 'ExprStmt' ? s.expr : null; };
+    const makes = (e, all) => {
+      const of = (l) => { const xs = l.map(endOf).filter(Boolean).map((x) => makes(x, all)); return all ? xs.every(Boolean) : xs.some(Boolean); };
+      switch (e.kind) {
+        case 'If': return of([e.then, e.else]); case 'Try': return of([e.body, e.else]); case 'Or': return of([e.l, e.r]); case 'Block': return of([e]); case 'Unsafe': return of([e.body]);
+        case 'Match': return of(e.arms.map((a) => a.body));
+      }
+      return e.kind === 'Call' || e.kind === 'StructLit' || (e.kind === 'EnumLit' && e.args.length > 0) || (e.kind === 'Bin' && e.op === '+');
+    };
+    const handsOver = (e, sl) => { const own = !!cnt(e.ty) && makes(e, e.ty.k === 'struct'); if (own) takers.set(sl, cp); return own; };
     function block(b) {
       const n = F.live.length, last = F.loops.length ? lastUses(b.stmts) : null;
       b.stmts.forEach((s, i) => { stmt(s); const over = last && last.get(i); if (over) { const l = over.map((rec) => slot(rec, 'ptr')); letGoOf(l); F.live = F.live.filter((x, k) => k < n || !l.includes(x)); } });
@@ -11179,7 +11633,7 @@ ${safe(js)}
     }
     function stmt(s) {
       const n = F.live.length; stmtOf(s);
-      const own = s.kind === 'Let' && cnt(s.rec.type) && F.live.length > n ? [F.live.pop()] : []; doneSince(n); F.live.push(...own);      // (what it declares comes last)
+      const own = s.kind === 'Let' && cnt(s.rec.type) && !lent(s.rec) && F.live.length > n ? [F.live.pop()] : []; doneSince(n); F.live.push(...own);      // (what it declares comes last)
     }
     function stmtOf(s) {
       switch (s.kind) {
@@ -11196,8 +11650,8 @@ ${safe(js)}
             s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: call('ptr', '@sprout_arr_fill_w', `i64 ${words}, i64 ${ins(`sext i1 ${v.v} to i64`)}, i64 8`), own: true }, s.rec.type, false);
             emit(`store i64 ${len}, ptr ${bitLenAt(s.rec)}`); declared(s.rec, slot(s.rec, 'ptr')); return;
           }
-          const type = ty(s.rec.type, s); const x = storable(s.value); s.rec.arenaLevel = F.arenas.length;
-          if (cnt(s.rec.type)) { setSlot(slot(s.rec, type), x, s.rec.type, false); declared(s.rec, slot(s.rec, type)); return; }
+          const type = ty(s.rec.type, s); const x = lent(s.rec) ? expr(s.value) : storable(s.value); s.rec.arenaLevel = F.arenas.length;
+          if (cnt(s.rec.type) && !lent(s.rec)) { setSlot(slot(s.rec, type), x, s.rec.type, false); declared(s.rec, slot(s.rec, type)); return; }
           emit(`store ${type} ${conv(x.v, x.t, type, s)}, ptr ${slot(s.rec, type)}`); return;
         }
         case 'Assign': return assign(s);
@@ -11320,8 +11774,8 @@ ${safe(js)}
       } else {
         let ev = getRaw(cellPtr(s.iter, iter.v, a), s.iter.ty.of);
         let own = false;
-        if (!s.byRef && s.rec.type.k === 'struct' && !flat(s.rec.type) && V.mayChange(s.body, s.rec.type, structDefs)) { ev = clone(ev, s.rec.type); own = true; }   // the loop variable is a snapshot
-        if (cnt(s.rec.type)) setSlot(vs, { v: ev, own }, s.rec.type, false); else emit(`store ${et} ${ev}, ptr ${vs}`); declared(s.rec, vs);
+        if (!s.byRef && s.rec.type.k === 'struct' && !flat(s.rec.type) && !lent(s.rec) && V.mayChange(s.body, s.rec.type, structDefs)) { ev = clone(ev, s.rec.type); own = true; }   // the loop variable is a snapshot
+        if (cnt(s.rec.type) && !lent(s.rec)) { setSlot(vs, { v: ev, own }, s.rec.type, false); declared(s.rec, vs); } else emit(`store ${et} ${ev}, ptr ${vs}`);
       }
       for (const iv of s.invariants || []) checkClause(iv, 'invariant');
       F.loops.push({ end, next, region: F.region, arenas: F.arenas.length, live: F.live.length }); block(every ? every.body : s.body); F.loops.pop();
@@ -11373,7 +11827,7 @@ ${safe(js)}
       const mv = t(), c = t(); emit(`${mv} = load ptr, ptr ${ms}`);
       const k = call('ptr', '@sprout_map_walk', `ptr ${mv}, ptr ${iv}, ptr ${lv}`);
       emit(`${c} = icmp ne ptr ${k}, null`); emit(`br i1 ${c}, label %${body}, label %${end}`);
-      label(body); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: k, own: false }, STR, false); declared(s.rec, slot(s.rec, 'ptr'));
+      label(body); s.rec.arenaLevel = F.arenas.length; begin(s.rec, slot(s.rec, 'ptr'), { v: k, own: false });
       for (const iv of s.invariants || []) checkClause(iv, 'invariant');
       F.loops.push({ end, next, region: F.region, arenas: F.arenas.length, live: F.live.length }); block(s.body); F.loops.pop();
       if (!F.term) emit(`br label %${next}`);
@@ -11662,20 +12116,18 @@ ${safe(js)}
       F.exitL = 'fn.exit'; F.retType = f.sig.ret;
       if (ret !== 'void') { F.retSlot = '%ret.slot'; F.entry.push(`  %ret.slot = alloca ${ret}`, `  store ${ret} ${zero(ret)}, ptr %ret.slot`); }
       const ps = f.params.map(p => ({ p, pt: (ty(p.type, p), isRef(p.rec) ? 'ptr' : ty(p.type, p)) }));
-      // Parameters hold their own reference for the call (inout ones too: the box stays alive), unless
-      // nothing the call can do would free them: then the caller's reference is enough.
-      const quick = !!self && !!self.quick, keeps = quick || freesNothing(f), reassigned = new Set();   // (`first` is over once it makes the call)
-      if (keeps) walkNodes(f.body, (n) => { if (n.kind === 'Assign' && n.target.kind === 'Ident') reassigned.add(n.target.rec); });
+      // Parameters hold their own reference for the call (inout ones too: the box stays alive), unless the caller's is enough.
+      const quick = !!self && !!self.quick; F.lent = lentOf(F.fn); F.borrowed = new Set(F.lent.keys());
+      if (quick) for (const { p } of ps) if (cnt(p.type)) F.borrowed.add(p.rec);      // (`first` is over once it makes the call)
       ps.forEach(({ p, pt }) => {
-        if (keeps && !p.inout && !reassigned.has(p.rec) && (['arr', 'bytes', 'str', 'map'].includes(p.type.k) || (p.type.k === 'struct' && (quick || !V.mayChange(f.body, p.type, structDefs))))) (F.borrowed = F.borrowed || new Set()).add(p.rec);
         const sl = slot(p.rec, pt);
-        if (cnt(p.type) && !(F.borrowed && F.borrowed.has(p.rec))) F.body.push(`  call void @sprout_retain(ptr %arg.${p.name}, i8 ${cc(p.type)})`, `  store ptr %arg.${p.name}, ptr ${sl}`);   // the slot is still null
+        if (cnt(p.type) && !lent(p.rec)) F.body.push(`  call void @sprout_retain(ptr %arg.${p.name}, i8 ${cc(p.type)})`, `  store ptr %arg.${p.name}, ptr ${sl}`);   // the slot is still null
         else F.body.push(`  store ${pt} %arg.${p.name}, ptr ${sl}`);
       });
       for (const c of f.requires || []) checkClause(c, 'requires', f.name);
       // A parameter aliases the caller's struct; copy it if this body could change that struct.
       ps.forEach(({ p }) => {
-        if (p.inout || p.type.k !== 'struct' || flat(p.type) || quick || !V.mayChange(f.body, p.type, structDefs)) return;
+        if (p.inout || p.type.k !== 'struct' || flat(p.type) || lent(p.rec) || !V.mayChange(f.body, p.type, structDefs)) return;
         const sl = slot(p.rec, 'ptr'); const v = t(); emit(`${v} = load ptr, ptr ${sl}`); setSlot(sl, { v: clone(v, p.type), own: true }, p.type, false);
       });
       const stmts = f.body.stmts;
@@ -11683,8 +12135,8 @@ ${safe(js)}
         const last = i === stmts.length - 1;
         if (last && s.kind === 'ExprStmt' && ret !== 'void' && s.expr.ty && s.expr.ty.k !== 'void') {
           const rs = alloca(ret);
-          blockInto({ stmts: [s] }, rs, ret);
-          if (!F.term) { const r = t(); emit(`${r} = load ${ret}, ptr ${rs}`); retVia(cpRet(s.expr, { v: r, t: ret }), f.sig.ret); }
+          if (cnt(f.sig.ret)) takers.set(rs, cpRet); giveTo(s.expr, rs, ret, s);
+          if (!F.term) { const r = t(); emit(`${r} = load ${ret}, ptr ${rs}`); retVia({ v: r, t: ret, own: true }, f.sig.ret); }
         } else stmt(s);
       });
       if (!F.term) retVia(null);
@@ -11699,7 +12151,7 @@ ${safe(js)}
         for (const c of f.ensures) checkClause(c, 'ensures', f.name);
         emit(`br label %${done}`); label(done);
       }
-      for (const { s: sl, c } of F.counted) { if (c === HELD) { letGo(sl, c); continue; } const v = t(); emit(`${v} = load ptr, ptr ${sl}`); call('void', ...drops(v, c)); }
+      for (const { s: sl, c } of F.counted) { if (c === HELD) { letGo(sl, c); continue; } const v = t(); emit(`${v} = load ptr, ptr ${sl}`); release(v, c, slotTypes.get(sl)); }
       if (ret === 'void') emit('ret void'); else { const r = t(); emit(`${r} = load ${ret}, ptr %ret.slot`); emit(`ret ${ret} ${r}`); }
       const head = `define ${ret} @${nameOf(f.rec, 'sprout.')}(${ps.map(({ p, pt }) => `${pt}${isRef(p.rec) ? ` nonnull align 8 dereferenceable(${8 * slotsOf(p.type)})` : headAttr(p.type)} %arg.${p.name}`).join(', ')}) {`;
       return [head, 'entry:', ...F.entry, ...F.body, '}'];
@@ -11782,7 +12234,7 @@ end:
       'declare ptr @sprout_bytes_slice(ptr, i64, i64)', 'declare ptr @sprout_bytes_concat(ptr, ptr)', 'declare i1 @sprout_bytes_eq(ptr, ptr)',
       'declare ptr @sprout_bytes_from_ptr(ptr, i64)', 'declare ptr @sprout_read_file(ptr)', 'declare ptr @sprout_map_file(ptr)', 'declare i1 @sprout_py_exec(ptr)', 'declare i1 @sprout_py_set(ptr, ptr)', 'declare ptr @sprout_py_eval(ptr, i1)', 'declare ptr @sprout_py_error()', 'declare void @sprout_write_file(ptr, ptr)',
       'declare void @sprout_write_file_str(ptr, ptr)', 'declare i1 @sprout_exists(ptr)',
-      'declare ptr @sprout_struct_new(i64, ptr)', 'declare ptr @sprout_struct_clone(ptr, ptr)', 'declare void @sprout_struct_set(ptr, ptr, ptr, i1)', 'declare ptr @sprout_arr_fill_structs(i64, ptr, ptr)',
+      'declare ptr @sprout_struct_new(i64, ptr)', 'declare ptr @sprout_struct_clone(ptr)', 'declare void @sprout_box_free(ptr) nounwind', `@sprout_pool = external global [${V.POOLED + 1} x ptr]`, '@sprout_.pools = internal constant i1 1', 'declare void @sprout_struct_set(ptr, ptr, ptr, i1)', 'declare ptr @sprout_arr_fill_structs(i64, ptr, ptr)',
       'declare i64 @sprout_arena_enter()', 'declare void @sprout_arena_exit(i64)', 'declare ptr @sprout_arena_keep(ptr, i8, i1)', 'declare void @sprout_field_init(ptr, i64, ptr, i8, i1)', 'declare void @sprout_set_out(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged_keep(ptr, ptr, i8, i1)',
       'declare void @sprout_retain(ptr, i8)', 'declare void @sprout_release(ptr, i8)', 'declare void @sprout_set(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged(ptr, ptr, i8, i1)',
       'declare void @sprout_set_elem(ptr, i64, ptr, i8, i1)', 'declare void @sprout_arr_set_desc(ptr, ptr)', 'declare ptr @sprout_arr_fill_c(i64, ptr, ptr)', 'declare i64 @sprout_arr_pop_c(ptr, i8)', 'declare ptr @sprout_arr_new(i64)', 'declare ptr @sprout_arr_fill(i64, i64)', 'declare void @sprout_arr_push(ptr, i64)',
@@ -11800,7 +12252,7 @@ end:
       '!901 = !{!904, !904, i64 0}', '!902 = !{!905, !905, i64 0}', '!903 = !{!906, !906, i64 0}'];
     // C expects a bool argument to fill its register; without `zeroext` the bits above the first are whatever was there
     const abi = (d) => (/^declare .*@llvm\./.test(d) ? d : d.replace(/\(.*\)/, (ps) => ps.replace(/\bi1\b(?! zeroext)/g, 'i1 zeroext')));
-    const ir = ['; generated by the Sprout compiler', ...rt.map(abi), ...globals, "", ...[...decls].map(abi), ...laneFns, '', ...fns, '', ...tbaa, ...scopeMeta, ''].join('\n');
+    const ir = ['; generated by the Sprout compiler', ...rt.map(abi), ...globals, ...boxes.text(), "", ...[...decls].map(abi), ...laneFns, '', ...fns, '', ...tbaa, ...scopeMeta, ''].join('\n');
     return { ir, libs: [...libs] };
   }
   const fmtF = (x) => { const s = x.toExponential(16); return s.replace(/e\+?/, 'e'); };
@@ -12011,13 +12463,18 @@ void sprout_release(void *p, char c){
   if (*rc < 0 || --*rc > 0 || (c == 's' && sprout_str_held(p))) return;
   sprout_let_go(p, c);
 }
+/* A list may have lists in it that go with it, and so on. This many of them one inside the other, and the rest waits until those are done. */
+#define SPROUT_DEEP 1000
+static int sprout_deep; static void sprout_flush_deferred(void);
 static void sprout_let_go(void *p, char c){
-  if (TXD && c != 's') {   /* inside a failure context the undo log may still point into it: free later. (Not so for a string: the log has a reference of its own to
-                              each one that it may bring back, and holds those that grew where they are.) */
+  if (c == 's') { sprout_free_obj(p, c); return; }
+  if (TXD || sprout_deep > SPROUT_DEEP) {   /* inside a failure context the undo log may still point into it: free later. (Not so for a string: the log has a reference
+                              of its own to each one that it may bring back, and holds those that grew where they are.) */
     if (sprout_dfn == sprout_dfcap) { sprout_dfcap = sprout_dfcap ? sprout_dfcap * 2 : 64; sprout_dfr = realloc(sprout_dfr, sprout_dfcap * sizeof *sprout_dfr); sprout_dfc = realloc(sprout_dfc, sprout_dfcap); }
     sprout_dfr[sprout_dfn] = p; sprout_dfc[sprout_dfn++] = c; return;
   }
-  sprout_free_obj(p, c);
+  sprout_deep++; sprout_free_obj(p, c);
+  if (--sprout_deep == 0 && sprout_dfn) sprout_flush_deferred();
 }
 static inline int64_t *sprout_str_count(void *p);
 void sprout_str_gone(void *p);
@@ -12065,28 +12522,12 @@ static int64_t *sprout_zeros(size_t n){
 static void sprout_data_give(VA *a){ if (a->data) sprout_give(a->data, (size_t)a->cap * (size_t)a->w); }
 /* Small structs come from lists of free blocks of their own, one list for each number of fields: much quicker than malloc
    and free. The first word of a free block points to the next. Build with -DSPROUT_NO_POOL for valgrind. */
-#define SPROUT_POOLED 14
-static int64_t *sprout_pool[SPROUT_POOLED + 1];
-static struct sprout_shape { const char *d; int n; } sprout_shapes[64];
-static void sprout_struct_drop(int64_t *b, int64_t n){
-#ifndef SPROUT_NO_POOL
-  if (n < 1) n = 1;   /* never made smaller than this */
-  if (n <= SPROUT_POOLED) { b[0] = (int64_t)(intptr_t)sprout_pool[n]; sprout_pool[n] = b; return; }
-#endif
-  free(b);
-}
+#define SPROUT_POOLED ${V.POOLED}
+int64_t *sprout_pool[SPROUT_POOLED + 1];
+void sprout_box_free(void *b){ free(b); }   /* one that isn't kept for another */
 static void sprout_free_obj(void *p, char c){
-  if (c == 'S' || c == 'E') {
-    int64_t *b = p; const char *d = (const char *)(intptr_t)b[-1], *q = d; int k = 0;
-    struct sprout_shape *z = &sprout_shapes[((uintptr_t)d >> 3 ^ (uintptr_t)d >> 9) & 63];
-    if (z->d == d) k = z->n;   /* seen before, and only numbers inside */
-    else {
-      int plain = 1; while (*q != '{') q++; q++;
-      while (*q != '}') { while (*q != '=') q++; q++; if (counted_desc(q)) { plain = 0; sprout_release((void *)(intptr_t)b[k], *q); } k += desc_slots(q); q = skip_desc(q) + 1; }
-      if (plain) { z->d = d; z->n = k; }
-    }
-    sprout_struct_drop(b - 2, k);
-  } else if (c == 'm') sprout_map_free(p);
+  if (c == 'S' || c == 'E') ((void (**)(void *))(intptr_t)((int64_t *)p)[-1])[-1](p);   /* it knows itself: see boxes.js */
+  else if (c == 'm') sprout_map_free(p);
   else if (c == 's') sprout_str_free(p);
   else if (c == 'y') { VB *b = p; if (b->base == SPROUT_MAPPED) munmap(b->data, b->len); else if (b->base) sprout_release(b->base, 'y'); else free(b->data); free(b); }
   else {
@@ -12096,7 +12537,7 @@ static void sprout_free_obj(void *p, char c){
     sprout_data_give(a); sprout_give(a, sizeof *a);
   }
 }
-static void sprout_flush_deferred(void){ while (sprout_dfn && !TXD) { void *p = sprout_dfr[--sprout_dfn]; sprout_free_obj(p, sprout_dfc[sprout_dfn]); } }
+static void sprout_flush_deferred(void){ sprout_deep++; while (sprout_dfn && !TXD) { void *p = sprout_dfr[--sprout_dfn]; sprout_free_obj(p, sprout_dfc[sprout_dfn]); } sprout_deep--; }
 /* ---- arenas: opt-in manual memory for hot code, arena { ... } ----
    While an arena is on, new structs and strings come from a bump allocator, carry rc = -2 (so
    retain and release skip them) and are all freed at once when the block that turned it on ends.
@@ -12160,15 +12601,15 @@ static int64_t *sprout_struct_heap(int64_t n, const char *d){
 }
 void *sprout_arena_keep(void *v, char c, _Bool own);
 /* A heap copy of a struct (+1): nested structs copied, arena strings lifted, the rest retained. */
-static int64_t *sprout_struct_lift(int64_t *box, const char *d){
+static int64_t *sprout_struct_lift(int64_t *box){
   if (!box) return box;
-  int n = 0; const char *q = d + 1; while (*q != '{') q++; q++;
+  int n = 0; const char *d = (const char *)(intptr_t)box[-1], *q = d + 1; while (*q != '{') q++; q++;
   for (const char *r = q; *r != '}';) { while (*r != '=') r++; r++; n += desc_slots(r); r = skip_desc(r) + 1; }
   int64_t *c = sprout_struct_heap(n ? n : 1, d);
   for (int k = 0; *q != '}'; k++) {
     while (*q != '=') q++; q++;
     for (int64_t j = desc_slots(q); j > 1; j--) { c[k] = box[k]; k++; }      /* a flat struct: all of its numbers (the last one below) */
-    if (*q == 'S') c[k] = (int64_t)(intptr_t)sprout_struct_lift((int64_t *)(intptr_t)box[k], q);
+    if (*q == 'S') c[k] = (int64_t)(intptr_t)sprout_struct_lift((int64_t *)(intptr_t)box[k]);
     else if (counted_desc(q)) c[k] = (int64_t)(intptr_t)sprout_arena_keep((void *)(intptr_t)box[k], *q, 0);
     else c[k] = box[k];
     q = skip_desc(q) + 1;
@@ -12177,7 +12618,7 @@ static int64_t *sprout_struct_lift(int64_t *box, const char *d){
 }
 /* The value as one that may outlive the arena: a +1 heap reference (lifted if it is in the arena). */
 void *sprout_arena_keep(void *v, char c, _Bool own){
-  if (sprout_in_arena(v, c)) return c == 'S' || c == 'E' ? (void *)sprout_struct_lift(v, (const char *)(intptr_t)((int64_t *)v)[-1]) : (void *)sprout_str_lift(v);
+  if (sprout_in_arena(v, c)) return c == 'S' || c == 'E' ? (void *)sprout_struct_lift(v) : (void *)sprout_str_lift(v);
   if (!own) sprout_retain(v, c);
   return v;
 }
@@ -12260,16 +12701,16 @@ void sprout_struct_set(int64_t *dst, int64_t *src, const char *d, _Bool own){
 }
 /* Copy a struct value: nested structs are copied, arrays inside are shared (retained).
    Inside an arena the copy is an arena struct, which pins the heap values it shares. */
-int64_t *sprout_struct_clone(int64_t *box, const char *d){
+int64_t *sprout_struct_clone(int64_t *box){
   if (!box) return box;
-  if (!VAR.on) return sprout_struct_lift(box, d);
-  int n = 0; const char *q = d + 1; while (*q != '{') q++; q++;
+  if (!VAR.on) return sprout_struct_lift(box);
+  int n = 0; const char *d = (const char *)(intptr_t)box[-1], *q = d + 1; while (*q != '{') q++; q++;
   for (const char *r = q; *r != '}';) { while (*r != '=') r++; r++; n += desc_slots(r); r = skip_desc(r) + 1; }
   int64_t *c = sprout_struct_new(n ? n : 1, d);
   for (int k = 0; *q != '}'; k++) {
     while (*q != '=') q++; q++;
     for (int64_t j = desc_slots(q); j > 1; j--) { c[k] = box[k]; k++; }
-    if (*q == 'S') c[k] = (int64_t)(intptr_t)sprout_struct_clone((int64_t *)(intptr_t)box[k], q);
+    if (*q == 'S') c[k] = (int64_t)(intptr_t)sprout_struct_clone((int64_t *)(intptr_t)box[k]);
     else { c[k] = box[k]; if (counted_desc(q) && !sprout_in_arena((void *)(intptr_t)box[k], *q)) sprout_pin((void *)(intptr_t)box[k], *q, 0); }   /* arrays, maps and strings inside stay shared */
     q = skip_desc(q) + 1;
   }
@@ -12278,7 +12719,7 @@ int64_t *sprout_struct_clone(int64_t *box, const char *d){
 VA *sprout_arr_new(int64_t n);
 VA *sprout_arr_fill_structs(int64_t n, int64_t *v, const char *d){   /* arrays live on the heap, so their structs do too */
   if (n < 0) n = 0; VA *a = sprout_arr_new(n); a->ed = d;
-  for (int64_t i = 0; i < n; i++) a->data[i] = (int64_t)(intptr_t)sprout_struct_lift(v, d);
+  for (int64_t i = 0; i < n; i++) a->data[i] = (int64_t)(intptr_t)sprout_struct_lift(v);
   return a;
 }
 VA *sprout_arr_fill_c(int64_t n, void *v, const char *d){
@@ -13484,7 +13925,7 @@ VA *sprout_map_values(sprout_map *m){                          /* a new array of
   VA *a = sprout_arr_new(0);
   char c = m->ed && counted_desc(m->ed) ? *m->ed : 0;
   if (c) a->ed = m->ed;
-  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live > 0) { int64_t v = m->e[i].v; if (c == 'S') v = (int64_t)(intptr_t)sprout_struct_lift((int64_t *)(intptr_t)v, m->ed); else if (c) sprout_retain((void *)(intptr_t)v, c); sprout_arr_push(a, v); }
+  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live > 0) { int64_t v = m->e[i].v; if (c == 'S') v = (int64_t)(intptr_t)sprout_struct_lift((int64_t *)(intptr_t)v); else if (c) sprout_retain((void *)(intptr_t)v, c); sprout_arr_push(a, v); }
   return a;
 }
 static void print_map(struct sprout_map *m, const char *d){
@@ -13498,7 +13939,7 @@ static void print_map(struct sprout_map *m, const char *d){
 __attribute__((constructor)) static void sprout_init_locale(void){ setlocale(LC_CTYPE, "C.UTF-8"); }
 /* concat and slice on arrays: new arrays, like the JS backend; structs are copied, other counted elements shared (retained) */
 static VA *sprout_arr_share(VA *r, VA *from){
-  if (from->ed && *from->ed == 'S') { r->ed = from->ed; for (int64_t i = 0; i < r->len; i++) r->data[i] = (int64_t)(intptr_t)sprout_struct_lift((int64_t *)(intptr_t)r->data[i], r->ed); }
+  if (from->ed && *from->ed == 'S') { r->ed = from->ed; for (int64_t i = 0; i < r->len; i++) r->data[i] = (int64_t)(intptr_t)sprout_struct_lift((int64_t *)(intptr_t)r->data[i]); }
   else if (from->ed && counted_desc(from->ed)) { r->ed = from->ed; for (int64_t i = 0; i < r->len; i++) sprout_retain((void *)(intptr_t)r->data[i], *from->ed); }
   return r;
 }

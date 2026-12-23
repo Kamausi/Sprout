@@ -108,9 +108,9 @@ each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/
 - **Against Blood**, a new language with the same aims: Sprout is ahead on all seven, natively and on the web.
   The fib program as a web file is 2.3 KB zipped in Sprout, loader included, and 1.3 KB in Blood without one.
 - **On 16 other kinds of programs**, written to look for places where Sprout is behind, native Sprout is
-  ahead of both C and Rust on 5 (edit, rays, search, ssort, table), even with the faster one on matmul,
-  and takes longer on collatz (1.7×), flips (1.1×), fsort (1.2×), hash (1.2×), heap (2.6×), life (1.3×),
-  machine (2.7×), queens (1.2×), records (1.1×), trees (2.9×). That list is what gets worked on next.
+  ahead of both C and Rust on 6 (edit, rays, search, ssort, table, trees), even with the faster one on
+  machine, records, and takes longer on collatz (1.7×), flips (1.1×), fsort (1.1×), hash (1.2×), heap
+  (1.1×), life (1.3×), matmul (1.1×), queens (1.1×). That list is what gets worked on next.
 - **Bugs:** out-of-bounds indexing and division by zero don't compile until the code says what
   happens. Overflow and a never-ending loop get a counterexample from the prover, and without
   it they stop the program with a line number. The others crash, hang, print a wrong answer or

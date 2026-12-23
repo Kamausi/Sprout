@@ -148,26 +148,26 @@ of text, small records. Best of 11 runs taking turns, in milliseconds, Node's st
 
 | program | what it does | Sprout, native | C | Rust | Sprout, web | JavaScript |
 |---|---|---:|---:|---:|---:|---:|
-| collatz | the longest chain of "halve it, or triple it and add one" below two million | 494 | **295** | **294** | **650** | 2699 |
-| edit | how many changes turn one word of 6,000 letters into another | **49** | 128 | 82 | **150** | 285 |
-| flips | turning round the front of every order of ten numbers (fannkuch) | 167 | **156** | 186 | **228** | 285 |
-| fsort | two million floats, sorted by the language's own sort | 66 | 264 | **56** | **177** | 201 |
-| hash | SHA-256 of eight million bytes, written out | 39 | **32** | **32** | **92** | **90** |
-| heap | the shortest ways through a grid, with a heap kept in two lists | 108 | **41** | **41** | 136 | **111** |
-| life | the game of life, 512 by 512, 100 rounds | 145 | **115** | 132 | **208** | 304 |
-| machine | a small machine that runs a program of its own, 30 million steps | 120 | **45** | **45** | **144** | 190 |
-| matmul | two matrices of 500 by 500 floats multiplied | **32** | **31** | **31** | **65** | 184 |
-| queens | eleven queens on a board, tried and undone | 11 | **9** | **9** | **32** | 35 |
-| rays | rays against spheres, with small structs handed around | **19** | 25 | 23 | **53** | 68 |
-| records | a list of 100,000 small records that move, 200 rounds | 35 | **33** | 56 | **108** | 276 |
-| search | a search tree of 200,000 numbers kept in a list, a million look-ups | **98** | 141 | 155 | **137** | 264 |
-| ssort | 300,000 short texts, sorted by the language's own sort | **24** | 82 | 51 | 363 | **176** |
-| table | a text of 300,000 lines taken apart and added up in a map | **36** | 49 | 39 | 620 | **233** |
-| trees | binary trees, made and thrown away | 381 | **130** | **130** | 322 | **150** |
+| collatz | the longest chain of "halve it, or triple it and add one" below two million | 494 | **296** | **294** | **641** | 2672 |
+| edit | how many changes turn one word of 6,000 letters into another | **49** | 128 | 82 | **152** | 284 |
+| flips | turning round the front of every order of ten numbers (fannkuch) | 174 | **162** | 185 | **226** | 296 |
+| fsort | two million floats, sorted by the language's own sort | 61 | 272 | **57** | **179** | 201 |
+| hash | SHA-256 of eight million bytes, written out | 41 | **34** | **33** | **89** | **92** |
+| heap | the shortest ways through a grid, with a heap kept in two lists | 47 | **42** | **41** | **88** | 108 |
+| life | the game of life, 512 by 512, 100 rounds | 145 | **114** | 133 | **209** | 304 |
+| machine | a small machine that runs a program of its own, 30 million steps | **44** | **45** | **46** | **145** | 194 |
+| matmul | two matrices of 500 by 500 floats multiplied | 32 | **30** | **30** | **65** | 181 |
+| queens | eleven queens on a board, tried and undone | 10 | **9** | **9** | **33** | 36 |
+| rays | rays against spheres, with small structs handed around | **19** | 24 | 23 | **52** | 64 |
+| records | a list of 100,000 small records that move, 200 rounds | **34** | **33** | 55 | **109** | 285 |
+| search | a search tree of 200,000 numbers kept in a list, a million look-ups | **99** | 142 | 156 | **135** | 279 |
+| ssort | 300,000 short texts, sorted by the language's own sort | **25** | 82 | 51 | 358 | **174** |
+| table | a text of 300,000 lines taken apart and added up in a map | **37** | 49 | 39 | 606 | **220** |
+| trees | binary trees, made and thrown away | **66** | 127 | 126 | 328 | **157** |
 
 Bold: the fastest of the native ones, and of the two that run in Node, or within 5% of it.
 
-Native Sprout is ahead of both C and Rust on 5 of the 16 (edit, rays, search, ssort, table), even with the faster of the two on matmul, and **behind on 10**: collatz (1.7×), flips (1.1×), fsort (1.2×), hash (1.2×), heap (2.6×), life (1.3×), machine (2.7×), queens (1.2×), records (1.1×), trees (2.9×), as a share of the faster one's time. On the web it's ahead of plain JavaScript on 11 and behind on heap, ssort, table, trees.
+Native Sprout is ahead of both C and Rust on 6 of the 16 (edit, rays, search, ssort, table, trees), even with the faster of the two on machine, records, and **behind on 8**: collatz (1.7×), flips (1.1×), fsort (1.1×), hash (1.2×), heap (1.1×), life (1.3×), matmul (1.1×), queens (1.1×), as a share of the faster one's time. On the web it's ahead of plain JavaScript on 12 and behind on ssort, table, trees.
 
 The C programs do what C programs usually do: `qsort` with a function that compares, `malloc` for each piece of a tree. Written with more
 care some would be faster, and so would the others.
@@ -306,7 +306,7 @@ Verse is compared separately, from its documentation: [verse.md](verse.md).
 ## Next
 
 - `fib` in the browser: the compiled languages take less time natively than Node takes to start.
-- The kinds of programs where C or Rust is still ahead: collatz, flips, fsort, hash, heap, life, machine, queens, records, trees.
+- The kinds of programs where C or Rust is still ahead: collatz, flips, fsort, hash, heap, life, matmul, queens.
 - `[bool]` in the plain JS backend is an ordinary array, the largest gap to hand-written JavaScript.
 - The JS backend's remaining gap: exact-int helpers in hot loops could be dropped where the prover
   shows an int stays within 2^53.

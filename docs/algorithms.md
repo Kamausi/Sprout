@@ -16,6 +16,8 @@ What Sprout is built on, and what looks worth building next. Nothing here is cop
 | Functions that call themselves (native and WebAssembly) | Recursion unrolling: copies in place of the calls | `src/calls.js`; Rugina and Rinard, *Recursion unrolling for divide and conquer programs* |
 | Quicksort's inner loop (native and WebAssembly) | The answers of a block of comparisons first, then the swaps, so there's nothing to guess | `planSplit` in `src/lanes.js`; Edelkamp and Weiß, *BlockQuicksort: avoiding branch mispredictions in quicksort* |
 | Flags crossed out at steps (native and WebAssembly) | 64 to a word, a word's worth at a time | `planPacked` in `src/lanes.js` |
+| Counting who holds what (native) | A variable that only looks at what somebody else holds isn't counted; everything is let go of after its last use, and the next piece of that size gets its memory | `src/lent.js`, `src/boxes.js`; compare Ullrich and de Moura, *Counting immutable beans*, and Perceus below |
+| A `try` without notes for undoing (native and WebAssembly) | Every place it will touch is looked at before it starts; if they're all there, a copy runs that can't fail halfway | `planTry` in `src/fastloops.js` |
 | `sprout verify` | Weakest preconditions and a small SMT solver | `src/verify.js`, `src/smt.js` |
 | `rand` | MRG32k3a: two combined recurrences, exact in 53 bits, proven never to overflow | Pierre L'Ecuyer, *Good parameters and implementations for combined multiple recursive random number generators* |
 | `stats` | Neumaier's sum; variance corrected for the rounded mean | |
@@ -26,7 +28,7 @@ What Sprout is built on, and what looks worth building next. Nothing here is cop
 
 ## Next, in order of what they would change
 
-1. **Reference counting with reuse**: [Perceus](https://www.microsoft.com/en-us/research/publication/perceus-garbage-free-reference-counting-with-reuse/), from the Koka language. Drops each value at its last use and reuses its memory in place.
+1. **Writing a new piece into the one just taken apart**: the "reuse" half of [Perceus](https://www.microsoft.com/en-us/research/publication/perceus-garbage-free-reference-counting-with-reuse/), from the Koka language. Sprout does the other half already. The memory a piece leaves is the first to be given out again, so there may be little left to win: measure first.
 2. **More library**: FFT, primes (Miller-Rabin).
 3. **Text to float**: Eisel-Lemire, as in [fast_float](https://github.com/fastfloat/fast_float). Native uses the C library's `strtod` today.
 

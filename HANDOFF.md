@@ -2,7 +2,7 @@
 
 Written 23 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 352 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 364 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -29,22 +29,22 @@ by `python3 benchmarks/kinds/run.py`). At first native Sprout was behind the fas
 
 | Program | Native | C | Rust | Web | Plain JavaScript |
 |---|---:|---:|---:|---:|---:|
-| ssort | 24 | 82 | 51 | 363 | 176 |
-| edit | 49 | 128 | 82 | 150 | 285 |
-| search | 98 | 141 | 155 | 137 | 264 |
-| rays | 19 | 25 | 23 | 53 | 68 |
-| table | 36 | 49 | 39 | 620 | 233 |
-| matmul | 32 | 31 | 31 | 65 | 184 |
-| records | 35 | 33 | 56 | 108 | 276 |
-| flips | 167 | 156 | 186 | 228 | 285 |
-| queens | 11 | 9 | 9 | 32 | 35 |
-| fsort | 66 | 264 | 56 | 177 | 201 |
-| hash | 39 | 32 | 32 | 92 | 90 |
-| life | 145 | 115 | 132 | 208 | 304 |
-| collatz | 494 | 295 | 294 | 650 | 2699 |
-| heap | 108 | 41 | 41 | 136 | 111 |
-| machine | 120 | 45 | 45 | 144 | 190 |
-| trees | 381 | 130 | 130 | 322 | 150 |
+| ssort | 25 | 82 | 51 | 358 | 174 |
+| trees | 66 | 127 | 126 | 328 | 157 |
+| edit | 49 | 128 | 82 | 152 | 284 |
+| search | 99 | 142 | 156 | 135 | 279 |
+| rays | 19 | 24 | 23 | 52 | 64 |
+| table | 37 | 49 | 39 | 606 | 220 |
+| machine | 44 | 45 | 46 | 145 | 194 |
+| records | 34 | 33 | 55 | 109 | 285 |
+| matmul | 32 | 30 | 30 | 65 | 181 |
+| flips | 174 | 162 | 185 | 226 | 296 |
+| fsort | 61 | 272 | 57 | 179 | 201 |
+| queens | 10 | 9 | 9 | 33 | 36 |
+| heap | 47 | 42 | 41 | 88 | 108 |
+| hash | 41 | 34 | 33 | 89 | 92 |
+| life | 145 | 114 | 133 | 209 | 304 |
+| collatz | 494 | 296 | 294 | 641 | 2672 |
 
 What that took. Every rule below was broken on purpose, one at a time, to see that a tester notices:
 
@@ -60,12 +60,18 @@ What that took. Every rule below was broken on purpose, one at a time, to see th
   wasn't; now also in a list, struct, map, global or `arena`, inside a `try`, and after somebody looked at it. Growing one to 200,000 letters
   takes a few thousandths of a second where it took half a second and up to gigabytes. On the web too: a long text there points into a
   block with room behind it, and the shorter ones it grew from keep theirs.
-- **Things are let go as soon as nobody uses them any more**, in every round of a loop, and texts inside a `try` too. `trees` 464 to 381 ms.
+- **Things are let go as soon as nobody uses them any more**, in every round of a loop, and texts and enum values inside a `try` too.
+- **Small linked pieces are made, copied and let go of by code of their own** for each type (`src/boxes.js`, `examples/long_rows.sp`), and
+  **variables that only look at what somebody else has aren't counted** (`src/lent.js`, `examples/only_looking.sp`, `tests/lent_fuzz.js`).
+  `trees` 464 to 66 ms, `machine` 120 to 44.
+- **A `try` whose places can be tested beforehand runs without notes for undoing** (`planTry` in `src/fastloops.js`, `examples/tested_first.sp`),
+  natively and on the web. `heap` 108 to 47 ms, 136 to 88 on the web.
 - **One rule for structs that change while they're being used**, the same everywhere ("A struct is a value, `&place` is a place" in CLAUDE.md).
 - **`tools/reduce.js`** makes a failing program smaller by itself.
 
-Bugs found on the way, all fixed. All had been in `main` until now:
+Bugs found on the way, all fixed. All had been in `main`:
 
+- Natively, letting go of a long row of pieces that hold each other (a linked list of a few hundred thousand) crashed the program.
 - On the web, after `if let v = f(x) { g(x) or 0 } else { xs[0] = 7 }`, a later failure didn't undo what the `else` wrote.
 - Natively, a list made in a `try`, changed in a `try` inside it and again after that, was freed twice when the outer one failed.
 - Natively, index code that replaces the list or map it indexes used freed memory, a loop over a list that gets shorter read past its end, and
@@ -123,18 +129,18 @@ round keeps every version until the block ends.
 
 ## Next, in order
 
-1. **Where C or Rust is still ahead natively** (the table above). `trees` and `machine`: an enum value is a block of memory of its own, freed by reading a
-   description of it; freeing written out per type, and small enums side by side like small structs, would help. `heap`: 62% of its instructions write
-   the undo log, because its tries change what's there before something can still fail; planning a whole `try` at once, as `fastloops.js` does for loops,
-   would do away with it. `collatz`: overflow checks, and dividing by two. `life`,
-   `fsort`, `hash`, `queens`, `flips` and `records`: not looked into since the last round.
+1. **Where C or Rust is still ahead natively** (the table above). `collatz`: both sides of its `if` hold a sum that's checked for overflow, so clang
+   can't work out both and pick one, as it does for C. Test before the `if` that the variable is small enough for neither to overflow, and leave the checks
+   out of both. `life`, `hash`, `heap`, `queens`, `flips`, `fsort` and `matmul`: not looked into since the last round. A function marked `<fails>` still
+   makes its caller keep notes for undoing: `planTry` could do for a whole function what it does for a `try`.
 2. **Long-running tries natively.** Lists and structs made in a `try` stay until it ends, and each logged write takes 32 bytes: 3 million writes to one
    counter is 94 MB. Ideas: don't log the same place twice, and let go of what nothing in the log points into.
 3. **On the web:** `split`, `join`, `to_int`, `to_float`, `lower`, `upper` and `replace` go through JavaScript, so `table` is slower than plain JavaScript;
    sorting floats and texts does too; `slice` and `concat` of lists keep a function on JavaScript.
 4. **Native `sort`** still takes longer than our own web version at the work itself (the Blood table in `docs/benchmarks.md`). Part of it is that a native
    program gets its memory fresh from the system each time; measure that first, then try sorting inside the list itself.
-5. **Reference counting with reuse** (Perceus) for native code that builds many boxes.
+5. **Structs that hold a list or map of themselves** (`struct Node { kids: [Node] }`) aren't native yet: only an enum can. Their description would have no
+   end; a letter in it for "look in the box" would do.
 6. **More of the page library:** storage, then WebGPU. After that: a debugger, and the package commands.
 7. **Where Blood is ahead:** its smallest web program is smaller (1.3 KB against 2.3), its native `words` too (139 KB against 150: leaving out the parts of
    the C runtime that a program doesn't use, when linking, should win that back), and its property tests with shrinking are worth having.
