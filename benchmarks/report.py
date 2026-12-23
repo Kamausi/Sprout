@@ -270,7 +270,7 @@ w('can\'t, so the guarantees cover the functions it verifies, not every program 
 
 w('Verse is compared separately, from its documentation: [verse.md](verse.md).\n')
 w('## Next\n')
-w('- nbody, the only program well behind C natively.')
+w('- `fib` in the browser: C++, Rust, Swift and Fortran take less time natively than Node takes to start.')
 w('- `[bool]` in the plain JS backend is an ordinary array, the largest gap to hand-written JavaScript.')
 w('- The JS backend\'s remaining gap: exact-int helpers in hot loops could be dropped where the prover')
 w('  shows an int stays within 2^53.\n')

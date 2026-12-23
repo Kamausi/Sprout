@@ -12,19 +12,19 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 | Program | Native | C | WebAssembly | Hand-written JavaScript |
 |---|---:|---:|---:|---:|
-| fib | 6 | 6 | 30 | 43 |
-| sieve | 100 | 113 | 152 | 180 |
-| mandelbrot | 46 | 124 | 115 | 167 |
-| nbody | 100 | 123 | 113 | 190 |
-| quicksort | 238 | 260 | 319 | 613 |
-| sort | 52 | 423 | 130 | 1691 |
-| words | 72 | 117 | 205 | 194 |
+| fib | 5 | 6 | 17 | 36 |
+| sieve | 82 | 96 | 125 | 152 |
+| mandelbrot | 42 | 125 | 97 | 154 |
+| nbody | 88 | 107 | 94 | 176 |
+| quicksort | 211 | 241 | 280 | 542 |
+| sort | 44 | 385 | 59 | 1,394 |
+| words | 72 | 103 | 117 | 181 |
 
 ## Done most recently
 
 - **In the browser, Sprout now beats Blood on all seven programs** (`docs/benchmarks.md`). Two pieces of work, each checked by breaking its conditions on purpose:
   - *Strings and maps live in WebAssembly's own memory* (`src/text.js`, `examples/text_memory.sp`, `tests/text_fuzz.js`). Memory made in one round of a loop is given back at its end (`givesBack` in `src/wasm.js`) when nothing older could still point to it. Long joins are only put together when someone reads them. Lists and structs with strings can now stay in memory in a `--web` build. Maps can only be a function's own variables there; maps handed over or kept in lists stay on JavaScript, as does a function that passes strings to one that isn't compiled.
-  - *Float loops over lists do two rounds at a time* (`planPairs` in `src/lanes.js`, `examples/two_rounds.sp`, `tests/pairs_fuzz.js`), and what stays the same is read once. A 200 by 200 matrix multiply is 2.7 times as fast as before, a blur 3.6 times, `nbody` about 15%. Not done: `if` inside such a loop, lists of ints, and `while` loops.
+  - *Float loops over lists do two rounds at a time* (`planPairs` in `src/lanes.js`, `examples/two_rounds.sp`, `tests/pairs_fuzz.js`), and what stays the same is read once. A 200 by 200 matrix multiply is about 2.5 times as fast as before, a blur 3.6 times, `nbody` a fifth faster. An odd round goes first, so that the pairs fall on the same places for every `i`: without that, one processor (Xeon at 2.3 GHz) kept `nbody` behind Blood. Check speed claims on more than one machine. Not done: `if` inside such a loop, lists of ints, and `while` loops.
 - Fixed on the way: undoing a removal from a map moved the key to the end (JavaScript), or never finished if the map was being walked; `for k in m` natively missed keys added during the walk.
 
 - **Speed against Julia, Blood, Rust and C** is what Blake wants first: Sprout should lead on every benchmark. Six changes, each checked by breaking its conditions on purpose (`examples/fast_loops.sp`, `tests/scan_fuzz.js`, `tests/sort.js`):
@@ -34,7 +34,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
   - *Small inner loops over lists* get a copy without vectors for under 16 rounds (`smallNest`). LLVM's vectors read back what had just been written one number at a time, and the processor makes that wait: nbody lost 15-20% to it.
   - *Short strings* come from a list of free blocks, their hash takes eight bytes at a time, and `str(0)` to `str(255)` are made once.
   - Blocks of 4 MB and up ask the system for big pages.
-- **In the browser, `sort` and `fib` now beat Blood** (71 ms against 83, 8 against 15). Long lists of ints are sorted inside WebAssembly (`sortints` in `src/wasm.js`), and a short function that calls itself gets one copy of itself in place of each call (`inPlace`, `examples/self_calls.sp`). `docs/benchmarks.md` was last run in full before these two, so its WebAssembly column for `fib` and `sort` is too slow; the Blood table is newer.
+- **In the browser, `sort` and `fib` now beat Blood** (71 ms against 83, 8 against 15). Long lists of ints are sorted inside WebAssembly (`sortints` in `src/wasm.js`), and a short function that calls itself gets one copy of itself in place of each call (`inPlace`, `examples/self_calls.sp`).
 - Fixed: `if let u = f(x)` where `f` gives nothing crashed the native build.
 - **Built web files hold only what the program uses** (`src/shrink.js`, `pack` in `src/wasm.js`): the smallest `--web` module went from 15.4 to 1.8 KB zipped, a small page from 11 to 5.5, the town module from 211 to 162. The compiled part is written as characters, not base64, which zips up to a fifth smaller and makes the file itself up to 15% bigger.
 - **Fixed: a failed call into a `--web` build or `Sprout.open` left its changes to a map behind.** `tests/shrink.js` checks it.
@@ -98,6 +98,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Next, in order
 
+0. **What still beats Sprout** (`docs/benchmarks.md`, all timed on one machine, 23 December 2026): natively only Fortran on `fib`, 4 ms against 5. As WebAssembly, C++, Swift, Dart, Fortran and Pascal on some of `fib` and `sieve`, and C++ on `quicksort` and `words`; about 17 ms of each time there is Node starting. `sieve`'s first call is the largest gap (120 ms against 83 for later ones): V8 hasn't optimized it yet.
 0. **More of the page library:** storage, then WebGPU. After that: a debugger, and the package commands.
 0. **Where Blood is ahead:** its smallest web program is smaller (1.3 KB against 1.9), and its property tests with shrinking are worth having.
 1. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.

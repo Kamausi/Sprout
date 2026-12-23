@@ -95,16 +95,15 @@ Seven programs in Sprout, C, Rust, Go, Java, JavaScript and Python, plus the sam
 each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/`):
 
 - **Native Sprout against C**, as a share of C's time, with bounds and overflow checks on: faster on
-  fib (0.87×), sieve (0.88×), mandelbrot (0.37×), nbody (0.81×), quicksort (0.92×), sort (0.12×), words (0.62×).
+  fib (0.81×), sieve (0.85×), mandelbrot (0.34×), nbody (0.82×), quicksort (0.88×), sort (0.11×), words (0.70×).
   Mandelbrot's lead comes from running eight pixels at once, which the compiler does by itself;
   C written by hand with vector instructions could do the same.
 - **In the browser or Node**, with nothing to install, typed code runs as WebAssembly:
-  0.1–1.1× the time of hand-written JavaScript, and 4–104× faster than Python.
+  0.04–0.82× the time of hand-written JavaScript, and 6–98× faster than Python.
 - **Against 17 more languages** (Julia, C++, C#, Swift, Kotlin, Dart, Fortran, PHP, Ruby, R, SQL and others), native Sprout is
-  beaten by more than 5% only by Fortran on fib (5 ms against 6). As WebAssembly it's behind compiled
+  beaten by more than 5% only by Fortran on fib (4 ms against 5). As WebAssembly it's behind compiled
   languages on several programs; [the page](docs/benchmarks.md) lists each one.
-- **Against Blood**, a new language with the same aims: natively Sprout is ahead on all seven. On the web Sprout is ahead
-  on five, and Blood on words and nbody.
+- **Against Blood**, a new language with the same aims: Sprout is ahead on all seven, natively and on the web.
   The smallest web program is 1.8 KB zipped in Sprout, loader included, and 1.3 KB in Blood without one.
 - **Bugs:** out-of-bounds indexing and division by zero don't compile until the code says what
   happens. Overflow and a never-ending loop get a counterexample from the prover, and without
