@@ -1,8 +1,11 @@
 // Random functions with contracts that are checked as they run (requires, ensures, assert, invariant,
 // decreases, old, forall, exists). WebAssembly must agree with JavaScript on every result and on
 // which contract broke, with which values. Then CASES: one small program for each thing that can break.
-//   node tests/contracts_fuzz.js [programs] [seed]
-const S = require('../src/load.js');
+//   node tests/contracts_fuzz.js [programs] [seed]        NATIVE=60: that many of the programs natively too, and all the cases (0: none; 20 if not given)
+// Native code leaves contracts that read lists to JavaScript until they're proven, stops where a contract's own sums don't fit in 64 bits
+// (JavaScript works them out exactly), and doesn't say with which values a contract broke.
+const path = require('path'), fs = require('fs'), os = require('os'), { spawnSync } = require('child_process');
+const dir = process.env.SPROUT || path.join(__dirname, '..'), S = require(path.join(dir, 'src/load.js')), { buildNative } = require(path.join(dir, 'src/native.js'));
 const N = +(process.argv[2] || 1500); let seed = +(process.argv[3] || 1);
 const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; }, pick = (a) => a[rnd(a.length)];
 const LOOP = 'for i in 0..n { t += i }';   // a loop, so that JavaScript enters WebAssembly on its own
@@ -22,6 +25,10 @@ const CASES = {   // name: [program, what it must end with (part of the message,
   'invariant before the condition': [`fn f(n: int, xs: [int]) -> int { var t = 0; while t < n invariant t < 5 { t += 1 }; t }\nprint(f(4, [1]))\nprint(f(5, [1]))`, 'invariant t < 5'],
   'for invariant': [`fn f(n: int) -> int { var t = 0; for i in 0..n invariant t <= 3 { t += i }; t }\nprint(f(3))\nprint(f(5))`, 'invariant t <= 3'],
   'for each invariant': [`fn f(xs: [int]) -> int { var t = 0; for x in xs invariant t + x < 9 { t += x }; t }\nprint(f([1, 2, 3]))\nprint(f([4, 5]))`, 'invariant t + x < 9'],
+  'invariant for each character': [`fn f(s: str) -> int { var n = 0; for c in s invariant n < 3 { if c == "x" { continue }; n += 1 }; n }\nprint(f("abx"))\nprint(f("abéd"))`, 'invariant n < 3'],
+  'invariant for each key': [`fn f(n: int) -> int { var m: map[int] = dict(); for i in 0..n { m[str(i)] = i }; var t = 0; for k in m invariant t < 3 { t += m[k] or 9 }; t }\nprint(f(3))\nprint(f(4))`, 'invariant t < 3'],
+  'invariant for each part': [`fn f(s: str) -> int { var n = 0; for w in split(s, ",") invariant n < 5 { n += len(w) }; n }\nprint(f("a,bc"))\nprint(f("a,bc,def,g"))`, 'invariant n < 5'],
+  'invariant while changing each': [`struct Q { a: int }\nfn f(xs: [Q]) -> int { var t = 0; for &x in xs invariant t < 7 { x.a += 1; t += x.a }; t }\nprint(f([Q { a: 1 }, Q { a: 2 }]))\nprint(f([Q { a: 1 }, Q { a: 2 }, Q { a: 3 }, Q { a: 4 }]))`, 'invariant t < 7'],
   'invariant in a long loop': [`fn f(n: int) -> int { var t = 0; while t < n invariant t != 100000 { t += 1 }; t }\nprint(f(99999))\nprint(f(100000))`, 'invariant t != 100000'],
   'decreases below zero': [`fn f(n: int) -> int { var t = n; while t > 0 - 3 decreases t { t -= 1 }; t }\nprint(f(0 - 5))\nprint(f(2))`, 'measure = -1, before = 0'],
   'decreases standing still': [`fn f(n: int) -> int { var t = n; var c = 0; while t > 0 decreases t { c += 1; if t != 3 || c > 50 { t -= 1 } }; c }\nprint(f(2))\nprint(f(5))`, 'measure = 3, before = 3'],
@@ -101,6 +108,15 @@ function program() {
 (async () => {
   let ran = 0, bad = 0, invalid = 0, broke = 0, stats = { calls: 0, bails: 0 }, onJs = 0;
   const run = async (src, o) => { const L = []; let n = 0; try { const r = await S.run(src, { out: (s) => { L.push(s); }, host: { wasmStats: o.wasm === false ? {} : stats }, ...o }); if (r.errors.length) return null; } catch (e) { L.push('STOP ' + e.message); } return L.join('\n'); };
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'contracts-')); let native = +(process.env.NATIVE || 20), built = 0, stricter = 0;
+  const values = (l) => (/^STOP contract broken/.test(l) ? l.replace(/(\(line \d+\)) with .*$/, '$1') : l), same = (a, b) => a.split('\n').map(values).join('\n').trim() === b.split('\n').map(values).join('\n').trim();
+  function natively(what, src, js) {      // whether this program can be native at all
+    const rep = S.nativeReport(S.compile(src, { wasm: false }).ast), exe = path.join(tmp, 'p'); if (!rep.ok) return false;
+    buildNative(S, rep, exe, {}); built++;
+    const r = spawnSync(exe, { encoding: 'utf8', timeout: 20000 }), got = r.stdout + (r.status || r.signal ? 'STOP ' + (r.stderr.trim() || r.signal) : '');
+    if (/STOP integer overflow/.test(got) && !/STOP integer overflow/.test(js) && js.startsWith(r.stdout)) stricter++; else if (!same(js, got)) wrong(what + ' natively', src, js, got);
+    return true;
+  }
   const modes = [{ wasm: 'always' }, {}, { wasm: 'always', wasmNoChunk: true }];
   const wrong = (what, src, want, got) => { if (bad++ < 3) console.log(`WRONG ${what}\n${src}\nwant ${String(want).slice(-600)}\ngot  ${String(got).slice(-600)}`); };
   for (const name in CASES) {
@@ -109,6 +125,7 @@ function program() {
     const onlyJs = name === 'old global' || name === 'old of every element';
     if (!!c.wasm.skipped.length !== onlyJs) wrong(`case: ${name}: ${onlyJs ? "it doesn't stay" : 'it stays'} on JavaScript`, src, '', c.wasm.skipped.map((s) => s.reason).join('; '));
     for (const o of modes) { const got = await run(src, o); if (got !== js) wrong(`case: ${name} ${JSON.stringify(o)}`, src, js, got); }
+    if (native) natively('case: ' + name, src, js);
     // everything before the call that breaks must be fine, and finish in WebAssembly
     const upTo = js.includes('STOP') ? src.slice(0, src.lastIndexOf('\n')) : src, all = stats; stats = { calls: 0, bails: 0 };
     const start = await run(upTo, modes[0]), st = stats, first = await run(upTo, { wasm: false }); stats = { calls: all.calls + st.calls, bails: all.bails + st.bails };
@@ -122,7 +139,9 @@ function program() {
     if (c.wasm.skipped.length) { onJs++; if (process.env.SHOW) console.log(c.wasm.skipped); }
     ran++; const js = await run(src, { wasm: false }); if (js.includes('contract broken')) broke++;
     for (const o of modes) { const got = await run(src, o); if (got !== js) { wrong(JSON.stringify(o), src, js, got); break; } }
+    if (native && natively('a program', src, js)) native--;
   }
-  console.log(`contracts: ${Object.keys(CASES).length} cases and ${ran} programs, ${bad} wrong; ${broke} programs broke a contract, ${onJs} stayed on JavaScript; WebAssembly finished ${stats.calls} calls and handed ${stats.bails} back (${invalid} generated programs didn't compile)`);
+  fs.rmSync(tmp, { recursive: true, force: true });
+  console.log(`contracts: ${Object.keys(CASES).length} cases and ${ran} programs, ${bad} wrong; ${broke} programs broke a contract, ${onJs} stayed on JavaScript; WebAssembly finished ${stats.calls} calls and handed ${stats.bails} back; ${built} native, ${stricter} stopped by a contract's own sum there (${invalid} generated programs didn't compile)`);
   process.exit(bad ? 1 : 0);
 })();

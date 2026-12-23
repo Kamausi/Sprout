@@ -83,9 +83,9 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/split_fuzz.js` | `planSplit` in `lanes.js`, `splitAhead` or `splitter` in either backend, or how a whole list is remembered for undoing (`sprout_arr_whole`, `hold`). `NATIVE=0` and `VALGRIND=1` as above |
 | `tests/bits_fuzz.js` | `planPacked`, `planFill` or `planOver` in `lanes.js`, or anything about a `packed` list in either backend (`skipBits`, `fillAhead`, `filler`, `sprout_bits_fill`). `NATIVE=0` and `VALGRIND=1` as above |
 | `tests/places_fuzz.js` | `places.js`, `undo.js`, or `choose`, `within` and `risks` in `fastloops.js`. It checks every claim as the program runs as JavaScript, also about another tester's programs (`places_fuzz.js fails_fuzz 40 7`) or a file. `NATIVE=0` and `VALGRIND=1` as above; keep the count below 60 |
-| `tests/structs_fuzz.js` | anything about structs: how they're copied, kept, handed over or compared, `flat.js`, or lists, enums and maps with structs in them. `NATIVE=0`, `VALGRIND=1` and `SPROUT=folder` as above |
+| `tests/structs_fuzz.js` | anything about structs: how they're copied, kept, handed over or compared, `flat.js`, or lists, enums and maps with structs in them (count 0: only its cases). `NATIVE=0`, `VALGRIND=1` and `SPROUT=folder` as above |
 | `tests/fastloops_fuzz.js` | `fastloops.js`, or loops over arrays in either backend (`NATIVE=0` runs only WebAssembly, and is quick) |
-| `tests/contracts_fuzz.js` | contracts, `old(...)`, or how `return`, `break` and `continue` leave a `try` |
+| `tests/contracts_fuzz.js` | contracts, `old(...)`, how `return`, `break` and `continue` leave a `try`, or a new kind of loop (does it check its `invariant`?). `NATIVE=60` builds more of the programs natively |
 | `tests/nested_fuzz.js` | how arrays go in and out of WebAssembly, arrays inside structs, enums or arrays, `sort` there |
 | `tests/fails_fuzz.js` | failing calls that are caught, the undo log, `inout` and `for &` |
 | `tests/maps_fuzz.js` | maps, or `or` and `if let` on an element (`NATIVE=0` is quick, but only compares JavaScript with WebAssembly) |
@@ -100,6 +100,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/lsp.js` | `editor.js`, `lsp.js`, or the syntax (new syntax needs a case in `index` in `editor.js`) |
 | `tests/vscode.js` | `editors/vscode/`, `tools/vscode.py`, or what `lsp.js` answers |
 | `tests/floats.js` | how floats print |
+| `tests/names.js` | what a backend calls things in the code it writes: programs may use any name for their own (20 seconds). `NATIVE=0` and `SPROUT=folder` as above |
 | `tests/prover_fuzz.js` | `verify.js`, `smt.js` or `floatfacts.js` |
 | `tests/library.js`, `tests/std_property.js` | the library |
 

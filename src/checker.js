@@ -25,6 +25,7 @@
 
   // Built-in functions: [param types (null = variadic any), return type, effects]
   const BUILTINS = {
+    __proto__: null,        // so that nothing called `toString` is found in here
     print: [null, VOID, ['io']],
     len: [[ANY], INT, ['pure']],
     str: [[ANY], STR, ['pure']],
@@ -229,12 +230,20 @@
       scope.add(imp.name, { name: imp.name, kind: 'module', scope: imp.module.checked, mut: false });
     }
 
+    function fieldNames(fields, of) {
+      const seen = new Set();
+      for (const f of fields) {
+        if (seen.has(f.name)) error(f, `${of} has two fields named '${f.name}'`); seen.add(f.name);
+        if (f.name === '__proto__') error(f, `a field can't be named '__proto__'`, 'JavaScript keeps that name for something else');
+      }
+    }
+
     function hoist(scope, stmts) {
       // Struct names first: a module's functions specialized for this file's structs (src/comptime.js)
       // are checked with the module, so they must already know them.
       for (const s of stmts) if (s.kind === 'Struct') {
         if (structs.has(s.name) && structs.get(s.name) !== s) error(s, `struct '${s.name}' declared twice`);
-        structs.set(s.name, s);
+        structs.set(s.name, s); fieldNames(s.fields, s.name);
       }
       for (const s of stmts) if (s.kind === 'Enum') {
         if ((enums.has(s.name) && enums.get(s.name) !== s) || structs.has(s.name)) error(s, `type '${s.name}' declared twice`);
@@ -243,8 +252,7 @@
         for (const v of s.variants) {
           if (seen.has(v.name)) error(v, `${s.name} has two cases named '${v.name}'`);
           seen.add(v.name);
-          const fs = new Set();
-          for (const f of v.fields) { if (fs.has(f.name)) error(f, `${s.name}.${v.name} has two fields named '${f.name}'`); fs.add(f.name); }
+          fieldNames(v.fields, `${s.name}.${v.name}`);
         }
         if (!s.variants.length) error(s, `enum '${s.name}' has no cases`, `list them: \`enum ${s.name} { A, B(x: int) }\``);
       }

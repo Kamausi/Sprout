@@ -698,7 +698,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           // Fields keep the declared order (as printing and native code do) but are evaluated in the order written.
           const inOrder = !e.order || e.fields.every((f, i) => f.name === e.order[i]);
           if (inOrder) return `$new({ $s: ${JSON.stringify(e.name)}, ${each(e.fields, f => cpVal(f.value)).map((v, i) => `${e.fields[i].name}: ${v}`).join(', ')} })`;
-          return `((${e.fields.map(f => '$' + f.name).join(', ')}) => $new({ $s: ${JSON.stringify(e.name)}, ${e.order.filter(n => e.fields.some(f => f.name === n)).map(n => `${n}: $${n}`).join(', ')} }))(${each(e.fields, f => cpVal(f.value)).join(', ')})`;
+          return `((${e.fields.map((f, i) => '$' + i).join(', ')}) => $new({ $s: ${JSON.stringify(e.name)}, ${e.order.map(n => [n, e.fields.findIndex(f => f.name === n)]).filter(([, i]) => i >= 0).map(([n, i]) => `${n}: $${i}`).join(', ')} }))(${each(e.fields, f => cpVal(f.value)).join(', ')})`;
         }
         case 'Ref': return expr(e.e);   // inout: the callee works on the caller's struct itself
         case 'Unary': return e.op === '-' && isInt(e.e) && isInt(e) ? `${specMode ? '$sneg' : '$ineg'}(${expr(e.e)}${specMode ? '' : `, ${e.line}`})` : `(${e.op}${expr(e.e)})`;

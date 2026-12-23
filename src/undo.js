@@ -137,7 +137,6 @@
   //     maps       changing a map counts as writing memory (otherwise it's reported apart)
   //     memory(r)  a variable that lives in memory
   //     boxed(e)   this struct lives in memory, even where it's a variable's: writing a field, or handing it to an inout parameter, writes memory
-  //     early(s)   this assignment to a variable starts writing before all of its value is known
   //     lost(r)    a list variable: whatever is written to its list can stay
   //     given(r)   an inout parameter, when it's asked what calling the function does: whoever calls it knows what it handed over
   // Returns what was written when something can fail: { mem: memory, maps, locals: variables, given }, whether it can fail at all (fails), and
@@ -205,7 +204,6 @@
         case 'Assign': {
           const t = s.target;
           if (t.kind === 'Index') { ex(t.obj); ex(t.idx); } else if (t.kind === 'Field') ex(t.obj);
-          if (o.early && o.early(s)) wrote(t);
           ex(s.value);
           if (t.kind === 'Index' && t.obj.ty && t.obj.ty.k === 'map') { if (s.op !== '=') failPoint(); change(); return; }   // `m[k] += 1` fails when k isn't there
           if (t.kind === 'Index' && !o.sure(t)) failPoint();

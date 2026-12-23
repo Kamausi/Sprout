@@ -25,6 +25,7 @@ const OPS = {
   cati() { const a = text(), n = int(); add('cati', T(a), n, T(a + n)); },
   cat() { const p = []; for (let i = 2 + rnd(often(50) ? 4 : 15); i > 0; i--) p.push(often(40) ? int() : text(often(80) ? rnd(9) : len())); add('cat', p.length, ...p.map((x) => typeof x === 'bigint' ? x : T(x)), T(p.join(''))); },
   append() { const p = []; for (let i = 1 + rnd(9); i > 0; i--) p.push(text(often(80) ? rnd(9) : len())); add('append', p.length, ...p.map(T), T(p.join(''))); },
+  grow() { const p = [[text(often(80) ? rnd(9) : len())]]; for (let i = 1 + rnd(6); i > 0; i--) p.push(Array.from({ length: 1 + rnd(often(80) ? 4 : 16) }, () => often(40) ? int() : text(often(80) ? rnd(9) : len()))); add('grow', T(p[0][0]), p.length - 1, ...p.slice(1).flatMap((q) => [q.length, ...q.map((x) => typeof x === 'bigint' ? x : T(x))]), T(p.flat().join(''))); },
   cmp() { const a = text(), b = often(50) ? text() : often(50) ? a.slice(0, rnd(a.length + 1)) + text(rnd(4)) : a; add('cmp', T(a), T(b), a < b ? -1 : a > b ? 1 : 0); },
   units() { const a = text(); add('units', T(a), a.length, ...a.split('').map(T)); },
   slice() { const a = text(), i = rnd(a.length + 1), j = i + rnd(a.length + 1 - i); add('slice', T(a), i, j, T(a.slice(i, j))); add('slice', T(a), i, a.length + 1, '-'); add('slice', T(a), i + 1, i, '-'); },
@@ -83,7 +84,10 @@ static void run(void){
   if (0) {}
   OP("concat") { char *a = S(), *b = S(); is(sprout_str_concat(a, b), word()); drop(a); drop(b); }
   OP("cati") { char *a = S(); int64_t v = num(); is(sprout_str_cat_int(a, v), word()); drop(a); }
-  OP("cat") { int64_t n = num(), v[16], nums = 0; for (int i = 0; i < n; i++) { while (*at == ' ') at++; if (*at == 's') v[i] = (int64_t)(intptr_t)S(); else { nums |= 1 << i; v[i] = num(); } } is(sprout_str_cat(n, v, nums), word()); for (int i = 0; i < n; i++) if (!(nums >> i & 1)) drop((char *)(intptr_t)v[i]); }
+  #define PIECES int64_t n = num(), v[16], nums = 0; for (int i = 0; i < n; i++) { while (*at == ' ') at++; if (*at == 's') v[i] = (int64_t)(intptr_t)S(); else { nums |= 1 << i; v[i] = num(); } }
+  #define DROP for (int i = 0; i < n; i++) if (!(nums >> i & 1)) drop((char *)(intptr_t)v[i]);
+  OP("cat") { PIECES is(sprout_str_cat(n, v, nums), word()); DROP }
+  OP("grow") { char *x = S(); for (int64_t k = num(); k > 0; k--) { PIECES char *r = sprout_str_append_cat(x, n, v, nums, &x); drop(x); x = r; DROP } is(x, word()); }
   OP("append") { int64_t n = num(); char *x = S(); for (int i = 1; i < n; i++) { char *b = S(), *r = sprout_str_append(x, b, &x); drop(x); x = r; drop(b); } is(x, word()); }
   OP("cmp") { char *a = S(), *b = S(); int w = (int)num(); if (sprout_str_cmp(a, b) != w || sprout_str_cmp(b, a) != -w || sprout_str_cmp(a, a)) wrong("other order"); if (sprout_str_eq(a, b) != !w) wrong("other equality"); drop(a); drop(b); }
   OP("units") { char *a = S(); int64_t n = num(); if (sprout_str_len(a) != n) wrong("other length"); for (int64_t i = 0; i < n; i++) is(sprout_str_at(a, i), word()); if (sprout_str_at(a, n) || sprout_str_at(a, -1)) wrong("something past the end"); drop(a); }
