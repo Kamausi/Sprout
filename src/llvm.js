@@ -82,7 +82,7 @@
     function divide(e, a, b) {
       const rem = e.op === '%', c = e.r.kind === 'Num' && e.r.value !== 0 ? Number(e.r.value) : null, [lo, hi] = R.of(e.l), [from, to] = c === null ? R.of(e.r) : [c, c], W = 2 ** 32;
       const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; };
-      if (from <= 0 && to >= 0) { const ok = L('div.ok'), bad = L('div.zero'); emit(`br i1 ${ins(`icmp eq i64 ${b}, 0`)}, label %${bad}, label %${ok}`); label(bad); failHere(e); label(ok); }
+      if (from <= 0 && to >= 0 && !surely(e)) { const ok = L('div.ok'), bad = L('div.zero'); emit(`br i1 ${ins(`icmp eq i64 ${b}, 0`)}, label %${bad}, label %${ok}`); label(bad); failHere(e); label(ok); }
       // the smallest int divided by -1 doesn't fit (and would crash the CPU's divide)
       if (from <= -1 && to >= -1 && lo === -Infinity) {
         const m1 = ins(`icmp eq i64 ${b}, -1`);
@@ -135,10 +135,13 @@
     const laneFns = new Set();        // vector intrinsics to declare
     const scopeMeta = []; let scopeId = 1000;
     function planFast(s) {
-      const plan = V.planFast(s, { plain: (t) => !cnt(t) }); if (!plan || !plan.known.length) return null;
-      const { known, nsw, logs, writes: W, arrays: all } = plan, arrs = new Map();
+      const plan = V.planFast(s, { plain: (t) => !cnt(t), risks, within: V.places(prog, F.fn).within, fixed: (rec) => names.has(rec) || !!rec.global }); if (!plan || (!plan.known.length && plan.s === s)) return null;
+      const { known, nsw, logs, writes: W, arrays: all } = plan, arrs = new Map(), logged = W.filter((rec) => !rec.packed && !quiet(rec)), whole = logs && logged.length && plan.covers && plan.rounds;
       const arrOf = (rec) => { if (!arrs.has(rec)) { const r = t(); emit(`${r} = load ptr, ptr ${slot(rec, 'ptr')}`); arrs.set(rec, r); } return arrs.get(rec); };
       return {
+        s: plan.s,
+        // what the fast copy starts with: a failure further out can put all of these lists back
+        start() { if (whole) for (const rec of logged) call('void', '@sprout_arr_whole', `ptr ${arrOf(rec)}`); },
         // emit the test; returns the i1 that says the fast copy may run
         test() {
           let ok = 'true'; const and = (c) => { const r = t(); emit(`${r} = and i1 ${ok}, ${c}`); ok = r; };
@@ -164,10 +167,16 @@
             need(`${hi}<${len(n.obj.rec)}`, () => cmp('slt', hi, len(n.obj.rec)));
           }
           const moving = plan.finish(w);
-          const logged = W.filter((rec) => !rec.packed);
           if (logs && logged.length) {
+            const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, D = (v) => ins(`sitofp i64 ${v} to double`), mul = (a, b) => ins(`fmul double ${a}, ${b}`);
             const d = t(), dz = t(), inn = t(); emit(`${d} = load i64, ptr @sprout_tx_depth`); emit(`${dz} = icmp eq i64 ${d}, 0`); emit(`${inn} = load i64, ptr @sprout_tx_inner`);
-            for (const rec of logged) { const born = field(arrOf(rec), '%VAF', 5, 'i64'), f = cmp('sge', born, inn), g = t(); emit(`${g} = or i1 ${dz}, ${f}`); and(g); }
+            let free = 'true'; for (const rec of logged) { const f = cmp('sge', field(arrOf(rec), '%VAF', 5, 'i64'), inn); free = free === 'true' ? f : ins(`and i1 ${free}, ${f}`); }
+            free = ins(`or i1 ${dz}, ${free}`);
+            if (whole) {                // or remembering all of them first costs little next to what the loop does: a plain copy, 8 numbers for the price of a round
+              const times = whole.map(({ lo, hi }) => { const x = ins(`fsub double ${D(hi(w))}, ${D(lo(w))}`); return ins(`select i1 ${ins(`fcmp ogt double ${x}, 0.0`)}, double ${x}, double 0.0`); }).reduce(mul);
+              const size = logged.map((rec) => D(len(rec))).reduce((a, b) => ins(`fadd double ${a}, ${b}`)); free = ins(`or i1 ${free}, ${ins(`fcmp oge double ${mul(times, '8.0')}, ${size}`)}`);
+            }
+            and(free);
           }
           for (const a of W) for (const b of all) if (a !== b && !(W.includes(b) && all.indexOf(b) < all.indexOf(a))) { const r = t(); emit(`${r} = icmp ne ptr ${arrOf(a)}, ${arrOf(b)}`); and(r); }
           const dom = scopeId++, ids = new Map(all.map((r) => [r, scopeId++]));
@@ -213,7 +222,7 @@
 
     // ---------------- per-function state
     let F;
-    const newF = (ret, fails, main) => ({ entry: [], body: [], ret, fails, loops: [], failTo: [], failArenas: [], arenas: [], region: 0, term: false, counted: main ? null : [] });
+    const newF = (ret, fails, main) => ({ entry: [], body: [], ret, fails, loops: [], failTo: [], failArenas: [], arenas: [], region: 0, open: [], fn: null, term: false, counted: main ? null : [] });
     // Programs with an `arena` block anywhere (modules included) store counted values through
     // arena-aware runtime calls; programs without one compile exactly as before.
     const usesArena = (function find(n, seen) {
@@ -294,79 +303,45 @@
       if (F.fails) { leaveArenas(0); emit('store i1 1, ptr @sprout.failed'); emit(`br label %${F.exitL}`); return; }
       no('a failure here has no handler', n);
     }
-    // A failure context ("region"): locals it may overwrite are snapshotted on entry, heap and
-    // global writes go to the runtime undo log, and a failure restores both before the handler.
+    // A failure context ("region"): locals it may overwrite are snapshotted on entry, heap and global writes go to the runtime
+    // undo log, and a failure restores both before the handler. Only what's written before something can still fail counts, and
+    // where that's no memory, there's no undo log.
     const regions = new Map();
-    // A region whose code can't write anything (no assignment, no call that might write) has
-    // nothing to undo: it fails straight to its handler with no runtime transaction.
     const COMPUTES = new Set(['Ident', 'Num', 'Bool', 'Str', 'Null', 'Bin', 'Unary', 'Index', 'Field', 'Or', 'Range', 'Array', 'Fail', 'If', 'Block', 'ExprStmt', 'StructLit', 'EnumLit']);
-    // (Calling a function that writes nothing but its own variables counts as writing nothing.)
-    const WRITES = new Set(['Ref', 'Lambda', 'Arena', 'Unsafe', 'Sync', 'Race', 'Spawn', 'Try']), quiet = new Map();
-    function writesNothing(f) {
-      if (quiet.has(f)) return quiet.get(f);
-      const seen = new Set([f]), todo = [f]; let ok = true;
-      while (ok && todo.length) walkNodes(todo.pop().body, (n) => {
-        if (!ok) return;
-        if (n.kind === 'Assign') { const g = n.target; if (g.kind !== 'Ident' || !g.rec || g.rec.global || g.rec.inout || g.rec.byRef) ok = false; }
-        else if (n.kind === 'Call') {
-          const c = n.callee;
-          if (c.builtin) { const b = Object.hasOwn(V.BUILTINS, c.name) ? V.BUILTINS[c.name] : null; if (!b || !(b[2] || []).includes('pure')) ok = false; }
-          else {
-            const r = c.kind === 'Ident' ? c.rec : c.modRec;
-            if (!r || r.kind !== 'fn' || !r.fn || r.fn.params.some((p) => p.inout)) ok = false; else if (!seen.has(r.fn)) { seen.add(r.fn); todo.push(r.fn); }
-          }
-        } else if (WRITES.has(n.kind) || (n.kind === 'For' && n.byRef)) ok = false;
-      });
-      quiet.set(f, ok); return ok;
+    // What's known about a function's code: places that are always there (places.js), and what a failure in it has to put
+    // back (undo.js). In memory are globals, maps, every struct, and what an inout parameter stands for.
+    const facts = new Map(), about = (f) => {
+      if (!facts.has(f)) { const sure = V.places(prog, f).sure; facts.set(f, { sure: (e) => sure.has(e), at: new Set([...sure].filter((e) => e.kind === 'Index').map((e) => e.idx)), maps: true, memory: (r) => !!r.global || !!r.inout, boxed: () => true, early: (s) => !!appendParts(s) }); }
+      return facts.get(f);
+    }, deeds = V.callDeeds(about), surely = (e) => about(F.fn).sure(e);
+    // owner: the `try`, `or` or `if` that takes over when something in `node` fails
+    function risks(owner, node, sure) {
+      const f = F.fn, own = f && V.ownLists(f), lost = f && V.lostLists(f).get(owner);
+      return V.risks(node, { ...about(f), calls: deeds, sure: (e) => surely(e) || (!!fast && fast.ok.has(e.idx)) || !!(sure && sure(e)), lost: (r) => !!lost && own.has(r) && lost.has(own.get(r)) });
     }
-    function readOnly(n) {
-      if (!n || typeof n !== 'object') return true;
-      if (Array.isArray(n)) return n.every(readOnly);
-      if (n.kind === 'Call' && !n.callee.builtin) {
-        const c = n.callee, r = c.kind === 'Ident' ? c.rec : c.modRec;
-        return (V.readOnly(n) || (!!r && r.kind === 'fn' && !!r.fn && !r.fn.params.some((p) => p.inout) && writesNothing(r.fn))) && n.args.every(readOnly);
-      }
-      if (n.kind === 'Call' ? !(V.BUILTINS[n.callee.name] && (V.BUILTINS[n.callee.name][2] || []).includes('pure')) : n.kind && !V.PURE_KINDS.has(n.kind)) return false;
-      for (const k in n) if (k !== 'callee' && !SKIP.has(k) && n[k] && typeof n[k] === 'object' && !readOnly(n[k])) return false;
-      return true;
-    }
-    function region(failL, nodes, body) {
-      if (readOnly(nodes)) {
-        regions.set(failL, { light: true, saved: [] });
-        F.failTo.push(failL); F.failArenas.push(F.arenas.length);
-        try { return body(); } finally { F.failTo.pop(); F.failArenas.pop(); }
-      }
-      const snaps = [];
-      const seen = new Set();
-      (function walk(n) {
-        if (!n || typeof n !== 'object') return;
-        if (Array.isArray(n)) { n.forEach(walk); return; }
-        if (n.kind === 'Assign' && n.target.kind === 'Ident') {
-          const rec = n.target.rec;
-          if (rec && !rec.global && names.has(rec) && !seen.has(rec)) { seen.add(rec); snaps.push(rec); }
-        }
-        if (n.kind === 'Fn' || n.kind === 'Lambda') return;
-        for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn'].includes(k)) walk(n[k]);
-      })(nodes);
-      const saved = snaps.map(rec => {
+    // Writes to a list that only this function can see, and that no open region of its own has to put back, need no log.
+    // (whole: nor has any of them anything else to put back)
+    const quiet = (rec, whole) => { const at = F.fn && rec && V.ownLists(F.fn).get(rec); return !!at && F.open.every((c) => !c.mem || (!whole && !!c.lost && c.lost.has(at))); };
+    function region(owner, failL, nodes, body) {
+      const r = risks(owner, nodes), mem = r.mem || r.maps;
+      const saved = [...r.locals].filter((rec) => rec && !rec.global && names.has(rec)).map(rec => {
         const type = ty(rec.type); const v = t();
         emit(`${v} = load ${type}, ptr ${names.get(rec)}`);
         if (cnt(rec.type)) { const sh = countedSlot(rec.type); call('void', '@sprout_set', `ptr ${sh}, ptr ${v}, i8 ${cc(rec.type)}, i1 0`); return { rec, type, sh, c: cc(rec.type) }; }
         const sh = alloca(type); emit(`store ${type} ${v}, ptr ${sh}`);
         return { rec, type, sh };
       });
-      const mark = call('i64', '@sprout_tx_enter', '');
+      const mark = mem ? call('i64', '@sprout_tx_enter', '') : null;      // nothing in memory to put back: no undo log
       regions.set(failL, { mark, saved });
-      F.failTo.push(failL); F.failArenas.push(F.arenas.length); F.region++;
-      try { return body(); } finally { F.region--; F.failTo.pop(); F.failArenas.pop(); }
+      F.failTo.push(failL); F.failArenas.push(F.arenas.length); F.open.push({ mem, lost: F.fn && V.lostLists(F.fn).get(owner) }); if (mem) F.region++;
+      try { return body(); } finally { if (mem) F.region--; F.open.pop(); F.failTo.pop(); F.failArenas.pop(); }
     }
     const txOk = () => call('void', '@sprout_tx_ok', '');
     // A region finished without failing: drop its snapshots and commit.
     function regionOk(failL) {
       const r = regions.get(failL);
-      if (r && r.light) return;
-      for (const sv of (r ? r.saved : [])) if (sv.c) call('void', '@sprout_set', `ptr ${sv.sh}, ptr null, i8 ${sv.c}, i1 1`);
-      txOk();
+      for (const sv of r.saved) if (sv.c) call('void', '@sprout_set', `ptr ${sv.sh}, ptr null, i8 ${sv.c}, i1 1`);
+      if (r.mark) txOk();
     }
     // Log a write for rollback. The depth test is inline, so code outside any failure context
     // pays one predictable branch instead of a call.
@@ -389,14 +364,12 @@
     function handler(l) {
       label(l);
       const r = regions.get(l);
-      if (r && !r.light) {
-        for (const { rec, type, sh, c } of r.saved) {
-          const v = t(); emit(`${v} = load ${type}, ptr ${sh}`);
-          if (c) { call('void', '@sprout_set', `ptr ${names.get(rec)}, ptr ${v}, i8 ${c}, i1 0`); call('void', '@sprout_set', `ptr ${sh}, ptr null, i8 ${c}, i1 1`); }
-          else emit(`store ${type} ${v}, ptr ${names.get(rec)}`);
-        }
-        call('void', '@sprout_tx_undo', `i64 ${r.mark}`);
+      for (const { rec, type, sh, c } of r.saved) {
+        const v = t(); emit(`${v} = load ${type}, ptr ${sh}`);
+        if (c) { call('void', '@sprout_set', `ptr ${names.get(rec)}, ptr ${v}, i8 ${c}, i1 0`); call('void', '@sprout_set', `ptr ${sh}, ptr null, i8 ${c}, i1 1`); }
+        else emit(`store ${type} ${v}, ptr ${names.get(rec)}`);
       }
+      if (r.mark) call('void', '@sprout_tx_undo', `i64 ${r.mark}`);
       emit('store i1 0, ptr @sprout.failed');
     }
     function checkBounds(i, len, n) {
@@ -431,7 +404,7 @@
     const flagPtr = (objNode, a, i) => { let k = i; if (packed(objNode)) { k = t(); emit(`${k} = lshr i64 ${i}, 3`); } const p = scoped(elt(t()), objNode); emit(`${p} = getelementptr i8, ptr ${adata(a)}, i64 ${k}`); return p; };
     const loadFlag = (objNode, p, i) => (packed(objNode) ? loadBit(p, i) : loadBool(p));
 
-    const inBounds = (i, arr, idxNode, objNode) => { if (!(fast && fast.ok.has(idxNode))) checkBounds(i, lenOf(objNode, arr), idxNode); };
+    const inBounds = (i, arr, idxNode, objNode) => { if (!(fast && fast.ok.has(idxNode)) && !about(F.fn).at.has(idxNode)) checkBounds(i, lenOf(objNode, arr), idxNode); };
     const scoped = (p, objNode) => { const m = fast && objNode.kind === 'Ident' && fast.scopes.get(objNode.rec); if (m) eltScope.set(p, m); return p; };
     // xs[i] on a named array of plain values, where neither part can itself fail
     const cantFail = (e) => e.kind === 'Num' || (e.kind === 'Ident' && e.ty && e.ty.k === 'int') || (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && cantFail(e.l) && cantFail(e.r));
@@ -596,7 +569,7 @@
         case 'Or': {
           if (e.ty && e.ty.k === 'void') {   // a statement like  py.exec(code) or print("no python")
             const failL = L('or.fail'), end = L('or.end');
-            region(failL, e.l, () => { exprRaw(e.l); regionOk(failL); });
+            region(e, failL, e.l, () => { exprRaw(e.l); regionOk(failL); });
             emit(`br label %${end}`);
             handler(failL); exprRaw(e.r); emit(`br label %${end}`);
             label(end); return { v: null, t: 'void' };
@@ -613,7 +586,7 @@
             label(end); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt };
           }
           const failL = L('or.fail'), end = L('or.end');
-          region(failL, e.l, () => { const a = expr(e.l); emit(`store ${rt} ${conv(a.v, a.t, rt, e)}, ptr ${sl}`); regionOk(failL); });
+          region(e, failL, e.l, () => { const a = expr(e.l); emit(`store ${rt} ${conv(a.v, a.t, rt, e)}, ptr ${sl}`); regionOk(failL); });
           emit(`br label %${end}`);
           handler(failL); const b = expr(e.r); emit(`store ${rt} ${conv(b.v, b.t, rt, e)}, ptr ${sl}`); emit(`br label %${end}`);
           label(end); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt };
@@ -967,7 +940,7 @@
           const a = A(0), et = ty(e.args[0].ty.of, e), ec = cnt(e.args[0].ty.of); let x = storable(e.args[1]);
           if (ec && usesArena) x = { ...x, ...keepV(x.v, e.args[0].ty.of, x.own) };   // arrays live on the heap
           else if (ec && !x.own) retainV(x.v, e.args[0].ty.of);
-          txLog(4, a.v, 0, ec ? cc(e.args[0].ty.of) : 0);   // length + the slot a pop may have left
+          if (ec || !(e.args[0].kind === 'Ident' && quiet(e.args[0].rec, true))) txLog(4, a.v, 0, ec ? cc(e.args[0].ty.of) : 0);   // length + the slot a pop may have left
           if (ec) call('void', '@sprout_arr_set_desc', `ptr ${a.v}, ptr ${strConst(desc(e.args[0].ty.of))}`);
           call('void', boolArr(e.args[0].ty) ? '@sprout_arr_push_b' : '@sprout_arr_push', `ptr ${a.v}, i64 ${toBits(conv(x.v, x.t, et, e), et)}`); return { v: null, t: 'void' };
         }
@@ -975,13 +948,12 @@
           if (K(0) !== 'arr') no('pop from non-arrays isn\'t native', e);
           const a = A(0), et = ty(e.args[0].ty.of, e);
           const len = alen(a.v), c = t(), ok = L('pop.ok'), bad = L('pop.empty');
-          emit(`${c} = icmp eq i64 ${len}, 0`); emit(`br i1 ${c}, label %${bad}, label %${ok}`);
-          label(bad); failHere(e); label(ok);
+          if (!surely(e)) { emit(`${c} = icmp eq i64 ${len}, 0`); emit(`br i1 ${c}, label %${bad}, label %${ok}`); label(bad); failHere(e); label(ok); }
           if (cnt(e.args[0].ty.of)) {   // the popped element's reference moves to the caller
             const b = call('i64', '@sprout_arr_pop_c', `ptr ${a.v}, i8 ${cc(e.args[0].ty.of)}`);
             return { v: fromBits(b, et), t: et, own: true };
           }
-          txLog(3, a.v, 0);
+          if (!(e.args[0].kind === 'Ident' && quiet(e.args[0].rec, true))) txLog(3, a.v, 0);
           const n = t(), lp = hdr(t()), p = elt(t()), x = t();
           emit(`${n} = sub i64 ${len}, 1`); emit(`${lp} = getelementptr %VA, ptr ${a.v}, i32 0, i32 0`); emit(`store i64 ${n}, ptr ${lp}`);
           if (boolArr(e.args[0].ty)) { emit(`${p} = getelementptr i8, ptr ${adata(a.v)}, i64 ${n}`); return { v: loadBool(p), t: 'i1' }; }
@@ -1070,7 +1042,7 @@
       const thenL = L('if.then'), elseL = L('if.else'), endL = L('if.end'), failL = L('if.fail');
       let c;
       if (e.condFails || e.bind) {
-        region(failL, e.cond, () => {
+        region(e, failL, e.cond, () => {
           const x = expr(e.cond);
           if (e.bind) {
             const bt = ty(e.rec.type, e); if (bt === 'void') { regionOk(failL); emit(`br label %${thenL}`); return; }   // it only matters that it didn't fail
@@ -1087,7 +1059,7 @@
     }
     function tryStmt(e, into, rt) {
       const failL = L('try.fail'), endL = L('try.end');
-      region(failL, e.body, () => { if (into) blockInto(e.body, into, rt); else block(e.body); if (!F.term) regionOk(failL); });
+      region(e, failL, e.body, () => { if (into) blockInto(e.body, into, rt); else block(e.body); if (!F.term) regionOk(failL); });
       if (!F.term) emit(`br label %${endL}`);
       handler(failL); if (into) blockInto(e.else, into, rt); else block(e.else); if (!F.term) emit(`br label %${endL}`);
       label(endL);
@@ -1566,7 +1538,7 @@
       const plan = planFast(s); if (!plan) return false;
       const f = L('loop.fast'), g = L('loop.slow'), done = L('loop.done');
       const ok = plan.test(); emit(`br i1 ${ok}, label %${f}, label %${g}`);
-      label(f); fast = plan.info; try { stmt(s); } finally { fast = null; }
+      label(f); plan.start(); fast = plan.info; try { stmt(plan.s); } finally { fast = null; }
       if (!F.term) emit(`br label %${done}`);
       label(g); planned = true; try { stmt(s); } finally { planned = false; }
       if (!F.term) emit(`br label %${done}`);
@@ -1805,6 +1777,7 @@
       assignTo(s, (o) => { call('void', '@sprout_set', `ptr ${hold}, ptr ${o.v}, i8 ${cc(tg.obj.ty)}, i1 0`); return o; });
       if (!F.term) call('void', '@sprout_set', `ptr ${hold}, ptr null, i8 ${cc(tg.obj.ty)}, i1 1`);
     }
+    const noLog = (o) => o.kind === 'Ident' && ((!!fast && fast.fresh.has(o.rec)) || quiet(o.rec));
     function assignTo(s, keep) {
       const tg = s.target, busy = !!keep; keep = keep || ((o) => o);
       const parts = appendParts(s);
@@ -1897,11 +1870,11 @@
         if (ep.kind === 'bools') {
           const cur = s.op !== '=' ? loadBool(ep.p) : null;
           const v = value(cur, 'i1'), z = t(); emit(`${z} = zext i1 ${v} to i8`);
-          if (!(fast && tg.obj.kind === 'Ident' && fast.fresh.has(tg.obj.rec))) txLog(2, ep.arr, ep.i); emit(`store i8 ${z}, ptr ${ep.p}`); return;
+          if (!noLog(tg.obj)) txLog(2, ep.arr, ep.i); emit(`store i8 ${z}, ptr ${ep.p}`); return;
         }
         let cur = null; if (s.op !== '=') { const x = t(); emit(`${x} = load i64, ptr ${ep.p}`); cur = fromBits(x, ep.elt); }
         const nv = toBits(value(cur, ep.elt), ep.elt);
-        if (!(fast && tg.obj.kind === 'Ident' && fast.fresh.has(tg.obj.rec))) txLog(2, ep.arr, ep.i); emit(`store i64 ${nv}, ptr ${ep.p}`); return;
+        if (!noLog(tg.obj)) txLog(2, ep.arr, ep.i); emit(`store i64 ${nv}, ptr ${ep.p}`); return;
       }
       if (tg.kind === 'Field') {
         const fp = fieldPtr(tg.obj, tg.name, s, keep(expr(tg.obj)));
@@ -1937,7 +1910,7 @@
             const r = c.kind === 'Ident' ? c.rec : c.modRec;
             if (!r || r.kind !== 'fn' || !r.fn) ok = false; else if (!seen.has(r.fn)) { seen.add(r.fn); todo.push(r.fn); }
           }
-        } else if (['Ref', 'Lambda', 'Arena', 'Unsafe', 'Sync', 'Race', 'Spawn', 'Try'].includes(n.kind) || (n.kind === 'For' && n.byRef)) ok = false;
+        } else if (['Ref', 'Lambda', 'Arena', 'Unsafe', 'Sync', 'Race', 'Spawn'].includes(n.kind) || (n.kind === 'For' && n.byRef)) ok = false;
       });
       freeing.set(f, ok); return ok;
     }
@@ -1946,7 +1919,7 @@
       if (!self) { fns.push(fnText(f, null).join('\n')); return; }
       // A small function that calls itself: copies of it, inlined into it, stand in for its calls, so there are fewer calls for the
       // same work. (LLVM doesn't inline a function into itself.) Where there's no room for another copy, `first` goes before the call.
-      const me = `@${nameOf(f.rec, 'sprout.')}`, before = new Set(names.keys()), first = self.first && fnText({ ...f, body: self.first }, { rec: f.rec, quick: true });
+      const me = `@${nameOf(f.rec, 'sprout.')}`, before = new Set(names.keys()), first = self.first && fnText({ ...f, of: f, body: self.first }, { rec: f.rec, quick: true });
       for (const [rec, name] of names) if (name[0] === '%' && !before.has(rec)) names.delete(rec);   // the function itself has its own slots
       const text = fnText(f, { rec: f.rec, by: self.steps }), lines = text.length, end = first ? `${me}.first` : me;
       const head = (x, own) => x.replace(`define `, own === me ? 'define ' : 'define internal ').replace(`${me}(`, `${own}(`).replace(/ \{$/, own === me ? ' {' : ' alwaysinline {');
@@ -1968,7 +1941,7 @@
       V.planPacked(f);
       if (f.effects.includes('suspends')) no(`<suspends> functions aren't native yet`, f);
       const ret = ty(f.sig.ret, f);
-      F = newF(ret, f.effects.includes('fails')); F.self = self;
+      F = newF(ret, f.effects.includes('fails')); F.self = self; F.fn = f.of || f;
       F.exitL = 'fn.exit'; F.retType = f.sig.ret;
       if (ret !== 'void') { F.retSlot = '%ret.slot'; F.entry.push(`  %ret.slot = alloca ${ret}`, `  store ${ret} ${zero(ret)}, ptr %ret.slot`); }
       const ps = f.params.map(p => ({ p, pt: ty(p.type, p) }));

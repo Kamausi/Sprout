@@ -136,7 +136,8 @@
   //     calls(e)   a call of one of the program's functions: { writes, maps, fails, dirty }. dirty: it can fail after it wrote something
   //     maps       changing a map counts as writing memory (otherwise it's reported apart)
   //     memory(r)  a variable that lives in memory
-  //     boxed(e)   a field that lives in memory, though its struct is a variable
+  //     boxed(e)   this struct lives in memory, even where it's a variable's: writing a field, or handing it to an inout parameter, writes memory
+  //     early(s)   this assignment to a variable starts writing before all of its value is known
   //     lost(r)    a list variable: whatever is written to its list can stay
   //     given(r)   an inout parameter, when it's asked what calling the function does: whoever calls it knows what it handed over
   // Returns what was written when something can fail: { mem: memory, maps, locals: variables, given }, whether it can fail at all (fails), and
@@ -147,11 +148,11 @@
     const failPoint = () => { if (handled) return; r.fails = true; if (r.writes) r.mem = true; if (r.changes) r.maps = true; if (given) r.given = true; for (const x of locals) r.locals.add(x); };
     const write = () => { r.writes = true; }, change = () => { if (o.maps) write(); else r.changes = true; };
     const root = (e) => (e.kind === 'Ident' ? e.rec : e.kind === 'Field' ? root(e.obj) : null);
-    const inMemory = (e) => (e.kind === 'Ident' ? !!e.rec && (!!e.rec.byRef || !!(o.memory && o.memory(e.rec))) : e.kind === 'Field' ? inMemory(e.obj) || !!(o.boxed && o.boxed(e)) : true);
+    const inMemory = (e) => (e.kind === 'Ident' ? !!e.rec && (!!e.rec.byRef || !!(o.memory && o.memory(e.rec))) : e.kind === 'Field' ? inMemory(e.obj) || !!(o.boxed && o.boxed(e.obj)) : true);
     const canStay = (e) => !!o.lost && e.kind === 'Ident' && !!e.rec && o.lost(e.rec);
-    const wrote = (t) => {
+    const wrote = (t, inside) => {      // inside: the struct at t is changed where it is
       if (t.kind === 'Index' && canStay(t.obj)) return;
-      if (o.given && t.kind !== 'Index' && root(t) && o.given(root(t))) given = true; else if (inMemory(t)) write(); else locals.add(root(t));
+      if (o.given && t.kind !== 'Index' && root(t) && o.given(root(t))) given = true; else if (inMemory(t) || (inside && o.boxed && o.boxed(t))) write(); else locals.add(root(t));
     };
     const inner = (f) => { handled++; try { f(); } finally { handled--; } };
     const body = (b) => { if (b.kind === 'Block') b.stmts.forEach(st); else ex(b); };
@@ -174,7 +175,7 @@
             return;
           }
           const g = o.calls(e); if (g.fails || e.checks) failPoint();
-          for (const a of e.args) if (a.kind === 'Ref') wrote(a.e);
+          for (const a of e.args) if (a.kind === 'Ref') wrote(a.e, true);
           if (g.writes) write(); if (g.maps) change(); if (g.fails && g.dirty) failPoint();
           return;
         }
@@ -203,6 +204,7 @@
         case 'Assign': {
           const t = s.target;
           if (t.kind === 'Index') { ex(t.obj); ex(t.idx); } else if (t.kind === 'Field') ex(t.obj);
+          if (o.early && o.early(s)) wrote(t);
           ex(s.value);
           if (t.kind === 'Index' && t.obj.ty && t.obj.ty.k === 'map') { if (s.op !== '=') failPoint(); change(); return; }   // `m[k] += 1` fails when k isn't there
           if (t.kind === 'Index' && !o.sure(t)) failPoint();
