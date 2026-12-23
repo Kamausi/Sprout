@@ -10,6 +10,8 @@
 // Structs are values: heap boxes of 8-byte slots, one per field, copied (deeply for nested
 // structs; arrays inside stay shared) whenever they are stored, exactly where the JS backend
 // copies. `inout` parameters and `for &x` pass the box itself.
+// Small structs of numbers (see flat.js) aren't boxes but those numbers themselves: in registers, or side by side in a list or
+// in whatever holds them. `inout` parameters and `for &x` have the address of the first.
 // Not native yet (falls back to the JS backend, with the exact line named): untyped maps, any,
 // closures, concurrency.
 // Memory: structs, arrays, maps, strings and bytes are reference counted and freed when the last
@@ -30,17 +32,23 @@
         case 'str': case 'bytes': case 'arr': case 'ptr': return 'ptr';
         case 'any': return no('untyped code (any) has no native form; add type annotations', n);
         case 'map': if (!t.of || t.of.k === 'any') return no('a plain map holds values of any type, which has no native form; declare it with a value type, like `map[int]`', n); ty(t.of, n); return 'ptr';
-        case 'struct': { const st = structDefs.get(t.name); if (!st) no(`unknown struct '${t.name}'`, n); st.fields.forEach(f => ty(f.type, n)); return 'ptr'; }
+        case 'struct': { const st = structDefs.get(t.name); if (!st) no(`unknown struct '${t.name}'`, n); if (flat(t)) return flatType(t.name); st.fields.forEach(f => ty(f.type, n)); return 'ptr'; }
         case 'enum': { const en = enumDefs.get(t.name); if (!en) no(`unknown enum '${t.name}'`, n); if (!checkedEnums.has(t.name)) { checkedEnums.add(t.name); en.variants.forEach(v => v.fields.forEach(f => ty(f.type, n))); } return 'ptr'; }
         case 'fn': return no('closures and function values aren\'t native yet', n);
       }
       return no(`type '${V.showType(t)}' has no native form yet`, n);
     };
     const structDefs = prog.structs || new Map(), enumDefs = prog.enums || new Map(), checkedEnums = new Set();
-    const cnt = (type) => !type ? null : type.k === 'struct' || type.k === 'enum' ? 'S' : type.k === 'arr' ? 'a' : type.k === 'map' ? 'm' : type.k === 'str' ? 's' : type.k === 'bytes' ? 'y' : null;
+    // A flat struct is a %S.Name in LLVM, with 8 bytes for each number (a bool too): the same in memory as that many slots in a row.
+    const flats = V.boxStructs ? new Map() : V.flatStructs(prog), flat = (t) => (t && t.k === 'struct' && flats.get(t.name)) || null, slotsOf = (t) => (flat(t) || { slots: 1 }).slots;
+    const flatTypes = new Map(), flatType = (name) => {
+      if (!flatTypes.has(name)) { flatTypes.set(name, ''); flatTypes.set(name, `%S.${name} = type { ${flats.get(name).fields.map((f) => (flat(f.type) ? flatType(f.type.name) : f.type.k === 'float' ? 'double' : 'i64')).join(', ')} }`); }
+      return `%S.${name}`;
+    };
+    const cnt = (type) => !type || flat(type) ? null : type.k === 'struct' || type.k === 'enum' ? 'S' : type.k === 'arr' ? 'a' : type.k === 'map' ? 'm' : type.k === 'str' ? 's' : type.k === 'bytes' ? 'y' : null;
     const cc = (type) => cnt(type).charCodeAt(0);
     const STR = { k: 'str' };
-    const zero = (t) => t === 'double' ? '0.0' : t === 'ptr' ? 'null' : '0';
+    const zero = (t) => t === 'double' ? '0.0' : t === 'ptr' ? 'null' : t[0] === '%' ? 'zeroinitializer' : '0';
     const countedGlobals = [], globals = [], strings = new Map(), decls = new Set(), fns = [], libs = new Set();
     let tmp = 0, lbl = 0; const R = V.ranges(prog);
     const names = new Map(), uniq = new Map();
@@ -135,7 +143,7 @@
     const laneFns = new Set();        // vector intrinsics to declare
     const scopeMeta = []; let scopeId = 1000;
     function planFast(s) {
-      const plan = V.planFast(s, { plain: (t) => !cnt(t), risks, within: V.places(prog, F.fn).within, fixed: (rec) => names.has(rec) || !!rec.global }); if (!plan || (!plan.known.length && plan.s === s)) return null;
+      const plan = V.planFast(s, { plain: (t) => !cnt(t), flat, risks, within: V.places(prog, F.fn).within, fixed: (rec) => names.has(rec) || !!rec.global }); if (!plan || (!plan.known.length && plan.s === s)) return null;
       const { known, nsw, logs, writes: W, arrays: all } = plan, arrs = new Map(), logged = W.filter((rec) => !rec.packed && !quiet(rec)), whole = logs && logged.length && plan.covers && plan.rounds;
       const arrOf = (rec) => { if (!arrs.has(rec)) { const r = t(); emit(`${r} = load ptr, ptr ${slot(rec, 'ptr')}`); arrs.set(rec, r); } return arrs.get(rec); };
       return {
@@ -174,7 +182,7 @@
             free = ins(`or i1 ${dz}, ${free}`);
             if (whole) {                // or remembering all of them first costs little next to what the loop does: a plain copy, 8 numbers for the price of a round
               const times = whole.map(({ lo, hi }) => { const x = ins(`fsub double ${D(hi(w))}, ${D(lo(w))}`); return ins(`select i1 ${ins(`fcmp ogt double ${x}, 0.0`)}, double ${x}, double 0.0`); }).reduce(mul);
-              const size = logged.map((rec) => D(len(rec))).reduce((a, b) => ins(`fadd double ${a}, ${b}`)); free = ins(`or i1 ${free}, ${ins(`fcmp oge double ${mul(times, '8.0')}, ${size}`)}`);
+              const size = logged.map((rec) => { const n = slotsOf(rec.type.of), l = D(len(rec)); return n > 1 ? mul(l, `${n}.0`) : l; }).reduce((a, b) => ins(`fadd double ${a}, ${b}`)); free = ins(`or i1 ${free}, ${ins(`fcmp oge double ${mul(times, '8.0')}, ${size}`)}`);
             }
             and(free);
           }
@@ -309,9 +317,10 @@
     const regions = new Map();
     const COMPUTES = new Set(['Ident', 'Num', 'Bool', 'Str', 'Null', 'Bin', 'Unary', 'Index', 'Field', 'Or', 'Range', 'Array', 'Fail', 'If', 'Block', 'ExprStmt', 'StructLit', 'EnumLit']);
     // What's known about a function's code: places that are always there (places.js), and what a failure in it has to put
-    // back (undo.js). In memory are globals, maps, every struct, and what an inout parameter stands for.
+    // back (undo.js). In memory are globals, maps, every struct in a box, and what an inout parameter stands for. (Not if that's a flat
+    // struct: whoever calls the function sees to it that it can be put back, and what fails inside the function has a copy of it.)
     const facts = new Map(), about = (f) => {
-      if (!facts.has(f)) { const sure = V.places(prog, f).sure; facts.set(f, { sure: (e) => sure.has(e), at: new Set([...sure].filter((e) => e.kind === 'Index').map((e) => e.idx)), maps: true, memory: (r) => !!r.global || !!r.inout, boxed: () => true, early: (s) => !!appendParts(s) }); }
+      if (!facts.has(f)) { const sure = V.places(prog, f).sure; facts.set(f, { sure: (e) => sure.has(e), at: new Set([...sure].filter((e) => e.kind === 'Index').map((e) => e.idx)), maps: true, memory: (r) => !!r.global || (!!r.inout && !flat(r.type)), boxed: (e) => !flat(e.ty || (e.rec && e.rec.type)), early: (s) => !!appendParts(s) }); }
       return facts.get(f);
     }, deeds = V.callDeeds(about), surely = (e) => about(F.fn).sure(e);
     // owner: the `try`, `or` or `if` that takes over when something in `node` fails
@@ -325,11 +334,11 @@
     function region(owner, failL, nodes, body) {
       const r = risks(owner, nodes), mem = r.mem || r.maps;
       const saved = [...r.locals].filter((rec) => rec && !rec.global && names.has(rec)).map(rec => {
-        const type = ty(rec.type); const v = t();
-        emit(`${v} = load ${type}, ptr ${names.get(rec)}`);
+        const type = ty(rec.type), ref = isRef(rec), v = ref ? getRaw(varAt(rec), rec.type) : t();
+        if (!ref) emit(`${v} = load ${type}, ptr ${names.get(rec)}`);
         if (cnt(rec.type)) { const sh = countedSlot(rec.type); call('void', '@sprout_set', `ptr ${sh}, ptr ${v}, i8 ${cc(rec.type)}, i1 0`); return { rec, type, sh, c: cc(rec.type) }; }
         const sh = alloca(type); emit(`store ${type} ${v}, ptr ${sh}`);
-        return { rec, type, sh };
+        return { rec, type, sh, ref };
       });
       const mark = mem ? call('i64', '@sprout_tx_enter', '') : null;      // nothing in memory to put back: no undo log
       regions.set(failL, { mark, saved });
@@ -346,10 +355,15 @@
     // Log a write for rollback. The depth test is inline, so code outside any failure context
     // pays one predictable branch instead of a call.
     function txLog(kind, p, i, cflag = 0, vb = null) {
-      const args = `i32 ${kind}, ptr ${p}, i64 ${i}, i8 ${cflag}`;
+      remember((kind >= 2 && kind <= 4 && (!cflag || kind === 4)) || (kind === 1 && vb), p, vb, () => call('void', '@sprout_tx_log', `i32 ${kind}, ptr ${p}, i64 ${i}, i8 ${cflag}`));
+    }
+    // the same for n slots in a row
+    const txLogs = (kind, p, i, n) => (n === 1 ? txLog(kind, p, i) : remember(kind === 2, p, null, () => call('void', '@sprout_tx_log_slots', `i32 ${kind}, ptr ${p}, i64 ${i}, i64 ${n}`)));
+    // born: p is a list (or vb bytes) that knows when it was made
+    function remember(born, p, vb, log) {
       const d = t(), c = t(), lg = L('log'), go = L('st');
       emit(`${d} = load i64, ptr @sprout_tx_depth`); emit(`${c} = icmp ne i64 ${d}, 0`);
-      if ((kind >= 2 && kind <= 4 && (!cflag || kind === 4)) || (kind === 1 && vb)) {
+      if (born) {
         // an array born inside the innermost open context needs no undo: test its clock inline
         // (all loads and one branch: nothing here depends on the index, so in a loop it's worked out once)
         const bp = hdr(t()), b = t(), inn = t(), old = t(), need = t();
@@ -358,18 +372,19 @@
         emit(`${inn} = load i64, ptr @sprout_tx_inner`); emit(`${old} = icmp slt i64 ${b}, ${inn}`);
         emit(`${need} = and i1 ${c}, ${old}`); emit(`br i1 ${need}, label %${lg}, label %${go}, !prof !910`);
       } else emit(`br i1 ${c}, label %${lg}, label %${go}`);
-      label(lg); call('void', '@sprout_tx_log', args); emit(`br label %${go}`);
+      label(lg); log(); emit(`br label %${go}`);
       label(go);
     }
     function handler(l) {
       label(l);
       const r = regions.get(l);
-      for (const { rec, type, sh, c } of r.saved) {
+      for (const { rec, type, sh, c, ref } of r.saved) if (!ref) {
         const v = t(); emit(`${v} = load ${type}, ptr ${sh}`);
         if (c) { call('void', '@sprout_set', `ptr ${names.get(rec)}, ptr ${v}, i8 ${c}, i1 0`); call('void', '@sprout_set', `ptr ${sh}, ptr null, i8 ${c}, i1 1`); }
         else emit(`store ${type} ${v}, ptr ${names.get(rec)}`);
       }
       if (r.mark) call('void', '@sprout_tx_undo', `i64 ${r.mark}`);
+      for (const { rec, type, sh, ref } of r.saved) if (ref) { const v = t(); emit(`${v} = load ${type}, ptr ${sh}`); putRaw(varAt(rec), rec.type, v); }      // last: what stands in the log came after this
       emit('store i1 0, ptr @sprout.failed');
     }
     function checkBounds(i, len, n) {
@@ -390,8 +405,56 @@
     // [bool] keeps one byte per element (the runtime's VA.w == 1); every other array, 8
     const boolArr = (tp) => !!(tp && tp.k === 'arr' && tp.of && tp.of.k === 'bool');
     const loadBool = (p) => { const x = t(), b = t(); emit(`${x} = load i8, ptr ${p}`); emit(`${b} = icmp ne i8 ${x}, 0`); return b; };
-    const toBits = (v, tt) => { if (tt === 'i64') return v; const r = t(); emit(tt === 'double' ? `${r} = bitcast double ${v} to i64` : tt === 'ptr' ? `${r} = ptrtoint ptr ${v} to i64` : `${r} = zext i1 ${v} to i64`); return r; };
-    const fromBits = (v, tt) => { if (tt === 'i64') return v; const r = t(); emit(tt === 'double' ? `${r} = bitcast i64 ${v} to double` : tt === 'ptr' ? `${r} = inttoptr i64 ${v} to ptr` : `${r} = trunc i64 ${v} to i1`); return r; };
+    const noBits = (tt) => { if (tt[0] === '%') throw new Error(`internal: a flat struct (${tt}) where one number should be`); };
+    const toBits = (v, tt) => { if (tt === 'i64') return v; noBits(tt); const r = t(); emit(tt === 'double' ? `${r} = bitcast double ${v} to i64` : tt === 'ptr' ? `${r} = ptrtoint ptr ${v} to i64` : `${r} = zext i1 ${v} to i64`); return r; };
+    const fromBits = (v, tt) => { if (tt === 'i64') return v; noBits(tt); const r = t(); emit(tt === 'double' ? `${r} = bitcast i64 ${v} to double` : tt === 'ptr' ? `${r} = inttoptr i64 ${v} to ptr` : `${r} = trunc i64 ${v} to i1`); return r; };
+
+    // ---- flat structs, and the slots of boxes ----
+    // Where the fields of a box (or of a case of an enum) are: `at` counts in slots.
+    const layouts = new Map(), layout = (fields) => { if (!layouts.has(fields)) { let n = 0; const at = fields.map((f) => { const k = n; n += slotsOf(f.type); return k; }); layouts.set(fields, { at, n }); } return layouts.get(fields); };
+    // k: which field it is, at: its first slot
+    function fieldAt(type, name, n) {
+      if (!type || type.k !== 'struct') no(`fields of ${type ? V.showType(type) : '?'} aren't native`, n);
+      const st = structDefs.get(type.name), k = st.fields.findIndex((f) => f.name === name); if (k < 0) no(`${type.name} has no field '${name}'`, n);
+      return { k, at: layout(st.fields).at[k], type: st.fields[k].type };
+    }
+    const step = (p, k) => { if (!k) return p; const r = t(); if (eltPtrs.has(p)) { elt(r); if (eltScope.has(p)) eltScope.set(r, eltScope.get(p)); } emit(`${r} = getelementptr inbounds i64, ptr ${p}, i64 ${k}`); return r; };
+    // A flat struct put together from its fields (of(type, slot, k): the value of the k-th), and one field of it.
+    function build(type, of) {
+      const T = ty(type); let v = 'poison';
+      flat(type).fields.forEach((f, k) => { let x = of(f.type, f.at, k), tt = ty(f.type); if (tt === 'i1') { x = toBits(x, tt); tt = 'i64'; } const r = t(); emit(`${r} = insertvalue ${T} ${v}, ${tt} ${x}, ${k}`); v = r; });
+      return v;
+    }
+    const part = (v, type, k) => { const r = t(), f = flat(type).fields[k]; emit(`${r} = extractvalue ${ty(type)} ${v}, ${k}`); return f.type.k === 'bool' ? fromBits(r, 'i1') : r; };
+    // A value of any type from slots, and into them. A flat struct goes number by number: LLVM sees through that better than through a whole one.
+    function getRaw(p, type, n) {
+      if (flat(type)) return build(type, (f, at) => getRaw(step(p, at), f));
+      const tt = ty(type, n), r = t(); if (tt === 'double') { emit(`${r} = load double, ptr ${p}`); return r; }
+      emit(`${r} = load i64, ptr ${p}`); return fromBits(r, tt);
+    }
+    function putRaw(p, type, v) {
+      const f = flat(type); if (f) { f.fields.map((g, k) => part(v, type, k)).forEach((x, k) => putRaw(step(p, f.fields[k].at), f.fields[k].type, x)); return; }
+      const tt = ty(type); emit(tt === 'double' ? `store double ${v}, ptr ${p}` : `store i64 ${toBits(v, tt)}, ptr ${p}`);
+    }
+    // in memory of its own, for the runtime to look at
+    const spill = (v, type) => { const p = alloca(ty(type)); emit(`store ${ty(type)} ${v}, ptr ${p}`); return p; };
+    const sameFlat = (a, b, type) => flat(type).fields.map((f, k) => {
+      const x = part(a, type, k), y = part(b, type, k); if (flat(f.type)) return sameFlat(x, y, f.type);
+      const r = t(); emit(f.type.k === 'float' ? `${r} = fcmp oeq double ${x}, ${y}` : `${r} = icmp eq ${ty(f.type)} ${x}, ${y}`); return r;
+    }).reduce((x, y) => { const r = t(); emit(`${r} = and i1 ${x}, ${y}`); return r; });
+    // A variable that stands for a struct somewhere else (an inout parameter, or the x of `for &x`) holds its address. varAt: where a flat struct's numbers are.
+    const isRef = (rec) => (!!rec.inout || !!rec.byRef) && !!flat(rec.type);
+    const varAt = (rec, n) => { if (!isRef(rec)) return slot(rec, ty(rec.type, n)); const r = elt(t()); emit(`${r} = load ptr, ptr ${slot(rec, 'ptr')}`); return r; };
+    // The x of `for &x`: also which list it's in, and which slot it starts at. That's what the undo log wants, as a list can move when it grows.
+    const homes = new Map(), homeOf = (rec) => { if (!homes.has(rec)) homes.set(rec, ['list', 'slot'].map((k) => ({ name: `${rec.name}.${k}`, module: rec.module, global: rec.global }))); return homes.get(rec); };
+    // Where a flat struct or a field is right now, to read it. Null if it's nowhere: what a call gives back, say.
+    function home(e) {
+      if (e.kind === 'Ident') return e.rec && !e.rec.kind && flat(e.rec.type) ? varAt(e.rec, e) : null;
+      if (e.kind === 'Index') return e.obj.ty && e.obj.ty.k === 'arr' && flat(e.obj.ty.of) ? elemPtr(e.obj, e.idx).p : null;
+      if (e.kind !== 'Field' || e.modRec) return null;
+      const f = fieldAt(e.obj.ty, e.name, e); if (!flat(e.obj.ty)) return step(elt(expr(e.obj).v), f.at);
+      const p = home(e.obj); return p && step(p, f.at);
+    }
 
     // A packed list (planPacked in lanes.js): an ordinary list of ints that holds 64 flags each, and how many flags
     // there are in a variable of its own. Nothing about it ever has to be undone.
@@ -408,42 +471,54 @@
     const scoped = (p, objNode) => { const m = fast && objNode.kind === 'Ident' && fast.scopes.get(objNode.rec); if (m) eltScope.set(p, m); return p; };
     // xs[i] on a named array of plain values, where neither part can itself fail
     const cantFail = (e) => e.kind === 'Num' || (e.kind === 'Ident' && e.ty && e.ty.k === 'int') || (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && cantFail(e.l) && cantFail(e.r));
-    const plainIndex = (e) => e.kind === 'Index' && e.obj.kind === 'Ident' && e.obj.ty && e.obj.ty.k === 'arr' && ['int', 'float', 'bool'].includes(e.obj.ty.of && e.obj.ty.of.k) && cantFail(e.idx);
+    const plainIndex = (e) => e.kind === 'Index' && e.obj.kind === 'Ident' && e.obj.ty && e.obj.ty.k === 'arr' && (['int', 'float', 'bool'].includes(e.obj.ty.of && e.obj.ty.of.k) || !!flat(e.obj.ty.of)) && cantFail(e.idx);
+    // the address of an element that's there, in a list with 8 bytes for each number
+    const cellPtr = (objNode, arr, i) => { const of = objNode.ty.of, p = scoped(elt(t()), objNode); emit(`${p} = getelementptr ${flat(of) ? ty(of) : 'i64'}, ptr ${adata(arr)}, i64 ${i}`); return p; };
+    // slot k of element i
+    const slotAt = (i, n, k) => { let r = i; if (n > 1) { r = t(); emit(`${r} = mul nsw i64 ${i}, ${n}`); } if (k) { const q = t(); emit(`${q} = add nsw i64 ${r}, ${k}`); r = q; } return r; };
     const elemPtr = (objNode, idxNode) => { const o = expr(objNode); return elemAt(objNode, idxNode, o, expr(idxNode)); };
     // the bounds check and the address: any code run after this may move the elements
     function elemAt(objNode, idxNode, o, i) {
       const k = objNode.ty.k;
       if (k === 'bytes') { checkBounds(i.v, blen(o.v), idxNode); const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${bdata(o.v)}, i64 ${i.v}`); return { p, kind: 'bytes', vb: o.v }; }
       if (k === 'arr' && boolArr(objNode.ty)) { inBounds(i.v, o.v, idxNode, objNode); const p = flagPtr(objNode, o.v, i.v); return { p, kind: 'bools', arr: o.v, i: i.v, bits: packed(objNode) }; }
-      if (k === 'arr') { inBounds(i.v, o.v, idxNode, objNode); const p = scoped(elt(t()), objNode); emit(`${p} = getelementptr i64, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'arr', elt: ty(objNode.ty.of, objNode), arr: o.v, i: i.v }; }
+      if (k === 'arr') { inBounds(i.v, o.v, idxNode, objNode); return { p: cellPtr(objNode, o.v, i.v), kind: 'arr', elt: ty(objNode.ty.of, objNode), arr: o.v, i: i.v }; }
       return no(`indexing ${V.showType(objNode.ty)} isn't native yet`, objNode);
     }
 
-    function fieldPtr(objNode, name, n, held) {
-      const ot = objNode.ty;
-      if (!ot || ot.k !== 'struct') no(`fields of ${ot ? V.showType(ot) : '?'} aren't native`, n);
-      const st = structDefs.get(ot.name); const k = st.fields.findIndex(f => f.name === name);
-      if (k < 0) no(`${ot.name} has no field '${name}'`, n);
-      const o = held || expr(objNode); const p = t();
-      emit(`${p} = getelementptr i64, ptr ${o.v}, i64 ${k}`);
-      return { p, ft: ty(st.fields[k].type, n) };
-    }
-
     // What leads to a struct (the last list on the way and its index, or the variable) is worked out once, in its turn. The struct
-    // itself is looked up when it's needed, by calling what this returns: code that ran in between can have put another in its place.
+    // itself is looked up when it's needed, by calling at(): code that ran in between can have put another in its place.
     // later: code that does more than compute runs in between. hold(v, type) keeps a list or map alive for as long as it's needed.
-    function structAt(e, later, hold) {
-      if (e.kind === 'Ref') return structAt(e.e, later, hold);
-      if (e.kind === 'Ident') return () => expr(e);
-      const load = (p, tp) => { const r = t(); emit(`${r} = load i64, ptr ${p}`); return { v: fromBits(r, tp), t: tp }; };
-      if (e.kind === 'Field' && !e.modRec) { const o = structAt(e.obj, later, hold); return () => { const fp = fieldPtr(e.obj, e.name, e, o()); return load(fp.p, fp.ft); }; }
+    // keep: a flat struct's address is used while other code runs, which may let go of what it's in: then that's held as well.
+    // log(p, k, n): n numbers from slot k of the struct on are about to change, and p is where the first of them is.
+    function placeAt(e, later, hold, keep) {
+      if (e.kind === 'Ref') return placeAt(e.e, later, hold, keep);
+      const log = (p, k, n) => txLogs(0, p, 0, n), none = () => {}, mine = (x) => x.kind === 'Ident' && !!x.rec && !x.rec.global;       // (mine: nobody else can put another list there)
+      if (e.kind === 'Ident') {
+        if (!flat(e.rec && e.rec.type)) return { at: () => elt(expr(e).v), log };
+        // our own variable, or an inout parameter: whoever wants it put back has a copy of it
+        return { at: () => varAt(e.rec, e), log: e.rec.byRef ? (p, k, n) => logHome(e.rec, k, n) : e.rec.global && !e.rec.inout ? log : none };
+      }
+      if (e.kind === 'Field' && !e.modRec) {
+        const f = fieldAt(e.obj.ty, e.name, e), o = placeAt(e.obj, later, hold, keep), box = !flat(e.obj.ty);
+        if (flat(f.type)) return { at: () => { const p = o.at(); if (box && keep) hold(p, e.obj.ty); return step(p, f.at); }, log: (p, k, n) => o.log(p, f.at + k, n) };
+        return { at: () => elt(getRaw(step(o.at(), f.at), f.type, e)), log };
+      }
       const k = e.kind === 'Index' && e.obj.ty && e.obj.ty.k;
       if (k === 'arr' || k === 'map') {
-        const et = ty(e.obj.ty.of, e); ty(e.obj.ty, e); const o = expr(e.obj); if (later || !onlyComputes(e.idx)) hold(o.v, e.obj.ty);
-        const i = expr(e.idx); if (k === 'arr') return () => load(elemAt(e.obj, e.idx, o, i).p, et);
-        if (later) hold(i.v, STR); return () => { const p = call('ptr', '@sprout_map_get', `ptr ${o.v}, ptr ${i.v}`); nullFails(p, e); return load(p, et); };
+        const of = e.obj.ty.of, f = flat(of), et = ty(of, e); ty(e.obj.ty, e); const o = expr(e.obj); if (later || !onlyComputes(e.idx) || (f && keep && !mine(e.obj))) hold(o.v, e.obj.ty);
+        const i = expr(e.idx);
+        if (f) return { at: () => elemAt(e.obj, e.idx, o, i).p, log: (p, j, n) => { if (!noLog(e.obj)) txLogs(2, o.v, slotAt(i.v, f.slots, j), n); } };
+        if (k === 'arr') return { at: () => elt(getRaw(elemAt(e.obj, e.idx, o, i).p, of, e)), log };
+        if (later) hold(i.v, STR); return { at: () => { const p = call('ptr', '@sprout_map_get', `ptr ${o.v}, ptr ${i.v}`); nullFails(p, e); const r = t(); emit(`${r} = load i64, ptr ${p}`); return elt(fromBits(r, et)); }, log };
       }
-      const x = expr(e); if (later) hold(x.v, e.ty); return () => x;
+      const x = expr(e); if (flat(e.ty)) { const p = spill(x.v, e.ty); return { at: () => p, log: none }; }
+      if (later) hold(x.v, e.ty); return { at: () => elt(x.v), log };
+    }
+    // the x of `for &x in xs`: n of its numbers, from the k-th on, are about to change
+    function logHome(rec, k, n) {
+      const [list, at] = homeOf(rec); if (list.of && noLog(list.of)) return;
+      const a = t(), i = t(); emit(`${a} = load ptr, ptr ${slot(list, 'ptr')}`); emit(`${i} = load i64, ptr ${slot(at, 'i64')}`); txLogs(2, a, slotAt(i, 1, k), n);
     }
     // What a statement or a call works on is kept alive until drop().
     function holder() {
@@ -457,14 +532,14 @@
     function inTurn(es) {
       const later = V.changedLater(es, structDefs);
       return es.map((a, i) => {
-        const x = expr(a); if (later[i]) return { v: fresh(clone(x.v, a.ty), a.ty), t: x.t };
+        const x = expr(a); if (flat(a.ty)) return x; if (later[i]) return { v: fresh(clone(x.v, a.ty), a.ty), t: x.t };
         if (cnt(a.ty) && es.slice(i + 1).some((b) => V.mayMutate(b) && !onlyComputes(b))) { retainV(x.v, a.ty); fresh(x.v, a.ty); }
         return x;
       });
     }
     // Copies come back owned (+1).
-    const cp = (node, x) => (!x.own && V.needsCopy(node) && node.ty.k === 'struct') ? { v: clone(x.v, node.ty), t: x.t, own: true } : x;
-    const cpRet = (node, x) => (!x.own && V.needsCopyOnReturn(node) && node.ty.k === 'struct') ? { v: clone(x.v, node.ty), t: x.t, own: true } : x;
+    const cp = (node, x) => (!x.own && V.needsCopy(node) && node.ty.k === 'struct' && !flat(node.ty)) ? { v: clone(x.v, node.ty), t: x.t, own: true } : x;
+    const cpRet = (node, x) => (!x.own && V.needsCopyOnReturn(node) && node.ty.k === 'struct' && !flat(node.ty)) ? { v: clone(x.v, node.ty), t: x.t, own: true } : x;
 
     // ---------------- reference counting (structs, arrays, maps and strings)
     // Every place that holds a struct, array, map or string (variable, field, element, undo-log entry) owns
@@ -553,8 +628,8 @@
           if (e.constPI) return { v: fmtF(Math.PI), t: 'double' };
           if (e.constInt) return { v: e.constInt, t: 'i64' };
           if (!e.rec || e.rec.kind) no(`'${e.name}' can't be used as a value natively`, e);
-          const type = ty(e.rec.type, e); const r = t();
-          emit(`${r} = load ${type}, ptr ${slot(e.rec, type)}`);
+          const type = ty(e.rec.type, e); if (flat(e.rec.type) && (e.rec.global || isRef(e.rec))) return { v: getRaw(varAt(e.rec, e), e.rec.type), t: type };
+          const r = t(); emit(`${r} = load ${type}, ptr ${slot(e.rec, type)}`);
           if (e.rec.type.k === 'str') { const o = t(); emit(`${o} = getelementptr i8, ptr ${r}, i64 -8`); emit(`store ptr null, ptr ${o}`); }   // read: no longer only the variable's (see sprout_str_append)
           return { v: r, t: type };
         }
@@ -582,10 +657,15 @@
           const ep = elemPtr(e.obj, e.idx); const r = t();
           if (ep.kind === 'bytes') { const x = t(); emit(`${x} = load i8, ptr ${ep.p}`); emit(`${r} = zext i8 ${x} to i64`); return { v: r, t: 'i64' }; }
           if (ep.kind === 'bools') return { v: loadFlag(e.obj, ep.p, ep.i), t: 'i1' };
-          emit(`${r} = load i64, ptr ${ep.p}`); return { v: fromBits(r, ep.elt), t: ep.elt };
+          return { v: getRaw(ep.p, e.obj.ty.of), t: ep.elt };
         }
         case 'Array': {
-          // [] fits any element type: it may start 8 bytes wide and become a [bool] at its first push
+          if (e.items.length && !cnt(e.ty.of) && !boolArr(e.ty)) {     // numbers: it's as long as it will be from the start, and nobody sees it before it's done
+            const of = e.ty.of, et = ty(of, e), n = slotsOf(of), a = fresh(call('ptr', '@sprout_arr_new_w', `i64 ${e.items.length}, i64 ${8 * n}`), e.ty), once = e.items.every(onlyComputes) && adata(a);
+            e.items.forEach((it, i) => { const x = storable(it), v = conv(x.v, x.t, et, it), p = elt(t()); emit(`${p} = getelementptr i64, ptr ${once || adata(a)}, i64 ${i * n}`); putRaw(p, of, v); });
+            return { v: a, t: 'ptr' };
+          }
+          // [] fits any element type: it has no room yet, and how wide its elements are is settled at the first push
           const a = e.items.length && boolArr(e.ty) ? call('ptr', '@sprout_arr_new_w', 'i64 0, i64 1') : call('ptr', '@sprout_arr_new', 'i64 0');
           if (!e.items.length) return { v: a, t: 'ptr', own: true };
           const et = ty(e.ty.of, e); fresh(a, e.ty);   // parked first, so a failing item can't leak it
@@ -610,9 +690,9 @@
           if (plainIndex(e.l)) {   // `xs[i] or d`: a bounds test and nothing else
             const o = expr(e.l.obj), i = expr(e.l.idx), c = t(), yes = L('at'), no2 = L('past'), end = L('or.end');
             emit(`${c} = icmp ult i64 ${i.v}, ${lenOf(e.l.obj, o.v)}`); emit(`br i1 ${c}, label %${yes}, label %${no2}`);
-            label(yes); const x = t(); let v;
+            label(yes); let v;
             if (boolArr(e.l.obj.ty)) v = { v: loadFlag(e.l.obj, flagPtr(e.l.obj, o.v, i.v), i.v), t: 'i1' };
-            else { const p = scoped(elt(t()), e.l.obj), et = ty(e.l.obj.ty.of, e); emit(`${p} = getelementptr i64, ptr ${adata(o.v)}, i64 ${i.v}`); emit(`${x} = load i64, ptr ${p}`); v = { v: fromBits(x, et), t: et }; }
+            else v = { v: getRaw(cellPtr(e.l.obj, o.v, i.v), e.l.obj.ty.of, e), t: ty(e.l.obj.ty.of, e) };
             emit(`store ${rt} ${conv(v.v, v.t, rt, e)}, ptr ${sl}`); emit(`br label %${end}`);
             label(no2); const b = expr(e.r); emit(`store ${rt} ${conv(b.v, b.t, rt, e)}, ptr ${sl}`); emit(`br label %${end}`);
             label(end); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt };
@@ -637,22 +717,22 @@
         }
         case 'Field': {
           if (e.modRec) no(`module functions can't be used as values natively`, e);
-          const fp = fieldPtr(e.obj, e.name, e); const r = t();
-          emit(`${r} = load i64, ptr ${fp.p}`); return { v: fromBits(r, fp.ft), t: fp.ft };
+          const f = fieldAt(e.obj.ty, e.name, e), t0 = ty(f.type, e), p = home(e);
+          return { v: p ? getRaw(p, f.type, e) : part(expr(e.obj).v, e.obj.ty, f.k), t: t0 };
         }
         case 'Ref': return expr(e.e);   // inout: the callee works on the caller's struct itself
         case 'EnumLit': {
           ty(e.ty, e);
           const v = enumDefs.get(e.en).variants[e.idx];
           if (!v.fields.length) return { v: caseConst(e.en, e.idx, e), t: 'ptr' };
-          const box = call('ptr', '@sprout_struct_new', `i64 ${v.fields.length + 1}, ptr ${strConst(caseDesc(e.en, e.idx, e))}`);
+          const { at, n } = layout(v.fields), box = call('ptr', '@sprout_struct_new', `i64 ${n + 1}, ptr ${strConst(caseDesc(e.en, e.idx, e))}`);
           fresh(box, e.ty);
           emit(`store i64 ${e.idx}, ptr ${box}`);
           v.fields.forEach((f, k) => {
             const ft = ty(f.type, e); const x = storable(e.args[k]);
-            if (usesArena && cnt(f.type)) { call('void', '@sprout_field_init', `ptr ${box}, i64 ${k + 1}, ptr ${x.v}, i8 ${cc(f.type)}, i1 ${x.own ? 1 : 0}`); return; }
+            if (usesArena && cnt(f.type)) { call('void', '@sprout_field_init', `ptr ${box}, i64 ${at[k] + 1}, ptr ${x.v}, i8 ${cc(f.type)}, i1 ${x.own ? 1 : 0}`); return; }
             if (!x.own) retainV(x.v, f.type);
-            const p = t(); emit(`${p} = getelementptr i64, ptr ${box}, i64 ${k + 1}`); emit(`store i64 ${toBits(conv(x.v, x.t, ft, e.args[k]), ft)}, ptr ${p}`);
+            putRaw(step(elt(box), at[k] + 1), f.type, conv(x.v, x.t, ft, e.args[k]));
           });
           return { v: box, t: 'ptr' };
         }
@@ -663,14 +743,18 @@
         }
         case 'StructLit': {
           const st = structDefs.get(e.name); if (!st) no(`unknown struct '${e.name}'`, e);
-          const box = call('ptr', '@sprout_struct_new', `i64 ${Math.max(1, st.fields.length)}, ptr ${strConst(desc(e.ty))}`);
+          if (flat(e.ty)) {
+            const t0 = ty(e.ty, e), vals = []; for (const g of e.fields) { const f = fieldAt(e.ty, g.name, e), x = storable(g.value); vals[f.k] = conv(x.v, x.t, ty(f.type, e), g.value); }
+            return { v: build(e.ty, (f, at, k) => vals[k]), t: t0 };
+          }
+          const { at, n } = layout(st.fields), box = call('ptr', '@sprout_struct_new', `i64 ${Math.max(1, n)}, ptr ${strConst(desc(e.ty))}`);
           fresh(box, e.ty);   // parked first, so a failing field can't leak it
           e.fields.forEach((g) => {   // in the order they're written
             const k = st.fields.findIndex((x) => x.name === g.name), f = st.fields[k], ft = ty(f.type, e);
             const x = storable(g.value);
-            if (usesArena && cnt(f.type)) { call('void', '@sprout_field_init', `ptr ${box}, i64 ${k}, ptr ${x.v}, i8 ${cc(f.type)}, i1 ${x.own ? 1 : 0}`); return; }
+            if (usesArena && cnt(f.type)) { call('void', '@sprout_field_init', `ptr ${box}, i64 ${at[k]}, ptr ${x.v}, i8 ${cc(f.type)}, i1 ${x.own ? 1 : 0}`); return; }
             if (!x.own) retainV(x.v, f.type);
-            const p = t(); emit(`${p} = getelementptr i64, ptr ${box}, i64 ${k}`); emit(`store i64 ${toBits(conv(x.v, x.t, ft, g.value), ft)}, ptr ${p}`);
+            putRaw(step(elt(box), at[k]), f.type, conv(x.v, x.t, ft, g.value));
           });
           return { v: box, t: 'ptr' };
         }
@@ -710,7 +794,7 @@
         // [] has no element type of its own: describe the pair by whichever side knows it
         const untyped = (tp) => !tp || tp.k === 'any' || ((tp.k === 'arr' || tp.k === 'map') && untyped(tp.of));
         const pt = untyped(e.l.ty) ? e.r.ty : e.l.ty, dt = desc(pt, e);
-        const [a, b] = inTurn([e.l, e.r]); const c = call('i1', '@sprout_val_eq', `i64 ${toBits(a.v, 'ptr')}, i64 ${toBits(b.v, 'ptr')}, ptr ${strConst(dt)}`);
+        const [a, b] = inTurn([e.l, e.r]); const c = flat(pt) ? sameFlat(a.v, b.v, pt) : call('i1', '@sprout_val_eq', `i64 ${toBits(a.v, 'ptr')}, i64 ${toBits(b.v, 'ptr')}, ptr ${strConst(dt)}`);
         if (e.op === '==') return { v: c, t: 'i1' }; const r = t(); emit(`${r} = xor i1 ${c}, 1`); return { v: r, t: 'i1' };
       }
       if (lk === 'bytes' && (e.op === '==' || e.op === '!=')) {
@@ -739,7 +823,7 @@
     }
 
     // Type descriptor for the runtime printer: i f b s y(bytes) a<elem>
-    // Structs: S<name>{<field>=<desc>;...}
+    // Structs: S<name>{<field>=<desc>;...}. A flat one: P<slots>:<name>{...}
     // An enum value is a struct box whose slot 0 holds the case number; each case has its own
     // descriptor (the box carries it), and an enum-typed slot elsewhere is just 'E', or 'E~' if there can be a float in it.
     const caseDescs = new Map();
@@ -768,7 +852,7 @@
         case 'struct': {
           if (seen.has(tp.name)) no(`printing a struct that contains itself isn't native yet`, n);
           const st = structDefs.get(tp.name); const inner = new Set([...seen, tp.name]);
-          return `S${V.plainName(tp.name)}{${st.fields.map(f => `${f.name}=${desc(f.type, n, inner)};`).join('')}}`;
+          return `${flat(tp) ? `P${slotsOf(tp)}:` : 'S'}${V.plainName(tp.name)}{${st.fields.map(f => `${f.name}=${desc(f.type, n, inner)};`).join('')}}`;
         }
       }
       return no(`printing ${V.showType(tp)} isn't native yet`, n);
@@ -780,7 +864,7 @@
       const k = n.ty && n.ty.k;
       if (!top && !['str', 'int', 'float', 'bool'].includes(k)) no(`'+' between a string and ${V.showType(n.ty)} isn't native`, n);
       const d = (k === 'arr' || k === 'struct' || k === 'map' || k === 'bytes' || k === 'enum') ? desc(n.ty, n) : null;
-      const x = expr(n);
+      const y = expr(n), x = flat(n.ty) ? { v: spill(y.v, n.ty), t: 'ptr' } : y;
       if (k === 'str') return x.v;
       // a new string: parked in a temporary that releases it (the result is borrowed)
       if (x.t === 'i64') return fresh(call('ptr', '@sprout_str_of_int', `i64 ${x.v}`), STR);
@@ -804,10 +888,11 @@
       // By value, a struct is what it is now; `&place` is looked up once all the others are known.
       const later = V.changedLater(e.args, structDefs), h = holder();
       const args = e.args.map((a, i) => {
-        const want = ty(sig.params[i], a), rest = e.args.slice(i + 1);
-        if (a.kind === 'Ref') { const at = structAt(a.e, !rest.every(onlyComputes), h.hold); return () => `${want} ${at().v}`; }
+        const want = ty(sig.params[i], a), rest = e.args.slice(i + 1), f = flat(sig.params[i]);
+        // (a flat struct is written where it is, by a function that doesn't know where that is: all of it is remembered here)
+        if (a.kind === 'Ref') { const o = placeAt(a.e, !rest.every(onlyComputes), h.hold, !!f && !freesNothing(rec.fn)); return () => { const p = o.at(); if (f) o.log(p, 0, f.slots); return `ptr ${p}`; }; }
         const x = expr(a); let v = x.v;
-        if (later[i]) v = fresh(clone(v, a.ty), a.ty);
+        if (later[i] && !f) v = fresh(clone(v, a.ty), a.ty);
         // a later argument could replace what this one borrows from: hold a reference to it
         else if (cnt(a.ty) && rest.some(b => V.mayMutate(b) && !onlyComputes(b))) { retainV(x.v, a.ty); fresh(x.v, a.ty); }
         const arg = `${want} ${conv(v, x.t, want, a)}`; return () => arg;
@@ -870,7 +955,7 @@
           const vals = inTurn(e.args);
           e.args.forEach((a, i) => {
             if (i) call('void', '@sprout_sp', '');
-            const k = a.ty && a.ty.k, x = vals[i];
+            const k = a.ty && a.ty.k, x = flat(a.ty) ? { v: spill(vals[i].v, a.ty), t: 'ptr' } : vals[i];
             if (k === 'str') { call('void', '@sprout_print_s', `ptr ${x.v}`); return; }
             if (x.t === 'double') call('void', '@sprout_print_f', `double ${x.v}`);
             else if (x.t === 'i1') call('void', '@sprout_print_b', `i1 ${x.v}`);
@@ -968,7 +1053,15 @@
         }
         case 'push': {
           if (K(0) !== 'arr') no('push onto non-arrays isn\'t native', e);
-          const a = A(0), et = ty(e.args[0].ty.of, e), ec = cnt(e.args[0].ty.of); let x = storable(e.args[1]);
+          const a = A(0), of = e.args[0].ty.of, et = ty(of, e), ec = cnt(of); let x = storable(e.args[1]);
+          if (!ec && !boolArr(e.args[0].ty)) {
+            const n = slotsOf(of), v = conv(x.v, x.t, et, e);
+            if (!(e.args[0].kind === 'Ident' && quiet(e.args[0].rec, true))) { if (n === 1) txLog(4, a.v, 0); else remember(true, a.v, null, () => call('void', '@sprout_tx_log_push', `ptr ${a.v}, i64 ${n}`)); }
+            const len = alen(a.v), c = t(), more = L('push.more'), go = L('push.go'), p = elt(t()), l2 = t(), lp = hdr(t()); emit(`${c} = icmp slt i64 ${len}, ${field(a.v, '%VA', 1, 'i64')}`);
+            emit(`br i1 ${c}, label %${go}, label %${more}, !prof !912`); label(more); call('void', '@sprout_arr_room', `ptr ${a.v}, i64 ${n}`); emit(`br label %${go}`); label(go);
+            emit(`${p} = getelementptr ${n > 1 || flat(of) ? et : 'i64'}, ptr ${adata(a.v)}, i64 ${len}`); putRaw(p, of, v);
+            emit(`${l2} = add nuw nsw i64 ${len}, 1`); emit(`${lp} = getelementptr %VA, ptr ${a.v}, i32 0, i32 0`); emit(`store i64 ${l2}, ptr ${lp}`); return { v: null, t: 'void' };
+          }
           if (ec && usesArena) x = { ...x, ...keepV(x.v, e.args[0].ty.of, x.own) };   // arrays live on the heap
           else if (ec && !x.own) retainV(x.v, e.args[0].ty.of);
           if (ec || !(e.args[0].kind === 'Ident' && quiet(e.args[0].rec, true))) txLog(4, a.v, 0, ec ? cc(e.args[0].ty.of) : 0);   // length + the slot a pop may have left
@@ -985,14 +1078,14 @@
             return { v: fromBits(b, et), t: et, own: true };
           }
           if (!(e.args[0].kind === 'Ident' && quiet(e.args[0].rec, true))) txLog(3, a.v, 0);
-          const n = t(), lp = hdr(t()), p = elt(t()), x = t();
+          const n = t(), lp = hdr(t()), p = elt(t());
           emit(`${n} = sub i64 ${len}, 1`); emit(`${lp} = getelementptr %VA, ptr ${a.v}, i32 0, i32 0`); emit(`store i64 ${n}, ptr ${lp}`);
           if (boolArr(e.args[0].ty)) { emit(`${p} = getelementptr i8, ptr ${adata(a.v)}, i64 ${n}`); return { v: loadBool(p), t: 'i1' }; }
-          emit(`${p} = getelementptr i64, ptr ${adata(a.v)}, i64 ${n}`); emit(`${x} = load i64, ptr ${p}`);
-          return { v: fromBits(x, et), t: et };
+          return { v: getRaw(cellPtr(e.args[0], a.v, n), e.args[0].ty.of, e), t: et };
         }
         case 'array': {
           const n = A(0), x = A(1), et = ty(e.ty.of, e);
+          if (flat(e.ty.of)) return { v: call('ptr', '@sprout_arr_fill_n', `i64 ${n.v}, ptr ${spill(x.v, e.ty.of)}, i64 ${slotsOf(e.ty.of)}`), t: 'ptr', own: true };
           if (e.ty.of.k === 'struct') return { v: call('ptr', '@sprout_arr_fill_structs', `i64 ${n.v}, ptr ${x.v}, ptr ${strConst(desc(e.ty.of))}`), t: 'ptr', own: true };
           if (cnt(e.ty.of)) return { v: call('ptr', '@sprout_arr_fill_c', `i64 ${n.v}, ptr ${x.v}, ptr ${strConst(desc(e.ty.of))}`), t: 'ptr', own: true };
           if (boolArr(e.ty)) return { v: call('ptr', '@sprout_arr_fill_w', `i64 ${n.v}, i64 ${toBits(conv(x.v, x.t, et, e), et)}, i64 1`), t: 'ptr', own: true };
@@ -1112,9 +1205,7 @@
           const v = en.variants[p.idx];
           p.recs.forEach((r, k) => {
             if (!r) return;
-            const ft = ty(v.fields[k].type, a); const g = t(), bits = t();
-            emit(`${g} = getelementptr i64, ptr ${x.v}, i64 ${k + 1}`); emit(`${bits} = load i64, ptr ${g}`);
-            const val = fromBits(bits, ft); r.arenaLevel = F.arenas.length;
+            const ft = ty(v.fields[k].type, a), val = getRaw(step(elt(x.v), layout(v.fields).at[k] + 1), v.fields[k].type); r.arenaLevel = F.arenas.length;
             if (cnt(r.type)) setSlot(slot(r, ft), { v: val, own: false }, r.type, false); else emit(`store ${ft} ${val}, ptr ${slot(r, ft)}`);
           });
         }
@@ -1703,15 +1794,17 @@
       const skip = range && !wide && !find && V.planSkip(s), over = !range && packed(s.iter) && V.planOver(s);
       if (skip) skipAhead(skip, iv, () => b, head); if (over) { const go = L('skip.go'); skipBits(s.iter, over.not, iv, [], go, head, go); label(go); }
       if (skip || over || every) { a = t(); emit(`${a} = load i64, ptr ${iv}`); }
-      const et = ty(s.rec.type, s); const vs = slot(s.rec, et); s.rec.arenaLevel = F.arenas.length;
+      const et = ty(s.rec.type, s); const vs = slot(s.rec, isRef(s.rec) ? 'ptr' : et); s.rec.arenaLevel = F.arenas.length;
       if (range) emit(`store i64 ${a}, ptr ${vs}`);
       else if (ik === 'bytes') { const p = elt(t()), x = t(), z = t(); emit(`${p} = getelementptr i8, ptr ${bdata(iter.v)}, i64 ${a}`); emit(`${x} = load i8, ptr ${p}`); emit(`${z} = zext i8 ${x} to i64`); emit(`store i64 ${z}, ptr ${vs}`); }
       else if (boolArr(s.iter.ty)) emit(`store i1 ${loadFlag(s.iter, flagPtr(s.iter, iter.v, a), a)}, ptr ${vs}`);
-      else {
-        const p = elt(t()), x = t(); emit(`${p} = getelementptr i64, ptr ${adata(iter.v)}, i64 ${a}`); emit(`${x} = load i64, ptr ${p}`);
-        let ev = fromBits(x, et);
+      else if (isRef(s.rec)) {
+        const [list, at] = homeOf(s.rec); list.of = s.iter;
+        emit(`store ptr ${iter.v}, ptr ${slot(list, 'ptr')}`); emit(`store i64 ${slotAt(a, slotsOf(s.rec.type), 0)}, ptr ${slot(at, 'i64')}`); emit(`store ptr ${cellPtr(s.iter, iter.v, a)}, ptr ${vs}`);
+      } else {
+        let ev = getRaw(cellPtr(s.iter, iter.v, a), s.iter.ty.of);
         let own = false;
-        if (!s.byRef && s.rec.type.k === 'struct' && V.mayChange(s.body, s.rec.type, structDefs)) { ev = clone(ev, s.rec.type); own = true; }   // the loop variable is a snapshot
+        if (!s.byRef && s.rec.type.k === 'struct' && !flat(s.rec.type) && V.mayChange(s.body, s.rec.type, structDefs)) { ev = clone(ev, s.rec.type); own = true; }   // the loop variable is a snapshot
         if (cnt(s.rec.type)) setSlot(vs, { v: ev, own }, s.rec.type, false); else emit(`store ${et} ${ev}, ptr ${vs}`);
       }
       for (const iv of s.invariants || []) checkClause(iv, 'invariant');
@@ -1812,18 +1905,18 @@
     // `place.f = v`: what leads to the place, then the value, and only then the place itself. With += the old value is read first,
     // and if the new one took more than sums, the place is looked up again.
     function assignField(s, hold) {
-      const tg = s.target, type = tg.ty, later = !onlyComputes(s.value), o = structAt(tg.obj, later, hold), at = () => fieldPtr(tg.obj, tg.name, s, o());
+      const tg = s.target, f = fieldAt(tg.obj.ty, tg.name, s), type = f.type, later = !onlyComputes(s.value), o = placeAt(tg.obj, later, hold), at = () => step(o.at(), f.at);
       let p = null, old = null, x;
-      if (s.op !== '=') { p = at(); const r = t(); emit(`${r} = load i64, ptr ${p.p}`); old = fromBits(r, p.ft); }
+      if (s.op !== '=') { p = at(); old = getRaw(p, type, s); }
       if (cnt(type)) {
         if (s.op !== '=' && !(s.op === '+=' && type.k === 'str')) no('only += works on text', s);
         x = old !== null ? strPlus(s, old, type) : storable(s.value);
         if (!p || later) { if (x.own) x = { v: fresh(x.v, type), own: false }; p = at(); }   // parked: the look-up may fail
-        call('void', '@sprout_set_logged', `ptr ${p.p}, ptr ${x.v}, i8 ${cc(type)}, i1 ${x.own ? 1 : 0}`); return;
+        call('void', '@sprout_set_logged', `ptr ${p}, ptr ${x.v}, i8 ${cc(type)}, i1 ${x.own ? 1 : 0}`); return;
       }
-      const ft = ty(type, s), v = toBits(rhs(s, old, ft), ft);
+      const v = rhs(s, old, ty(type, s));
       if (!p || later) p = at();
-      txLog(0, p.p, 0); emit(`store i64 ${v}, ptr ${p.p}`);
+      o.log(p, f.at, slotsOf(type)); putRaw(p, type, v);
     }
     // the new value of a variable, element or field whose value is `cur` now (which only matters for += and the like)
     function rhs(s, cur, type) {
@@ -1850,6 +1943,11 @@
         return;
       }
       const tgt = tg.kind === 'Ident' ? tg.rec && tg.rec.type : tg.ty, plusStr = s.op === '+=' && tgt && tgt.k === 'str';
+      if (tg.kind === 'Ident' && flat(tg.rec.type)) {
+        const x = storable(s.value), f = flat(tg.rec.type), p = varAt(tg.rec, s); ty(tg.rec.type, s);
+        if (!tg.rec.global && !isRef(tg.rec)) { emit(`store ${ty(tg.rec.type)} ${conv(x.v, x.t, ty(tg.rec.type), s)}, ptr ${p}`); return; }
+        placeAt(tg, false, null).log(p, 0, f.slots); putRaw(p, tg.rec.type, conv(x.v, x.t, ty(tg.rec.type), s)); return;
+      }
       if (tg.kind === 'Ident' && s.op === '=' && (tg.rec.inout || tg.rec.byRef)) {
         // overwrite the caller's (or the array's) struct in place, field by field, logged for rollback
         const x = storable(s.value);
@@ -1916,9 +2014,8 @@
           const v = value(cur, 'i1'), z = t(); emit(`${z} = zext i1 ${v} to i8`);
           if (!noLog(tg.obj)) txLog(2, ep.arr, ep.i); emit(`store i8 ${z}, ptr ${ep.p}`); return;
         }
-        let cur = null; if (s.op !== '=') { const x = t(); emit(`${x} = load i64, ptr ${ep.p}`); cur = fromBits(x, ep.elt); }
-        const nv = toBits(value(cur, ep.elt), ep.elt);
-        if (!noLog(tg.obj)) txLog(2, ep.arr, ep.i); emit(`store i64 ${nv}, ptr ${ep.p}`); return;
+        const of = tg.obj.ty.of, n = slotsOf(of), nv = value(s.op !== '=' ? getRaw(ep.p, of) : null, ep.elt);
+        if (!noLog(tg.obj)) txLogs(2, ep.arr, slotAt(ep.i, n, 0), n); putRaw(ep.p, of, nv); return;
       }
       no('only variables, elements and fields can be assigned natively', s);
     }
@@ -1930,7 +2027,7 @@
       for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'stuck'].includes(k) && n[k] && typeof n[k] === 'object') walkNodes(n[k], visit);
     }
     // True if running f can't drop the last reference to anything that existed before the call: it (and
-    // everything it calls) assigns only its own locals and plain numbers inside arrays.
+    // everything it calls) assigns only its own locals and plain numbers inside arrays and structs.
     const freeing = new Map();
     function freesNothing(f) {
       if (freeing.has(f)) return freeing.get(f);
@@ -1939,7 +2036,8 @@
         if (!ok) return;
         if (n.kind === 'Assign') {
           const g = n.target;
-          if (g.kind === 'Ident') { if (!g.rec || g.rec.global || g.rec.inout || g.rec.byRef) ok = false; }
+          if (g.kind === 'Ident') { if (!g.rec || ((g.rec.global || g.rec.inout || g.rec.byRef) && !flat(g.rec.type))) ok = false; }
+          else if (g.kind === 'Field') { if (!g.ty || cnt(g.ty)) ok = false; }       // a number, or a flat struct: where it is stays the same
           else if (!(g.kind === 'Index' && g.obj.ty && (g.obj.ty.k === 'bytes' || (g.obj.ty.k === 'arr' && !cnt(g.obj.ty.of))))) ok = false;
         } else if (n.kind === 'Call') {
           const c = n.callee;
@@ -1948,7 +2046,7 @@
             const r = c.kind === 'Ident' ? c.rec : c.modRec;
             if (!r || r.kind !== 'fn' || !r.fn) ok = false; else if (!seen.has(r.fn)) { seen.add(r.fn); todo.push(r.fn); }
           }
-        } else if (['Ref', 'Lambda', 'Arena', 'Unsafe', 'Sync', 'Race', 'Spawn'].includes(n.kind) || (n.kind === 'For' && n.byRef)) ok = false;
+        } else if (n.kind === 'Ref' ? !flat(n.ty) : ['Lambda', 'Arena', 'Unsafe', 'Sync', 'Race', 'Spawn'].includes(n.kind) || (n.kind === 'For' && n.byRef && !flat(n.rec.type))) ok = false;
       });
       freeing.set(f, ok); return ok;
     }
@@ -1982,7 +2080,7 @@
       F = newF(ret, f.effects.includes('fails')); F.self = self; F.fn = f.of || f;
       F.exitL = 'fn.exit'; F.retType = f.sig.ret;
       if (ret !== 'void') { F.retSlot = '%ret.slot'; F.entry.push(`  %ret.slot = alloca ${ret}`, `  store ${ret} ${zero(ret)}, ptr %ret.slot`); }
-      const ps = f.params.map(p => ({ p, pt: ty(p.type, p) }));
+      const ps = f.params.map(p => ({ p, pt: (ty(p.type, p), isRef(p.rec) ? 'ptr' : ty(p.type, p)) }));
       // Parameters hold their own reference for the call (inout ones too: the box stays alive), unless
       // nothing the call can do would free them: then the caller's reference is enough.
       const quick = !!self && !!self.quick, keeps = quick || freesNothing(f), reassigned = new Set();   // (`first` is over once it makes the call)
@@ -1996,7 +2094,7 @@
       for (const c of f.requires || []) checkClause(c, 'requires', f.name);
       // A parameter aliases the caller's struct; copy it if this body could change that struct.
       ps.forEach(({ p }) => {
-        if (p.inout || p.type.k !== 'struct' || quick || !V.mayChange(f.body, p.type, structDefs)) return;
+        if (p.inout || p.type.k !== 'struct' || flat(p.type) || quick || !V.mayChange(f.body, p.type, structDefs)) return;
         const sl = slot(p.rec, 'ptr'); const v = t(); emit(`${v} = load ptr, ptr ${sl}`); setSlot(sl, { v: clone(v, p.type), own: true }, p.type, false);
       });
       const stmts = f.body.stmts;
@@ -2022,7 +2120,7 @@
       }
       for (const { s: sl, c } of F.counted) { const v = t(); emit(`${v} = load ptr, ptr ${sl}`); call('void', '@sprout_release', `ptr ${v}, i8 ${c}`); }
       if (ret === 'void') emit('ret void'); else { const r = t(); emit(`${r} = load ${ret}, ptr %ret.slot`); emit(`ret ${ret} ${r}`); }
-      const head = `define ${ret} @${nameOf(f.rec, 'sprout.')}(${ps.map(({ p, pt }) => `${pt}${headAttr(p.type)} %arg.${p.name}`).join(', ')}) {`;
+      const head = `define ${ret} @${nameOf(f.rec, 'sprout.')}(${ps.map(({ p, pt }) => `${pt}${isRef(p.rec) ? ` nonnull align 8 dereferenceable(${8 * slotsOf(p.type)})` : headAttr(p.type)} %arg.${p.name}`).join(', ')}) {`;
       return [head, 'entry:', ...F.entry, ...F.body, '}'];
     }
 
@@ -2044,7 +2142,7 @@
 
     const rt = [
       '%VB = type { i64, ptr, i64, ptr }', '%VA = type { i64, i64, ptr }', '%VAF = type { i64, i64, ptr, i64, ptr, i64, i64 }', '%VBF = type { i64, ptr, i64, ptr, i64 }',
-      '@sprout.failed = internal global i1 0',
+      ...flatTypes.values(), '@sprout.failed = internal global i1 0',
       'declare void @sprout_contract_fail(ptr) noreturn cold', 'declare void @sprout_overflow(i32, i64, i64, i64) noreturn cold', 'declare void @sprout_no_int(i32, double, i64) noreturn cold',
       'declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)', 'declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)', 'declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)', 'declare void @sprout_print_i(i64)', 'declare void @sprout_print_f(double)', 'declare void @sprout_print_b(i1)',
       'declare void @sprout_print_s(ptr)', 'declare void @sprout_print_bytes(ptr)', 'declare void @sprout_print_arr(ptr, ptr)', 'declare void @sprout_sp()', 'declare void @sprout_nl()',
@@ -2062,8 +2160,8 @@
       'declare i64 @sprout_arena_enter()', 'declare void @sprout_arena_exit(i64)', 'declare ptr @sprout_arena_keep(ptr, i8, i1)', 'declare void @sprout_field_init(ptr, i64, ptr, i8, i1)', 'declare void @sprout_set_out(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged_keep(ptr, ptr, i8, i1)',
       'declare void @sprout_retain(ptr, i8)', 'declare void @sprout_release(ptr, i8)', 'declare void @sprout_set(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged(ptr, ptr, i8, i1)',
       'declare void @sprout_set_elem(ptr, i64, ptr, i8, i1)', 'declare void @sprout_arr_set_desc(ptr, ptr)', 'declare ptr @sprout_arr_fill_c(i64, ptr, ptr)', 'declare i64 @sprout_arr_pop_c(ptr, i8)', 'declare ptr @sprout_arr_new(i64)', 'declare ptr @sprout_arr_fill(i64, i64)', 'declare void @sprout_arr_push(ptr, i64)',
-      'declare ptr @sprout_arr_new_w(i64, i64)', 'declare ptr @sprout_arr_fill_w(i64, i64, i64)', 'declare void @sprout_arr_push_b(ptr, i64)', 'declare i64 @sprout_bits_fill(ptr, i64, i64, i64, i1 zeroext)', 'declare ptr @sprout_bits_open(ptr, i64)', 'declare ptr @sprout_arr_as_bools(ptr)',
-      '@sprout_tx_depth = external global i64', '@sprout_tx_inner = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_arr_whole(ptr)', 'declare void @sprout_tx_log(i32, ptr, i64, i8) memory(read, inaccessiblemem: readwrite) nounwind',
+      'declare ptr @sprout_arr_new_w(i64, i64)', 'declare ptr @sprout_arr_fill_w(i64, i64, i64)', 'declare void @sprout_arr_push_b(ptr, i64)', 'declare void @sprout_arr_room(ptr, i64)', 'declare ptr @sprout_arr_fill_n(i64, ptr, i64)', 'declare i64 @sprout_bits_fill(ptr, i64, i64, i64, i1 zeroext)', 'declare ptr @sprout_bits_open(ptr, i64)', 'declare ptr @sprout_arr_as_bools(ptr)',
+      '@sprout_tx_depth = external global i64', '@sprout_tx_inner = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_arr_whole(ptr)', 'declare void @sprout_tx_log(i32, ptr, i64, i8) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_slots(i32, ptr, i64, i64) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_push(ptr, i64) memory(read, inaccessiblemem: readwrite) nounwind',
       'declare i64 @sprout_to_int(ptr, ptr)', 'declare double @sprout_to_float(ptr, ptr)',
       // strings, maps, text of values (the text runtime)
       'declare i1 @sprout_val_eq(i64, i64, ptr)', 'declare i1 @sprout_str_eq(ptr, ptr)', 'declare ptr @sprout_str_append(ptr, ptr, ptr)', 'declare ptr @sprout_str_at(ptr, i64)', 'declare ptr @sprout_str_next(ptr, ptr)', 'declare i64 @sprout_str_bytes(ptr)',
@@ -2108,8 +2206,12 @@
 #include <unistd.h>
 typedef struct VB { int64_t len; uint8_t *data; int64_t rc; struct VB *base; int64_t born; } VB;   /* born: tx clock at creation; a view inherits its source's */
 #define SPROUT_MAPPED ((struct VB *)1)   /* base marker: data is a memory-mapped file, unmapped on free */   /* base: the bytes whose buffer a slice views (held), or null */
-typedef struct { int64_t len, cap; int64_t *data; int64_t rc; const char *ed; int64_t born; int64_t w; } VA;   /* ed: element descriptor when elements are counted; born: tx clock at creation; w: bytes per element (8, or 1 for [bool]) */
+typedef struct { int64_t len, cap; int64_t *data; int64_t rc; const char *ed; int64_t born; int64_t w; } VA;   /* ed: element descriptor when elements are counted; born: tx clock at creation; w: bytes per element (8, 1 for [bool], 8 for each number of a flat struct): right as soon as there's room for any (cap > 0) */
 static inline int64_t va_at(const VA *a, int64_t i){ return a->w == 1 ? ((const uint8_t *)a->data)[i] : a->data[i]; }
+/* A flat struct (P<slots>:Name{...} in a descriptor) has no box: its numbers are right there, in slots of whatever holds it. Its "value" is where the first one is. */
+static int64_t desc_slots(const char *d){ int64_t n = 0; if (*d != 'P') return 1; while (*++d != ':') n = n * 10 + (*d - '0'); return n; }
+static inline int64_t slot_val(int64_t *at, const char *d){ return *d == 'P' ? (int64_t)(intptr_t)at : *at; }
+static inline int64_t va_val(const VA *a, int64_t i, const char *d){ return *d == 'P' ? (int64_t)(intptr_t)((char *)a->data + i * a->w) : va_at(a, i); }
 static inline void va_put(VA *a, int64_t i, int64_t v){ if (a->w == 1) ((uint8_t *)a->data)[i] = (uint8_t)(v != 0); else a->data[i] = v; }
 /* All output goes through sprout_emit (text runtime, at the end), so str(x) can capture it. */
 void sprout_emit(const char *p, int64_t n);
@@ -2179,7 +2281,7 @@ void sprout_print_bytes(VB *b){
 }
 static const char *skip_desc(const char *d){
   if (*d == 'a' || *d == 'm') return skip_desc(d + 1);
-  if (*d != 'S') return d + (d[0] == 'E' && d[1] == '~' ? 2 : 1);
+  if (*d != 'S' && *d != 'P') return d + (d[0] == 'E' && d[1] == '~' ? 2 : 1);
   while (*d != '{') d++; d++;
   while (*d != '}') { while (*d != '=') d++; d = skip_desc(d + 1); d++; /* ';' */ }
   return d + 1;
@@ -2190,7 +2292,7 @@ static void print_val(int64_t bits, const char *d){
   else if (*d == 'f') { char b[64]; fmt_js(b, sizeof b, u.f); sprout_emit(b, (int64_t)strlen(b)); }   /* nested: like JS String(x) */
   else if (*d == 'b') sprout_print_b(u.i != 0);
   else if (*d == 's') print_quoted(u.p); else if (*d == 'y') sprout_print_bytes(u.p);
-  else if (*d == 'a') { VA *a = u.p; sprout_emit("[", 1); for (int64_t k = 0; k < a->len; k++) { if (k) sprout_emit(", ", 2); print_val(va_at(a, k), d + 1); } sprout_emit("]", 1); }
+  else if (*d == 'a') { VA *a = u.p; sprout_emit("[", 1); for (int64_t k = 0; k < a->len; k++) { if (k) sprout_emit(", ", 2); print_val(va_val(a, k, d + 1), d + 1); } sprout_emit("]", 1); }
   else if (*d == 'm') print_map(u.p, d + 1);
   else if (*d == 'E') {   /* an enum value: its case's own descriptor, Name.Case(field: value, ...) */
     int64_t *box = u.p; const char *q = (const char *)(intptr_t)box[-1] + 1;
@@ -2198,23 +2300,23 @@ static void print_val(int64_t bits, const char *d){
     q++; while (*q != '=') q++; q = skip_desc(q + 1) + 1;   /* skip the case number */
     int any = *q != '}';
     if (any) sprout_emit("(", 1);
-    for (int k = 1; *q != '}'; k++) {
+    for (int k = 1; *q != '}';) {
       if (k > 1) sprout_emit(", ", 2);
       const char *fn = q; while (*q != '=') q++; sprout_emit(fn, q - fn);
       sprout_emit(": ", 2); q++;
-      print_val(box[k], q); q = skip_desc(q) + 1;
+      print_val(slot_val(box + k, q), q); k += desc_slots(q); q = skip_desc(q) + 1;
     }
     if (any) sprout_emit(")", 1);
   }
-  else if (*d == 'S') {
-    int64_t *box = u.p; d++;
+  else if (*d == 'S' || *d == 'P') {
+    int64_t *box = u.p; if (*d == 'P') while (*d != ':') d++; d++;
     const char *nm = d; while (*d != '{') d++; sprout_emit(nm, d - nm);
     sprout_emit("{", 1); d++;
-    for (int k = 0; *d != '}'; k++) {
+    for (int k = 0; *d != '}';) {
       if (k) sprout_emit(", ", 2);
       const char *fn = d; while (*d != '=') d++; sprout_emit(fn, d - fn);
       sprout_emit(": ", 2); d++;
-      print_val(box[k], d); d = skip_desc(d) + 1;
+      print_val(slot_val(box + k, d), d); k += desc_slots(d); d = skip_desc(d) + 1;
     }
     sprout_emit("}", 1);
   }
@@ -2230,14 +2332,14 @@ _Bool sprout_val_eq(int64_t a, int64_t b, const char *d){
     case 'f': return x.f == y.f;
     case 's': return sprout_str_eq(x.p, y.p);
     case 'y': return sprout_bytes_eq(x.p, y.p);
-    case 'a': { VA *p = x.p, *q = y.p; if (p == q) return 1; if (p->len != q->len) return 0; for (int64_t k = 0; k < p->len; k++) if (!sprout_val_eq(va_at(p, k), va_at(q, k), d + 1)) return 0; return 1; }
+    case 'a': { VA *p = x.p, *q = y.p; if (p == q) return 1; if (p->len != q->len) return 0; for (int64_t k = 0; k < p->len; k++) if (!sprout_val_eq(va_val(p, k, d + 1), va_val(q, k, d + 1), d + 1)) return 0; return 1; }
     case 'm': return x.p == y.p || sprout_map_eq(x.p, y.p, d + 1);
-    case 'S': case 'E': {
+    case 'S': case 'P': case 'E': {
       int64_t *p = x.p, *q = y.p; if (p == q && *d == 'E' && d[1] != '~') return 1;   /* a struct or an enum value is no more than what's in it: with a NaN there it isn't equal to anything */
       const char *r = *d == 'E' ? (const char *)(intptr_t)p[-1] : d;
       if (*d == 'E' && (p[0] != q[0])) return 0;
       while (*r != '{') r++; r++;
-      for (int k = 0; *r != '}'; k++) { while (*r != '=') r++; r++; if (!sprout_val_eq(p[k], q[k], r)) return 0; r = skip_desc(r) + 1; }
+      for (int k = 0; *r != '}';) { while (*r != '=') r++; r++; if (!sprout_val_eq(slot_val(p + k, r), slot_val(q + k, r), r)) return 0; k += desc_slots(r); r = skip_desc(r) + 1; }
       return 1;
     }
   }
@@ -2305,7 +2407,7 @@ static void sprout_free_obj(void *p, char c){
     if (z->d == d) k = z->n;   /* seen before, and only numbers inside */
     else {
       int plain = 1; while (*q != '{') q++; q++;
-      for (; *q != '}'; k++) { while (*q != '=') q++; q++; if (counted_desc(q)) { plain = 0; sprout_release((void *)(intptr_t)b[k], *q); } q = skip_desc(q) + 1; }
+      while (*q != '}') { while (*q != '=') q++; q++; if (counted_desc(q)) { plain = 0; sprout_release((void *)(intptr_t)b[k], *q); } k += desc_slots(q); q = skip_desc(q) + 1; }
       if (plain) { z->d = d; z->n = k; }
     }
     sprout_struct_drop(b - 2, k);
@@ -2384,10 +2486,11 @@ void *sprout_arena_keep(void *v, char c, _Bool own);
 static int64_t *sprout_struct_lift(int64_t *box, const char *d){
   if (!box) return box;
   int n = 0; const char *q = d + 1; while (*q != '{') q++; q++;
-  for (const char *r = q; *r != '}'; n++) { while (*r != '=') r++; r = skip_desc(r + 1) + 1; }
+  for (const char *r = q; *r != '}';) { while (*r != '=') r++; r++; n += desc_slots(r); r = skip_desc(r) + 1; }
   int64_t *c = sprout_struct_heap(n ? n : 1, d);
   for (int k = 0; *q != '}'; k++) {
     while (*q != '=') q++; q++;
+    for (int64_t j = desc_slots(q); j > 1; j--) { c[k] = box[k]; k++; }      /* a flat struct: all of its numbers (the last one below) */
     if (*q == 'S') c[k] = (int64_t)(intptr_t)sprout_struct_lift((int64_t *)(intptr_t)box[k], q);
     else if (counted_desc(q)) c[k] = (int64_t)(intptr_t)sprout_arena_keep((void *)(intptr_t)box[k], *q, 0);
     else c[k] = box[k];
@@ -2471,6 +2574,7 @@ void sprout_struct_set(int64_t *dst, int64_t *src, const char *d, _Bool own){
   const char *q = d + 1; while (*q != '{') q++; q++;
   for (int k = 0; *q != '}'; k++) {
     while (*q != '=') q++; q++;
+    for (int64_t j = desc_slots(q); j > 1; j--) { sprout_tx_log(0, &dst[k], 0, 0); dst[k] = src[k]; k++; }
     if (counted_desc(q)) sprout_set_logged((void **)&dst[k], (void *)(intptr_t)src[k], *q, 0);
     else { sprout_tx_log(0, &dst[k], 0, 0); dst[k] = src[k]; }
     q = skip_desc(q) + 1;
@@ -2483,10 +2587,11 @@ int64_t *sprout_struct_clone(int64_t *box, const char *d){
   if (!box) return box;
   if (!VAR.on) return sprout_struct_lift(box, d);
   int n = 0; const char *q = d + 1; while (*q != '{') q++; q++;
-  for (const char *r = q; *r != '}'; n++) { while (*r != '=') r++; r = skip_desc(r + 1) + 1; }
+  for (const char *r = q; *r != '}';) { while (*r != '=') r++; r++; n += desc_slots(r); r = skip_desc(r) + 1; }
   int64_t *c = sprout_struct_new(n ? n : 1, d);
   for (int k = 0; *q != '}'; k++) {
     while (*q != '=') q++; q++;
+    for (int64_t j = desc_slots(q); j > 1; j--) { c[k] = box[k]; k++; }
     if (*q == 'S') c[k] = (int64_t)(intptr_t)sprout_struct_clone((int64_t *)(intptr_t)box[k], q);
     else { c[k] = box[k]; if (counted_desc(q) && !sprout_in_arena((void *)(intptr_t)box[k], *q)) sprout_pin((void *)(intptr_t)box[k], *q, 0); }   /* arrays, maps and strings inside stay shared */
     q = skip_desc(q) + 1;
@@ -2557,11 +2662,17 @@ VB *sprout_map_file(const char *path){
 }
 void sprout_write_file(const char *path, VB *b){ FILE *f = fopen(path, "wb"); if (!f) { fprintf(stderr, "runtime error: can't write %s\n", path); exit(1); } fwrite(b->data, 1, b->len, f); fclose(f); }
 _Bool sprout_exists(const char *path){ FILE *f = fopen(path, "rb"); if (f) fclose(f); return f != 0; }
-VA *sprout_arr_new_w(int64_t n, int64_t w){ VA *a = malloc(sizeof *a); a->len = n; a->cap = n > 4 ? n : 4; a->w = w; a->data = sprout_huge(calloc(a->cap, w), (size_t)a->cap * (size_t)w); a->rc = 1; a->ed = 0; a->born = sprout_tx_clk_; return a; }
+VA *sprout_arr_new_w(int64_t n, int64_t w){ VA *a = malloc(sizeof *a); a->len = n; a->cap = n > 4 ? n : n ? 4 : 0; a->w = w; a->data = n ? sprout_huge(calloc(a->cap, w), (size_t)a->cap * (size_t)w) : 0; a->rc = 1; a->ed = 0; a->born = sprout_tx_clk_; return a; }
 VA *sprout_arr_new(int64_t n){ return sprout_arr_new_w(n, 8); }
 VA *sprout_arr_fill_w(int64_t n, int64_t v, int64_t w){
   if (n < 0) n = 0; VA *a = sprout_arr_new_w(n, w);
-  if (w == 1) memset(a->data, v != 0, (size_t)n); else for (int64_t i = 0; i < n; i++) a->data[i] = v;
+  if (!v) return a;     /* it's all zeros already */
+  if (w == 1) memset(a->data, 1, (size_t)n); else for (int64_t i = 0; i < n; i++) a->data[i] = v;
+  return a;
+}
+VA *sprout_arr_fill_n(int64_t n, const int64_t *v, int64_t k){   /* n times a flat struct of k numbers */
+  if (n < 0) n = 0; VA *a = sprout_arr_new_w(n, 8 * k); int64_t any = 0; for (int64_t j = 0; j < k; j++) any |= v[j];
+  if (any) for (int64_t i = 0; i < n; i++) for (int64_t j = 0; j < k; j++) a->data[i * k + j] = v[j];
   return a;
 }
 VA *sprout_arr_fill(int64_t n, int64_t v){ return sprout_arr_fill_w(n, v, 8); }
@@ -2602,7 +2713,12 @@ VA *sprout_bits_open(const uint8_t *f, int64_t n){
   return a;
 }
 int64_t sprout_bits_fill(uint64_t *f, int64_t j, int64_t top, int64_t s, _Bool on){ return on ? bits_fill(f, j, top, s, 1) : bits_fill(f, j, top, s, 0); }
-void sprout_arr_push(VA *a, int64_t v){ if (a->len == a->cap) { a->cap *= 2; a->data = sprout_huge(realloc(a->data, a->cap * a->w), (size_t)(a->cap * a->w)); } va_put(a, a->len++, v); }
+static void sprout_arr_grow(VA *a){
+  a->cap = a->cap ? a->cap * 2 : 4; a->data = realloc(a->data, (size_t)a->cap * (size_t)a->w); if (!a->data) { fputs("out of memory\n", stderr); exit(1); }
+  sprout_huge(a->data, (size_t)a->cap * (size_t)a->w);
+}
+void sprout_arr_push(VA *a, int64_t v){ if (a->len == a->cap) sprout_arr_grow(a); va_put(a, a->len++, v); }
+void sprout_arr_room(VA *a, int64_t k){ if (!a->cap) a->w = 8 * k; sprout_arr_grow(a); }   /* for more elements of k numbers. A list without any room doesn't know yet how wide its elements are */
 void sprout_arr_push_b(VA *a, int64_t v);
 /* A [bool] made by the runtime (a map's values, say) arrives 8 bytes per element; compiled code reads
    [bool] one byte per element, so it repacks first. Already packed: nothing to do. */
@@ -2649,6 +2765,13 @@ void sprout_tx_log(int kind, void *p, int64_t i, char c){
   if (kind == 4 && c && i >= ((VA *)p)->len) {}   /* slot past the end holds no reference */
   if (ulen == ucap) { ucap = ucap ? ucap * 2 : 64; ulog = realloc(ulog, ucap * sizeof *ulog); }
   ulog[ulen++] = (UE){ kind, c, p, i, old };
+}
+void sprout_tx_log_slots(int kind, void *p, int64_t i, int64_t n){ for (int64_t k = 0; k < n; k++) if (kind) sprout_tx_log(kind, p, i + k, 0); else sprout_tx_log(0, (int64_t *)p + k, 0, 0); }
+/* About to add an element of k numbers: the length, and what's in its slots (a pop can have left them there, for a failure to bring back). */
+void sprout_tx_log_push(VA *a, int64_t k){
+  if (!sprout_tx_depth || VA_FRESH(a)) return;
+  if (a->len < a->cap) sprout_tx_log_slots(2, a, a->len * k, k);
+  sprout_tx_log(3, a, 0, 0);
 }
 /* About to change much of a list of plain values: remember all of it at once. It then counts as made in here, so
    nothing else that happens to it needs remembering, until a context inside this one opens. */
@@ -3068,7 +3191,7 @@ static void print_val(int64_t bits, const char *d);
 char *sprout_str_of_val(int64_t bits, const char *d){ sprout_cap_begin(); print_val(bits, d); return sprout_cap_end(); }
 char *sprout_join_vals(VA *xs, const char *sep, const char *d){   /* join for arrays of non-strings */
   sprout_cap_begin();
-  for (int64_t i = 0; i < xs->len; i++) { if (i) sprout_emit(sep, VS(sep)->len); print_val(va_at(xs, i), d); }
+  for (int64_t i = 0; i < xs->len; i++) { if (i) sprout_emit(sep, VS(sep)->len); print_val(va_val(xs, i, d), d); }
   return sprout_cap_end();
 }
 
@@ -3336,12 +3459,13 @@ static VA *sprout_arr_share(VA *r, VA *from){
   return r;
 }
 VA *sprout_arr_concat(VA *a, VA *b){
-  VA *r = sprout_arr_new_w(a->len + b->len, a->w);
-  if (a->w == b->w) { memcpy(r->data, a->data, (size_t)(a->len * a->w)); memcpy((char *)r->data + a->len * a->w, b->data, (size_t)(b->len * b->w)); }
+  VA *r = sprout_arr_new_w(a->len + b->len, a->len ? a->w : b->w);
+  if (!a->len || !b->len) { VA *x = a->len ? a : b; if (x->len) memcpy(r->data, x->data, (size_t)(x->len * x->w)); }      /* (an empty one may not know how wide its elements are) */
+  else if (a->w == b->w) { memcpy(r->data, a->data, (size_t)(a->len * a->w)); memcpy((char *)r->data + a->len * a->w, b->data, (size_t)(b->len * b->w)); }
   else for (int64_t i = 0; i < r->len; i++) va_put(r, i, i < a->len ? va_at(a, i) : va_at(b, i - a->len));
   return sprout_arr_share(r, a->ed ? a : b);
 }
-VA *sprout_arr_slice(VA *a, int64_t i, int64_t j){ if (i < 0 || i > j || j > a->len) return 0; VA *r = sprout_arr_new_w(j - i, a->w); memcpy(r->data, (char *)a->data + i * a->w, (size_t)((j - i) * a->w)); return sprout_arr_share(r, a); }
+VA *sprout_arr_slice(VA *a, int64_t i, int64_t j){ if (i < 0 || i > j || j > a->len) return 0; VA *r = sprout_arr_new_w(j - i, a->w); if (j > i) memcpy(r->data, (char *)a->data + i * a->w, (size_t)((j - i) * a->w)); return sprout_arr_share(r, a); }
 /* ---- Python bridge (std/py), linked only when a program uses it: sprout build adds -DSPROUT_PYTHON
    and python3-config's flags. One interpreter per program; code and values cross as text. ---- */
 #ifdef SPROUT_PYTHON

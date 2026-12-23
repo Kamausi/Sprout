@@ -30,7 +30,7 @@
   // Nothing in a planned nest can change an array's length, or enter or leave a failure context that
   // has something to undo. The caller says what its backend can take:
   //   plain(type)  an element of this type can be written without anything else to do (no reference counts)
-  //   flat         structs are plain values: literals and `a[i].x = ...` are fine
+  //   flat(type)   a struct of this type is plain values: literals and `a[i].x = ...` are fine
   //   fixed(rec)   this variable's value can be read before the loop (default: yes)
   //   within(e, steady)   ends for the index of e that can't be worked out here (places.js)
   //   risks(owner, node, sure)   what a failure in node has to put back (undo.js); sure(e): e can't fail. Without this, no `try`
@@ -89,13 +89,13 @@
           if (!b || !((b[2] || []).includes('pure') || c.name === 'print')) throw NO;   // could change an array's length
           scan(n.args); return;
         }
-        case 'StructLit': case 'EnumLit': if (!o.flat) throw NO; break;
+        case 'StructLit': case 'EnumLit': if (!o.flat || !o.flat(n.ty)) throw NO; break;
         case 'Or': if (!readOnly(n.l)) throw NO; break;
         case 'If': if (!readOnly(n.cond)) throw NO; if (n.bind) assigned.add(n.rec); break;   // `if let x`: a new x each time
         case 'Let': if (!n.rec) throw NO; lets.set(n.rec, n.value); break;
         case 'For': if (n.byRef) throw NO; if (n.iter.kind === 'Range') loops.set(n.rec, n.iter); else assigned.add(n.rec); break;
         case 'Assign': {
-          let g = n.target; if (o.flat) while (g.kind === 'Field') g = g.obj;
+          let g = n.target; while (g.kind === 'Field' && o.flat && o.flat(g.obj.ty)) g = g.obj;
           if (g.kind === 'Ident') { assigned.add(g.rec); if (!sets.has(g.rec)) sets.set(g.rec, []); sets.get(g.rec).push(n); }
           else if (g.kind === 'Index' && g.obj.ty && g.obj.ty.k === 'arr' && o.plain(g.obj.ty.of)) { if (g.obj.kind === 'Ident') writes.add(g.obj.rec); else logs = false; }
           else throw NO;

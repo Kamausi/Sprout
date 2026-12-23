@@ -1,0 +1,23 @@
+[Ball{id: 4, at: V{x: 6.25, y: 0.5}, on: true}, Ball{id: 2, at: V{x: 3.25, y: 0.5}, on: true}, Ball{id: 102, at: V{x: 1.25, y: 8}, on: true}, Ball{id: 30, at: V{x: 45, y: 0.5}, on: true}, Ball{id: 0, at: V{x: 0.25, y: 7}, on: true}, Ball{id: 5, at: V{x: 7.75, y: 0.5}, on: false}]
+576.5 6 false false
+-5 [Ball{id: 4, at: V{x: 6.25, y: 0.5}, on: true}, Ball{id: 2, at: V{x: 3.25, y: 0.5}, on: true}, Ball{id: 102, at: V{x: 1.25, y: 8}, on: true}, Ball{id: 30, at: V{x: 45, y: 0.5}, on: true}, Ball{id: 0, at: V{x: 0.25, y: 7}, on: true}, Ball{id: 5, at: V{x: 7.75, y: 0.5}, on: false}]
+77 [Ball{id: 4, at: V{x: 6.25, y: 0.5}, on: true}, Ball{id: 2, at: V{x: 3.25, y: 0.5}, on: true}, Ball{id: 102, at: V{x: 1.25, y: 8}, on: true}, Ball{id: 30, at: V{x: 45, y: 0.5}, on: true}, Ball{id: 0, at: V{x: 0.25, y: 7}, on: true}, Ball{id: 5, at: V{x: 7.75, y: 0.5}, on: false}]
+-1 Ball{id: 1, at: V{x: 1.5, y: 0.5}, on: false} Shelf{name: "s", first: Ball{id: 8, at: V{x: 12, y: 0.5}, on: true}, all: [Ball{id: 9, at: V{x: 13.5, y: 0.5}, on: false}]}
+105 Ball{id: 105, at: V{x: 9, y: 1}, on: true} Shelf{name: "s", first: Ball{id: 205, at: V{x: 10, y: 3}, on: true}, all: [Ball{id: 109, at: V{x: 43.5, y: 2.5}, on: false}]}
+-1 Ball{id: 105, at: V{x: 9, y: 1}, on: true} -1 Ball{id: 2, at: V{x: 3.25, y: 0.5}, on: true} -1 Ball{id: 205, at: V{x: 10, y: 3}, on: true}
+1000 Ball{id: 1000, at: V{x: 0, y: 1}, on: true} 1000 Ball{id: 1000, at: V{x: 0, y: 0.5}, on: true} 1000 Ball{id: 1000, at: V{x: 0, y: 3}, on: true}
+Ball{id: 4, at: V{x: 6, y: 0.5}, on: true} Ball{id: 1000, at: V{x: 0, y: 0.5}, on: true} Ball{id: 2000, at: V{x: 0, y: 3}, on: true}
+[Ball{id: 3, at: V{x: 1.5, y: 0.5}, on: false}, Ball{id: 15, at: V{x: 76.5, y: 0.5}, on: false}, Ball{id: 52, at: V{x: 78, y: 0.5}, on: true}, Ball{id: 53, at: V{x: 79.5, y: 0.5}, on: false}, Ball{id: 54, at: V{x: 81, y: 0.5}, on: true}, Ball{id: 55, at: V{x: 82.5, y: 0.5}, on: false}]
+302 9
+[Ball{id: 7, at: V{x: 70, y: 0.5}, on: false}, Ball{id: 7, at: V{x: 70, y: 0.5}, on: false}, Ball{id: 52, at: V{x: 78, y: 1.25}, on: true}, Ball{id: 7, at: V{x: 70, y: 0.5}, on: false}, Ball{id: 54, at: V{x: 81, y: 1.25}, on: true}, Ball{id: 7, at: V{x: 70, y: 0.5}, on: false}, Ball{id: 7, at: V{x: 70, y: 0.5}, on: false}, Ball{id: 7, at: V{x: 70, y: 0.5}, on: false}, Ball{id: 52, at: V{x: 78, y: 1.25}, on: true}]
+V{x: 4.5, y: 0.5} Ball{id: 3, at: V{x: 4.5, y: 0.5}, on: false}
+4 2.0 t
+none
+[Thing.Round(b: Ball{id: 3, at: V{x: 4.5, y: 0.5}, on: false}), Thing.Flat(n: 4, v: V{x: 1, y: 2}, s: "t"), Thing.None] true false
+true 0 [V{x: 1, y: 2}] [V{x: 1, y: 2}]
+[Ball{id: 6, at: V{x: 9, y: 0.5}, on: true}, Ball{id: 7, at: V{x: 10.5, y: 0.5}, on: false}] [V{x: 0, y: 0}, V{x: 0, y: 0}] [Ball{id: 5, at: V{x: 7.5, y: 0.5}, on: false}, Ball{id: 5, at: V{x: 7.5, y: 0.5}, on: false}] []
+[[V{x: 1, y: 2}], [V{x: 50, y: 6}], [V{x: 3, y: 4}, V{x: 50, y: 6}]]
+7
+not there
+V{x: 18, y: 0.5} Ball{id: 2, at: V{x: 3, y: 0.5}, on: true} {v(0.5, 1.0)} V{x: 1, y: 2} + V{x: 3, y: 4}
+false true false true true true

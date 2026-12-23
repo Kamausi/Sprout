@@ -1566,7 +1566,7 @@
     const NONE = new Set();
     function checkedOnce(s) {
       if (nest || bopts.noFast) return false;
-      const plan = V.planFast(s, { plain: () => true, flat: true, risks, within: V.places(env.prog, whose()).within, fixed: (rec) => !!rec.wasmConst || (!rec.byRef && slot.has(rec) && !!slot.get(rec).locals) });
+      const plan = V.planFast(s, { plain: () => true, flat: () => true, risks, within: V.places(env.prog, whose()).within, fixed: (rec) => !!rec.wasmConst || (!rec.byRef && slot.has(rec) && !!slot.get(rec).locals) });
       if (!plan) return false;
       const arrays = new Map(), at = (rec) => {
         if (!arrays.has(rec)) {
