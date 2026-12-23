@@ -291,7 +291,7 @@
       }
       if (!names.has(rec)) {
         const n = nameOf(rec, '%v.'); F.entry.push(`  ${n} = alloca ${type}`); rec.region = F.region;
-        if (cnt(rec.type) && !(F.borrowed && F.borrowed.has(rec))) { F.entry.push(`  store ptr null, ptr ${n}`); if (F.counted) F.counted.push({ s: n, c: cc(rec.type), rec }); }
+        if (cnt(rec.type) && !lent(rec)) { F.entry.push(`  store ptr null, ptr ${n}`); if (F.counted) F.counted.push({ s: n, c: cc(rec.type), rec }); }
       }
       return names.get(rec);
     };
@@ -330,6 +330,10 @@
       if (!facts.has(f)) { const sure = V.places(prog, f).sure; facts.set(f, { sure: (e) => sure.has(e), at: new Set([...sure].filter((e) => e.kind === 'Index').map((e) => e.idx)), maps: true, memory: (r) => !!r.global || (!!r.inout && !flat(r.type)), boxed: (e) => !flat(e.ty || (e.rec && e.rec.type)) }); }
       return facts.get(f);
     }, deeds = V.callDeeds(about), surely = (e) => about(F.fn).sure(e);
+    // A variable that needs no reference of its own (lent.js): what it stands for is somebody else's
+    const lentOf = V.lentVars({ counted: (type) => !!cnt(type), structs: structDefs, enums: enumDefs }), lent = (rec) => !!F.borrowed && F.borrowed.has(rec);
+    // a variable gets its value where it's declared
+    const begin = (rec, sl, x) => { if (!cnt(rec.type) || lent(rec)) { emit(`store ptr ${x.v}, ptr ${sl}`); return; } setSlot(sl, x, rec.type, false); declared(rec, sl); };
     // owner: the `try`, `or` or `if` that takes over when something in `node` fails
     function risks(owner, node, sure) {
       const f = F.fn, own = f && V.ownLists(f), lost = f && V.lostLists(f).get(owner);
@@ -505,7 +509,7 @@
     // at(r): r is the same place, written elsewhere in the program, and this look-up is that one: it checks what that one has to.
     function placeAt(e, later, hold, keep) {
       if (e.kind === 'Ref') return placeAt(e.e, later, hold, keep);
-      const log = (p, k, n) => txLogs(0, p, 0, n), none = () => {}, mine = (x) => x.kind === 'Ident' && !!x.rec && !x.rec.global;       // (mine: nobody else can put another list there)
+      const log = (p, k, n) => txLogs(0, p, 0, n), none = () => {}, mine = (x) => x.kind === 'Ident' && !!x.rec && !x.rec.global && !lent(x.rec);       // (mine: nobody else can put another list there)
       if (e.kind === 'Ident') {
         if (!flat(e.rec && e.rec.type)) return { at: () => elt(expr(e).v), log };
         // our own variable, or an inout parameter: whoever wants it put back has a copy of it
@@ -551,7 +555,7 @@
     }
     // Copies come back owned (+1).
     const cp = (node, x) => (!x.own && V.needsCopy(node) && node.ty.k === 'struct' && !flat(node.ty)) ? { v: clone(x.v, node.ty), t: x.t, own: true } : x;
-    const cpRet = (node, x) => (!x.own && V.needsCopyOnReturn(node) && node.ty.k === 'struct' && !flat(node.ty)) ? { v: clone(x.v, node.ty), t: x.t, own: true } : x;
+    const cpRet = (node, x) => (!x.own && (V.needsCopyOnReturn(node) || (node.kind === 'Ident' && lent(node.rec))) && node.ty.k === 'struct' && !flat(node.ty)) ? { v: clone(x.v, node.ty), t: x.t, own: true } : x;
 
     // ---------------- reference counting (structs, arrays, maps and strings)
     // Every place that holds a struct, array, map or string (variable, field, element, undo-log entry) owns
@@ -594,7 +598,8 @@
     // statement number -> the text variables of these statements that aren't used after it
     function lastUses(stmts) {
       const at = new Map(), out = new Map();
-      stmts.forEach((s, i) => { if (s.kind === 'Let' && cnt(s.rec.type)) at.set(s.rec, i); if (at.size) walkNodes(s, (n) => { if (n.kind === 'Ident' && at.has(n.rec)) at.set(n.rec, i); }); });
+      const used = (rec, i) => { if (at.has(rec)) at.set(rec, i); if (lent(rec) && F.lent.has(rec)) for (const r of F.lent.get(rec)) if (at.has(r)) at.set(r, i); };      // (what's lent is there for as long as what it was read out of)
+      stmts.forEach((s, i) => { if (s.kind === 'Let' && cnt(s.rec.type) && !lent(s.rec)) at.set(s.rec, i); if (at.size) walkNodes(s, (n) => { if (n.kind === 'Ident') used(n.rec, i); }); });
       for (const [rec, i] of at) { if (!out.has(i)) out.set(i, []); out.get(i).push(rec); } return out;
     }
 
@@ -1261,9 +1266,9 @@
           const x = expr(e.cond);
           if (e.bind) {
             const bt = ty(e.rec.type, e); if (bt === 'void') { regionOk(failL); emit(`br label %${thenL}`); return; }   // it only matters that it didn't fail
-            const xc = cp(e.cond, x); e.rec.arenaLevel = F.arenas.length;
-            if (cnt(e.rec.type)) setSlot(slot(e.rec, bt), xc, e.rec.type, false); else emit(`store ${bt} ${conv(xc.v, xc.t, bt, e)}, ptr ${slot(e.rec, bt)}`);
-            regionOk(failL); doneSince(n); declared(e.rec, slot(e.rec, bt)); emit(`br label %${thenL}`); }
+            const own = cnt(e.rec.type) && !lent(e.rec), xc = lent(e.rec) ? x : cp(e.cond, x); e.rec.arenaLevel = F.arenas.length;
+            if (own) setSlot(slot(e.rec, bt), xc, e.rec.type, false); else emit(`store ${bt} ${conv(xc.v, xc.t, bt, e)}, ptr ${slot(e.rec, bt)}`);
+            regionOk(failL); doneSince(n); if (own) declared(e.rec, slot(e.rec, bt)); emit(`br label %${thenL}`); }
           else { regionOk(failL); doneSince(n); emit(`br i1 ${x.v}, label %${thenL}, label %${elseL}`); }
         });
         handler(failL); emit(`br label %${elseL}`);
@@ -1307,7 +1312,7 @@
           p.recs.forEach((r, k) => {
             if (!r) return;
             const ft = ty(v.fields[k].type, a), val = getRaw(step(elt(x.v), layout(v.fields).at[k] + 1), v.fields[k].type); r.arenaLevel = F.arenas.length;
-            declared(r, slot(r, ft)); if (cnt(r.type)) setSlot(slot(r, ft), { v: val, own: false }, r.type, false); else emit(`store ${ft} ${val}, ptr ${slot(r, ft)}`);
+            if (cnt(r.type) && !lent(r)) { declared(r, slot(r, ft)); setSlot(slot(r, ft), { v: val, own: false }, r.type, false); } else emit(`store ${ft} ${val}, ptr ${slot(r, ft)}`);
           });
         }
         if (a.body.kind === 'Block') { if (into) blockInto(a.body, into, rt); else block(a.body); }
@@ -1773,7 +1778,7 @@
     }
     function stmt(s) {
       const n = F.live.length; stmtOf(s);
-      const own = s.kind === 'Let' && cnt(s.rec.type) && F.live.length > n ? [F.live.pop()] : []; doneSince(n); F.live.push(...own);      // (what it declares comes last)
+      const own = s.kind === 'Let' && cnt(s.rec.type) && !lent(s.rec) && F.live.length > n ? [F.live.pop()] : []; doneSince(n); F.live.push(...own);      // (what it declares comes last)
     }
     function stmtOf(s) {
       switch (s.kind) {
@@ -1790,8 +1795,8 @@
             s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: call('ptr', '@sprout_arr_fill_w', `i64 ${words}, i64 ${ins(`sext i1 ${v.v} to i64`)}, i64 8`), own: true }, s.rec.type, false);
             emit(`store i64 ${len}, ptr ${bitLenAt(s.rec)}`); declared(s.rec, slot(s.rec, 'ptr')); return;
           }
-          const type = ty(s.rec.type, s); const x = storable(s.value); s.rec.arenaLevel = F.arenas.length;
-          if (cnt(s.rec.type)) { setSlot(slot(s.rec, type), x, s.rec.type, false); declared(s.rec, slot(s.rec, type)); return; }
+          const type = ty(s.rec.type, s); const x = lent(s.rec) ? expr(s.value) : storable(s.value); s.rec.arenaLevel = F.arenas.length;
+          if (cnt(s.rec.type) && !lent(s.rec)) { setSlot(slot(s.rec, type), x, s.rec.type, false); declared(s.rec, slot(s.rec, type)); return; }
           emit(`store ${type} ${conv(x.v, x.t, type, s)}, ptr ${slot(s.rec, type)}`); return;
         }
         case 'Assign': return assign(s);
@@ -1914,8 +1919,8 @@
       } else {
         let ev = getRaw(cellPtr(s.iter, iter.v, a), s.iter.ty.of);
         let own = false;
-        if (!s.byRef && s.rec.type.k === 'struct' && !flat(s.rec.type) && V.mayChange(s.body, s.rec.type, structDefs)) { ev = clone(ev, s.rec.type); own = true; }   // the loop variable is a snapshot
-        if (cnt(s.rec.type)) setSlot(vs, { v: ev, own }, s.rec.type, false); else emit(`store ${et} ${ev}, ptr ${vs}`); declared(s.rec, vs);
+        if (!s.byRef && s.rec.type.k === 'struct' && !flat(s.rec.type) && !lent(s.rec) && V.mayChange(s.body, s.rec.type, structDefs)) { ev = clone(ev, s.rec.type); own = true; }   // the loop variable is a snapshot
+        if (cnt(s.rec.type) && !lent(s.rec)) { setSlot(vs, { v: ev, own }, s.rec.type, false); declared(s.rec, vs); } else emit(`store ${et} ${ev}, ptr ${vs}`);
       }
       for (const iv of s.invariants || []) checkClause(iv, 'invariant');
       F.loops.push({ end, next, region: F.region, arenas: F.arenas.length, live: F.live.length }); block(every ? every.body : s.body); F.loops.pop();
@@ -1967,7 +1972,7 @@
       const mv = t(), c = t(); emit(`${mv} = load ptr, ptr ${ms}`);
       const k = call('ptr', '@sprout_map_walk', `ptr ${mv}, ptr ${iv}, ptr ${lv}`);
       emit(`${c} = icmp ne ptr ${k}, null`); emit(`br i1 ${c}, label %${body}, label %${end}`);
-      label(body); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: k, own: false }, STR, false); declared(s.rec, slot(s.rec, 'ptr'));
+      label(body); s.rec.arenaLevel = F.arenas.length; begin(s.rec, slot(s.rec, 'ptr'), { v: k, own: false });
       for (const iv of s.invariants || []) checkClause(iv, 'invariant');
       F.loops.push({ end, next, region: F.region, arenas: F.arenas.length, live: F.live.length }); block(s.body); F.loops.pop();
       if (!F.term) emit(`br label %${next}`);
@@ -2256,20 +2261,18 @@
       F.exitL = 'fn.exit'; F.retType = f.sig.ret;
       if (ret !== 'void') { F.retSlot = '%ret.slot'; F.entry.push(`  %ret.slot = alloca ${ret}`, `  store ${ret} ${zero(ret)}, ptr %ret.slot`); }
       const ps = f.params.map(p => ({ p, pt: (ty(p.type, p), isRef(p.rec) ? 'ptr' : ty(p.type, p)) }));
-      // Parameters hold their own reference for the call (inout ones too: the box stays alive), unless
-      // nothing the call can do would free them: then the caller's reference is enough.
-      const quick = !!self && !!self.quick, keeps = quick || freesNothing(f), reassigned = new Set();   // (`first` is over once it makes the call)
-      if (keeps) walkNodes(f.body, (n) => { if (n.kind === 'Assign' && n.target.kind === 'Ident') reassigned.add(n.target.rec); });
+      // Parameters hold their own reference for the call (inout ones too: the box stays alive), unless the caller's is enough.
+      const quick = !!self && !!self.quick; F.lent = lentOf(F.fn); F.borrowed = new Set(F.lent.keys());
+      if (quick) for (const { p } of ps) if (cnt(p.type)) F.borrowed.add(p.rec);      // (`first` is over once it makes the call)
       ps.forEach(({ p, pt }) => {
-        if (keeps && !p.inout && !reassigned.has(p.rec) && (['arr', 'bytes', 'str', 'map'].includes(p.type.k) || (p.type.k === 'struct' && (quick || !V.mayChange(f.body, p.type, structDefs))))) (F.borrowed = F.borrowed || new Set()).add(p.rec);
         const sl = slot(p.rec, pt);
-        if (cnt(p.type) && !(F.borrowed && F.borrowed.has(p.rec))) F.body.push(`  call void @sprout_retain(ptr %arg.${p.name}, i8 ${cc(p.type)})`, `  store ptr %arg.${p.name}, ptr ${sl}`);   // the slot is still null
+        if (cnt(p.type) && !lent(p.rec)) F.body.push(`  call void @sprout_retain(ptr %arg.${p.name}, i8 ${cc(p.type)})`, `  store ptr %arg.${p.name}, ptr ${sl}`);   // the slot is still null
         else F.body.push(`  store ${pt} %arg.${p.name}, ptr ${sl}`);
       });
       for (const c of f.requires || []) checkClause(c, 'requires', f.name);
       // A parameter aliases the caller's struct; copy it if this body could change that struct.
       ps.forEach(({ p }) => {
-        if (p.inout || p.type.k !== 'struct' || flat(p.type) || quick || !V.mayChange(f.body, p.type, structDefs)) return;
+        if (p.inout || p.type.k !== 'struct' || flat(p.type) || lent(p.rec) || !V.mayChange(f.body, p.type, structDefs)) return;
         const sl = slot(p.rec, 'ptr'); const v = t(); emit(`${v} = load ptr, ptr ${sl}`); setSlot(sl, { v: clone(v, p.type), own: true }, p.type, false);
       });
       const stmts = f.body.stmts;

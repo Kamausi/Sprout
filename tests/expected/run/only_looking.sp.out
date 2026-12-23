@@ -1,0 +1,17 @@
+word 1, long enough to need a place of its own ["word 2, long enough to need a place of its own", "word 3, long enough to need a place of its own"] 10
+1 word 10, long enough to need a place of its own
+word 10, long enough to need a place of its own 30
+word 2, long enough to need a place of its own 22
+word 3, long enough to need a place of its own 23
+2 99
+word 5, long enough to need a place of its own word 5, long enough to need a place of its own word 7, long enough to need a place of its own
+1
+0 word 23, long enough to need a place of its own
+1 word 23, long enough to need a place of its own
+2 word 23, long enough to need a place of its own
+failed: word 2, long enough to need a place of its own
+46
+Tree.Two(l: Tree.Word(s: "word 1, long enough to need a place of its own"), r: Tree.Word(s: "word 0, long enough to need a place of its own")) Tree.Word(s: "word 1, long enough to need a place of its own")
+2 Tree.Two(l: Tree.Word(s: "word 1, long enough to need a place of its own"), r: Tree.Word(s: "word 0, long enough to need a place of its own"))
+word 1, long enough to need a place of its own
+12
