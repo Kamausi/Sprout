@@ -19,6 +19,8 @@
     : t.k === 'map' && t.of && t.of.k !== 'any' ? `map[${show(t.of)}]`
     : t.k === 'fn' ? `fn(${t.params.map(show).join(', ')})${t.ret && t.ret.k !== 'void' ? ` -> ${show(t.ret)}` : ''}${(t.effects || []).length ? ` <${t.effects.join(', ')}>` : ''}` : t.k;
   const isNum = (t) => t.k === 'int' || t.k === 'float';
+  // What a function gives back whose end hasn't been seen yet, such as the one a call is in: whatever its other ends give
+  const LATER = T('any', { later: true });
   const KNOWN_EFFECTS = new Set(['fails', 'suspends', 'pure', 'unsafe']);
 
   // Built-in functions: [param types (null = variadic any), return type, effects]
@@ -316,7 +318,7 @@
       if ((f.decreases || []).length > 1) error(f.decreases[1], 'a function takes one decreases clause');
       if ((f.ensures || []).length) {
         const rs = new Scope(s);
-        const rt = ctx.ret || ANY;
+        const rt = ctx.ret || (f.sig && f.sig.ret) || ANY;
         if (rt.k !== 'void') f.resultRec = rs.add('result', { name: 'result', type: rt, mut: false, fnId: ctx.id });
         ctx.inEnsures = true;
         for (const c of f.ensures) contract(c, rs);
@@ -331,9 +333,9 @@
       } else {
         const all = [...ctx.retTypes, tail].filter(t => t.k !== 'void' || ctx.retTypes.length === 0);
         // a function whose returns are all bare `return` returns nothing, also if it ends with a value
-        const bare = ctx.retTypes.filter(t => t.k === 'void').length;
+        const bare = ctx.retTypes.filter(t => t.k === 'void').length, seen = all.filter(t => !t.later);
         const inferred = bare && bare === ctx.retTypes.length ? VOID
-          : !bare && all.length && all.every(t => t.k === all[0].k && t.k !== 'arr') ? all[0] : ANY;
+          : !bare && seen.length && seen.every(t => t.k !== 'arr' && show(t) === show(seen[0])) ? seen[0] : ANY;
         f.sig.ret = f.params.every(p => p.type.k !== 'any') ? inferred : ANY;
         if (!isLambda && f.name) (prog.retInferred = prog.retInferred || new Map()).set(retKey(f), f.sig.ret);
       }
@@ -569,7 +571,7 @@
       return ['Return', 'Break', 'Continue', 'Fail'].includes(l.kind) || (l.kind === 'ExprStmt' && l.expr.kind === 'If' && !!l.expr.else && leaves(l.expr.then) && leaves(l.expr.else));
     };
     function either(e, all, bodies) {
-      const some = all.filter((_, i) => !leaves(bodies[i])), ts = some.length ? some : all;
+      const some = all.filter((_, i) => !leaves(bodies[i])), seen = some.filter((t) => !t.later), ts = seen.length ? seen : some.length ? some : all;
       if (!ts.length || ts.some((t) => t.k === 'void')) return VOID;     // one that gives nothing: a statement
       if (ts.every(t => t.k === ts[0].k && (t.k !== 'struct' && t.k !== 'enum' || t.name === ts[0].name))) return ts[0];
       if (ts.every(isNum)) { e.ty = FLOAT; widen(FLOAT, e); return FLOAT; }
@@ -635,7 +637,7 @@
           if (['==', '!='].includes(op)) return BOOL;
           if (['&', '|', '^', '<<', '>>'].includes(op)) {
             if (!compatible(INT, a) || !compatible(INT, b)) error(e, `'${op}' works on ints, not ${show(a)} and ${show(b)}`);
-            return a.k === 'any' || b.k === 'any' ? ANY : INT;
+            return a.k === 'any' || b.k === 'any' ? (a.later || b.later ? LATER : ANY) : INT;
           }
           if (['<', '<=', '>', '>='].includes(op)) {
             if (!((isNum(a) && isNum(b)) || (a.k === 'str' && b.k === 'str') || a.k === 'any' || b.k === 'any'))
@@ -645,7 +647,7 @@
           if (op === '+' && (a.k === 'str' || b.k === 'str')) return STR;
           if (a.k === 'any' || b.k === 'any') {
             if (op === '/') e.dyndiv = true;
-            return ANY;
+            return (a.later || isNum(a)) && (b.later || isNum(b)) ? LATER : ANY;
           }
           if (!isNum(a) || !isNum(b)) { error(e, `can't apply '${op}' to ${show(a)} and ${show(b)}`); return ANY; }
           const rt = a.k === 'float' || b.k === 'float' ? FLOAT : INT;
@@ -746,7 +748,8 @@
             if (checks.length) { e.checks = checks; e.checkFn = callee.fn.name; e.fails = true; softCount++; if (ctx.fnNode) ctx.fnNode.checksHere = true; }
           }
           // a call to a function whose body (and so its result type) comes later: compile will run again
-          if (callee && callee.fn && callee.fn.kind === 'Fn' && !callee.fn.ret && !callee.fn.bodyChecked && (!ft.ret || ft.ret.k === 'any') && callee.fn.params.every(p => p.type && p.type.k !== 'any')) prog.retPending = true;
+          const later = callee && callee.fn && callee.fn.kind === 'Fn' && !callee.fn.ret && !callee.fn.bodyChecked && (!ft.ret || ft.ret.k === 'any') && callee.fn.params.every(p => p.type && p.type.k !== 'any');
+          if (later) prog.retPending = true;
           // who calls whom, so an 'or' or an 'if' around an untyped function's call knows it can fail there
           if (callee && callee.fn && callee.fn.kind === 'Fn') { if (ctx.fnNode) ctx.fnNode.calls.add(callee.fn); for (const c of collectors) c.add(callee.fn); }
           useEffects(e, ft.effects || [], name, true);
@@ -760,7 +763,7 @@
             error(e.args[0], `sort takes an array of int, float, str or bool, got ${show(ats[0])}`, 'to order structs, sort an array of their keys or indexes');
           if (e.callee.builtin && e.callee.name === 'pop' && ats[0] && ats[0].k === 'arr') return ats[0].of;
           if (e.callee.builtin && e.callee.name === 'values' && ats[0] && ats[0].k === 'map' && ats[0].of) return T('arr', { of: ats[0].of });
-          return ft.ret || ANY;
+          return later && !prog.retHints ? LATER : ft.ret || ANY;
         }
         case 'Ref': {
           if (!e.isArg) error(e, `'&' only marks an argument passed to an inout parameter`);
@@ -812,7 +815,7 @@
           if (!compatible(a, b) && !compatible(b, a)) error(e, `'or' branches disagree: ${show(a)} vs ${show(b)}`);
           if (a.k === 'int' && b.k === 'float') { widen(b, e.l); return b; }
           widen(a, e.r);
-          return a.k === 'any' || b.k === 'any' ? ANY : a;
+          return a.later ? b : b.later ? a : a.k === 'any' || b.k === 'any' ? ANY : a;
         }
         case 'Sync': case 'Race': {
           const what = e.kind === 'Sync' ? `'sync'` : `'race'`;
@@ -920,6 +923,7 @@
     written.set(node, all ? null : out);
     return all ? null : out;
   }
+  V.structsWritten = structsWritten;
   V.mayChange = (node, type, structs) => {
     if (!mayHoldStruct(type)) return false;
     const w = structsWritten(node);

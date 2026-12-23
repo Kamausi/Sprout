@@ -8,21 +8,23 @@ const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; }, pic
 const some = (n, f) => Array.from({ length: n }, f);
 
 // One function: `n` goes down to 0 or up to 9, whatever else it's given, so it ends. The rest of what it's given and gives back is any of these
-const TYPES = { int: 'int', float: 'float', bool: 'bool', P: 'P', str: 'str', list: '[int]' };
+// (ref: a struct that the function changes for whoever called it. `g` is a number that all of them can change: such a function stays in JavaScript)
+const TYPES = { int: 'int', float: 'float', bool: 'bool', P: 'P', ref: 'inout P', str: 'str', list: '[int]' };
 function fn(k, before) {
-  const name = `f${k}`, up = rnd(4) === 0, ps = [{ n: 'n', t: 'int' }, ...some(rnd(4), (_, i) => ({ n: 'abcd'[i], t: pick(['int', 'int', 'int', 'float', 'bool', 'P', 'P', 'str', 'list', 'list']) }))];
+  const name = `f${k}`, up = rnd(4) === 0, ps = [{ n: 'n', t: 'int' }, ...some(rnd(4), (_, i) => ({ n: 'abcd'[i], t: pick(['int', 'int', 'int', 'float', 'bool', 'P', 'P', 'ref', 'str', 'list', 'list']) }))];
   if (rnd(3) === 0) ps.reverse();
   const ret = pick(['int', 'int', 'int', 'int', 'float', 'bool', 'P', 'void', 'str']), fails = rnd(3) === 0, many = pick([1, 1, 2, 2, 2, 3, 4, 5]);
-  let vars = ps.map((p) => ({ ...p, fixed: true })), made = 0, calls = 0, guarded = 0, stage = 0;     // stage 0: before the first call of itself
+  const global = rnd(6) === 0;
+  let vars = [...ps.map((p) => ({ ...p, t: p.t === 'ref' ? 'P' : p.t })), ...(global ? [{ n: 'g', t: 'int' }] : [])], made = 0, calls = 0, guarded = 0, stage = 0;     // stage 0: before the first call of itself
   const of = (t) => { const v = vars.filter((x) => x.t === t); return v.length ? pick(v).n : null; }, can = () => fails || guarded > 0;
-  const lit = { int: () => String(rnd(7) ? rnd(12) : pick([1000000007, 4294967296, 1099511627776])), float: () => pick(['0.5', '1.0', '2.25', '-3.0', '0.1']), bool: () => pick(['true', 'false']), str: () => pick(['""', '"a"', '"no"']), P: () => `P { k: ${rnd(9)}, y: ${pick(['0.5', '2.0'])} }` };
+  const lit = { int: () => String(rnd(7) ? rnd(12) : pick([1000000007, 4294967296, 1099511627776])), float: () => pick(['0.5', '1.0', '2.25', '(-3.0)', '0.1']), bool: () => pick(['true', 'false']), str: () => pick(['""', '"a"', '"no"']), P: () => `P { k: ${rnd(9)}, y: ${pick(['0.5', '2.0'])} }` };
   // what can be worked out without calling itself. calm: nothing in it can fail or do anything
   const E = (t, d, calm) => {
     const v = of(t), s = of('P'), xs = of('list'), leaf = () => v || lit[t](), sub = (u) => E(u, d - 1, calm);
     if (d <= 0) return rnd(4) ? leaf() : lit[t]();
     switch (t) {
       case 'int': return one([leaf, leaf, () => `(${sub('int')} ${pick(['+', '-'])} ${sub('int')})`, () => `(${sub('int')} * ${rnd(5)})`, () => `(${sub('int')} % ${2 + rnd(9)})`, () => (s ? `${s}.k` : leaf()), () => (xs ? `len(${xs})` : leaf()), () => `(if ${sub('bool')} { ${sub('int')} } else { ${sub('int')} })`,
-        ...(calm ? [] : [() => (xs ? `(${xs}[${sub('int')} % 4] or ${sub('int')})` : leaf()), () => `seen(${sub('int')})`, () => (before.length ? pick(before)(sub) : leaf())])]);
+        ...(calm ? [] : [() => (xs ? `(${xs}[${sub('int')} % 4] or ${sub('int')})` : leaf()), () => (xs ? `note(${xs}, ${sub('int')})` : `seen(${sub('int')})`), () => (global ? `more(${sub('int')})` : leaf()), () => (before.length ? pick(before)(sub) : leaf())])]);
       case 'float': return one([leaf, () => `(${sub('float')} ${pick(['+', '-', '*'])} ${sub('float')})`, () => (s ? `${s}.y` : leaf()), () => `float(${sub('int')} % 100)`]);
       case 'bool': return one([leaf, ...some(3, () => () => `(${sub('int')} ${pick(['<', '>', '==', '!=', '<=', '>='])} ${sub('int')})`), () => `(${sub('float')} < ${sub('float')})`, () => `(${sub('bool')} ${pick(['&&', '||'])} ${sub('bool')})`, () => `!${sub('bool')}`]);
       case 'P': return one([leaf, () => `P { k: ${sub('int')}, y: ${sub('float')} }`]);
@@ -34,7 +36,7 @@ function fn(k, before) {
   // a call of itself. What it's given can itself come from such a call
   const me = (deep = 0) => {
     calls++; stage = 1;
-    const args = ps.map((p) => (p.n === 'n' ? step() : p.t === 'list' ? of('list') : p.t === ret && !deep && calls < many && rnd(4) === 0 ? used(me(1)) : E(p.t, 1 + rnd(2), !can() && rnd(2) > 0)));
+    const args = ps.map((p) => (p.n === 'n' ? step() : p.t === 'list' ? of('list') : p.t === 'ref' ? `&${p.n}` : p.t === ret && !deep && calls < many && rnd(4) === 0 ? used(me(1)) : E(p.t, 1 + rnd(2), !can() && rnd(2) > 0)));
     return `${name}(${args.join(', ')})`;
   };
   const used = (c) => (fails && (!can() || rnd(3) === 0) ? `(${c} or ${lit[ret]()})` : c);
@@ -42,7 +44,7 @@ function fn(k, before) {
   const answer = () => {          // what it gives back, with calls of itself in it
     if (ret === 'void') return some(1 + rnd(2), () => (fails && rnd(2) ? `if let u = (${me()}) { seen(1) } else { seen(2) }` : fails ? `try { ${me()} } else { seen(3) }` : me())).join('\n');
     const c = () => (calls < many ? used(me()) : E(ret, 1));
-    if (ret === 'int') return tame(`${c()} ${pick(['+', '-', '+', '* 3 +'])} ${one([c, c, () => E('int', 1)])}`);
+    if (ret === 'int') return tame(`${c()} ${pick(['+', '-', '+', '* 3 +', '* 1000000007 +'])} ${one([c, c, () => E('int', 1)])}`);
     if (ret === 'float') return `${c()} ${pick(['+', '-', '*'])} ${one([c, () => E('float', 1)])}`;
     if (ret === 'bool') return one([() => `${c()} ${pick(['&&', '||', '=='])} ${c()}`, c]);
     if (ret === 'str') return `${c()} + ${E('str', 1)}`;
@@ -60,10 +62,13 @@ function fn(k, before) {
     () => (of('list') ? `try { ${of('list')}[${E('int', 1, true)} % 5] = ${E('int', 1, true)} } else { }` : 'seen(4)'),
     () => (calls < many && ret !== 'void' ? (() => { const x = `c${made++}`, r = `let ${x} = ${used(me())}`; vars.push({ n: x, t: ret }); return r; })() : 'seen(5)'),
     () => `if ${E('bool', 1)} { ${base()} }`,
+    ...ps.filter((p) => p.t === 'ref').flatMap((p) => [() => `${p.n}.k ${pick(['=', '+='])} ${E('int', 1)}`, () => `${p.n} = ${E('P', 1)}`]),
+    ...(global ? [() => `g ${pick(['=', '+=', '-='])} ${E('int', 1)} % 100`] : []),
   ]);
   const lines = (n) => some(rnd(n + 1), line).filter(Boolean);
   const within = (f) => { const had = vars; vars = [...had]; const r = f(); vars = had; return r; };
-  const test = () => (rnd(4) ? E('bool', 1, true) : E('bool', 2, rnd(2) > 0));
+  // (now and then a test that does something: it may be done only once)
+  const test = () => (rnd(8) === 0 && of('list') ? `note(${of('list')}, ${E('int', 1, true)}) ${pick(['<', '==', '>'])} ${rnd(9)}` : rnd(4) ? E('bool', 1, true) : E('bool', 2, rnd(2) > 0));
   const early = () => some(rnd(3), () => one([() => `if ${test()} { ${base()} }`, () => `if ${test()} { ${base()} }`, () => `if ${test()} { if ${test()} { ${base()} } else { ${base()} } }`, () => `if ${test()} { ${within(() => [...lines(1), base()].join('\n'))} }`]));
   const rest = () => within(() => [...lines(2), answer()].join('\n'));
   const ending = (d) => {        // the end of the function: tests, some of which settle it
@@ -74,27 +79,29 @@ function fn(k, before) {
   // (no calls of itself before the test that ends it)
   const start = rnd(3), b = base(), before1 = () => { const c = calls; calls = 9; const r = early(); calls = c; return r; };
   const text = start === 0 ? [`if ${done} { ${b} }`, ...early(), ending(2)] : start === 1 ? [...before1(), `if ${done} { ${b} }`, ...early(), ending(2)] : [`if ${done} { ${last()} } else { ${[...early(), ending(2)].join('\n')} }`];
-  const src = `fn ${name}(${ps.map((p) => `${p.n}: ${TYPES[p.t]}`).join(', ')})${ret === 'void' ? '' : ` -> ${ret}`}${fails ? ' <fails>' : ''} {\n${text.join('\n')}\n}`;
-  return { name, ps, ret, fails, src, up, calls };
+  const small = ps.find((p) => p.t === 'int' && p.n !== 'n'), must = rnd(4) ? [] : [pick([`requires n ${pick(['> -3', '< 17', '!= 14', '>= 0', '< 11'])}`, ...(small ? [`requires ${small.n} < ${pick([12, 1000, 1000000007])}`] : []), ...(ret === 'int' ? [`ensures result < ${pick([100, 1000003])}`, `ensures result ${pick(['>=', '!='])} ${pick(['n', 5])}`] : [])])];
+  const src = `fn ${name}(${ps.map((p) => `${p.n}: ${TYPES[p.t]}`).join(', ')})${ret === 'void' || (rnd(4) === 0 && !/\bfail\b/.test(text)) ? '' : ` -> ${ret}`}${fails ? ' <fails>' : ''}${must.map((c) => `\n  ${c}`).join('')} {\n${text.join('\n')}\n}`;
+  return { name, ps, ret, fails, src, up, calls, global };
 }
 function program() {
-  const L = ['struct P { k: int, y: float }', 'fn seen(x: int) -> int { x % 7 }'], F = [], before = [];
+  const L = ['struct P { k: int, y: float }', 'fn seen(x: int) -> int { x % 7 }', 'fn note(xs: [int], x: int) -> int { push(xs, x % 100); x }', 'var g = 3', 'fn more(x: int) -> int { g = (g + x) % 1000; g }'], F = [], before = [];
   for (let k = 0; k < 4; k++) {
     const f = fn(k, before); F.push(f); L.push(f.src);
-    if (f.ret === 'int' && !f.fails && !f.ps.some((p) => p.t === 'list') && f.calls < 3) before.push((sub) => `${f.name}(${f.ps.map((p) => (p.n === 'n' ? (f.up ? '7' : '2') : sub(p.t))).join(', ')})`);
+    if (f.ret === 'int' && !f.fails && !f.ps.some((p) => p.t === 'list' || p.t === 'ref') && f.calls < 3) before.push((sub) => `${f.name}(${f.ps.map((p) => (p.n === 'n' ? (f.up ? '7' : '2') : sub(p.t))).join(', ')})`);
   }
   // each one called from a function of its own, which says what came back and what's in the lists then
   const tests = [];
   for (const f of F) for (let j = 0; j < 5; j++) {
-    const lists = f.ps.filter((p) => p.t === 'list'), deep = f.calls > 3 ? 5 : f.calls > 2 ? 6 : f.calls > 1 ? 9 : 20, n = f.up ? 9 - rnd(Math.min(deep, 9)) : rnd(deep);
+    const lists = f.ps.filter((p) => p.t === 'list'), refs = f.ps.filter((p) => p.t === 'ref'), deep = f.calls > 3 ? 5 : f.calls > 2 ? 6 : f.calls > 1 ? 9 : 20, n = f.up ? 9 - rnd(Math.min(deep, 9)) : rnd(deep);
     const arg = { int: () => String(rnd(5) ? rnd(12) : rnd(9) * 1000000007), float: () => pick(['0.5', '1.5', '-2.0']), bool: () => pick(['true', 'false']), str: () => pick(['""', '"x"']), P: () => `P { k: ${rnd(9)}, y: 0.25 }` };
-    const call = `${f.name}(${f.ps.map((p) => (p.n === 'n' ? n : p.t === 'list' ? p.n : arg[p.t]())).join(', ')})`, t = `t${tests.length}`, own = lists.map((p) => `let ${p.n} = [${some(rnd(6), () => rnd(9)).join(', ') || '1'}]`);
+    const call = `${f.name}(${f.ps.map((p) => (p.n === 'n' ? n : p.t === 'list' ? p.n : p.t === 'ref' ? `&${p.n}` : arg[p.t]())).join(', ')})`, t = `t${tests.length}`, own = [...lists.map((p) => `let ${p.n} = [${some(rnd(6), () => rnd(9)).join(', ') || '1'}]`), ...refs.map((p) => `var ${p.n} = ${arg.P()}`)];
     const say = f.ret === 'void' ? (f.fails ? `var r = 0\nif let u = (${call}) { r = 1 } else { r = 2 }` : `${call}\nlet r = 0`) : f.fails ? `var r = "none"\nif let u = (${call}) { r = str(${f.ret === 'P' ? 'u.k' : 'u'})${f.ret === 'P' ? ' + " " + str(u.y)' : ''} } else { r = "failed" }` : f.ret === 'P' ? `let u = ${call}\nlet r = str(u.k) + " " + str(u.y)` : `let r = ${call}`;
-    L.push(`fn ${t}() -> str { ${own.join('\n')}\n${say}\nstr(r)${lists.map((p) => ` + " " + str(${p.n})`).join('')} }`); tests.push(t);
+    if (F.some((x) => x.global)) own.unshift('g = 3');      // (whatever the ones before it left there: natively, those that stop don't run first)
+    L.push(`fn ${t}() -> str { ${own.join('\n')}\n${say}\nstr(r)${lists.map((p) => ` + " " + str(${p.n})`).join('')}${refs.map((p) => ` + " " + str(${p.n}.k) + " " + str(${p.n}.y)`).join('')}${f.global ? ' + " " + str(g)' : ''} }`); tests.push(t);
   }
   return { src: L.join('\n'), tests, F };
 }
-const why = (m) => String(m).replace(/^! /, '').replace(/\n[^]*/, '').trim();
+const why = (m) => String(m).replace(/^! /, '').replace(/\n[^]*/, '').replace(/^(contract broken: .* \(line \d+\)) with .*/, '$1').trim();      // (natively it doesn't say what the values were)
 
 (async () => {
   let bad = 0, invalid = 0, stops = 0, asked = 0, mine = 0, here = 0, quick = 0, counted = 0; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'calls-')), reasons = new Map();
@@ -115,7 +122,7 @@ const why = (m) => String(m).replace(/^! /, '').replace(/\n[^]*/, '').trim();
       const stop = stopped.slice(0, 2), show = ([t]) => `print(${t}())`, test = `${src}\nlet which = to_int(text(read_file("which") or new_bytes(0))) or -1\nif which < 0 {\n${fine.map(show).join('\n')}\n}\n${stop.map((q, z) => `if which == ${z} { ${show(q)} }\n`).join('')}`;
       const n = S.compile(test, {}), r = n.errors.length ? { reason: n.errors[0].message } : S.nativeReport(n.ast), exe = path.join(dir, 'p'); if (!r.ok) { wrong(at, `not native: ${r.reason}`, test); continue; }
       const mem = process.env.VALGRIND === '1'; try { buildNative(S, r, exe, mem ? { portable: true, check: true } : {}); } catch (e) { wrong(at, `doesn't build: ${why(e.message)}`, test); continue; }
-      const run = (z) => { fs.writeFileSync(path.join(dir, 'which'), String(z)); const x = mem ? cp.spawnSync('valgrind', ['-q', '--error-exitcode=9', '--leak-check=full', exe], { encoding: 'utf8', timeout: 60000, cwd: dir }) : cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000, cwd: dir }); if (mem && x.status === 9) wrong(at, `memory: ${x.stderr.slice(0, 600)}`, test); return x.stdout + x.stderr; };
+      const run = (z) => { fs.writeFileSync(path.join(dir, 'which'), String(z)); const x = mem ? cp.spawnSync('valgrind', ['-q', '--error-exitcode=9', '--leak-check=full', exe], { encoding: 'utf8', timeout: 60000, maxBuffer: 1e9, cwd: dir }) : cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000, maxBuffer: 1e9, cwd: dir }); if (mem && x.status === 9) wrong(at, `memory: ${x.stderr.slice(0, 600)}`, test); return x.stdout + x.stderr; };
       const got = run(-1).split('\n'); fine.forEach(([t, w], z) => { if (got[z] !== w) wrong(at, `${t} is ${JSON.stringify(w).slice(0, 200)} on JavaScript, ${JSON.stringify(got[z] || '').slice(0, 200)} natively`, test); });
       if (!mem) stop.forEach(([t, w], z) => { const x = run(z); if (why(x) !== why(w)) wrong(at, `${t} is ${why(w)} on JavaScript, ${x} natively`, test); });
     }

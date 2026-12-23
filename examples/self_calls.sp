@@ -20,3 +20,34 @@ let many = [0, 0, 0, 0, 0, 0, 0, 0]
 if let u = fill(few, 0) { print("filled") } else { print("undone") }
 if let u = fill(many, 0) { print("filled") } else { print("undone") }
 print(few, many)
+
+# Where there's no room for another copy, the start of the function goes before the call, up to where it would call itself:
+# tests that change nothing, and what it does if they settle it. Anything else must still happen exactly once.
+fn trib(n: int) -> int { if n < 3 { return if n == 2 { 1 } else { 0 } }; trib(n - 1) + trib(n - 2) + trib(n - 3) }
+fn up(n: int, to: int) -> int { if n >= to { n } else { up(n + 1, to) + up(n + 3, to) } }
+fn choose(n: int, k: int) -> int { if k == 0 || k == n { return 1 }; if k > n { return 0 }; choose(n - 1, k - 1) + choose(n - 1, k) }
+fn moves(n: int, a: int, b: int, c: int, log: [int]) { if n > 0 { moves(n - 1, a, c, b, log); push(log, a * 10 + b); moves(n - 1, c, b, a, log) } }
+fn note(log: [int], x: int) -> int { push(log, x); x }
+fn noisy(n: int, log: [int]) -> int { if note(log, n) <= 0 { return 0 }; if n == 3 { push(log, 33) }; noisy(n - 1, log) + noisy(n - 2, log) + 1 }
+fn sorted(n: int) -> str { if n < 0 { "" } else if n % 2 == 0 { if n == 4 { "four" } else { str(n) + sorted(n - 1) } } else { sorted(n - 2) + "." } }
+fn picky(n: int) -> int <fails> { if n == 0 { fail }; if n < 0 { return -n }; let a = picky(n - 2) or 100; a + picky(n - 3) }
+fn move(p: inout P, n: int) { if n <= 0 { p.y += 0.5; return }; p.x += n; move(&p, n - 1); move(&p, n - 2) }
+var limit = 2
+fn lower(n: int) -> int { if n < limit { return n }; limit += 1; let a = lower(n - 1); a * 2 + lower(n - 2) }
+fn few_left(n: int) -> int
+  requires n > -3
+  ensures result >= 0
+{ if n < 0 { 0 } else { few_left(n - 1) + few_left(n - 2) + 1 } }
+fn grow(n: int) -> int { if n == 0 { 3 } else { grow(n - 1) * grow(n - 1) } }
+
+let log: [int] = []
+print(trib(20), up(0, 14), choose(12, 5), choose(3, 5), noisy(5, log), log)
+let steps: [int] = []
+moves(4, 1, 2, 3, steps)
+print(steps)
+for n in 0..9 { print(sorted(n), picky(n) or -5, limit, lower(n), few_left(n)) }
+var p = P { x: 0, y: 0.0 }
+move(&p, 6)
+print(p)
+print(grow(5))
+print(grow(6))

@@ -10,21 +10,22 @@
   // A function without `-> T` gets its return type from its body. A call written above the function
   // it calls (or a chain of them) is checked before that body, so it saw an unknown (any) result and
   // the caller stayed untyped. When that happened, compile again, telling each function what the
-  // last pass found it returns, until the answers stop changing.
+  // last pass found it returns, until the answers stop changing. The first pass takes such a result to be
+  // whatever the function's other ends give (LATER in checker.js): the next one finds out whether that holds.
   function compile(src, opts = {}) {
     if (opts.retHints !== undefined) return compileOnce(src, opts);
     const ct = opts.ctCache || new Map();
-    const first = compileOnce(src, { ...opts, retHints: null, ctCache: ct });
+    const first = compileOnce(src, { ...opts, retHints: null, ctCache: ct }), plain = () => compileOnce(src, { ...opts, retHints: new Map(), ctCache: ct });
     if (!first.ast || !first.ast.retPending) return first;
-    let hints = first.ast.retInferred, last = first;
+    let hints = first.ast.retInferred;
     for (let pass = 0; pass < 6; pass++) {
       const r = compileOnce(src, { ...opts, retHints: hints, ctCache: ct });
-      if (!r.ast || !r.ast.retInferred) return first;
+      if (!r.ast || !r.ast.retInferred) return plain();
       const now = r.ast.retInferred, same = [...now].every(([k, t]) => V.showType(t) === V.showType(hints.get(k) || { k: 'any' }));
       if (same) return r;
-      hints = now; last = r;
+      hints = now;
     }
-    return first;   // the answers kept changing: keep the plain result
+    return plain();   // the answers kept changing: do without
   }
   function markProven(tree) {
     (function walk(n) {
