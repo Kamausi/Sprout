@@ -1784,45 +1784,56 @@
         end(); end();
       } finally { loopNest--; }
     }
-    // Two rounds of a float loop over lists at once (see planPairs in lanes.js). The ordinary loop after it
-    // does the last one, short loops, and all of them when two lists or two places turn out to be the same.
+    // Two rounds of a float loop over lists at once (see planPairs in lanes.js). An odd one goes first, by itself: in
+    // `for i in 0..n { for j in i + 1..n` the pairs then fall on the same places for every i. If they didn't, the
+    // processor would have to wait for what it had just written. The ordinary loop after it does short loops,
+    // and all of them when two lists or two places turn out to be the same.
     function pairRounds(s, { plan, apart }, ctx, outer) {
-      const { v, h } = ctx, sd = (n, ...imm) => op(0xfd, ...uleb(n), ...imm), first = [], fixed = new Map(), vars = new Map(), bases = new Map(), at = new Map(), sums = new Map();
+      const { v, h } = ctx, sd = (n, ...imm) => op(0xfd, ...uleb(n), ...imm), first = [], fixed = new Map(), bases = new Map(), sums = new Map(), jb = newLocal(I32), skip = {};
       const before = (f) => { const was = code; code = first; f(); code = was; };      // done once, before the rounds
-      const jb = newLocal(I32), last = newLocal(I64), skip = {}, MATH = { '+': 240, '-': 241, '*': 242, '/': 243 }; let count = null;
       env.pairs = (env.pairs || 0) + 1;
       const offset = (p) => p.terms.forEach((t, i) => { if (!i && t.minus) op(0x42, 0); expr(t.e); if (i || t.minus) op(t.minus ? 0x7d : 0x7c); });   // the whole index is known to be in range, so this may wrap
       const base = (p) => { if (!bases.has(p)) { const data = nest.arrays.get(p.rec).data; if (!p.terms.length) bases.set(p, data); else { const b = newLocal(I32); bases.set(p, b); before(() => { get(data); offset(p); op(0xa7, 0x41, 3, 0x74, 0x6a); set(b); }); } } return bases.get(p); };
       const address = (p) => { get(base(p)); get(jb); op(0x6a); };
-      const steady = (e) => { const n = plan.key(e) + (tyOf(e).k === 'int' ? 'i' : ''); if (!fixed.has(n)) { const l = newLocal(V128); fixed.set(n, l); before(() => { as(e, F64); sd(20); set(l); }); } get(fixed.get(n)); };
-      const read = (p) => { if (!at.has(p)) { const l = newLocal(V128); address(p); sd(0, 3, 0); set(l); at.set(p, l); } get(at.get(p)); };
-      const value = (e) => {
-        if (plan.still(e)) { steady(e); return; }
-        switch (e.kind) {
-          case 'Ident':
-            if (e.rec !== s.rec) { get(vars.get(e.rec)); return; }
-            if (count === null) { count = newLocal(V128); get(v); op(0xb9); sd(20); sd(12, ...f64(0), ...f64(1)); sd(240); set(count); }
-            get(count); return;
-          case 'Unary': value(e.e); sd(237); return;
-          case 'Call': value(e.args[0]); if (e.callee.name !== 'float') sd(e.callee.name === 'sqrt' ? 239 : 236); return;
-          case 'Index': read(plan.place(e)); return;
+      const once = (n, type, make) => { if (!fixed.has(n)) { const l = newLocal(type); fixed.set(n, l); before(() => { make(); set(l); }); } return fixed.get(n); };
+      const sumOf = (p) => { if (!sums.has(p)) { const l = newLocal(F64); sums.set(p, l); before(() => { expr(p.node); set(l); }); } return sums.get(p); };
+      // the body, for one round or two
+      const rounds = (two) => {
+        const type = two ? V128 : F64, vars = new Map(), at = new Map(), was = code, body = []; let count = null;
+        const math = (o) => (two ? sd({ '+': 240, '-': 241, '*': 242, '/': 243 }[o]) : op({ '+': 0xa0, '-': 0xa1, '*': 0xa2, '/': 0xa3 }[o]));
+        const steady = (e) => {
+          if (!two && e.kind === 'Num') { as(e, F64); return; }
+          const n = plan.key(e) + (tyOf(e).k === 'int' ? 'i' : ''), one = once(n, F64, () => as(e, F64)); get(two ? once(n + ' twice', V128, () => { get(one); sd(20); }) : one);
+        };
+        const read = (p) => { if (!at.has(p)) { const l = newLocal(type); address(p); if (two) sd(0, 3, 0); else op(0x2b, 3, 0); set(l); at.set(p, l); } get(at.get(p)); };
+        const value = (e) => {
+          if (plan.still(e)) { steady(e); return; }
+          switch (e.kind) {
+            case 'Ident':
+              if (e.rec !== s.rec) { get(vars.get(e.rec)); return; }
+              if (count === null) { count = newLocal(type); get(v); op(0xb9); if (two) { sd(20); sd(12, ...f64(0), ...f64(1)); sd(240); } set(count); }
+              get(count); return;
+            case 'Unary': value(e.e); if (two) sd(237); else op(0x9a); return;
+            case 'Call': value(e.args[0]); if (e.callee.name === 'float') return; if (two) sd(e.callee.name === 'sqrt' ? 239 : 236); else op(MATH1[e.callee.name]); return;
+            case 'Index': read(plan.place(e)); return;
+          }
+          value(e.l); value(e.r); math(e.op);
+        };
+        code = body; get(v); op(0xa7, 0x41, 3, 0x74); set(jb);
+        for (const n of plan.body) {
+          if (n.let) { if (n.op) get(vars.get(n.let)); value(n.value); if (n.op) math(n.op); if (!vars.has(n.let)) vars.set(n.let, newLocal(type)); set(vars.get(n.let)); continue; }
+          if (n.place) {
+            if (n.op) read(n.place); value(n.value); if (n.op) math(n.op); const l = at.has(n.place) ? at.get(n.place) : newLocal(type); set(l); at.set(n.place, l);
+            address(n.place); get(l); if (two) sd(11, 3, 0); else op(0x39, 3, 0); continue;
+          }
+          const l = n.sum.rec ? sumOf(n.sum) : slot.get(n.sum).locals[0], ts = n.terms.map((t) => { value(t.e); const x = newLocal(type); set(x); return x; });
+          get(l); for (const lane of two ? [0, 1] : [0]) n.terms.forEach((t, i) => { get(ts[i]); if (two) sd(33, lane); op(t.minus ? 0xa1 : 0xa0); }); set(l);
         }
-        value(e.l); value(e.r); sd(MATH[e.op]);
+        get(v); op(0x42, two ? 2 : 1, 0x7c); set(v); code = was; return body;
       };
-      const was = code, body = []; code = body;
-      for (const n of plan.body) {
-        if (n.let) { if (n.op) get(vars.get(n.let)); value(n.value); if (n.op) sd(MATH[n.op]); if (!vars.has(n.let)) vars.set(n.let, newLocal(V128)); set(vars.get(n.let)); continue; }
-        if (n.place) {
-          if (n.op) read(n.place); value(n.value); if (n.op) sd(MATH[n.op]); const l = at.has(n.place) ? at.get(n.place) : newLocal(V128); set(l); at.set(n.place, l);
-          address(n.place); get(l); sd(11, 3, 0); continue;
-        }
-        let l; if (n.sum.rec) { l = newLocal(F64); sums.set(n.sum, l); before(() => { expr(n.sum.node); set(l); }); } else l = slot.get(n.sum).locals[0];
-        const ts = n.terms.map((t) => { value(t.e); const x = newLocal(V128); set(x); return x; });
-        get(l); for (const lane of [0, 1]) n.terms.forEach((t, i) => { get(ts[i]); sd(33, lane); op(t.minus ? 0xa1 : 0xa0); }); set(l);
-      }
-      code = was;
+      const single = rounds(false), pair = rounds(true);
       block([], skip); const toSkip = () => op(0x0d, ...uleb(depthTo(skip)));
-      get(h); op(0x42, 1, 0x7d); set(last); get(v); if (plan.least > 2) { get(h); op(0x42, plan.least - 1, 0x7d); } else get(last); op(0x59); toSkip();
+      get(v); get(h); op(0x42, plan.least - 1, 0x7d, 0x59); toSkip();
       if (apart !== null) { get(apart); op(0x45); toSkip(); }
       const start = s.iter.lo, after = (e) => start.kind === 'Bin' && start.op === '+' && start.r.kind === 'Num' && Number(start.r.value) >= 1 && plan.key(start.l) === plan.key(e);   // `for j in i + 1..n` never comes to i
       const tested = new Set();
@@ -1832,10 +1843,10 @@
         expr(a.node.idx); if (b.terms.length) { offset(b); op(0x7d); } get(v); op(0x7d); get(h); get(v); op(0x7d, 0x54); toSkip();      // how far it is from the first round's place: less than there are rounds?
       }
       for (const x of first) code.push(x);
-      op(0x03, EMPTY); labels.push(null); get(v); op(0xa7, 0x41, 3, 0x74); set(jb);
-      for (const x of body) code.push(x);
+      get(h); get(v); op(0x7d, 0xa7, 0x41, 1, 0x71, 0x04, EMPTY); labels.push(null); for (const x of single) code.push(x); end();
+      op(0x03, EMPTY); labels.push(null); for (const x of pair) code.push(x);
       if (budget) { get(budget.B); op(0x41, 1, 0x6b); set(budget.B); }
-      get(v); op(0x42, 2, 0x7c); tee(v); get(last); op(0x53); if (budget && outer) { get(budget.B); op(0x41, 0, 0x4e, 0x71); } op(0x0d, 0); end();
+      get(v); get(h); op(0x53); if (budget && outer) { get(budget.B); op(0x41, 0, 0x4e, 0x71); } op(0x0d, 0); end();
       for (const [p, l] of sums) { get(nest.arrays.get(p.rec).data); expr(p.node.idx); op(0xa7, 0x41, 3, 0x74, 0x6a); get(l); op(0x39, 3, 0); }
       backEdge(outer); end();
     }
