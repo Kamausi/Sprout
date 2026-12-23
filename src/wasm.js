@@ -69,7 +69,7 @@
   const LOG_NEED = 36, BLOCK = 3;
   // G_NEW: where the heap ended when the innermost failure context that writes memory began (0 outside one).
   // A call only ever adds memory, so whatever lies past it is new: undoing needn't put it back.
-  const G_HEAP = 0, G_D = 1, G_LOG = 2, G_FAIL = 3, G_NEW = 4, FIXED_GLOBALS = 5;   // then one for each loop that looks for a place in a list
+  const G_HEAP = 0, G_D = 1, G_LOG = 2, G_FAIL = 3, G_NEW = 4, FIXED_GLOBALS = 5, SORT_HERE = 50000;   // then one for each loop that looks for a place in a list
 
   // A call in emitted code, before functions have their final numbers: `pack` leaves out those nobody calls.
   const callTo = (fi) => -1 - fi;
@@ -269,13 +269,14 @@
     const n = list.length, base = IMPORTS.length;
     const index = new Map(list.map((f, i) => [f, base + i]));
     const H = {}; // helper functions, after the shims
-    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'top', 'guard'];
+    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'top', 'guard', 'sortrange', 'sortcount', 'sortdeal', 'sortshare', 'sortints'];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
     const env = { T, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, outlinedBase: base + 2 * n + HELPERS.length };
     const helperTypes = {
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
       unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], top: [[], [I32]], guard: [[], []],
+      sortrange: [[I32, I32, I32], []], sortcount: [[I32, I32, I32, I32, I32], []], sortdeal: [[I32, I32, I32, I32, I32], []], sortshare: [[I32, I32, I32, I32, I32, I64], []], sortints: [[I32, I32], [I32]],
     };
     const fbodies = [...list.map(f => body(f, env, { noChunk: !!opts.noChunk, noSimd: opts.simd === false })), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
     const sigs = [
@@ -1087,8 +1088,9 @@
     }
     // ---- small functions in place of their calls: V8 doesn't do this for WebAssembly by itself ----
     // The arguments go into locals, `return` jumps to the end, and a failure is the caller's own failure.
+    // A function that calls itself gets one copy of itself in place of each call, which has variables of its own.
     let placed = [];   // the functions being emitted in place, outermost first: { fn, end }
-    const canPlace = (g) => !bopts.noInline && g !== f && placed.length < 4 && !placed.some(p => p.fn === g) && smallFn(g);
+    const canPlace = (g) => !bopts.noInline && placed.length < 4 && !placed.some(p => p.fn === g) && smallFn(g);
     function inPlace(g, args) {
       const still = (a) => a.kind === 'Num' || a.kind === 'Bool' || a.kind === 'Ident' || (a.kind === 'Bin' && still(a.l) && still(a.r)) || (a.kind === 'Unary' && still(a.e)) || (a.kind === 'Field' && still(a.obj));
       const own = new Map(), quiet = args.every(still);
@@ -1098,11 +1100,13 @@
         if (quiet && at && at.locals && !oldAt.has(a) && T.tys(a.rec.type).join() === ts.join()) { own.set(pr.rec, { locals: at.locals }); return; }
         const ls = temps(ts); as(a, ts); popTo(ls); own.set(pr.rec, { locals: ls });
       });
-      const had = new Set(slot.keys()), outerNest = nest, ts = T.tys(g.sig.ret), here = { fn: g, end: {} };
+      const had = new Set(slot.keys()), mine = g === f && [...slot], outerNest = nest, ts = T.tys(g.sig.ret), here = { fn: g, end: {} };
+      if (mine) slot.clear();
       for (const [rec, sl] of own) slot.set(rec, sl);
       nest = null; placed.push(here); block(ts, here.end);
       try { if (ts.length) valueBlockBody(g.body, ts); else stmts(g.body); } finally { placed.pop(); nest = outerNest; }
       end();
+      if (mine) { slot.clear(); mine.forEach(([rec, sl]) => slot.set(rec, sl)); return; }
       for (const rec of [...slot.keys()]) if (!had.has(rec)) slot.delete(rec);
     }
     function callExpr(e, ts) {
@@ -1128,7 +1132,7 @@
           if (quick) end();
           return;
         }
-        if (n === 'sort') {   // JavaScript's own number sort, on this memory
+        if (n === 'sort') {   // long lists of ints here, if they fit in 4 bytes (sortints); the rest in JavaScript, on this memory
           const at = args[0].ty, stride = arrStride(at), a = newLocal(I32), i = newLocal(I32), end_ = newLocal(I32);
           expr(args[0]); set(a);
           get(a); op(0x28, 2, 8); tee(i); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null);   // a failure puts the old order back
@@ -1137,7 +1141,10 @@
           get(i); get(end_); op(0x4f, 0x0d, ...uleb(depthTo('logged')));
           get(i); call(stride === 1 ? H.log8 : H.log64); get(i); op(0x41, ...sleb(stride), 0x6a); set(i); op(0x0c, 0);
           end(); end(); end();
-          get(a); op(0x28, 2, 8); get(a); op(0x28, 2, 0, 0x41, { int: 0, float: 1, bool: 2 }[at.of.k]); call(IMP.sort); return;
+          const elsewhere = () => { get(a); op(0x28, 2, 8); get(a); op(0x28, 2, 0, 0x41, { int: 0, float: 1, bool: 2 }[at.of.k]); call(IMP.sort); };
+          if (at.of.k !== 'int') { elsewhere(); return; }
+          get(a); op(0x28, 2, 0, 0x41, ...sleb(SORT_HERE), 0x4f, 0x04, I32); labels.push(null); get(a); op(0x28, 2, 8); get(a); op(0x28, 2, 0); call(H.sortints); op(0x05, 0x41, 0); end();
+          op(0x45, 0x04, EMPTY); labels.push(null); elsewhere(); end(); return;
         }
         if (n === 'pop') {
           const at = args[0].ty, stride = arrStride(at);
@@ -1791,6 +1798,8 @@
     const gget = (g) => op(0x23, ...uleb(g)), gset = (g) => op(0x24, ...uleb(g));
     const i32 = (v) => op(0x41, ...sleb(v));
     const call = (fi) => op(callTo(fi));
+    // for (; p < end; p += step) body
+    const each = (p, end, step, body) => { op(0x02, EMPTY, 0x03, EMPTY); get(p); get(end); op(0x4f, 0x0d, 1); body(); if (step) { get(p); i32(step); op(0x6a); set(p); } op(0x0c, 0, 0x0b, 0x0b); };
     let locals = [];
     switch (name) {
       case 'alloc': {   // (bytes) -> address, 8-aligned; grows memory, or reruns on JavaScript when it can't
@@ -1879,6 +1888,54 @@
         i32(0); gset(G_D); i32(0); gset(G_NEW); i32(LOG0); gset(G_LOG); i32(0); gset(G_FAIL);
         [[LOG_AT, LOG0], [LOG_TO, LOG_END], [LOG_MARK, 0], [HELD_LEN, 0]].forEach(([a, v]) => { i32(0); i32(v); op(0x36, 2, a); });
         break;
+      }
+      // Long lists of ints that lie within 2^32 of each other: 4 bytes each are enough, counted from the smallest.
+      // Share them out by their top 8 bits first; then each share fits the processor's cache, and two rounds of
+      // 12 bits sort it. The long loops are functions called for a stretch at a time, because V8 runs a function
+      // slowly until its next call after it noticed that it's busy.
+      case 'sortrange':   // (from, to, where): the smallest and largest so far, at `where` and 8 further
+        locals = [I64, I64, I64]; get(2); op(0x29, 3, 0); set(3); get(2); op(0x29, 3, 8); set(4);
+        each(0, 1, 8, () => { get(0); op(0x29, 3, 0); set(5); get(5); get(3); get(5); get(3); op(0x53, 0x1b); set(3); get(5); get(4); get(5); get(4); op(0x55, 0x1b); set(4); });
+        get(2); get(3); op(0x37, 3, 0); get(2); get(4); op(0x37, 3, 8); break;
+      case 'sortcount':   // (from, to, counts, smallest, shift)
+        locals = [I32]; each(0, 1, 8, () => { get(2); get(0); op(0x28, 2, 0); get(3); op(0x6b); get(4); op(0x76); i32(2); op(0x74, 0x6a); tee(5); get(5); op(0x28, 2, 0); i32(1); op(0x6a, 0x36, 2, 0); }); break;
+      case 'sortdeal':    // (from, to, where each share goes on, smallest, shift)
+        locals = [I32, I32, I32];
+        each(0, 1, 8, () => { get(2); get(0); op(0x28, 2, 0); get(3); op(0x6b); tee(6); get(4); op(0x76); i32(2); op(0x74, 0x6a); tee(5); op(0x28, 2, 0); tee(7); get(6); op(0x36, 2, 0); get(5); get(7); i32(4); op(0x6a, 0x36, 2, 0); }); break;
+      case 'sortshare': { // (from, to, room for as many, counts, out, smallest)
+        const TOP = uleb(16384), at = (top) => { get(3); get(7); if (top) { i32(10); op(0x76); i32(16380); op(0x71); } else { i32(4095); op(0x71); i32(2); op(0x74); } op(0x6a); };
+        locals = [I32, I32, I32, I32, I32, I32];   // 6: here, 7: number, 8 and 9: places, 10: count, 11: end
+        const from = (l) => { get(l); set(6); }, num = () => { get(6); op(0x28, 2, 0); set(7); };
+        get(3); i32(0); i32(32768); op(0xfc, 11, 0);
+        from(0); each(6, 1, 4, () => { num(); at(false); tee(8); get(8); op(0x28, 2, 0); i32(1); op(0x6a, 0x36, 2, 0); at(true); tee(8); get(8); op(0x28, 2, ...TOP); i32(1); op(0x6a, 0x36, 2, ...TOP); });
+        get(2); set(8); get(4); set(9); get(3); i32(16384); op(0x6a); set(11);
+        from(3); each(6, 11, 4, () => { get(6); op(0x28, 2, 0); set(10); get(6); get(8); op(0x36, 2, 0); get(8); get(10); i32(2); op(0x74, 0x6a); set(8);
+          get(6); op(0x28, 2, ...TOP); set(10); get(6); get(9); op(0x36, 2, ...TOP); get(9); get(10); i32(3); op(0x74, 0x6a); set(9); });
+        from(0); each(6, 1, 4, () => { num(); at(false); tee(8); op(0x28, 2, 0); tee(9); get(7); op(0x36, 2, 0); get(8); get(9); i32(4); op(0x6a, 0x36, 2, 0); });
+        get(2); get(1); get(0); op(0x6b, 0x6a); set(11);
+        from(2); each(6, 11, 4, () => { num(); at(true); tee(8); op(0x28, 2, ...TOP); tee(9); get(5); get(7); op(0xad, 0x7c, 0x37, 3, 0); get(8); get(9); i32(8); op(0x6a, 0x36, 2, ...TOP); });
+        break;
+      }
+      case 'sortints': {  // (data, count) -> 1 if it sorted them, 0 if they lie too far apart
+        locals = [I32, I32, I32, I32, I32, I32, I32, I32, I32, I64];   // 2: end, 3: here, 4: stop, 5: room, 6: shift, 7: old heap, 8: numbers, 9: most in a share, 10: out, 11: smallest
+        const lo = () => { get(11); op(0xa7); }, stretch = (more) => { get(0); set(3); each(3, 2, 0, () => { get(3); i32(131072); op(0x6a); tee(4); get(2); get(4); get(2); op(0x49, 0x1b); set(4); get(3); get(4); more(); get(4); set(3); }); };
+        const COUNTS = 16, GOES = COUNTS + 1024, DIGITS = GOES + 1024, NUMBERS = DIGITS + 32768, plus = (n) => { get(5); i32(n); op(0x6a); };
+        get(0); get(1); i32(3); op(0x74, 0x6a); set(2); gget(G_HEAP); set(7);
+        get(1); i32(2); op(0x74); i32(NUMBERS); op(0x6a); call(H.alloc); set(5);
+        get(5); get(0); op(0x29, 3, 0, 0x37, 3, 0); get(5); get(0); op(0x29, 3, 0, 0x37, 3, 8);
+        stretch(() => { get(5); call(H.sortrange); });
+        get(5); op(0x29, 3, 0); set(11); get(5); op(0x29, 3, 8); get(11); op(0x7d); op(0x42, ...sleb64(2 ** 32), 0x5a, 0x04, EMPTY); get(7); gset(G_HEAP); i32(0); op(0x0f, 0x0b);
+        i32(24); get(5); op(0x29, 3, 8); get(11); op(0x7d, 0xa7, 0x67, 0x6b); tee(6); i32(0); get(6); i32(0); op(0x4a, 0x1b); set(6);   // so that shifting leaves 8 bits
+        plus(COUNTS); i32(0); i32(1024); op(0xfc, 11, 0);
+        stretch(() => { plus(COUNTS); lo(); get(6); call(H.sortcount); });
+        plus(NUMBERS); set(8); i32(0); set(9); plus(COUNTS); set(3); plus(GOES); set(4);
+        each(3, 4, 4, () => { get(3); get(8); op(0x36, 2, ...uleb(1024)); get(3); op(0x28, 2, 0); tee(10); get(9); get(10); get(9); op(0x4b, 0x1b); set(9); get(8); get(10); i32(2); op(0x74, 0x6a); set(8); });
+        get(9); i32(2); op(0x74); call(H.alloc); set(9);
+        stretch(() => { plus(GOES); lo(); get(6); call(H.sortdeal); });
+        plus(NUMBERS); set(8); get(0); set(10); plus(GOES); set(3); plus(DIGITS); set(4);   // each share now ends where it would go on
+        each(3, 4, 4, () => { get(3); op(0x28, 2, 0); get(8); op(0x47, 0x04, EMPTY); get(8); get(3); op(0x28, 2, 0); get(9); plus(DIGITS); get(10); get(11); call(H.sortshare);
+          get(10); get(3); op(0x28, 2, 0); get(8); op(0x6b); i32(1); op(0x74, 0x6a); set(10); get(3); op(0x28, 2, 0); set(8); op(0x0b); });
+        get(7); gset(G_HEAP); i32(1); break;
       }
       case 'top': gget(G_HEAP); break;            // where the heap ends now
       case 'guard': i32(1); gset(G_D); gget(G_HEAP); gset(G_NEW); break;     // after `enter`: record writes, so JavaScript can undo a call that fails
@@ -2132,28 +2189,7 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
   // Sorting numbers without comparing them: 11 bits at a time from the lowest, into a copy and back,
   // skipping digits that are the same in every number. Numbers here are pairs of 32-bit halves, starting at I[at].
   zeros: (at, n) => { let r = 0; const I = $wa.I; for (let q = at, e = at + 2 * n; q < e; q += 2) { const h = I[q + 1], u = h & 0x7fffffff; if (h < 0 && u === 0 && I[q] === 0) r |= 1; else if (u > 0x7ff00000 || (u === 0x7ff00000 && I[q] !== 0)) r |= 2; } return r; },   // 1: has -0.0, 2: has NaN
-  // Long lists of ints that lie within 2^32 of each other: 4 bytes each are enough, counted from the smallest.
-  // Share them out by their top 8 bits first; then each share fits the processor's cache, and two rounds of 12 bits sort it.
-  narrow: (at, n) => {
-    const I = $wa.I, e = at + 2 * n; let lo = Infinity, hi = -Infinity;
-    for (let q = at; q < e; q += 2) { const v = I[q + 1] * 4294967296 + (I[q] >>> 0); if (v < lo) lo = v; if (v > hi) hi = v; }
-    if (hi - lo > 4294967295 || lo < -9007199254740991 || hi > 9007199254740991) return false;
-    const h = Math.floor(lo / 4294967296), l = lo - h * 4294967296, s = Math.max(0, 24 - Math.clz32(hi - lo)), k = new Int32Array(257), f = new Int32Array(n);
-    for (let q = at; q < e; q += 2) k[(I[q] - l >>> s) + 1]++;
-    let big = 0; for (let x = 0; x < 256; x++) { if (k[x + 1] > big) big = k[x + 1]; k[x + 1] += k[x]; }
-    const g = k.slice(), t = new Int32Array(big), c = new Int32Array(8192);
-    for (let q = at; q < e; q += 2) { const v = I[q] - l; f[g[v >>> s]++] = v; }
-    for (let x = 0; x < 256; x++) if (k[x + 1] > k[x]) $wa.share(I, at, f, t, k[x], k[x + 1], c, l, h);
-    return true;
-  },
-  share: (I, at, f, t, a, e, c, l, h) => {
-    c.fill(0); for (let i = a; i < e; i++) { const v = f[i]; c[v & 4095]++; c[4096 + (v >>> 12 & 4095)]++; }
-    let u = 0, w = at + 2 * a; for (let x = 0; x < 4096; x++) { let m = c[x]; c[x] = u; u += m; m = c[4096 + x]; c[4096 + x] = w; w += 2 * m; }
-    for (let i = a; i < e; i++) { const v = f[i]; t[c[v & 4095]++] = v; }
-    const n = e - a; for (let i = 0; i < n; i++) { const v = t[i], y = 4096 + (v >>> 12 & 4095), o = c[y], z = v + l | 0; c[y] = o + 2; I[o] = z; I[o + 1] = (z >>> 0) < l ? h + 1 : h; }
-  },
   radix: (at, n, fl) => {
-    if (!fl && n >= 50000 && $wa.narrow(at, n)) return;
     const c = new Int32Array(6 * 2048), e = at + 2 * n, I = $wa.I;
     for (let q = at; q < e; q += 2) {
       let l = I[q], h = I[q + 1]; if (fl && h < 0) { l = ~l; h = ~h; } else h ^= 0x80000000;   // so that negative ones come first

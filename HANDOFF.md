@@ -2,7 +2,7 @@
 
 Written 23 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 254 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 258 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -29,6 +29,8 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
   - *Small inner loops over lists* get a copy without vectors for under 16 rounds (`smallNest`). LLVM's vectors read back what had just been written one number at a time, and the processor makes that wait: nbody lost 15-20% to it.
   - *Short strings* come from a list of free blocks, their hash takes eight bytes at a time, and `str(0)` to `str(255)` are made once.
   - Blocks of 4 MB and up ask the system for big pages.
+- **In the browser, `sort` and `fib` now beat Blood** (71 ms against 83, 8 against 15). Long lists of ints are sorted inside WebAssembly (`sortints` in `src/wasm.js`), and a short function that calls itself gets one copy of itself in place of each call (`inPlace`, `examples/self_calls.sp`). `docs/benchmarks.md` was last run in full before these two, so its WebAssembly column for `fib` and `sort` is too slow; the Blood table is newer.
+- Fixed: `if let u = f(x)` where `f` gives nothing crashed the native build.
 - **Built web files hold only what the program uses** (`src/shrink.js`, `pack` in `src/wasm.js`): the smallest `--web` module went from 15.4 to 1.8 KB zipped, a small page from 11 to 5.5, the town module from 211 to 162. The compiled part is written as characters, not base64, which zips up to a fifth smaller and makes the file itself up to 15% bigger.
 - **Fixed: a failed call into a `--web` build or `Sprout.open` left its changes to a map behind.** `tests/shrink.js` checks it.
 - **Web pages written in Sprout** (`std/checked/page.sp`, `src/page.js`, [docs/pages.md](docs/pages.md)): `while page.next() { ... }` describes the page each turn, and only what differs is changed. `sprout build app.sp --page` makes one HTML file. The playground shows it live as you type, in a sandboxed frame (`preview` in `V.webPage`). It covers elements, inputs, keys, fetching and 2D drawing. `tests/page.js` runs 35 checks in Chromium. Not there yet: a preview in the playground, WebGPU, sound, storage, addresses within a page, and pages in more than one `.sp` file haven't been tried.
@@ -91,7 +93,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Next, in order
 
-0. **The web column against Blood:** Sprout is behind on `words` (190 ms against 155), `sort` (110 against 73, though only about 80 once it's warm: the sort is JavaScript working on WebAssembly's memory, so writing it in WebAssembly is the next thing to try), and slightly on `fib` and `nbody`.
+0. **The web column against Blood:** still behind on `words` (221 ms against 166 in the last run) and `nbody` (about 10%). Measured, so don't try again: remembering joined strings, or boxed map values, gains nothing in JavaScript, where one `Map` lookup costs 25 ns at best; hand-written C with text and maps in WebAssembly's memory was only about 10% faster than Blood; `%` by a constant is already fast in V8; keeping `vx[i]` in a register gains about 4% on `nbody`.
 0. **More of the page library:** storage, then WebGPU. After that: a debugger, and the package commands.
 0. **Where Blood is ahead:** lists of strings can't be in a `--web` build at all, and sorting on the web. Its property tests with shrinking are worth having too.
 1. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.

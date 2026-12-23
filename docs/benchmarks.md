@@ -105,24 +105,24 @@ for lessons. Shell and PowerShell start other programs, so they would measure th
 ### Blood
 
 [Blood](https://github.com/anomalyco/blood) (0.0.19) is a new compiled language that also makes WebAssembly. These were timed
-together, taking turns (7 rounds, the best of each, all answers right), so compare within this table only. *Tuned* is Blood built
+together, taking turns (9 rounds, the best of each, all answers right), so compare within this table only. *Tuned* is Blood built
 for this processor with `--opt 3 --lto full`; Sprout and C are always built for it. The web columns run in Node:
 the best call, then the first call.
 
 | program | Sprout | Blood | Blood, tuned | C | Sprout, web | Blood, web |
 |---|---:|---:|---:|---:|---:|---:|
-| fib | **6** | 11 | 11 | 8 | 16 (17) | **14** (16) |
-| sieve | **114** | 127 | **120** | 124 | **101** (151) | 127 (226) |
-| mandelbrot | **44** | 133 | 133 | 137 | **114** (114) | 138 (191) |
-| nbody | **112** | 139 | 129 | 131 | **116** (118) | **111** (184) |
-| quicksort | **257** | 324 | 332 | 276 | **302** (327) | **313** (381) |
-| sort | **54** | 77 | 72 | 458 | 110 (129) | **73** (111) |
-| words | **89** | 105 | 96 | 124 | 190 (200) | **155** (166) |
+| fib | **7** | 11 | 11 | 8 | **8** (10) | 15 (15) |
+| sieve | **112** | 133 | 132 | 141 | **110** (160) | 124 (240) |
+| mandelbrot | **50** | 146 | 144 | 138 | **124** (125) | **130** (199) |
+| nbody | **130** | 148 | 153 | 136 | 170 (182) | **140** (233) |
+| quicksort | **280** | 310 | 351 | 301 | **294** (330) | 359 (414) |
+| sort | **65** | 86 | 83 | 499 | **71** (90) | 83 (120) |
+| words | **103** | 110 | 122 | 187 | 221 (238) | **166** (178) |
 
 Bold: the fastest of the two languages, or within 5% of it. `words` in Sprout's web column is partly JavaScript: lists of strings
 don't stay in WebAssembly yet.
 
-**Size.** The smallest web program, fib, is 1.8 KB of Sprout after gzip and 1.3 KB of Blood. Sprout's file holds the JavaScript that loads it and checks
+**Size.** The smallest web program, fib, is 1.9 KB of Sprout after gzip and 1.3 KB of Blood. Sprout's file holds the JavaScript that loads it and checks
 what it's given; Blood's is WebAssembly alone, and needs some JavaScript to load it. Native `words`: Sprout 103 KB, Blood 139, C 16.
 
 **Bugs.** Blood's compiler accepts all four of the bugs below. When run, it stops the overflow, the bad index and the

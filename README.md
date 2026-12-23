@@ -104,7 +104,7 @@ each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/
   beaten by more than 5% only by Fortran on fib (5 ms against 6). As WebAssembly it's behind compiled
   languages on several programs; [the page](docs/benchmarks.md) lists each one.
 - **Against Blood**, a new language with the same aims: natively Sprout is ahead on all seven. On the web Sprout is ahead
-  on sieve and mandelbrot and slightly on quicksort; Blood is ahead on sort and words, and slightly on fib and nbody.
+  on five, and Blood on words and nbody.
   The smallest web program is 1.8 KB zipped in Sprout, loader included, and 1.3 KB in Blood without one.
 - **Bugs:** out-of-bounds indexing and division by zero don't compile until the code says what
   happens. Overflow and a never-ending loop get a counterexample from the prover, and without

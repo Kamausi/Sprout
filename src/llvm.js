@@ -232,6 +232,7 @@
     const rawCall = (rt, fn, args) => { if (rt === 'void') { emit(`call void ${fn}(${args})`); return null; } const r = t(); emit(`${r} = call ${rt} ${fn}(${args})`); return r; };
 
     const slot = (rec, type) => {
+      if (type === 'void') no(`'${rec.name || 'this'}' holds nothing, which isn't native yet`, rec);
       if (rec.global) {
         const g = nameOf(rec, '@g.');
         if (!rec.llvmGlobal) { rec.llvmGlobal = true; globals.push(`${g} = internal global ${type} ${zero(type)}`); if (cnt(rec.type)) countedGlobals.push({ s: g, c: cc(rec.type), rec }); }
@@ -1048,7 +1049,8 @@
         region(failL, e.cond, () => {
           const x = expr(e.cond);
           if (e.bind) {
-            const bt = ty(e.rec.type, e); const xc = cp(e.cond, x); e.rec.arenaLevel = F.arenas.length;
+            const bt = ty(e.rec.type, e); if (bt === 'void') { regionOk(failL); emit(`br label %${thenL}`); return; }   // it only matters that it didn't fail
+            const xc = cp(e.cond, x); e.rec.arenaLevel = F.arenas.length;
             if (cnt(e.rec.type)) setSlot(slot(e.rec, bt), xc, e.rec.type, false); else emit(`store ${bt} ${conv(xc.v, xc.t, bt, e)}, ptr ${slot(e.rec, bt)}`);
             regionOk(failL); emit(`br label %${thenL}`); }
           else { regionOk(failL); emit(`br i1 ${x.v}, label %${thenL}, label %${elseL}`); }
