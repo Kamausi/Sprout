@@ -6,7 +6,7 @@
 'use strict';
 const fs = require('fs'), path = require('path'), real = fs.readFileSync;
 const swaps = [['INLINE_ROUNDS = 1 << 14, CHUNK_ROUNDS = 1 << 16', process.env.ANY ? 'INLINE_ROUNDS = 1, CHUNK_ROUNDS = 2' : 'INLINE_ROUNDS = 3, CHUNK_ROUNDS = 5'],
-  ['WARM_BYTES = 6e6', 'WARM_BYTES = 3e3'], ['< 4096)) return null', '< 1)) return null'], ["size > 60 ? 'any' : null", "'any'"],
+  ['WARM_BYTES = 6e6', 'WARM_BYTES = 3e3'], ['< 4096)) return null', '< 1)) return null'], ["size > 60 ? 'any' : null", "'any'"], ['SPLIT_ROUNDS = 256', 'SPLIT_ROUNDS = 1'],
   ...(process.env.ANY ? [["s.kind === 'For' || climb(s) ? 'ahead' :", '']] : [])];
 let used = false;
 fs.readFileSync = (p, ...a) => {

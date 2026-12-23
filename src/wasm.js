@@ -303,7 +303,7 @@
     const n = list.length, base = IMPORTS.length;
     const index = new Map(list.map((f, i) => [f, base + i]));
     const H = {}; // helper functions, after the shims
-    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'top', 'guard', 'sortrange', 'sortcount', 'sortdeal', 'sortshare', 'sortints', ...Object.keys(V.wasmText.TYPES)];
+    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'hold', 'top', 'guard', 'sortrange', 'sortcount', 'sortdeal', 'sortshare', 'sortints', ...Object.keys(V.wasmText.TYPES)];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
     const texts = new Map(); let textEnd = HEAP0;   // the text in the program -> where it lies
@@ -311,7 +311,7 @@
     const env = { TOf, anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, outlinedBase: base + 2 * n + HELPERS.length };
     const helperTypes = {
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
-      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], top: [[], [I32]], guard: [[], []],
+      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], hold: [[I32, I32], [I32]], top: [[], [I32]], guard: [[], []],
       ...V.wasmText.TYPES,
       sortrange: [[I32, I32, I32], []], sortcount: [[I32, I32, I32, I32, I32], []], sortdeal: [[I32, I32, I32, I32, I32], []], sortshare: [[I32, I32, I32, I32, I32, I64], []], sortints: [[I32, I32], [I32]],
     };
@@ -1493,6 +1493,8 @@
         case 'Break': leaveKeep(1); leave(...loopCtx[loopCtx.length - 1]); op(0x0c, ...uleb(depthTo('brk'))); return;
         case 'Continue': leave(...loopCtx[loopCtx.length - 1]); op(0x0c, ...uleb(depthTo('cont'))); return;
         case 'While': case 'For': {
+          const split = s.kind === 'While' && ahead !== s && !bopts.noSimd && hasSimd() && V.planSplit(s);
+          if (split) { splitAhead(split); const had = ahead; ahead = s; try { stmt(s); } finally { ahead = had; } return; }
           if (checkedOnce(s)) return;
           const ctx = loopInit(s);
           const how = bopts.noChunk || outl ? null : budget ? mayBeLong(s) : 'any';
@@ -1715,9 +1717,30 @@
         get(was); op(0x41, ...sleb(V.SCAN_MIXED)); get(n); op(0x42, N, 0x54, 0x1b); note(() => { get(n); op(0xa7, 0x41, N - 1, 0x71); });
       };
     }
+    // Quicksort's inner loop, 64 places at a time (see planSplit in lanes.js). Before the loop as written, which does the rest.
+    let ahead = null;                // the loop it has been done for
+    function splitAhead({ i, j, obj, ty, left, right, by, early, limits }) {
+      const vi = recSlot(i).locals[0], vj = recSlot(j).locals[0], type = T.tys(ty)[0], hd = nest && nest.arrays.get(obj.rec), skip = {}, again = {};
+      const a = newLocal(I32), data = newLocal(I32), len = newLocal(I64), lo = newLocal(I64), hi = newLocal(I64), p = newLocal(type), x = newLocal(I32), y = newLocal(I32), u = newLocal(I32), v = newLocal(I32);
+      const out = () => op(0x0d, ...uleb(depthTo(skip)));
+      block([], skip);
+      get(vi); if (early) op(0x42, 1, 0x7c); set(lo); get(vj); if (early) op(0x42, 1, 0x7d); set(hi);
+      expr(obj); set(a); if (hd) { get(hd.data); set(data); get(hd.len); } else { get(a); op(0x28, 2, 8); set(data); get(a); op(0x28, 2, 0, 0xad); } set(len);
+      get(lo); get(len); op(0x5a); out(); get(hi); get(len); op(0x5a); out(); get(hi); get(lo); op(0x7d, 0x42, V.SPLIT_LEAST - 1, 0x53); out();
+      for (const { e, last, up } of limits) { get(up ? hi : lo); if (last) op(0x42, 1, up ? 0x7d : 0x7c); expr(e); op(up ? 0x55 : 0x53); out(); }
+      get(data); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(a); get(hi); get(lo); op(0x7d, 0xa7); call(H.hold); op(0x45); out(); end();       // writes that may have to be undone
+      const at = (l) => { get(data); get(l); op(0xa7, 0x41, 3, 0x74, 0x6a); };
+      at(lo); set(x); at(hi); set(y); expr(by); set(p);
+      op(0x03, EMPTY); labels.push(again);          // a stretch at a time, so that V8 can go over to its quick version of the function
+      get(x); get(y); get(p); op(0x41, ...sleb(SPLIT_ROUNDS)); op(callTo(splitter(type, left, right, env, typeOf))); set(v); set(u);
+      get(u); get(x); op(0x47); get(v); get(y); op(0x47, 0x72); get(u); set(x); get(v); tee(y); get(u); op(0x6b, 0x41, 8 * (V.SPLIT_LEAST - 1), 0x4e, 0x71, 0x0d, ...uleb(depthTo(again))); end();
+      const back = (l, n) => { get(l); get(data); op(0x6b, 0x41, 3, 0x75, 0xac); if (early) op(0x42, 1, n); };
+      back(x, 0x7d); set(vi); back(y, 0x7c); set(vj);
+      end();
+    }
     function loopPart(s, ctx, outer) {   // outer: a chunk may end between its rounds
         if (s.kind === 'While') {
-          const scan = V.planScan(s); if (scan) block([], 'scanned');
+          const scan = !ahead && V.planScan(s); if (scan) block([], 'scanned');        // (few places are left after splitAhead)
           const after = scan && scanAhead(scan);
           if (givesBack(s)) {
             block([], 'brk'); op(0x03, EMPTY); labels.push(null); const back = roundBack(), no = {}, whole = {};
@@ -2137,6 +2160,76 @@
     return [...vec(locals.map(t => [1, t])), ...code, 0x0b];
   }
 
+  // (address of a[i], address of a[j], p, how many rounds of blocks) -> the two addresses then: the function behind splitAhead.
+  // At least SPLIT_LEAST places from i to j. When neither search would stop on its side it gives back what it got.
+  // Made once for each kind of number and pair of comparisons.
+  const SPLIT_ROUNDS = 256;
+  function splitter(type, left, right, env, typeOf) {
+    const key = type + left + right, made = env.splitters || (env.splitters = new Map()), had = made.get(key);
+    if (had && env.outlined[had.index - env.outlinedBase] === had) return had.index;
+    const c = [], locals = [], labels = [], op = (...b) => { for (const x of b) c.push(x); }, local = (t) => { locals.push(t); return 3 + locals.length; };
+    const get = (...l) => l.forEach((x) => op(0x20, ...uleb(x))), set = (l) => op(0x21, ...uleb(l)), tee = (l) => op(0x22, ...uleb(l)), i32 = (n) => op(0x41, ...sleb(n)), i64 = (n) => op(0x42, ...sleb64(n)), sd = (n, ...imm) => op(0xfd, ...uleb(n), ...imm);
+    const open = (kind, f) => { const l = {}; op(kind, EMPTY); labels.push(l); f(l); labels.pop(); op(0x0b); }, block = (f) => open(0x02, f), loop = (f) => open(0x03, f), iff = (f) => open(0x04, f);
+    const to = (l) => op(0x0c, labels.length - 1 - labels.lastIndexOf(l)), toIf = (l) => op(0x0d, labels.length - 1 - labels.lastIndexOf(l));
+    const I = 0, J = 1, p = 2, rounds = 3, i = local(I32), j = local(I32), l0 = local(I32), r0 = local(I32), m = local(I32), k = local(I32), u = local(I32), v = local(I32), e = local(I32), bl = local(I64), br = local(I64), h = local(I64), x = local(I64), P = local(V128), at = [0, 1, 2, 3].map(() => local(V128));
+    const VC = type === F64 ? { '<': 73, '>': 74, '<=': 75, '>=': 76 } : { '<': 216, '>': 217, '<=': 218, '>=': 219 };
+    const EVEN = [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27];
+    // one bit for each of 8 places that lets the search go on, from four vectors
+    const eight = (vec, o) => { for (const a of [0, 2]) { vec(a); get(P); sd(VC[o]); vec(a + 1); get(P); sd(VC[o]); sd(13, ...EVEN); } sd(133); sd(132); op(0xad); };
+    const load = (l) => (n) => { get(l); sd(0, 3, ...uleb(16 * n)); };
+    const stops = (from, o, out) => {            // one bit for each of the 64 places at `from` that stops it
+      i64(0); set(out); get(from); i32(448); op(0x6a); set(k);
+      loop((l) => { get(out); i64(8); op(0x86); eight(load(k), o); op(0x84); set(out); get(k); i32(64); op(0x6b); tee(k); get(from); op(0x4f); toIf(l); });
+      get(out); i64(-1); op(0x85); set(out);
+    };
+    const first = (b, base) => { get(base, b); op(0x7a, 0xa7); i32(3); op(0x74, 0x6a); };                        // where the first bit's place is (just past the 64 if there's none)
+    const last = (b, base) => { get(base); i64(63); get(b); op(0x79, 0x7d); tee(h); op(0xa7); i32(3); op(0x74, 0x6a); };  // ... the last one's (just before them)
+    const swap = () => {
+      get(u); op(0x29, 3, 0); set(x); get(u, v); op(0x29, 3, 0, 0x37, 3, 0); get(v, x); op(0x37, 3, 0);
+      get(bl, bl); i64(1); op(0x7d, 0x83); set(bl); get(br); i64(1); get(h); op(0x86, 0x85); set(br);
+    };
+    const size = () => { get(j, i); op(0x6b); i32(8); op(0x6a); };       // bytes that haven't been looked at
+    const pick = (b, yes, no) => { yes(); no(); get(b); i64(0); op(0x52, 0x1b); };
+    const ends = () => { pick(bl, () => first(bl, l0), () => get(i)); pick(br, () => last(br, r0), () => get(j)); };
+    const leave = (b, l) => {                    // no more blocks for this side: fewer than 64 places are left, and the other side has run out too or there are none
+      get(m); i32(512); op(0x48); get(b); op(0x50); get(m); op(0x45, 0x72, 0x71); toIf(l);
+    };
+    const some = () => { get(m); i32(512); get(m); i32(512); op(0x48, 0x1b); set(e); };       // e: what this side takes, at most 64 places
+    const spare = () => { i64(64); get(e); i32(3); op(0x76, 0xad, 0x7d); };
+    get(p); sd(type === F64 ? 20 : 18); set(P); get(I); set(i); get(J); set(j);
+    get(J, I); op(0x6b); i32(504); op(0x4a); iff(() => block((small) => loop((big) => {
+      // Blocks of 64 from both ends, or what's left of the middle for the side that has run out. (Those reads reach
+      // back into places the other side has looked at already, and leave them out.)
+      size(); tee(m); i32(512); op(0x4e); iff(() => { get(rounds); op(0x45); iff(() => { ends(); op(0x0f); }); get(rounds); i32(1); op(0x6b); set(rounds); });
+      get(bl); op(0x50); iff(() => { leave(br, small); some(); get(i); set(l0); stops(l0, left, bl); get(bl); i64(-1); spare(); op(0x88, 0x83); set(bl); get(i, e); op(0x6a); set(i); size(); set(m); });
+      get(br); op(0x50); iff(() => { leave(bl, small); some(); get(j); i32(504); op(0x6b); set(r0); stops(r0, right, br); get(br); i64(-1); spare(); op(0x86, 0x83); set(br); get(j, e); op(0x6b); set(j); });
+      loop((pair) => { get(bl); op(0x50); get(br); op(0x50, 0x72); toIf(big); first(bl, l0); set(u); last(br, r0); set(v); swap(); to(pair); });
+    })));
+    // At most 64 are left that could still stop a search: look at them from both sides.
+    ends(); set(j); set(i); size(); set(m);
+    get(i); set(l0); get(m); i32(64); op(0x48); iff(() => { get(i); get(J); i32(56); op(0x6b); tee(l0); get(i, l0); op(0x49, 0x1b); set(l0); });
+    get(m); i32(64); op(0x6b); tee(e); i32(0); get(e); i32(0); op(0x4a, 0x1b); set(e);
+    i64(0); set(bl); i64(0); set(br); i32(0); set(k);
+    loop((more) => {
+      get(l0, k); op(0x6a); set(u); at.forEach((l, n) => { load(u)(n); set(l); });
+      for (const [b, o] of [[bl, left], [br, right]]) { get(b); eight((n) => get(at[n]), o); get(k); i32(3); op(0x76, 0xad, 0x86, 0x84); set(b); }
+      get(k, e); op(0x49); iff(() => { get(k); i32(64); op(0x6a); tee(k); get(e, k, e); op(0x49, 0x1b); set(k); to(more); });
+    });
+    const inside = () => { get(m); op(0x45); iff(() => { i64(0); set(x); }); get(m); iff(() => { i64(-1); i64(64); get(m); i32(3); op(0x76, 0xad, 0x7d, 0x88); get(i, l0); op(0x6b); i32(3); op(0x76, 0xad, 0x86); set(x); }); };
+    inside(); for (const b of [bl, br]) { get(b); i64(-1); op(0x85); get(x); op(0x83); set(b); }
+    loop((look) => {
+      first(bl, l0); set(u); last(br, l0); set(v);
+      get(bl); i64(0); op(0x52); get(br); i64(0); op(0x52, 0x71); get(u, v); op(0x49, 0x71);
+      iff(() => { swap(); get(u); i32(8); op(0x6a); set(i); get(v); i32(8); op(0x6b); set(j); to(look); });
+    });
+    // Where both searches would stop now. A place one of them has passed stops the other, and so does one that was swapped.
+    get(bl); i64(0); op(0x52); get(j, J); op(0x49, 0x72); get(br); i64(0); op(0x52); get(i, I); op(0x4b, 0x72, 0x71);
+    iff(() => { get(j); i32(8); op(0x6a); tee(k); get(u, k, u); op(0x49, 0x1b); get(i); i32(8); op(0x6b); tee(k); get(v, k, v); op(0x4b, 0x1b, 0x0f); });
+    get(I, J);
+    const o = { index: env.outlinedBase + env.outlined.length, type: typeOf([I32, I32, type, I32], [I32, I32]), bytes: [...vec(locals.map((t) => [1, t])), ...c, 0x0b] };
+    env.outlined.push(o); made.set(key, o); return o.index;
+  }
+
   // Runtime helpers, written as wasm. Locals: params first.
   function helper(name, env) {
     const { H } = env;
@@ -2201,7 +2294,7 @@
         gget(G_LOG); i32(16); op(0x6a); gset(G_LOG);
         break;
       }
-      case 'logall': {  // (header, stride): remember a whole array, as one block
+      case 'logall': {  // (header, stride): remember a whole array, as one block. Writes to it then need no log.
         locals = [I32, I32, I32];   // 2: data, 3: bytes, 4: bytes rounded up to whole entries
         get(0); op(0x28, 2, 8); set(2); get(0); op(0x28, 2, 0); get(1); op(0x6c); tee(3); op(0x45, 0x04, EMPTY, 0x0f, 0x0b);
         get(3); i32(15); op(0x6a); i32(-16); op(0x71); set(4);
@@ -2209,8 +2302,15 @@
         i32(0); get(4); i32(32); op(0x6a); op(0x36, 2, LOG_NEED); gget(G_LOG); call(IMP.full); gset(G_LOG); lost(); op(0x0b);
         const mark = () => { gget(G_LOG); get(2); op(0x36, 2, 0); gget(G_LOG); i32(BLOCK); op(0x36, 2, 4); gget(G_LOG); get(3); op(0x36, 2, 8); gget(G_LOG); i32(16); op(0x6a); gset(G_LOG); };
         mark(); gget(G_LOG); get(2); get(3); op(0xfc, 10, 0, 0); gget(G_LOG); get(4); op(0x6a); gset(G_LOG); mark();
+        i32(0); get(2); op(0x36, 2, HELD); i32(0); get(3); op(0x36, 2, HELD_LEN);
         break;
       }
+      case 'hold':      // (header of a list of ints or floats, how many are about to change) -> can they be written without a log? If they're a good part of it, remembers all of it first
+        locals = [I32, I32, I32];   // 2: data, 3: bytes, 4: how far into the stretch that's been recorded
+        get(0); op(0x28, 2, 8); tee(2); gget(G_NEW); op(0x4f, 0x04, EMPTY); i32(1); op(0x0f, 0x0b);
+        get(0); op(0x28, 2, 0); i32(3); op(0x74); set(3); get(2); i32(0); op(0x28, 2, HELD, 0x6b); tee(4); i32(0); op(0x28, 2, HELD_LEN, 0x4d); get(3); i32(0); op(0x28, 2, HELD_LEN); get(4); op(0x6b, 0x4d, 0x71, 0x04, EMPTY); i32(1); op(0x0f, 0x0b);
+        get(1); i32(5); op(0x74); get(3); op(0x49); get(3); i32(2 ** 25); op(0x4b, 0x72, 0x04, EMPTY); i32(0); op(0x0f, 0x0b);
+        get(0); i32(8); call(H.logall); i32(1); break;
       case 'unwind': {  // (mark, counted from the log's start): undo logged writes back to it
         locals = [I32, I32, I32];
         get(0); i32(0); op(0x28, 2, LOG_AT, 0x6a); set(0);

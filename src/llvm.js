@@ -1308,7 +1308,77 @@
       };
     }
 
+    // Quicksort's inner loop, 64 places at a time (see planSplit). Before the loop as written, which does the rest.
+    function splitAhead({ i, j, obj, ty: et, left, right, by, early, limits }) {
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, pi = slot(i, 'i64'), pj = slot(j, 'i64'), type = ty(et, obj), may = L('split.may'), undo = L('split.undo'), keep = L('split.keep'), go = L('split.go'), done = L('split.end');
+      const arr = expr(obj).v, len = alen(arr), p = expr(by).v, a = ins(`load i64, ptr ${pi}`), b = ins(`load i64, ptr ${pj}`), lo = early ? ins(`add i64 ${a}, 1`) : a, hi = early ? ins(`sub i64 ${b}, 1`) : b;
+      let ok = ins(`icmp ult i64 ${lo}, ${len}`); const and = (c) => { ok = ins(`and i1 ${ok}, ${c}`); };
+      and(ins(`icmp ult i64 ${hi}, ${len}`)); and(ins(`icmp sge i64 ${ins(`sub i64 ${hi}, ${lo}`)}, ${V.SPLIT_LEAST - 1}`));
+      for (const { e, last, up } of limits) and(ins(`icmp ${up ? 'sle' : 'sge'} i64 ${last ? ins(up ? `sub i64 ${hi}, 1` : `add i64 ${lo}, 1`) : up ? hi : lo}, ${expr(e).v}`));
+      emit(`br i1 ${ok}, label %${may}, label %${done}`); label(may);
+      // writes that may have to be undone: remember the whole list first, if this is a good part of it
+      const inside = ins(`icmp ne i64 ${ins('load i64, ptr @sprout_tx_depth')}, 0`), older = ins(`icmp slt i64 ${field(arr, '%VAF', 5, 'i64')}, ${ins('load i64, ptr @sprout_tx_inner')}`);
+      emit(`br i1 ${ins(`and i1 ${inside}, ${older}`)}, label %${undo}, label %${go}, !prof !910`); label(undo);
+      emit(`br i1 ${ins(`icmp sge i64 ${ins(`shl i64 ${ins(`sub i64 ${hi}, ${lo}`)}, 2`)}, ${len}`)}, label %${keep}, label %${done}`); label(keep);
+      call('void', '@sprout_arr_whole', `ptr ${arr}`); emit(`br label %${go}`); label(go);
+      const r = ins(`call { i64, i64 } ${splitter(type, left, right)}(ptr ${adata(arr)}, i64 ${lo}, i64 ${hi}, ${type} ${p})`), x = ins(`extractvalue { i64, i64 } ${r}, 0`), y = ins(`extractvalue { i64, i64 } ${r}, 1`);
+      emit(`store i64 ${early ? ins(`sub i64 ${x}, 1`) : x}, ptr ${pi}`); emit(`store i64 ${early ? ins(`add i64 ${y}, 1`) : y}, ptr ${pj}`); emit(`br label %${done}`); label(done);
+    }
+    // The function that does it: (list's elements, i, j, p) -> where i and j are then. At least SPLIT_LEAST places from i to j, all in the list.
+    const splitters = new Map();
+    function splitter(type, left, right) {
+      const key = type + left + right; if (splitters.has(key)) return splitters.get(key);
+      const name = `@sprout.split${splitters.size}`, saved = F; splitters.set(key, name);
+      laneFns.add('declare i64 @llvm.cttz.i64(i64, i1)'); laneFns.add('declare i64 @llvm.ctlz.i64(i64, i1)');
+      F = newF('{ i64, i64 }', false);
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, add = (a, b) => ins(`add i64 ${a}, ${b}`), sub = (a, b) => ins(`sub i64 ${a}, ${b}`), and = (a, b) => ins(`and i64 ${a}, ${b}`), is = (o, a, b) => ins(`icmp ${o} i64 ${a}, ${b}`), pick = (c, a, b) => ins(`select i1 ${c}, i64 ${a}, i64 ${b}`);
+      const cell = (init) => { const s = alloca('i64'); if (init !== undefined) emit(`store i64 ${init}, ptr ${s}`); return { get v() { return ins(`load i64, ptr ${s}`); }, set v(x) { emit(`store i64 ${x}, ptr ${s}`); } }; };
+      const jump = (c, a, b) => emit(`br i1 ${c}, label %${a}, label %${b}`), to = (l) => emit(`br label %${l}`), at = (x) => { const q = elt(t()); emit(`${q} = getelementptr ${type}, ptr %data, i64 ${x}`); return q; };
+      const first = (b) => ins(`call i64 @llvm.cttz.i64(i64 ${b}, i1 true)`), last = (b) => ins(`xor i64 ${ins(`call i64 @llvm.ctlz.i64(i64 ${b}, i1 true)`)}, 63`);
+      const vt = `<8 x ${type}>`, P = ins(`shufflevector ${vt} ${ins(`insertelement ${vt} poison, ${type} %p, i64 0`)}, ${vt} poison, <8 x i32> zeroinitializer`);
+      const OP = type === 'double' ? { '<': 'fcmp olt', '<=': 'fcmp ole', '>': 'fcmp ogt', '>=': 'fcmp oge' } : { '<': 'icmp slt', '<=': 'icmp sle', '>': 'icmp sgt', '>=': 'icmp sge' };
+      // one bit for each of the 8 places at x that lets the search go on
+      const load = (x) => { const q = elt(t()); emit(`${q} = getelementptr ${type}, ptr %data, i64 ${x}`); return ins(`load ${vt}, ptr ${q}, align 8`); };
+      const eight = (v, o) => ins(`zext i8 ${ins(`bitcast <8 x i1> ${ins(`${OP[o]} ${vt} ${v}, ${P}`)} to i8`)} to i64`);
+      const stops = (x, o) => { let m = null; for (let k = 0; k < 64; k += 8) { const b = eight(load(k ? add(x, k) : x), o), s = k ? ins(`shl i64 ${b}, ${k}`) : b; m = m ? ins(`or i64 ${m}, ${s}`) : s; } return ins(`xor i64 ${m}, -1`); };
+      const i = cell('%i'), j = cell('%j'), l0 = cell('0'), r0 = cell('0'), bl = cell('0'), br = cell('0');         // i..j: not looked at yet; l0 and r0: where the bits bl and br start
+      const swap = () => { const l = bl.v, r = br.v, h = last(r), u = add(l0.v, first(l)), v = add(r0.v, h), pu = at(u), pv = at(v), x = ins(`load ${type}, ptr ${pu}`), y = ins(`load ${type}, ptr ${pv}`); emit(`store ${type} ${y}, ptr ${pu}`); emit(`store ${type} ${x}, ptr ${pv}`); bl.v = and(l, sub(l, 1)); br.v = ins(`xor i64 ${r}, ${ins(`shl i64 1, ${h}`)}`); return { u, v }; };
+      const any = () => is('ne', ins(`call i64 @llvm.umin.i64(i64 ${bl.v}, i64 ${br.v})`), 0); laneFns.add('declare i64 @llvm.umin.i64(i64, i64)');
+      const [big, one, takeL, haveL, two, takeR, haveR, pair, small, few, many, more, tail, look, swapT, met, sure, none, out] = ['big', 'one', 'takeL', 'haveL', 'two', 'takeR', 'haveR', 'pair', 'small', 'few', 'many', 'more', 'tail', 'look', 'swap', 'met', 'sure', 'none', 'out'].map((x) => L('s.' + x));
+      const left_ = () => add(sub(j.v, i.v), 1);                              // how many haven't been looked at
+      jump(is('sgt', sub('%j', '%i'), 63), big, small);
+      // Blocks of 64 from both ends, or what's left of the middle for the side that has run out. (Those reads reach
+      // back into places the other side has looked at already, and leave them out.)
+      label(big); jump(is('eq', bl.v, 0), one, haveL);
+      label(one); { const m = left_(), c = ins(`or i1 ${is('sgt', m, 63)}, ${ins(`and i1 ${is('ne', br.v, 0)}, ${is('ne', m, 0)}`)}`); jump(c, takeL, small); }
+      label(takeL); { const m = left_(), n = pick(is('sgt', m, 63), '64', m), x = i.v; l0.v = x; bl.v = and(stops(x, left), ins(`lshr i64 -1, ${sub(64, n)}`)); i.v = add(x, n); to(haveL); }
+      label(haveL); jump(is('eq', br.v, 0), two, pair);
+      label(two); { const m = left_(), c = ins(`or i1 ${is('sgt', m, 63)}, ${ins(`and i1 ${is('ne', bl.v, 0)}, ${is('ne', m, 0)}`)}`); jump(c, takeR, small); }
+      label(takeR); { const m = left_(), n = pick(is('sgt', m, 63), '64', m), x = sub(j.v, 63); r0.v = x; br.v = and(stops(x, right), ins(`shl i64 -1, ${sub(64, n)}`)); j.v = sub(j.v, n); to(haveR); }
+      label(haveR); jump(any(), pair, big);
+      label(pair); { const c = any(), y = L('s.swap2'); jump(c, y, big); label(y); swap(); to(pair); }
+      // At most 64 are left that could still stop a search: look at them from both sides.
+      label(small); { const l = bl.v, r = br.v, lo = pick(is('eq', l, 0), i.v, add(l0.v, first(ins(`or i64 ${l}, ${ins('shl i64 1, 63')}`)))), hi = pick(is('eq', r, 0), j.v, add(r0.v, last(ins(`or i64 ${r}, 1`)))); i.v = lo; j.v = hi; }
+      const m = left_(), k = cell('0'); jump(is('sgt', m, 8), many, few);
+      label(few); { const x = pick(is('sgt', add(i.v, 7), '%j'), sub('%j', 7), i.v), v = load(x), off = sub(i.v, x), mask = ins(`shl i64 ${ins(`lshr i64 255, ${pick(is('sgt', m, 0), sub(8, m), '8')}`)}, ${off}`); l0.v = x; bl.v = and(ins(`xor i64 ${eight(v, left)}, 255`), mask); br.v = and(ins(`xor i64 ${eight(v, right)}, 255`), mask); to(tail); }
+      label(many); l0.v = i.v; bl.v = 0; br.v = 0; const end = sub(m, 8); to(more);
+      label(more); { const x = k.v, v = load(add(l0.v, x)); bl.v = ins(`or i64 ${bl.v}, ${ins(`shl i64 ${ins(`xor i64 ${eight(v, left)}, 255`)}, ${x}`)}`); br.v = ins(`or i64 ${br.v}, ${ins(`shl i64 ${ins(`xor i64 ${eight(v, right)}, 255`)}, ${x}`)}`); const y = add(x, 8); k.v = pick(is('sgt', y, end), end, y); jump(is('eq', x, end), tail, more); }
+      label(tail); r0.v = l0.v; to(look);
+      label(look); { const y = L('s.near'); jump(any(), y, met); label(y); jump(is('slt', first(bl.v), last(br.v)), swapT, met); }
+      label(swapT); { const { u, v } = swap(); i.v = add(u, 1); j.v = sub(v, 1); to(look); }
+      // Where both searches would stop now. A place one of them has passed stops the other, and so does one that was swapped.
+      label(met); { const l = bl.v, r = br.v, c = ins(`or i1 ${is('ne', l, 0)}, ${is('slt', j.v, '%j')}`), d = ins(`or i1 ${is('ne', r, 0)}, ${is('sgt', i.v, '%i')}`); jump(ins(`and i1 ${c}, ${d}`), sure, none); }
+      label(sure); {
+        const l = bl.v, r = br.v, u = add(j.v, 1), v = sub(i.v, 1), a = pick(is('eq', l, 0), u, add(l0.v, first(ins(`or i64 ${l}, ${ins('shl i64 1, 63')}`)))), b = pick(is('eq', r, 0), v, add(l0.v, last(ins(`or i64 ${r}, 1`))));
+        const x = pick(is('slt', a, u), a, u), y = pick(is('sgt', b, v), b, v); emit(`ret { i64, i64 } ${ins(`insertvalue { i64, i64 } ${ins(`insertvalue { i64, i64 } poison, i64 ${x}, 0`)}, i64 ${y}, 1`)}`);
+      }
+      label(none); emit(`ret { i64, i64 } ${ins(`insertvalue { i64, i64 } ${ins('insertvalue { i64, i64 } poison, i64 %i, 0')}, i64 %j, 1`)}`);
+      fns.push([`define internal { i64, i64 } ${name}(ptr nonnull %data, i64 %i, i64 %j, ${type} %p) noinline {`, 'entry:', ...F.entry, ...F.body, '}'].join('\n'));
+      F = saved; return name;
+    }
+
     // Emit a loop nest as a fast and a slow copy, if planFast finds a test for it.
+    let ahead = null;                 // the loop whose first part is done already (see splitAhead)
     function checkedOnce(s) {
       if (fast || planned || F.arenas.length) return false;
       const plan = planFast(s); if (!plan) return false;
@@ -1352,11 +1422,13 @@
           emit(`br label %${s.kind === 'Break' ? lp.end : lp.next}`); return;
         }
         case 'While': {
+          const split = ahead !== s && V.planSplit(s);
+          if (split) { splitAhead(split); const had = ahead; ahead = s; try { stmt(s); } finally { ahead = had; } return; }
           if (checkedOnce(s)) return;
           const head = L('while.head'), body = L('while.body'), end = L('while.end');
           const dec = (s.decreases || []).find(x => !x.proven), prev = dec && alloca('i64'), has = dec && alloca('i1');
           if (dec) emit(`store i1 0, ptr ${has}`);   // each time the loop is entered, not once per call
-          const stuck = stuckCheck(s), scan = V.planScan(s);
+          const stuck = stuckCheck(s), scan = !ahead && V.planScan(s);      // (few places are left after splitAhead)
           const after = scan && scanAhead(scan);
           emit(`br label %${head}`); label(head);
           for (const iv of s.invariants || []) checkClause(iv, 'invariant');
@@ -1758,7 +1830,7 @@
       'declare void @sprout_retain(ptr, i8)', 'declare void @sprout_release(ptr, i8)', 'declare void @sprout_set(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged(ptr, ptr, i8, i1)',
       'declare void @sprout_set_elem(ptr, i64, ptr, i8, i1)', 'declare void @sprout_arr_set_desc(ptr, ptr)', 'declare ptr @sprout_arr_fill_c(i64, ptr, ptr)', 'declare i64 @sprout_arr_pop_c(ptr, i8)', 'declare ptr @sprout_arr_new(i64)', 'declare ptr @sprout_arr_fill(i64, i64)', 'declare void @sprout_arr_push(ptr, i64)',
       'declare ptr @sprout_arr_new_w(i64, i64)', 'declare ptr @sprout_arr_fill_w(i64, i64, i64)', 'declare void @sprout_arr_push_b(ptr, i64)', 'declare ptr @sprout_arr_as_bools(ptr)',
-      '@sprout_tx_depth = external global i64', '@sprout_tx_inner = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_tx_log(i32, ptr, i64, i8) memory(read, inaccessiblemem: readwrite) nounwind',
+      '@sprout_tx_depth = external global i64', '@sprout_tx_inner = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_arr_whole(ptr)', 'declare void @sprout_tx_log(i32, ptr, i64, i8) memory(read, inaccessiblemem: readwrite) nounwind',
       'declare i64 @sprout_to_int(ptr, ptr)', 'declare double @sprout_to_float(ptr, ptr)',
       // strings, maps, text of values (the text runtime)
       'declare i1 @sprout_val_eq(i64, i64, ptr)', 'declare i1 @sprout_str_eq(ptr, ptr)', 'declare ptr @sprout_str_append(ptr, ptr, ptr)', 'declare ptr @sprout_str_at(ptr, i64)', 'declare ptr @sprout_str_next(ptr, ptr)', 'declare i64 @sprout_str_bytes(ptr)',
@@ -2285,14 +2357,15 @@ int64_t sprout_tx_enter(void){
   return ulen;
 }
 static void sprout_commit_all(void){
-  for (int64_t k = 0; k < ulen; k++) { UE *e = &ulog[k]; if (e->kind == 6) free(e->p); else if (e->c && e->kind != 4) sprout_release((void *)(intptr_t)e->old, e->c); }
+  for (int64_t k = 0; k < ulen; k++) { UE *e = &ulog[k]; if (e->kind == 6) free(e->p); else if (e->kind == 9) free((void *)(intptr_t)e->old); else if (e->c && e->kind != 4) sprout_release((void *)(intptr_t)e->old, e->c); }
   ulen = 0;
 }
 void sprout_tx_ok(void){
   if (--sprout_tx_depth == 0) { TXD = 0; sprout_tx_inner = 0; sprout_commit_all(); sprout_flush_deferred(); } else { TXD = sprout_tx_depth; sprout_tx_inner = sprout_tx_at_[sprout_tx_depth]; }
 }
 /* Memory swapped out inside a failure context: 6 = the old block, freed on success (a failure puts it
-   back); 7 = the new block, freed on failure; 8 = a counted value dropped for good, released on success. */
+   back); 7 = the new block, freed on failure; 8 = a counted value dropped for good, released on success.
+   9 = a whole list of plain values (p) as it was: old = a block of its birth, length, width, slots and what they held. */
 static void sprout_tx_note(int kind, void *p, int64_t old, char c){
   if (ulen == ucap) { ucap = ucap ? ucap * 2 : 64; ulog = realloc(ulog, ucap * sizeof *ulog); }
   ulog[ulen++] = (UE){ kind, c, p, 0, old };
@@ -2307,6 +2380,15 @@ void sprout_tx_log(int kind, void *p, int64_t i, char c){
   if (ulen == ucap) { ucap = ucap ? ucap * 2 : 64; ulog = realloc(ulog, ucap * sizeof *ulog); }
   ulog[ulen++] = (UE){ kind, c, p, i, old };
 }
+/* About to change much of a list of plain values: remember all of it at once. It then counts as made in here, so
+   nothing else that happens to it needs remembering, until a context inside this one opens. */
+void sprout_arr_whole(VA *a){
+  if (!sprout_tx_depth || VA_FRESH(a)) return;
+  int64_t n = ulen ? a->cap : a->len;   /* an earlier pop may count on what's in the slots past the end */
+  int64_t *b = malloc((size_t)n * (size_t)a->w + 32); if (!b) { fputs("out of memory\n", stderr); exit(1); }
+  b[0] = a->born; b[1] = a->len; b[2] = a->w; b[3] = n; memcpy(b + 4, a->data, (size_t)n * (size_t)a->w);
+  sprout_tx_note(9, a, (int64_t)(intptr_t)b, 0); a->born = sprout_tx_inner;
+}
 void sprout_tx_undo(int64_t mark){
   while (ulen > mark) {
     UE e = ulog[--ulen];
@@ -2316,6 +2398,11 @@ void sprout_tx_undo(int64_t mark){
     else if (e.kind == 4) { VA *a = e.p; if (e.c) sprout_release((void *)(intptr_t)a->data[e.i], e.c); if (e.i < a->cap) va_put(a, e.i, e.old); a->len = e.i; }
     else if (e.kind == 7) free(e.p);
     else if (e.kind == 6 || e.kind == 8) {}
+    else if (e.kind == 9) {
+      VA *a = e.p, was = *a; int64_t *b = (int64_t *)(intptr_t)e.old; was.w = b[2]; was.data = b + 4; a->born = b[0]; a->len = b[1];
+      if (a->w == was.w) memcpy(a->data, was.data, (size_t)b[3] * (size_t)a->w); else for (int64_t i = 0; i < b[3]; i++) va_put(a, i, va_at(&was, i));
+      free(b);
+    }
     else if (e.kind == 5) { VA *a = e.p; a->len = e.i; }   /* the element is back in the array, which still owns it */
     else ((VA *)e.p)->len = e.old;
   }
@@ -2939,9 +3026,8 @@ static void sort_strs(int64_t *a, int64_t *tmp, int64_t n){
 void sprout_arr_sort(VA *a, char k){
   int64_t n = a->len; if (n < 2) return;
   if (sprout_tx_depth && !VA_FRESH(a)) {
-    char c = k == 's' ? 's' : 0;                    /* the log takes over each slot's reference */
-    for (int64_t i = 0; i < n; i++) sprout_tx_log(2, a, i, c);
-    if (c) for (int64_t i = 0; i < n; i++) sprout_retain((void *)(intptr_t)a->data[i], c);
+    if (k != 's') sprout_arr_whole(a);
+    else for (int64_t i = 0; i < n; i++) { sprout_tx_log(2, a, i, 's'); sprout_retain((void *)(intptr_t)a->data[i], 's'); }   /* the log takes over each slot's reference */
   }
   if (a->w == 1) { uint8_t *b = (uint8_t *)a->data; int64_t t = 0; for (int64_t i = 0; i < n; i++) t += b[i] != 0; memset(b, 0, (size_t)(n - t)); memset(b + n - t, 1, (size_t)t); return; }
   if (k == 's') { int64_t *tmp = malloc((size_t)n * 8); if (!tmp) { fputs("out of memory\n", stderr); exit(1); } sort_strs(a->data, tmp, n); free(tmp); }

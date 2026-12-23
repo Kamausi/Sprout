@@ -112,7 +112,7 @@
     if (a.kind !== 'Assign' || !['+=', '-='].includes(a.op) || !one(a.value) || a.target.kind !== 'Ident') return null;
     const rec = a.target.rec; if (!rec || !rec.type || rec.type.k !== 'int' || rec.global || rec.inout || rec.byRef) return null;
     const NO = {}, up = a.op === '+=', KINDS = ['int', 'float', 'bool'], limits = [], me = (y) => y.kind === 'Ident' && y.rec === rec; let found = null;
-    const steady = (e) => KINDS.includes(k(e)) && (e.kind === 'Num' || e.kind === 'Bool' || (e.kind === 'Ident' && !!e.rec && e.rec !== rec && !!e.rec.type && e.rec.type.k === k(e)));
+    const steady = (e) => KINDS.includes(k(e)) && (e.kind === 'Num' || e.kind === 'Bool' || (e.kind === 'Unary' && e.op === '-' && e.e.kind === 'Num') || (e.kind === 'Ident' && !!e.rec && e.rec !== rec && !!e.rec.type && e.rec.type.k === k(e)));
     const list = (e) => e.kind === 'Ident' && !!e.rec && k(e) === 'arr';
     const isLen = (e) => e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args.length === 1 && list(e.args[0]);
     // the element, whatever it falls back to: that's only for places outside the list
@@ -149,6 +149,66 @@
   // bits round by two changes nothing): the loop as written runs. A search that goes further than SCAN places
   // leaves this in their place, in which no two that follow each other are the same.
   const SCAN_MIXED = 0x1b1b;
+  // ---- sharing a list out around a value ----
+  // The loop inside quicksort: `i` climbs past the small ones, `j` comes down past the big ones, the two they stop
+  // at change places, and so on until they meet. Where each search stops is a coin toss, so most of the time goes
+  // to the processor's wrong guesses. So first look at 64 places at each end, without a branch for any: one bit for
+  // each place that would stop its search. The first bit on the left goes with the first on the right, the second
+  // with the second: those are the swaps the loop as written makes, in the same order. What's left at the end is
+  // where both searches would stop, and the loop as written goes on from there.
+  // That looks at every place between i and j, so all of them must be inside the list. A limit may stop i at the
+  // last of them, though: if j is still there, i's search has found nothing at all, which leaves the loop as written
+  // to do it, and if j has gone on, then what's there now stops i anyway.
+  //   while i <= j { while a[i] < p { i += 1 }; while a[j] > p { j -= 1 }; if i <= j { swap a[i], a[j]; i += 1; j -= 1 } }
+  // or `while true` with a way out once they have met, or with both steps before the searches (Hoare's own way).
+  // Returns null, or { i, j, obj: the list, left, right: the comparison that lets i, or j, go on, by: what the
+  // elements are compared with, early: both steps come first, limits: [{ e, last, up }]: i (up) or j stays on
+  // this side of e, or may reach it (last) }.
+  const SPLIT_LEAST = 8;
+  function planSplit(s) {
+    if (s.kind !== 'While' || (s.invariants || []).some((c) => !c.proven) || (s.decreases || []).some((c) => !c.proven)) return null;
+    const TURN = { '<': '>', '>': '<', '<=': '>=', '>=': '<=' }, st = s.body.stmts, is = (e, r) => !!e && e.kind === 'Ident' && !!e.rec && e.rec === r;
+    // the two searches, and any steps before them
+    const scans = [], steps = []; let at = 0;
+    for (; at < st.length && scans.length < 2; at++) {
+      if (st[at].kind === 'While') { const p = planScan(st[at]); if (!p || p.at || p.not || !TURN[p.op] || !p.by) return null; scans.push(p); } else steps.push(st[at]);
+    }
+    if (scans.length < 2 || scans[0].up === scans[1].up) return null;
+    const l = scans.find((p) => p.up), r = scans.find((p) => !p.up), i = l.rec, j = r.rec, op = (p) => (p.flip ? TURN[p.op] : p.op), left = op(l), right = op(r);
+    if (i === j || l.read.obj.rec !== r.read.obj.rec || left[0] === right[0] || (left.length === 2 && right.length === 2)) return null;      // nothing lets both go on
+    const same = (a, b) => (a.kind === 'Unary' && b.kind === 'Unary' && same(a.e, b.e)) || (a.kind === 'Num' && b.kind === 'Num' && a.value === b.value) || (a.kind === 'Ident' && is(b, a.rec) && a.rec !== i && a.rec !== j);
+    if (!same(l.by, r.by) || !['int', 'float'].includes(l.read.ty.k)) return null;
+    const alias = (e) => e.kind === 'Ident' && !!(e.rec.inout || e.rec.byRef); if ([l.by, ...l.limits.map((x) => x.e), ...r.limits.map((x) => x.e)].some(alias)) return null;      // it could be an element that a swap changes
+    // `i <= j`, however it's written: { o, a, b } with i on the left
+    const meet = (c) => { if (c.kind !== 'Bin' || !TURN[c.op]) return null; return is(c.l, i) && is(c.r, j) ? c.op : is(c.l, j) && is(c.r, i) ? TURN[c.op] : null; };
+    const always = s.cond.kind === 'Bool' && s.cond.value === true; if (!always && meet(s.cond) !== '<=') return null;
+    const one = (x, rec, o) => x.kind === 'Assign' && x.op === o && is(x.target, rec) && x.value.kind === 'Num' && x.value.ty.k === 'int' && Number(x.value.value) === 1;
+    const both = (xs) => xs.length === 2 && ((one(xs[0], i, '+=') && one(xs[1], j, '-=')) || (one(xs[1], i, '+=') && one(xs[0], j, '-=')));
+    // each step comes before its own search, and nothing else does
+    const early = steps.length > 0; if (early && !(always && both(steps) && st.indexOf(steps.find((x) => one(x, i, '+='))) < st.findIndex((x) => x.kind === 'While' && planScan(x).up) && st.indexOf(steps.find((x) => one(x, j, '-='))) < st.findIndex((x) => x.kind === 'While' && !planScan(x).up))) return null;
+    // `let t = a[x]; a[x] = a[y]; a[y] = t`, where x and y are the two counters, or a call of a function that does just that
+    const swaps = (xs, list, x, y) => {
+      const el = (e) => { if (e.kind === 'Or') e = e.l; return e.kind === 'Index' && is(e.obj, list) ? (is(e.idx, x) ? x : is(e.idx, y) ? y : null) : null; };
+      if (xs.length === 1 && xs[0].kind === 'ExprStmt' && xs[0].expr.kind === 'Call' && list === l.read.obj.rec) {
+        const c = xs[0].expr, f = c.callee.kind === 'Ident' && !c.callee.builtin && c.callee.rec && c.callee.rec.kind === 'fn' && c.callee.rec.fn; if (!f || f.params.length !== 3 || c.args.length !== 3 || f.params.some((p) => p.inout) || (f.requires || []).some((q) => !q.proven) || (f.ensures || []).some((q) => !q.proven)) return false;
+        const as = (e) => c.args.findIndex((a) => is(a, e)), a = as(list), b = as(x), d = as(y); if (a < 0 || b < 0 || d < 0) return false;
+        const ps = f.params.map((p) => p.rec); return swaps(f.body.stmts, ps[a], ps[b], ps[d]);
+      }
+      const [k, u, v] = xs; if (xs.length !== 3 || k.kind !== 'Let' || !k.rec || !k.rec.type || k.rec.type.k !== l.read.ty.k || k.rec.global) return false;
+      const from = el(k.value); if (!from) return false; const to = from === x ? y : x, set = (z, w) => z.kind === 'Assign' && z.op === '=' && z.target.kind === 'Index' && el(z.target) === w;
+      return set(u, from) && el(u.value) === to && set(v, to) && is(v.value, k.rec);
+    };
+    // the rest of a round in which i is still below j
+    const rest = (xs) => { const n = early ? 0 : 2; return (early || both(xs.slice(-2))) && swaps(n ? xs.slice(0, -2) : xs, l.read.obj.rec, i, j); };
+    const f = st[at] && st[at].kind === 'ExprStmt' && st[at].expr.kind === 'If' ? st[at].expr : null; if (!f || f.bind || f.condFails) return null;
+    const o = meet(f.cond), after = st.slice(at + 1);
+    if (o === '<=' || (o === '<' && always)) { if (after.length || (f.else && !always) || !rest(f.then.stmts)) return null; }
+    else if ((o === '>=' || o === '>') && always) { if (f.else || !rest(after)) return null; }
+    else return null;
+    const limits = [];
+    for (const p of [l, r]) for (const { e, last } of p.limits) { if (is(e, p.up ? j : i)) { if (!last) return null; } else limits.push({ e, last, up: p.up }); }
+    return { i, j, obj: l.read.obj, ty: l.read.ty, left, right, by: l.by, early, limits };
+  }
   // ---- passing over what's switched off ----
   // `for i in a..b { if on[i] { ...something big... } }`, or the same with a while that counts up by 1: where
   // `on` is a list of bools, eight of them are one 8-byte number, so one test passes over eight rounds that would
@@ -272,5 +332,5 @@
     }
     return { body: out, places: all, apart: [...apart.values()], clear, least: heavy ? 2 : 5, still, key, place };
   }
-  Object.assign(V, { planPairs, planSkip, planLanes, laneBreaks, laneFreeStep, laneWalk: walk, planScan, SCAN, SCAN_MIXED });
+  Object.assign(V, { planPairs, planSkip, planLanes, laneBreaks, laneFreeStep, laneWalk: walk, planScan, planSplit, SPLIT_LEAST, SCAN, SCAN_MIXED });
 })(globalThis.Sprout = globalThis.Sprout || {});
