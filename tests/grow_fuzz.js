@@ -104,6 +104,14 @@ const LONG = {
   'a copy that is no longer used': ['', 'var s = ""; for i in 0..n { s += "a"; let u = s; if ends_with(u, "a") { t += 1 } }; t + len(s)'],
   'a copy, in a round that is left early': ['', 'var s = ""; for i in 0..n { s += "a"; let u = s; if i % 2 == 0 { continue }; if ends_with(u, "a") { t += 1 } }; t + len(s)'],
   'a copy in an inner loop that is left early': ['', 'var s = ""; for i in 0..n { s += "a"; for j in 0..3 { let u = s; if ends_with(u, "a") { break } } }; len(s)'],
+  'a copy that is no longer used when it grows': ['', 'var s = ""; for i in 0..n { let u = s; if ends_with(u, "b") { t += 1 }; let w = u; t += len(w) % 2; s += "a" }; t + len(s)'],
+  'a copy of the struct it is in': ['struct A20 { s: str, n: int }', 'var o = A20 { s: "", n: 0 }; for i in 0..n { o.s += "a"; let q = o; t += len(q.s) % 3 }; t + len(o.s)'],
+  'a struct made with it': ['struct A21 { s: str, n: int }', 'var s = ""; for i in 0..n { s += "a"; if (A21 { s: s, n: i }).n % 3 == 0 { t += 1 }; let q = A21 { s: s, n: 1 }; t += len(q.s) % 3 }; t + len(s)'],
+  'in a list of its own': ['', 'var s = ""; for i in 0..n { s += "a"; let xs = [s, "b"]; t += len(xs); for x in [s] { t += len(x) % 3 } }; t + len(s)'],
+  'in a map of its own': ['', 'var s = ""; for i in 0..n { s += "a"; let m: map[str] = dict(); m["k"] = s; t += len(m["k"] or "") % 3 }; t + len(s)'],
+  'in an enum': ['enum E22 { None, One(s: str, n: int) }', 'var s = ""; for i in 0..n { s += "a"; match E22.One(s, i) { None => { }, One(a, k) => { t += len(a) % 3 } } }; t + len(s)'],
+  'given back by a function': ['fn same23(s: str) -> str { s }', 'var s = ""; for i in 0..n { s += same23("a"); let u = same23(s); t += len(u) % 3; if len(same23(s)) > n { t += 1 } }; t + len(s)'],
+  'in a loop over itself': ['', 'var s = repeat("a", n / 2); for c in s { s += c; t += len(s) % 3 }; t + len(s)'],
   'something that gives the same text back': ['', 'var s = ""; for i in 0..n { s += "a"; if trim(s) == "b" { t += 1 }; t += len(trim(s)) % 3 }; t + len(s)'],
   'the same in the condition': ['', 'var s = ""; while len(trim(s)) < n { if trim(s) != "b" { s += "a" } }; len(s)'],
   'kept for the other side': ['var g5 = 0\nfn tick5(i: int) -> str { g5 += i; "a" }', 'var s = ""; for i in 0..n { s += "a"; if s + "" == tick5(i) { t += 1 }; if s < tick5(1) { t += 1 } }; t + len(s)'],
@@ -124,7 +132,7 @@ const longs = (n) => long.map((x) => x.src).join('\n') + '\n' + long.map((x, i) 
   const at = fs.mkdtempSync(path.join(os.tmpdir(), 'grow-')), exe = path.join(at, 'x'), stats = { calls: 0, bails: 0 }; let ran = 0, wrong = 0, invalid = 0, inWeb = 0, onJs = 0, stopped = 0, left = 0, slow = 0;
   const run = async (src, o) => { const L = []; try { const r = await S.run(src, { steps: 3000000, out: (s) => L.push(s), ...o, host: { wasmStats: o.wasm === false ? {} : stats } }); if (r.errors && r.errors.length) L.push('ERRORS ' + r.errors.map((e) => `${e.line}: ${e.message}`).join(' | ')); } catch (e) { L.push(e.message); } return Buffer.from(L.join('\n').trim()).toString(); };
   const tell = (what, src, want, got) => { const x = want.split('\n'), y = got.split('\n'), i = x.findIndex((l, j) => l !== y[j]), file = `/tmp/grow_bad${wrong}.sp`; fs.writeFileSync(file, src); if (wrong++ < 4) console.log(`WRONG ${what} (in ${file}), line ${i + 1}:\n  want ${String(x[i]).slice(0, 400)}\n  got  ${String(y[i]).slice(0, 400)}`); };
-  const build = (src, o) => { const r = S.nativeReport(S.compile(src, {}).ast); if (!r.ok) return r.reason; buildNative(S, r, exe, o || {}); return null; };
+  const build = (src, o) => { const c = S.compile(src, {}); if (c.errors.length) return `${c.errors[0].line}: ${c.errors[0].message}`; const r = S.nativeReport(c.ast); if (!r.ok) return r.reason; buildNative(S, r, exe, o || {}); return null; };
   const start = (o) => (mem ? spawnSync('valgrind', ['-q', '--error-exitcode=9', '--leak-check=full', '--errors-for-leak-kinds=definite', exe], { encoding: 'utf8', timeout: 100000, maxBuffer: 1e9 }) : spawnSync(exe, { encoding: 'utf8', timeout: 30000, maxBuffer: 1e9, ...o }));
   const both = (x) => (x.stdout.trim() + '\n' + x.stderr.trim()).trim();
   for (const src of [...(N ? [longs(300)] : []), ...Array(N)]) {

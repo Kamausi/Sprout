@@ -267,13 +267,14 @@
     // value) rather than called: the slot's address then never leaves the function, so LLVM keeps the
     // variable in a register and can lift loads of the array it names out of loops.
     const retains = (v, c) => (c === 115 ? ['@sprout_.keep', `ptr ${v}`] : ['@sprout_retain', `ptr ${v}, i8 ${c}`]);
+    const drops = (v, c) => (c === 115 ? ['@sprout_.drop', `ptr ${v}`] : ['@sprout_.free', `ptr ${v}, i8 ${c}`]);
     const call = (rt, fn, args) => {
       const m = fn === '@sprout_set' && /^ptr (%\S+), ptr (\S+), i8 (\d+), i1 ([01])$/.exec(args);
       if (!m) return rawCall(rt, fn, args);
       const [, sl, v, c, own] = m, old = t();
       if (own === '0') rawCall('void', ...retains(v, +c));
       emit(`${old} = load ptr, ptr ${sl}`); emit(`store ptr ${v}, ptr ${sl}`);
-      rawCall('void', ...(+c === 115 ? ['@sprout_.drop', `ptr ${old}`] : ['@sprout_release', `ptr ${old}, i8 ${c}`]));
+      rawCall('void', ...drops(old, +c));
       return null;
     };
     const rawCall = (rt, fn, args) => { if (rt === 'void') { emit(`call void ${fn}(${args})`); return null; } const r = t(); emit(`${r} = call ${rt} ${fn}(${args})`); return r; };
@@ -556,7 +557,7 @@
     // the function returns.
     // (HELD: a text that a failure may have to bring back, as long as it was then. See sprout_str_hold.)
     const HELD = 107, letGo = (sl, c) => (c === HELD ? call('void', '@sprout_str_unheld', `ptr ${sl}`) : call('void', '@sprout_set', `ptr ${sl}, ptr null, i8 ${c}, i1 1`));
-    function countedSlot(type, c = cc(type)) { const s2 = alloca('ptr'); F.entry.push(`  store ptr null, ptr ${s2}`); if (F.counted) F.counted.push({ s: s2, c }); if (c === 115) hasText(s2); return s2; }
+    function countedSlot(type, c = cc(type)) { const s2 = alloca('ptr'); F.entry.push(`  store ptr null, ptr ${s2}`); if (F.counted) F.counted.push({ s: s2, c }); if (c !== HELD) mayHold(s2, c); return s2; }
     function fresh(v, type) { if (!cnt(type) || v == null) return v; const s2 = countedSlot(type); call('void', '@sprout_set', `ptr ${s2}, ptr ${v}, i8 ${cc(type)}, i1 1`); return v; }
     function expr(e) { const x = exprRaw(e); return x.own ? { v: fresh(x.v, e.ty), t: x.t } : x; }
     // The value to store somewhere: copied if it's a struct someone else can see; may be owned.
@@ -580,13 +581,17 @@
     // A text only grows where it is while nobody else has it. So in a loop nobody keeps one longer than needed: a temporary lets go of it
     // when its statement is done (or its condition), a variable after the last statement that uses it, and whatever a failure or a jump
     // leaves behind, then. F.live: the slots that may have a text here. F.had: every slot that was ever in it, in turn.
-    const hasText = (sl) => { F.live.push(sl); F.had.push(sl); }, declared = (rec, sl) => { if (rec.type.k === 'str') hasText(sl); };
-    const letGoOf = (slots) => { if (!F.term) for (const sl of new Set(slots)) { const x = t(); emit(`${x} = load ptr, ptr ${sl}`); emit(`store ptr null, ptr ${sl}`); rawCall('void', '@sprout_.drop', `ptr ${x}`); } };
+    const kinds = new Map(), mayHold = (sl, c) => { kinds.set(sl, c); F.live.push(sl); F.had.push(sl); }, declared = (rec, sl) => { if (cnt(rec.type)) mayHold(sl, cc(rec.type)); };
+    const letGoOf = (slots) => {
+      if (!F.term) for (const sl of new Set(slots)) {
+        const x = t(); emit(`${x} = load ptr, ptr ${sl}`); emit(`store ptr null, ptr ${sl}`); rawCall('void', ...drops(x, kinds.get(sl)));
+      }
+    };
     const doneSince = (n, always) => { const l = F.live.splice(n); if (always || F.loops.length) letGoOf(l); };
     // statement number -> the text variables of these statements that aren't used after it
     function lastUses(stmts) {
       const at = new Map(), out = new Map();
-      stmts.forEach((s, i) => { if (s.kind === 'Let' && s.rec.type.k === 'str') at.set(s.rec, i); if (at.size) walkNodes(s, (n) => { if (n.kind === 'Ident' && at.has(n.rec)) at.set(n.rec, i); }); });
+      stmts.forEach((s, i) => { if (s.kind === 'Let' && cnt(s.rec.type)) at.set(s.rec, i); if (at.size) walkNodes(s, (n) => { if (n.kind === 'Ident' && at.has(n.rec)) at.set(n.rec, i); }); });
       for (const [rec, i] of at) { if (!out.has(i)) out.set(i, []); out.get(i).push(rec); } return out;
     }
 
@@ -1755,7 +1760,7 @@
     }
     function stmt(s) {
       const n = F.live.length; stmtOf(s);
-      const own = s.kind === 'Let' && s.rec.type.k === 'str' && F.live.length > n ? [F.live.pop()] : []; doneSince(n); F.live.push(...own);      // (what it declares comes last)
+      const own = s.kind === 'Let' && cnt(s.rec.type) && F.live.length > n ? [F.live.pop()] : []; doneSince(n); F.live.push(...own);      // (what it declares comes last)
     }
     function stmtOf(s) {
       switch (s.kind) {
@@ -1770,7 +1775,7 @@
             const [n, v] = s.value.args.map((a) => expr(a)), ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; };
             const len = ins(`select i1 ${ins(`icmp sgt i64 ${n.v}, 0`)}, i64 ${n.v}, i64 0`), words = ins(`lshr i64 ${ins(`add i64 ${len}, 63`)}, 6`);
             s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: call('ptr', '@sprout_arr_fill_w', `i64 ${words}, i64 ${ins(`sext i1 ${v.v} to i64`)}, i64 8`), own: true }, s.rec.type, false);
-            emit(`store i64 ${len}, ptr ${bitLenAt(s.rec)}`); return;
+            emit(`store i64 ${len}, ptr ${bitLenAt(s.rec)}`); declared(s.rec, slot(s.rec, 'ptr')); return;
           }
           const type = ty(s.rec.type, s); const x = storable(s.value); s.rec.arenaLevel = F.arenas.length;
           if (cnt(s.rec.type)) { setSlot(slot(s.rec, type), x, s.rec.type, false); declared(s.rec, slot(s.rec, type)); return; }
@@ -1917,7 +1922,7 @@
       const n = call('i64', '@sprout_str_bytes', `ptr ${sp}`);
       emit(`${c} = icmp slt i64 ${p}, ${n}`); emit(`br i1 ${c}, label %${body}, label %${end}`);
       label(body); s.rec.arenaLevel = F.arenas.length;
-      setSlot(slot(s.rec, 'ptr'), { v: call('ptr', '@sprout_str_next', `ptr ${sp}, ptr ${pos}`), own: true }, STR, false); hasText(slot(s.rec, 'ptr'));
+      setSlot(slot(s.rec, 'ptr'), { v: call('ptr', '@sprout_str_next', `ptr ${sp}, ptr ${pos}`), own: true }, STR, false); declared(s.rec, slot(s.rec, 'ptr'));
       for (const iv of s.invariants || []) checkClause(iv, 'invariant');
       F.loops.push({ end, next, region: F.region, arenas: F.arenas.length, live: F.live.length }); block(s.body); F.loops.pop();
       if (!F.term) emit(`br label %${next}`);
@@ -1932,7 +1937,7 @@
       const head = L('fp.head'), body = L('fp.body'), end = L('fp.end'), x = t(), p = t(), c = t();
       emit(`br label %${head}`); label(head); emit(`${x} = load ptr, ptr ${sv}`); emit(`${p} = load ptr, ptr ${pv}`);
       const v = call('ptr', '@sprout_str_part', `ptr ${x}, ptr ${p}, ptr ${pos}`); emit(`${c} = icmp eq ptr ${v}, null`); emit(`br i1 ${c}, label %${end}, label %${body}`);
-      label(body); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v, own: true }, STR, false); hasText(slot(s.rec, 'ptr'));
+      label(body); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v, own: true }, STR, false); declared(s.rec, slot(s.rec, 'ptr'));
       for (const iv of s.invariants || []) checkClause(iv, 'invariant');
       F.loops.push({ end, next: head, region: F.region, arenas: F.arenas.length, live: F.live.length }); block(s.body); F.loops.pop();
       if (!F.term) emit(`br label %${head}`);
@@ -1949,7 +1954,7 @@
       const mv = t(), c = t(); emit(`${mv} = load ptr, ptr ${ms}`);
       const k = call('ptr', '@sprout_map_walk', `ptr ${mv}, ptr ${iv}, ptr ${lv}`);
       emit(`${c} = icmp ne ptr ${k}, null`); emit(`br i1 ${c}, label %${body}, label %${end}`);
-      label(body); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: k, own: false }, STR, false); hasText(slot(s.rec, 'ptr'));
+      label(body); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: k, own: false }, STR, false); declared(s.rec, slot(s.rec, 'ptr'));
       for (const iv of s.invariants || []) checkClause(iv, 'invariant');
       F.loops.push({ end, next, region: F.region, arenas: F.arenas.length, live: F.live.length }); block(s.body); F.loops.pop();
       if (!F.term) emit(`br label %${next}`);
@@ -2276,7 +2281,7 @@
         for (const c of f.ensures) checkClause(c, 'ensures', f.name);
         emit(`br label %${done}`); label(done);
       }
-      for (const { s: sl, c } of F.counted) { if (c === HELD) { letGo(sl, c); continue; } const v = t(); emit(`${v} = load ptr, ptr ${sl}`); call('void', '@sprout_release', `ptr ${v}, i8 ${c}`); }
+      for (const { s: sl, c } of F.counted) { if (c === HELD) { letGo(sl, c); continue; } const v = t(); emit(`${v} = load ptr, ptr ${sl}`); call('void', ...drops(v, c)); }
       if (ret === 'void') emit('ret void'); else { const r = t(); emit(`${r} = load ${ret}, ptr %ret.slot`); emit(`ret ${ret} ${r}`); }
       const head = `define ${ret} @${nameOf(f.rec, 'sprout.')}(${ps.map(({ p, pt }) => `${pt}${isRef(p.rec) ? ` nonnull align 8 dereferenceable(${8 * slotsOf(p.type)})` : headAttr(p.type)} %arg.${p.name}`).join(', ')}) {`;
       return [head, 'entry:', ...F.entry, ...F.body, '}'];
@@ -2303,7 +2308,15 @@
       ...flatTypes.values(), '@sprout_.failed = internal global i1 0',
       // One more place that has a text, and one less: what sprout_retain and sprout_release do, for LLVM to put in place of the call. (A count
       // below zero: it's never freed.)
-      `define internal void @sprout_.keep(ptr %p) nounwind {
+      `define internal void @sprout_.free(ptr %p, i8 %c) nounwind alwaysinline {
+  %n = icmp eq ptr %p, null
+  br i1 %n, label %end, label %some
+some:
+  call void @sprout_release(ptr %p, i8 %c)
+  br label %end
+end:
+  ret void
+}`, `define internal void @sprout_.keep(ptr %p) nounwind {
   %n = icmp eq ptr %p, null
   br i1 %n, label %end, label %some
 some:
@@ -2983,6 +2996,7 @@ void sprout_arr_push_b(VA *a, int64_t v){ sprout_arr_as_bools(a); sprout_arr_pus
    counted reference: the log owns the old reference until commit (released) or undo (restored). */
 typedef struct { int kind; char c; void *p; int64_t i, old; } UE;
 static UE *ulog; static int64_t ulen, ucap; int64_t sprout_tx_depth;
+static _Bool udue;      /* is there an entry that needs something when all goes well? (Numbers don't.) */
 int64_t sprout_tx_enter(void){
   sprout_tx_depth++; TXD = sprout_tx_depth;
   if (sprout_tx_depth >= sprout_tx_atcap_) { sprout_tx_atcap_ = sprout_tx_atcap_ ? sprout_tx_atcap_ * 2 : 64; sprout_tx_at_ = realloc(sprout_tx_at_, sprout_tx_atcap_ * sizeof *sprout_tx_at_); }
@@ -2993,8 +3007,8 @@ void sprout_str_unhold(char *p);
 void sprout_str_back(char *p, int64_t len);
 static void sprout_str_born(char *p, int64_t at);
 static void sprout_commit_all(void){
-  for (int64_t k = 0; k < ulen; k++) { UE *e = &ulog[k]; if (e->kind == 6) free(e->p); else if (e->kind == 9) free((void *)(intptr_t)e->old); else if (e->kind == 10) sprout_str_unhold(e->p); else if (e->c && e->kind != 4) sprout_release((void *)(intptr_t)e->old, e->c); }
-  ulen = 0;
+  if (udue) for (int64_t k = 0; k < ulen; k++) { UE *e = &ulog[k]; if (e->kind == 6) free(e->p); else if (e->kind == 9) free((void *)(intptr_t)e->old); else if (e->kind == 10) sprout_str_unhold(e->p); else if (e->c && e->kind != 4) sprout_release((void *)(intptr_t)e->old, e->c); }
+  ulen = 0; udue = 0;
 }
 void sprout_tx_ok(void){
   if (--sprout_tx_depth == 0) { TXD = 0; sprout_tx_inner = 0; sprout_commit_all(); sprout_flush_deferred(); } else { TXD = sprout_tx_depth; sprout_tx_inner = sprout_tx_at_[sprout_tx_depth]; }
@@ -3005,7 +3019,7 @@ void sprout_tx_ok(void){
    10 = a string (p) that grows where it is, as it was: i = its length, old = its birth. */
 static void sprout_tx_note(int kind, void *p, int64_t old, char c){
   if (ulen == ucap) { ucap = ucap ? ucap * 2 : 64; ulog = realloc(ulog, ucap * sizeof *ulog); }
-  ulog[ulen++] = (UE){ kind, c, p, 0, old };
+  ulog[ulen++] = (UE){ kind, c, p, 0, old }; udue = 1;
 }
 static void sprout_tx_grows(char *p, int64_t len, int64_t born){ sprout_tx_note(10, p, born, 0); ulog[ulen - 1].i = len; }
 void sprout_tx_log(int kind, void *p, int64_t i, char c){
@@ -3016,7 +3030,7 @@ void sprout_tx_log(int kind, void *p, int64_t i, char c){
     : kind == 4 ? (i < ((VA *)p)->cap ? va_at(p, i) : 0) : kind == 5 ? va_at(p, i - 1) : ((VA *)p)->len;
   if (kind == 4 && c && i >= ((VA *)p)->len) {}   /* slot past the end holds no reference */
   if (ulen == ucap) { ucap = ucap ? ucap * 2 : 64; ulog = realloc(ulog, ucap * sizeof *ulog); }
-  ulog[ulen++] = (UE){ kind, c, p, i, old };
+  ulog[ulen++] = (UE){ kind, c, p, i, old }; if (c) udue = 1;
 }
 void sprout_tx_log_slots(int kind, void *p, int64_t i, int64_t n){ for (int64_t k = 0; k < n; k++) if (kind) sprout_tx_log(kind, p, i + k, 0); else sprout_tx_log(0, (int64_t *)p + k, 0, 0); }
 /* About to add an element of k numbers: the length, and what's in its slots (a pop can have left them there, for a failure to bring back). */
