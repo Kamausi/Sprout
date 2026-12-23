@@ -87,7 +87,7 @@ w('')
 w("V8 runs new WebAssembly in its baseline compiler and moves a function to the optimizing one only for "
   "its next call, so one long call never sped up. (JavaScript loops can switch in the middle.) Sprout now "
   "works around it: a loop still going after 16,384 rounds moves to a copy of itself in its own function, "
-  "called once per 65,536 rounds, so V8 optimizes it within a few calls. The forced column "
+  "called once per 65,536 rounds, so V8 optimizes it within a few calls. A long loop inside another does the same. The forced column "
   "(`node --no-liftoff`, which a browser can't be given) is about the same now, so little is left to gain this way.\n")
 w('**Startup and builds.** Sprout compiles a program in ' +
   f"5–15 ms (excluded above, and shown by `benchmarks/sprout_run.js`). Node starts in {M['node_startup_ms']:.0f} ms "

@@ -72,6 +72,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/maps_fuzz.js` | maps, or `or` and `if let` on an element (`NATIVE=0` is quick, but only compares JavaScript with WebAssembly) |
 | `tests/numbers_fuzz.js` | int and float conversions, `min`, `max`, `floor`, `round` |
 | `tests/loops_fuzz.js` | the never-ending-loop check |
+| `tests/stress.js fails_fuzz 40 7` (any tester's name, count and seed) | `chunkedLoop`, `outline` or `mayBeLong` in `wasm.js`: runs that tester with loops changing copies every few rounds (`ANY=1`: inner ones too, between any two rounds). `NATIVE=0` saves time |
 | `tests/live.js` | `live.js`, or how WebAssembly lays out memory (`node --expose-gc tests/live.js` also checks that memory is let go) |
 | `tests/shrink.js` | `shrink.js`, `live.js`, or the runtimes in `jsgen.js` and `wasm.js` (four at once: `0 4`, `1 4`, `2 4`, `3 4`) |
 | `tests/sort.js` | `sort` in WebAssembly or natively (`NATIVE=0` leaves native out) |
@@ -86,7 +87,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 What has worked, and what has gone wrong without it:
 
 - **Break it on purpose.** After adding an optimization, disable each of its safety conditions in turn and confirm a test fails. Twice the tests were blind.
-- **Stress fallbacks** by shrinking their thresholds temporarily (for lanes: the credit of 192 and 64). That found a wrong-answer bug after normal testing passed. Do this *before* pushing.
+- **Stress fallbacks** by shrinking their thresholds temporarily (for lanes: the credit of 192 and 64). That found a wrong-answer bug after normal testing passed. Do this *before* pushing. For loops that move to their outlined copy in WebAssembly, `tests/stress.js` does it.
 - **Record fixed bugs** as an example in `examples/`, then `--update`.
 - **Measure before building.** Edit the generated code by hand to see the most an idea could gain. That ruled out a large prover project for quicksort.
 
