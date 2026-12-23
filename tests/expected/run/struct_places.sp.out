@@ -1,0 +1,29 @@
+[9, 9] ["c3"] {} [T{name: "y1", tags: [], inside: P{a: 7, b: 7}}]
+10 [9, 9]
+23011 T{name: "n53", tags: ["t31"], inside: P{a: 42, b: 0.5}}
+13524606 13 a1b2
+p1 p3
+p2 p2
+20
+100
+P{a: 2, b: 2} 2
+P{a: 102, b: 9} 102 [P{a: 1, b: 1}, P{a: 202, b: 9}]
+P{a: 1, b: 1} 202
+P{a: 302, b: 9} 302
+P{a: 1, b: 1} 2.0 1
+[Shape.At(p: P{a: 77, b: 7}, r: 1), Shape.Dot]
+false true P{a: 2001, b: 1}
+P{a: 2001, b: 1} 3001 P{a: 3001, b: 1} 4001
+[Box{ps: [P{a: 1, b: 1}, P{a: 2, b: 9}], best: P{a: 3, b: 3}, n: 1}, Box{ps: [], best: P{a: 1008, b: 1}, n: 2}] Box{ps: [P{a: 1, b: 1}, P{a: 2, b: 9}], best: P{a: 3, b: 3}, n: 1}
+2 5
+[P{a: 50, b: 50}]
+{"x": P{a: 1, b: 6}}
+{"x": P{a: 2, b: 6}}
+{}
+2 3 {"y": P{a: 2, b: 1}} P{a: 3, b: 0.5}
+6 P{a: 6, b: 5}
+3 {}
+T{name: "r2", tags: ["z1"], inside: P{a: 2, b: 1}}
+T{name: "r2r2", tags: ["z1"], inside: P{a: 2, b: 1}} r2r2r2new111
+402 502 -1 [P{a: 402, b: 1}, P{a: 502, b: 9}]
+false true false true false true true

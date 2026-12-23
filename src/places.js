@@ -276,11 +276,11 @@
       if (!ok && e.obj.kind === 'Ident' && (loops.length || tries)) page.near.set(e, { s: copy(s), most, low });
       const m = sum(e.idx); if (m) { learn(s, num(0), m, 0); learn(s, m, len, -1); }
     }
-    // after the value that goes there was worked out, the place it goes to is looked up again
-    function again(t, value, s) {
-      if (still(value)) return; const moved = touches(value, t);
-      walk(t, (x) => { if (x.kind !== 'Index' || !x.obj.ty || x.obj.ty.k === 'map') return; if (moved) { mark(x, false); page.near.delete(x); } else place(x, s); });
-    }
+    // A place that something is written to, or that's handed over with &. What leads to it (the last list on the way, and the index into
+    // it) is worked out in its turn; the place itself is looked up later, when what comes after it is known too.
+    const lead = (e, s) => { if (e.kind === 'Ref') lead(e.e, s); else if (e.kind === 'Field' && !e.modRec) lead(e.obj, s); else if (e.kind === 'Index') { ex(e.obj, s); ex(e.idx, s); } else ex(e, s); };
+    const there = (e) => { while (e.kind === 'Ref' || (e.kind === 'Field' && !e.modRec)) e = e.kind === 'Ref' ? e.e : e.obj; return e.kind === 'Index' && e.obj.ty && e.obj.ty.k !== 'map' ? e : null; };
+    const arrive = (x, after, s) => { if (touches(after, x)) { mark(x, false); page.near.delete(x); } else place(x, s); };
     // A value: worked out, and handed over (`to`) at each of the places it can come from
     function value(e, s, to) {
       switch (e.kind) {
@@ -319,8 +319,8 @@
           }
           return;
         case 'Call': {
-          for (const a of e.args) ex(a.kind === 'Ref' ? a.e : a, s);
-          e.args.forEach((a, i) => { if (a.kind === 'Ref') for (const b of e.args.slice(i + 1)) again(a.e, b, s); });      // `&place` is looked up when all are known
+          for (const a of e.args) if (a.kind === 'Ref') lead(a, s); else ex(a, s);
+          e.args.forEach((a, i) => { const x = a.kind === 'Ref' && there(a); if (x) arrive(x, e.args.slice(i + 1), s); });      // when all are known
           const c = e.callee, moved = e.args.length > 1 && e.args.some((a, i) => i && touches(a, e.args.slice(0, i)));
           if (moved) become(s, fresh(s.dead));       // what's handed over isn't what the names stand for by now
           if (!c.builtin) { called(s, e); return; }
@@ -367,11 +367,11 @@
           const g = n.target;
           if (g.kind === 'Index') {
             ex(g.obj, s); ex(g.idx, s); const map = g.obj.ty && g.obj.ty.k === 'map'; if (n.op !== '=' && !map) place(g, s);
-            ex(n.value, s); if (map) return; if (n.op === '=' && still(n.value)) place(g, s); else if (n.op === '=' && !touches(n.value, g)) { again(g.obj, n.value, s); place(g, s); } else again(g, n.value, s); return;
+            ex(n.value, s); if (!map && (n.op === '=' || !still(n.value))) arrive(g, n.value, s); return;
           }
-          if (g.kind === 'Field') ex(g.obj, s);
+          if (g.kind === 'Field') { if (n.op === '=') lead(g.obj, s); else ex(g.obj, s); }
           const p = pathOf(g), type = g.ty || (g.rec && g.rec.type);
-          if (p === null) { ex(n.value, s); if (g.kind === 'Field') again(g.obj, n.value, s); through(s, g); return; }
+          if (p === null) { ex(n.value, s); const x = g.kind === 'Field' && there(g.obj); if (x && (n.op === '=' || !still(n.value))) arrive(x, n.value, s); through(s, g); return; }
           if (n.op === '=') { value(n.value, s, (e, w) => give(w, p, e, type)); return; }
           ex(n.value, s); if (type && type.k === 'int' && !touches(n.value, g)) give(s, p, asBin(n, type), type); else forget(s, p);
           return;
@@ -447,6 +447,16 @@
     };
     return result;
   }
+  // Could running this make a list longer or shorter? (Undoing that in a `try` is part of running it.)
+  V.resizes = (node) => {
+    let hit = false;
+    walk(node, (n) => {
+      if (isOdd(n)) hit = true; if (n.kind !== 'Call') return;
+      if (n.callee.builtin) { if (n.callee.name === 'push' || n.callee.name === 'pop') hit = true; return; }
+      const g = ownFn(n.callee), d = g && doesTo(g); if (d && (d.longer || d.shorter)) hit = true;
+    });
+    return hit;
+  };
   const found = new WeakMap();
   // for one function of a program, or for the code outside functions (fn: null)
   V.places = (prog, fn) => { const k = fn || prog; if (!found.has(k)) found.set(k, find(fn ? fn.body : prog.body, V.ranges(prog), fn)); return found.get(k); };

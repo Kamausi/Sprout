@@ -29,6 +29,9 @@ One source file goes lexer → parser → names → checker, then to a backend. 
 | `src/small.js` | Loops over small lists, kept in registers (`planSmall`): guesses how long the lists are, plays one round of the loop through while compiling, and pairs the arithmetic up two by two. Shared by `llvm.js` and `wasm.js`, which check the guess before they use it |
 | `src/ranges.js` | How small and how large each whole number can get, from everything the program ever puts in it. `wasm.js` and `llvm.js` leave out overflow checks that can't fire and pick the cheapest way to divide (`divide` in both). A range has to hold at every moment: a new way to give a variable a value needs a line in `visit` |
 | `src/calls.js` | Functions that call themselves: how far each call moves a number down or up, and the part of the function before it calls itself (`first`). `llvm.js` and `wasm.js` put copies of a short function in place of its calls, and `first` where there's no room for another copy |
+| `src/places.js` | Which places in lists are always there, because the program looked at them already, or because a loop or an `if` keeps the number below the length. The backends leave out those checks, but never where code runs several rounds at once |
+| `src/undo.js` | What a failure has to put back, and which lists only one function can see. A `try` with nothing to put back costs next to nothing. `places.js` and this must know in which order the backends do things: when a place is looked up, what's written before something can still fail |
+| `src/flat.js` | Which structs can be kept as plain numbers side by side. Nothing uses it yet |
 | `src/fastloops.js` | Which array indexes can be checked once before a loop, so a copy of it runs unchecked; shared by `llvm.js` and `wasm.js` |
 | `src/script.js` | `sprout build --js`: a program as one JavaScript file for Node or a page. `outside` (printing and files in Node, also for `sprout run`) is copied as text into it, so it can use nothing from outside itself. Node only, like `native.js` |
 | `src/native.js` | Runs clang; caches the compiled runtime in `~/.cache/sprout` |
@@ -46,6 +49,7 @@ A new `src/*.js` module must be added in **both** `src/load.js` and `playground/
 ## Rules that keep it correct
 
 - **Order is left to right**: an assignment works out its target and index, then the value, then checks bounds and stores. The value's code may resize or replace the target, so never keep an element's address across it.
+- **A struct is a value, `&place` is a place.** `f(p, g(&p))`, `print(p, g(&p))` and `p == g(&p)` get `p` as it was when its turn came, whatever `g` does to it. `f(&xs[i], g(xs))` works out `xs` and `i` in their turn, but looks the struct up only when all the other arguments are known, as an assignment looks up what it writes to. During the call the reference stays with that struct, even if another is put in its place. The fields of a struct literal are worked out in the order they're written.
 - **Failure undoes.** Inside `try`, `or` or a `<fails>` call, every write to a global, array, map or struct must go through the undo log.
 - **Native memory is reference counted.** Expression results are borrowed unless marked `own`. Anything read before a sibling expression that could free it must be held (`markHolds`).
 - **Ints never wrap silently.** Overflow stops the program with a line number; `wrap_add` and friends wrap on purpose.
@@ -77,6 +81,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/find_fuzz.js` | `planFind`, `planEvery` or `counting` in `lanes.js`; `findStart`, `findOpen`, `findClose`, `finder`, `asker`, `toCounted` or `everyAhead` in `wasm.js`; `findStart`, `findMore`, `finder`, `toCounted` or `everyAhead` in `llvm.js`. `NATIVE=0`, `VALGRIND=1` and `SPROUT=folder` as above |
 | `tests/split_fuzz.js` | `planSplit` in `lanes.js`, `splitAhead` or `splitter` in either backend, or how a whole list is remembered for undoing (`sprout_arr_whole`, `hold`). `NATIVE=0` and `VALGRIND=1` as above |
 | `tests/bits_fuzz.js` | `planPacked`, `planFill` or `planOver` in `lanes.js`, or anything about a `packed` list in either backend (`skipBits`, `fillAhead`, `filler`, `sprout_bits_fill`). `NATIVE=0` and `VALGRIND=1` as above |
+| `tests/places_fuzz.js` | `places.js`, `undo.js`, or `choose`, `within` and `risks` in `fastloops.js`. It checks every claim as the program runs as JavaScript, also about another tester's programs (`places_fuzz.js fails_fuzz 40 7`) or a file. `NATIVE=0` and `VALGRIND=1` as above; keep the count below 60 |
 | `tests/fastloops_fuzz.js` | `fastloops.js`, or loops over arrays in either backend (`NATIVE=0` runs only WebAssembly, and is quick) |
 | `tests/contracts_fuzz.js` | contracts, `old(...)`, or how `return`, `break` and `continue` leave a `try` |
 | `tests/nested_fuzz.js` | how arrays go in and out of WebAssembly, arrays inside structs, enums or arrays, `sort` there |

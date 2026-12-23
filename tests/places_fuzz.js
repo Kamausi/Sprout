@@ -72,6 +72,8 @@ fn builtin(ys: [int], zs: [int]) -> int { var q = 0; try { ys[0] = 5; q = pop(zs
 fn callFails(ys: [int], z: int) -> int { var q = 0; try { ys[0] = 5; q = no(z) } else { }; q }
 fn lookedUp(bs: [V], ys: [int]) { try { bs[1].x = shorter(bs, ys) } else { } }
 fn handedOver(bs: [V], ys: [int]) -> int { if len(bs) > 1 { try { more(&bs[1], shorter(bs, ys)) } else { -1 } } else { -2 } }
+fn valueFirst(bs: [V], k: int) -> int { try { bs[k + 1].x = bs[k].x; 1 } else { -3 } }
+fn placeLast(bs: [V], k: int) -> int { try { more(&bs[k + 1], bs[k].x) } else { -3 } }
 fn otherSide(xs: [int], ys: [int]) -> int { var q = 0; try { ys[0] = 5; q = xs[9] or xs[8] } else { }; q }
 fn noKey(ys: [int], m: map[int]) { try { ys[0] = 5; m["zz"] += 1 } else { } }
 fn given() -> int { var v = V { x: 1, y: 2 }; try { half(&v) } else { }; v.x }
@@ -114,6 +116,7 @@ print(division(ys, 0), ys, builtin(ys, []), ys, callFails(ys, 0), ys)
 let bs = [V { x: 1, y: 1 }, V { x: 2, y: 2 }]
 lookedUp(bs, ys); print(bs, ys)
 print(handedOver(bs, ys), bs, ys)
+print(valueFirst(bs, 1), placeLast(bs, 1), valueFirst(bs, 0), placeLast(bs, 0), bs)
 print(otherSide([1], ys), ys)
 let m: map[int] = dict()
 noKey(ys, m); print(ys, m)

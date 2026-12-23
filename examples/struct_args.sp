@@ -1,5 +1,5 @@
-# A struct is handed over as itself: when a later argument changes it, the function sees it changed (f(&p, g(&p))). A list or a
-# struct written out on the spot copies it at once.
+# A struct is a value: f(p, g(&p)) gets p as it was, even if g changes it. &p is a place: it's looked up once all the other
+# arguments are known, so f(&p, g(&p)) finds what g made of p.
 struct P { k: int, y: float }
 struct Q { p: P, n: int }
 fn g(a: inout P) -> int { a.k += 1; a.k }
