@@ -1465,20 +1465,17 @@
     // for k in m: keys in insertion order (a key removed during the loop is skipped).
     function forMap(s, iter) {
       ty(s.iter.ty, s);
-      const ms = alloca('ptr'), ks = countedSlot({ k: 'arr' }), iv = alloca('i64');   // the key snapshot is released with the function's temporaries
-      emit(`store ptr ${iter.v}, ptr ${ms}`); call('void', '@sprout_set', `ptr ${ks}, ptr ${call('ptr', '@sprout_map_keys', `ptr ${iter.v}`)}, i8 97, i1 1`); emit(`store i64 0, ptr ${iv}`);
-      const head = L('fm.head'), body = L('fm.body'), live = L('fm.live'), next = L('fm.next'), end = L('fm.end');
+      // its keys, as they are when their turn comes: the loop holds the map, and its place in it
+      const ms = countedSlot(s.iter.ty), iv = alloca('i64'), lv = alloca('i64');
+      call('void', '@sprout_set', `ptr ${ms}, ptr ${iter.v}, i8 109, i1 0`); emit(`store i64 0, ptr ${iv}`); emit(`store i64 0, ptr ${lv}`);
+      const head = L('fm.head'), body = L('fm.body'), end = L('fm.end'), next = head;
       emit(`br label %${head}`); label(head);
-      const i = t(), ka = t(), c = t(); emit(`${i} = load i64, ptr ${iv}`); emit(`${ka} = load ptr, ptr ${ks}`);
-      emit(`${c} = icmp slt i64 ${i}, ${alen(ka)}`); emit(`br i1 ${c}, label %${body}, label %${end}`);
-      label(body);
-      const kp = elt(t()), kb = t(); emit(`${kp} = getelementptr i64, ptr ${adata(ka)}, i64 ${i}`); emit(`${kb} = load i64, ptr ${kp}`);
-      const k = fromBits(kb, 'ptr'), mv = t(); emit(`${mv} = load ptr, ptr ${ms}`);
-      const h = call('i1', '@sprout_map_has', `ptr ${mv}, ptr ${k}`); emit(`br i1 ${h}, label %${live}, label %${next}`);
-      label(live); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: k, own: false }, STR, false);
+      const mv = t(), c = t(); emit(`${mv} = load ptr, ptr ${ms}`);
+      const k = call('ptr', '@sprout_map_walk', `ptr ${mv}, ptr ${iv}, ptr ${lv}`);
+      emit(`${c} = icmp ne ptr ${k}, null`); emit(`br i1 ${c}, label %${body}, label %${end}`);
+      label(body); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: k, own: false }, STR, false);
       F.loops.push({ end, next, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
       if (!F.term) emit(`br label %${next}`);
-      label(next); const d = t(), e2 = t(); emit(`${d} = load i64, ptr ${iv}`); emit(`${e2} = add i64 ${d}, 1`); emit(`store i64 ${e2}, ptr ${iv}`); emit(`br label %${head}`);
       label(end);
     }
 
@@ -1768,7 +1765,7 @@
       'declare ptr @sprout_str_char(i64)', 'declare i64 @sprout_str_code(ptr)', 'declare i64 @sprout_str_parse_int(ptr)', 'declare double @sprout_str_number(ptr)',
       'declare ptr @sprout_str_of_float_js(double)', 'declare ptr @sprout_str_of_val(i64, ptr)', 'declare ptr @sprout_join_vals(ptr, ptr, ptr)', 'declare void @sprout_fail_die(ptr)',
       'declare ptr @sprout_map_new()', 'declare ptr @sprout_map_get(ptr, ptr)', 'declare i1 @sprout_map_has(ptr, ptr)', 'declare ptr @sprout_map_slot(ptr, ptr, ptr)', 'declare void @sprout_map_put(ptr, i64)', 'declare void @sprout_map_remove(ptr, ptr)',
-      'declare void @sprout_arr_sort(ptr, i8)', 'declare i64 @sprout_map_len(ptr)', 'declare ptr @sprout_map_keys(ptr)', 'declare ptr @sprout_map_values(ptr)', 'declare ptr @sprout_arr_concat(ptr, ptr)', 'declare ptr @sprout_arr_slice(ptr, i64, i64)',
+      'declare ptr @sprout_map_walk(ptr, ptr, ptr)', 'declare void @sprout_arr_sort(ptr, i8)', 'declare i64 @sprout_map_len(ptr)', 'declare ptr @sprout_map_keys(ptr)', 'declare ptr @sprout_map_values(ptr)', 'declare ptr @sprout_arr_concat(ptr, ptr)', 'declare ptr @sprout_arr_slice(ptr, i64, i64)',
     ];
     const tbaa = ['!911 = !{i64 0, i64 1152921504606846976}', '!910 = !{!"branch_weights", i32 1, i32 1000000}', '!912 = !{!"branch_weights", i32 1000000, i32 1}', '!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
       '!901 = !{!904, !904, i64 0}', '!902 = !{!905, !905, i64 0}', '!903 = !{!906, !906, i64 0}'];
@@ -2766,8 +2763,8 @@ static void print_quoted(const char *sp){                   /* JSON.stringify(s)
    so a freed map releases counted values (structs, arrays, maps, strings). Each entry holds a
    reference to its key, kept after a remove until the entry is dropped (grow) or the map is freed.
    Inside a failure context every change is logged, and the old arrays stay alive. */
-typedef struct { char *k; uint64_t h; int64_t v; int64_t live; } sprout_ent;
-typedef struct sprout_map { int64_t count, n, cap; sprout_ent *e; int64_t *ix; int64_t icap; int64_t rc; const char *ed; } sprout_map;
+typedef struct { char *k; uint64_t h; int64_t v; int64_t live; } sprout_ent;   /* live: this was the how-manieth entry made; negative once removed */
+typedef struct sprout_map { int64_t count, n, cap; sprout_ent *e; int64_t *ix; int64_t icap; int64_t rc; const char *ed; int64_t made; } sprout_map;
 int64_t *sprout_map_rc(void *m){ return &((sprout_map *)m)->rc; }
 static inline uint64_t sprout_mix(uint64_t x){ unsigned __int128 m = (unsigned __int128)(x ^ 0xA0761D6478BD642FULL) * 0xE7037ED1A0B428DBULL; return (uint64_t)m ^ (uint64_t)(m >> 64); }
 static uint64_t sprout_hash(const char *p){
@@ -2782,7 +2779,7 @@ static uint64_t sprout_hash(const char *p){
 sprout_map *sprout_map_new(void){ sprout_map *m = calloc(1, sizeof *m); if (!m) sprout_die("out of memory"); m->rc = 1; return m; }
 void sprout_map_free(void *p){
   sprout_map *m = p;
-  if (m->ed && counted_desc(m->ed)) for (int64_t i = 0; i < m->n; i++) if (m->e[i].live) release_bits(m->e[i].v, m->ed);
+  if (m->ed && counted_desc(m->ed)) for (int64_t i = 0; i < m->n; i++) if (m->e[i].live > 0) release_bits(m->e[i].v, m->ed);
   for (int64_t i = 0; i < m->n; i++) sprout_release(m->e[i].k, 's');
   free(m->e); free(m->ix); free(m);
 }
@@ -2792,7 +2789,7 @@ static int64_t sprout_map_find(sprout_map *m, const char *k, uint64_t h, int64_t
     int64_t x = m->ix[j];
     if (x < 0) { *slot = j; return -1; }
     sprout_ent *e = &m->e[x];
-    if (e->live && e->h == h && (e->k == k || sprout_str_eq(e->k, k))) { *slot = j; return x; }
+    if (e->live > 0 && e->h == h && (e->k == k || sprout_str_eq(e->k, k))) { *slot = j; return x; }
   }
 }
 /* Grow (dropping removed entries). Inside a failure context the old arrays stay alive and every
@@ -2804,8 +2801,8 @@ static void sprout_map_grow(sprout_map *m){
   sprout_ent *e = calloc((size_t)cap, sizeof *e); int64_t *ix = malloc((size_t)icap * 8); if (!e || !ix) sprout_die("out of memory");
   memset(ix, 0xFF, (size_t)icap * 8);
   int64_t n = 0;
-  for (int64_t i = 0; i < m->n; i++) if (!m->e[i].live) { if (sprout_tx_depth) sprout_tx_note(8, 0, (int64_t)(intptr_t)m->e[i].k, 's'); else sprout_release(m->e[i].k, 's'); }   /* dropped entries */
-  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live) {
+  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live <= 0) { if (sprout_tx_depth) sprout_tx_note(8, 0, (int64_t)(intptr_t)m->e[i].k, 's'); else sprout_release(m->e[i].k, 's'); }   /* dropped entries */
+  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live > 0) {
     e[n] = m->e[i];
     int64_t j = (int64_t)(e[n].h & (uint64_t)(icap - 1)); while (ix[j] >= 0) j = (j + 1) & (icap - 1);
     ix[j] = n++;
@@ -2826,7 +2823,7 @@ int64_t *sprout_map_slot(sprout_map *m, const char *k, const char *d){
   if (m->n == m->cap || (m->n + 1) * 2 > m->icap) { sprout_map_grow(m); sprout_map_find(m, k, h, &s); }
   sprout_tx_log(0, &m->count, 0, 0); sprout_tx_log(0, &m->n, 0, 0); sprout_tx_log(0, &m->ix[s], 0, 0);
   sprout_ent *e = &m->e[m->n]; e->k = 0; sprout_tx_log(0, &e->k, 0, 's');   /* the entry's key reference: dropped again on undo */
-  e->k = sprout_in_arena((void *)k, 's') ? sprout_str_lift(k) : sprout_keep(k); e->h = h; e->v = 0; e->live = 1;   /* maps live on the heap */
+  e->k = sprout_in_arena((void *)k, 's') ? sprout_str_lift(k) : sprout_keep(k); e->h = h; e->v = 0; e->live = ++m->made;   /* maps live on the heap */
   m->ix[s] = m->n++; m->count++;
   return &e->v;
 }
@@ -2838,12 +2835,20 @@ void sprout_map_remove(sprout_map *m, const char *k){
   char c = m->ed && counted_desc(m->ed) ? *m->ed : 0;
   sprout_tx_log(0, &e->live, 0, 0); sprout_tx_log(0, &m->count, 0, 0);
   if (c) { if (sprout_tx_depth) sprout_tx_log(0, &e->v, 0, c); else sprout_release((void *)(intptr_t)e->v, c); e->v = 0; }
-  e->live = 0; m->count--;
+  e->live = -e->live; m->count--;
+}
+/* The next key of a loop over a map, null at the end. The entry before *at is the last one it gave, made *last-th;
+   if that isn't so any more, the entries have moved (grown, or a failure put the old ones back). */
+char *sprout_map_walk(sprout_map *m, int64_t *at, int64_t *last){
+  int64_t i = *at;
+  if (*last && !(i <= m->n && llabs(m->e[i - 1].live) == *last)) for (i = 0; i < m->n && llabs(m->e[i].live) <= *last; ) i++;
+  for (; i < m->n; i++) if (m->e[i].live > 0) { *at = i + 1; *last = m->e[i].live; return m->e[i].k; }
+  *at = i; return 0;
 }
 int64_t sprout_map_len(sprout_map *m){ return m->count; }
 VA *sprout_map_keys(sprout_map *m){
   VA *a = sprout_arr_new(0); a->ed = "s";
-  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live) sprout_push_str(a, sprout_keep(m->e[i].k));
+  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live > 0) sprout_push_str(a, sprout_keep(m->e[i].k));
   return a;
 }
 /* ---- sort: in place, smallest first, stable ----
@@ -2945,19 +2950,19 @@ void sprout_arr_sort(VA *a, char k){
 /* same keys with equal values; order doesn't matter */
 static _Bool sprout_map_eq(void *a, void *b, const char *d){
   sprout_map *p = a, *q = b; if (sprout_map_len(p) != sprout_map_len(q)) return 0;
-  for (int64_t i = 0; i < p->n; i++) if (p->e[i].live) { int64_t *v = sprout_map_get(q, p->e[i].k); if (!v || !sprout_val_eq(p->e[i].v, *v, d)) return 0; }
+  for (int64_t i = 0; i < p->n; i++) if (p->e[i].live > 0) { int64_t *v = sprout_map_get(q, p->e[i].k); if (!v || !sprout_val_eq(p->e[i].v, *v, d)) return 0; }
   return 1;
 }
 VA *sprout_map_values(sprout_map *m){                          /* a new array sharing the values (counted ones retained) */
   VA *a = sprout_arr_new(0);
   char c = m->ed && counted_desc(m->ed) ? *m->ed : 0;
   if (c) a->ed = m->ed;
-  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live) { if (c) sprout_retain((void *)(intptr_t)m->e[i].v, c); sprout_arr_push(a, m->e[i].v); }
+  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live > 0) { if (c) sprout_retain((void *)(intptr_t)m->e[i].v, c); sprout_arr_push(a, m->e[i].v); }
   return a;
 }
 static void print_map(struct sprout_map *m, const char *d){
   sprout_emit("{", 1); int first = 1;
-  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live) {
+  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live > 0) {
     if (!first) sprout_emit(", ", 2); first = 0;
     print_quoted(m->e[i].k); sprout_emit(": ", 2); print_val(m->e[i].v, d);
   }

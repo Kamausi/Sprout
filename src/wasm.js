@@ -47,6 +47,9 @@
     ['sort', [I32, I32, I32], null],   // (data, length, kind: 0 int, 1 float, 2 bool)
     ['full', [I32], I32],   // the undo log is full: make room, and say where it now ends
     ['tx_enter', [], F64], ['tx_ok', [], null], ['tx_undo', [F64], null],
+    // the same for text in memory (see text.js), where compiled code doesn't do it itself: 0 for a failure
+    ['x_str', [F64], I32], ['x_showf', [F64], I32], ['x_trim', [I32], I32], ['x_lower', [I32], I32], ['x_upper', [I32], I32], ['x_replace', [I32, I32, I32], I32],
+    ['x_repeat', [I32, F64], I32], ['x_char', [F64], I32], ['x_toint', [I32], F64], ['x_tofloat', [I32], F64], ['x_split', [I32, I32], I32], ['x_join', [I32, I32], I32], ['x_sort', [I32, I32], null],
   ];
   const IMP = Object.fromEntries(IMPORTS.map((x, i) => [x[0], i]));
   const MATH1 = { sqrt: 0x9f, abs: 0x99, floor: 0x9c };
@@ -58,18 +61,26 @@
     code: ['s', 'n', 's_code', true], find: ['ss', 'n', 's_find', true], to_int: ['s', 'n', 's_toint', true], to_float: ['s', 'f', 's_tofloat', true],
     has: ['ms', 'b', 'm_has'], remove: ['ms', '', 'm_del'], dict: ['', 'm', 'm_new'],
   };
-  // Memory: [0, LOG0) unused, [LOG0, LOG_END) the undo log (16 bytes an entry), then the heap.
+  // The same for text in memory: a name that starts with x_ is an import, the others are in text.js.
+  const TCALLS = {
+    trim: ['s', 's', 'x_trim'], lower: ['s', 's', 'x_lower'], upper: ['s', 's', 'x_upper'], replace: ['sss', 's', 'x_replace'], repeat: ['sn', 's', 'x_repeat'],
+    split: ['ss', 'a', 'x_split'], join: ['as', 's', 'x_join'], to_int: ['s', 'n', 'x_toint', true], to_float: ['s', 'f', 'x_tofloat', true],
+    starts_with: ['ss', 'b', 'tstarts'], ends_with: ['ss', 'b', 'tends'], char: ['i', 's', 'tchar'], code: ['s', 'n', 'tcode', true], find: ['ss', 'n', 'tfind', true],
+    has: ['ms', 'b', 'mfind'], remove: ['ms', '', 'mdel'], dict: ['', 'm', 'mnew'], keys: ['m', 'a', 'mlist'], values: ['m', 'a', 'mlist'],
+  };
+  // Memory: [0, LOG0) unused, [LOG0, LOG_END) the undo log (16 bytes an entry), then the text in the program, then the heap.
   const LOG0 = 64, LOG_END = LOG0 + 16 * 65536, HEAP0 = LOG_END;
   // In the unused part: where the log starts and ends (it moves when it grows), and where the innermost
   // failure context that writes memory began in it.
   const LOG_AT = 16, LOG_TO = 20, LOG_MARK = 24, LOG_MAX = 2 ** 27;
+  // G_KEEP: the oldest place an address was stored in since the innermost loop round began that gives memory back.
   const HELD = 28, HELD_LEN = 32;   // a stretch of memory the innermost context has recorded in full: writes there need no log
   // A whole array is recorded as a block: an entry of kind BLOCK (address, kind, bytes), the bytes, rounded up to 16,
   // and the same entry again, so that it can be read from either end. LOG_NEED: how much room a block wants.
   const LOG_NEED = 36, BLOCK = 3;
   // G_NEW: where the heap ended when the innermost failure context that writes memory began (0 outside one).
   // A call only ever adds memory, so whatever lies past it is new: undoing needn't put it back.
-  const G_HEAP = 0, G_D = 1, G_LOG = 2, G_FAIL = 3, G_NEW = 4, FIXED_GLOBALS = 5, SORT_HERE = 50000;   // then one for each loop that looks for a place in a list
+  const G_HEAP = 0, G_D = 1, G_LOG = 2, G_FAIL = 3, G_NEW = 4, G_KEEP = 5, FIXED_GLOBALS = 6, SORT_HERE = 50000;   // then one for each loop that looks for a place in a list
 
   // A call in emitted code, before functions have their final numbers: `pack` leaves out those nobody calls.
   const callTo = (fi) => -1 - fi;
@@ -94,19 +105,21 @@
   const sc = (t) => !!t && SCALAR[t.k] !== undefined;
   // a string, or a map whose values are numbers, bools or strings: a JavaScript value inside WebAssembly
   const isRef = (t) => !!t && (t.k === 'str' || (t.k === 'map' && !!t.of && (sc(t.of) || t.of.k === 'str')));
-  const LEAF = { ...SCALAR, arr: I32 };   // what a struct flattens to: an array in one is a pointer
+  const LEAF = { ...SCALAR, arr: I32, str: I32 };   // what a struct flattens to: an array in one is a pointer
   const wt = (t) => t && SCALAR[t.k] !== undefined ? SCALAR[t.k] : null;
   const vt = (t) => !t ? null : (t.k === 'int' || t.k === 'float') ? F64 : t.k === 'bool' ? I32 : null; // kept for callers
 
-  function makeTypes(prog) {
+  // text: strings lie in memory (as addresses), so lists and structs can hold them; otherwise they're JavaScript's.
+  function makeTypes(prog, text) {
     // structs live in one namespace: this file's and its modules' (the checker collects them all)
     const decls = prog.structs ? new Map(prog.structs) : new Map(prog.body.filter(s => s.kind === 'Struct').map(s => [s.name, s]));
     const edecls = prog.enums ? new Map(prog.enums) : new Map();
-    const cache = new Map();
+    const cache = new Map(), isText = (t) => !!text && !!t && t.k === 'str';
+    const isMap = (t) => !!text && !!t && t.k === 'map' && !!t.of && (sc(t.of) || t.of.k === 'str');   // only for a variable of the function that makes it
     // A struct's fields flattened to scalars: [{path: ['p', 'x'], k: 'float'}, ...]
     // An enum: its case number ('#'), then every case's fields one after another ('#1' = case 1).
     const fieldLeaves = (f, out, seen, pre) => {
-      if (sc(f.type)) { out.push({ path: [...pre, f.name], k: f.type.k }); return true; }
+      if (sc(f.type) || isText(f.type)) { out.push({ path: [...pre, f.name], k: f.type.k }); return true; }
       if (f.type && f.type.k === 'arr' && holds(f.type.of, seen)) { out.push({ path: [...pre, f.name], k: 'arr', t: f.type }); return true; }
       if (f.type && (f.type.k === 'struct' || f.type.k === 'enum')) {
         const sub = leaves(f.type.name, seen);
@@ -116,7 +129,7 @@
       }
       return false;
     };
-    const holds = (t, seen) => !!t && (sc(t) || (t.k === 'arr' ? holds(t.of, seen) : (t.k === 'struct' || t.k === 'enum') && !!leaves(t.name, seen)));   // can an array hold these?
+    const holds = (t, seen) => !!t && (sc(t) || isText(t) || (t.k === 'arr' ? holds(t.of, seen) : (t.k === 'struct' || t.k === 'enum') && !!leaves(t.name, seen)));   // can an array hold these?
     const leaves = (name, seen = new Set()) => {
       if (cache.has(name)) return cache.get(name);
       const d = decls.get(name), en = edecls.get(name);
@@ -134,14 +147,15 @@
       return out;
     };
     const named = (t) => !!t && (t.k === 'struct' || t.k === 'enum') && !!leaves(t.name);
-    const flat = (t) => sc(t) ? [{ path: [], k: t.k }] : named(t) ? leaves(t.name) : isArr(t) ? [{ path: [], k: 'arr', t }] : null;
+    const flat = (t) => sc(t) || isText(t) ? [{ path: [], k: t.k }] : named(t) ? leaves(t.name) : isArr(t) ? [{ path: [], k: 'arr', t }] : null;
     const holdsArr = (t) => (flat(t) || []).some(l => l.k === 'arr');
-    const deep = (t) => isArr(t) ? holdsArr(t.of) : holdsArr(t);   // are there arrays below the top?
+    const holdsAddr = (t) => isMap(t) || (flat(t) || []).some(l => l.k === 'arr' || l.k === 'str');
+    const deep = (t) => isArr(t) ? holdsAddr(t.of) : isText(t) || holdsArr(t) || (named(t) && holdsAddr(t));   // are there arrays below the top, or text?
     const isStruct = (t) => !!t && t.k === 'struct' && !!leaves(t.name);
     const isEnum = (t) => !!t && t.k === 'enum' && !!leaves(t.name);
-    const isArr = (t) => !!t && t.k === 'arr' && !!t.of && (sc(t.of) || named(t.of) || isArr(t.of));
-    const ok = (t) => sc(t) || named(t) || isArr(t) || isRef(t);
-    const tys = (t) => !t || t.k === 'void' ? [] : sc(t) ? [wt(t)] : isRef(t) ? [EXT] : named(t) ? leaves(t.name).map(l => LEAF[l.k]) : isArr(t) ? [I32] : null;
+    const isArr = (t) => !!t && t.k === 'arr' && !!t.of && (sc(t.of) || isText(t.of) || named(t.of) || isArr(t.of));
+    const ok = (t) => sc(t) || named(t) || isArr(t) || (text ? isText(t) : isRef(t));
+    const tys = (t) => !t || t.k === 'void' ? [] : sc(t) ? [wt(t)] : isRef(t) ? [text ? I32 : EXT] : named(t) ? leaves(t.name).map(l => LEAF[l.k]) : isArr(t) ? [I32] : null;
     // Does a value of this type hold an enum somewhere (so JavaScript can't read its leaves by path)?
     const hasEnum = (t, seen = new Set()) => !!t && (t.k === 'enum' || (t.k === 'struct' && !seen.has(t.name) && decls.has(t.name) && (seen.add(t.name), decls.get(t.name).fields.some(f => hasEnum(f.type, seen)))));
     // Where case vi's fields start among the enum's leaves, and how many leaves each field has.
@@ -164,11 +178,14 @@
     const within = (t, s, path = '') => t.k !== 'struct' ? [] : t.name === s.name ? [path] : decls.get(t.name).fields.flatMap(f => within(f.type, s, `${path}.${f.name}`));
     const sharers = (t, s) => !t ? [] : t.k === 'arr' ? [...(within(t.of, s).length ? [t.of] : []), ...sharers(t.of, s)]
       : t.k === 'struct' ? decls.get(t.name).fields.flatMap(f => sharers(f.type, s)) : t.k === 'enum' ? edecls.get(t.name).variants.flatMap(v => v.fields.flatMap(f => sharers(f.type, s))) : [];
-    return { within, sharers, holdsArr, deep, leaves, flat, isStruct, isEnum, named, isArr, ok, tys, fieldRange, decls, edecls, hasEnum, caseRange };
+    return { text: !!text, isText, isMap, holdsAddr, within, sharers, holdsArr, deep, leaves, flat, isStruct, isEnum, named, isArr, ok, tys, fieldRange, decls, edecls, hasEnum, caseRange };
   }
 
   function genWasm(prog, opts = {}) {
-    const T = makeTypes(prog);
+    // Two ways to keep strings: in memory (M), or as JavaScript values (J). A function that hands maps in or
+    // out needs J; lists and structs with strings in them need M. Functions without strings are the same in both.
+    const M = opts.text === false ? null : makeTypes(prog, true), J = makeTypes(prog, false), inMemory = new Set(), TOf = (f) => inMemory.has(f) ? M : J;
+    if (M) { M.layouts = J.layouts = new Map(); M.deepKeys = J.deepKeys = new Map(); }
     // This file's functions, then the module functions it can reach (imports of imports too).
     const fns = prog.body.filter(s => s.kind === 'Fn');
     const mods = new Set();
@@ -186,9 +203,9 @@
     }
     const skipped = [];
     // 1. Which functions fit the subset on their own, and whom they call.
-    const cand = new Map(), info = new Map();
-    for (const f of fns) {
-      try {
+    const cand = new Map(), info = new Map(), ways = new Map(), stringy = (t) => !!t && (t.k === 'str' || t.k === 'map');
+    const handsText = (f) => [f.sig.ret, ...f.params.map(p => p.type)].some(t => stringy(t) || (M && M.ok(t) && !J.ok(t)));
+    const tryWay = (f, T) => {
         if (f.sig.effects.includes('suspends')) throw new Skip('it waits (<suspends>)', f);
         f.params.forEach(p => {
           if (!T.ok(p.type)) throw new Skip(`parameter '${p.name}' isn't a number, bool, struct of those or array of those`, f);
@@ -198,9 +215,26 @@
         if (!(rt && (rt.k === 'void' || T.ok(rt)))) throw new Skip("it doesn't return a number, bool, struct, array or nothing", f);
         const calls = new Set(), facts = { mutates: false, maps: false, loops: 0, callLoops: [], refs: false, loopRef: 0, loopNum: 0, swaps: new Set(), held: [] };
         scan(f, T, calls, facts);
-        cand.set(f, calls); info.set(f, facts);
-      } catch (e) { if (!(e instanceof Skip)) throw e; skipped.push({ name: f.name, line: e.line, reason: e.message }); }
+        return { calls, facts };
+    };
+    for (const f of fns) {
+      const w = { M: null, J: null }, no = {};
+      for (const [k, T] of [['M', M], ['J', J]]) if (T) try { w[k] = tryWay(f, T); } catch (e) { if (!(e instanceof Skip)) throw e; no[k] = e; }
+      if (!w.M && !w.J) { const e = (!stringy(f.sig.ret) && !f.params.some(p => p.type && p.type.k === 'map') && no.M) || no.J; skipped.push({ name: f.name, line: e.line, reason: e.message }); continue; }
+      ways.set(f, w); const plain = w.J && !w.J.facts.refs && !handsText(f) && ![...w.J.calls].some(handsText);
+      if (w.M && !plain) inMemory.add(f);
     }
+    // A function and one it passes strings to must keep them the same way.
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const [f, w] of ways) for (const g of w[inMemory.has(f) ? 'M' : 'J'].calls) {
+        if (!ways.has(g) || !handsText(g) || inMemory.has(f) === inMemory.has(g)) continue;
+        const x = inMemory.has(f) ? f : g; changed = true;
+        if (ways.get(x).J) { inMemory.delete(x); if (x === f) break; continue; }
+        ways.delete(f); skipped.push({ name: f.name, line: f.line, reason: `it passes strings to '${g.name}', which keeps them another way` }); break;
+      }
+    }
+    for (const [f, w] of ways) { const x = w[inMemory.has(f) ? 'M' : 'J']; cand.set(f, x.calls); info.set(f, x.facts); }
     // Which structs each one replaces, directly or through calls. A `for &x in ps` whose element is
     // replaced meanwhile would find the new one there, not the one it holds: that stays on JavaScript.
     for (let changed = true; changed;) {
@@ -250,7 +284,7 @@
       // calls the JS version; calls from other compiled functions still stay inside WebAssembly.
       const fi = info.get(f), textLoops = fi.loopRef > 0 && fi.loopNum < 2 * fi.loopRef;
       f.wasmEntry = (loopDepth(f) >= 1 && !textLoops) || !!opts.always;
-      f.wasmAlways = !!opts.always;
+      f.wasmAlways = !!opts.always; f.wasmTypes = TOf(f);
       f.wasmInfo = { mutates: info.get(f).mutates, maps: info.get(f).maps, soft: soft.has(f), swaps: info.get(f).swaps.size > 0 };
     });
 
@@ -262,20 +296,23 @@
       return typeKey.get(k);
     };
     const sigOf = (f) => ({
-      params: f.params.flatMap(p => T.tys(p.type)),
-      results: [...T.tys(f.sig.ret), ...f.params.filter(p => p.inout).flatMap(p => T.tys(p.type))],
+      params: f.params.flatMap(p => TOf(f).tys(p.type)),
+      results: [...TOf(f).tys(f.sig.ret), ...f.params.filter(p => p.inout).flatMap(p => TOf(f).tys(p.type))],
     });
     const abi = (t) => t === I64 ? F64 : t;
     const n = list.length, base = IMPORTS.length;
     const index = new Map(list.map((f, i) => [f, base + i]));
     const H = {}; // helper functions, after the shims
-    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'top', 'guard', 'sortrange', 'sortcount', 'sortdeal', 'sortshare', 'sortints'];
+    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'top', 'guard', 'sortrange', 'sortcount', 'sortdeal', 'sortshare', 'sortints', ...Object.keys(V.wasmText.TYPES)];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
-    const env = { T, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, outlinedBase: base + 2 * n + HELPERS.length };
+    const texts = new Map(); let textEnd = HEAP0;   // the text in the program -> where it lies
+    const textAt = (s) => { if (!texts.has(s)) { texts.set(s, { at: textEnd, bytes: V.wasmText.constant(s) }); textEnd += texts.get(s).bytes.length; } return texts.get(s).at; };
+    const env = { TOf, anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, outlinedBase: base + 2 * n + HELPERS.length };
     const helperTypes = {
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
       unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], top: [[], [I32]], guard: [[], []],
+      ...V.wasmText.TYPES,
       sortrange: [[I32, I32, I32], []], sortcount: [[I32, I32, I32, I32, I32], []], sortdeal: [[I32, I32, I32, I32, I32], []], sortshare: [[I32, I32, I32, I32, I32, I64], []], sortints: [[I32, I32], [I32]],
     };
     const fbodies = [...list.map(f => body(f, env, { noChunk: !!opts.noChunk, noSimd: opts.simd === false })), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
@@ -286,8 +323,9 @@
       ...env.outlined.map(o => o.type),
     ];
     const bodies = [...fbodies, ...env.outlined.map(o => o.bytes)];
-    const globals = [[I32, 1, 0x41, ...sleb(HEAP0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, ...sleb(LOG0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 0, 0x0b], ...Array(env.scans).fill([I32, 1, 0x41, ...sleb(V.SCAN_MIXED), 0x0b])];
-    const pages = Math.ceil((HEAP0 + 65536) / 65536);
+    const heap0 = textEnd + 15 & ~15, data = [...texts.values()].flatMap(t => t.bytes);
+    const globals = [[I32, 1, 0x41, ...sleb(heap0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, ...sleb(LOG0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 0, 0x0b], ...Array(env.scans).fill([I32, 1, 0x41, ...sleb(V.SCAN_MIXED), 0x0b])];
+    const pages = Math.ceil((heap0 + 65536) / 65536);
     // The module with these functions exported ([name, number]), and with them only what they call.
     const pack = (names) => {
       const used = new Set(), todo = names.map(([, fi]) => fi);
@@ -300,10 +338,11 @@
       const bytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
         ...section(1, vec(types)), ...section(2, vec(imports)), ...section(3, vec(own.map(fi => uleb(sigs[fi - base])))),
         ...section(5, vec([[0x00, ...uleb(pages)]])), ...section(6, vec(globals)),
-        ...section(7, vec([[...str('mem'), 0x02, 0], ...names.map(([nm, fi]) => [...str(nm), 0x00, ...num(fi)])])), ...section(10, vec(code))]);
+        ...section(7, vec([[...str('mem'), 0x02, 0], ...names.map(([nm, fi]) => [...str(nm), 0x00, ...num(fi)])])), ...section(10, vec(code)),
+        ...(data.length ? section(11, vec([[0x00, 0x41, ...sleb(HEAP0), 0x0b, ...uleb(data.length), ...data]])) : [])]);
       return { bytes, imports: ins.map(fi => IMPORTS[fi][0]) };
     };
-    const glue = ['enter', 'chk', 'alloc', 'top', 'guard', 'unwind'].map(h => [h, H[h]]), shims = list.map((f, i) => [f.wasmName, base + n + i]);
+    const glue = ['enter', 'chk', 'alloc', 'top', 'guard', 'unwind', ...(inMemory.size ? ['tnew', 'tflat'] : [])].map(h => [h, H[h]]), shims = list.map((f, i) => [f.wasmName, base + n + i]);
     const { bytes, imports } = pack([...shims, ...glue]);
     if (typeof WebAssembly !== 'undefined' && !WebAssembly.validate(bytes)) {
       let why = 'invalid module'; try { new WebAssembly.Module(bytes); } catch (e) { why = e.message; }
@@ -311,7 +350,7 @@
     }
     return { bytes, imports, skipped, fns: list.map(f => f.name),
       only: (names) => pack([...shims, ...glue].filter(([nm]) => names.has(nm))),   // a smaller one: these exports and no others
-      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), types: T, strs: [...strs.keys()], wide: env.wide || 0, fast: env.fast || 0, nests: env.nests || 0 };
+      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: inMemory.size, wide: env.wide || 0, fast: env.fast || 0, nests: env.nests || 0 };
   }
 
   // Is this top-level name ever assigned? (A `let` can't be, but check anyway: a constant must stay one.)
@@ -346,7 +385,11 @@
 
   // ---- 1. check that a function body stays inside the subset ----
   function scan(f, T, calls, facts) {
-    const local = (rec) => rec && rec.fnId === f.fnId && !rec.global && T.ok(rec.type);
+    const mine = (rec) => rec && rec.fnId === f.fnId && !rec.global, local = (rec) => mine(rec) && T.ok(rec.type);
+    // a map in memory: a variable that only this function ever sees
+    const mapVar = (e) => T.text && e.kind === 'Ident' && T.isMap(e.rec && e.rec.type) && mine(e.rec) && !f.params.some(p => p.rec === e.rec);
+    const isDict = (v) => v && v.kind === 'Call' && v.callee.builtin && v.callee.name === 'dict';
+    const textLeaves = (e) => (T.flat(e.ty) || []).some(l => l.k === 'str');
     let inCtx = 0, loop = 0;   // inside a failure context; loop nesting
     const ctx = (fn) => { inCtx++; try { fn(); } finally { inCtx--; } };
     const loops = (fn) => { loop++; facts.loops = Math.max(facts.loops, loop); try { fn(); } finally { loop--; } };
@@ -363,7 +406,7 @@
     const place = (e) => {   // something that can be written: a local, a field of one, an element
       if (e.kind === 'Ident') { if (!local(e.rec)) throw new Skip(`'${e.name}' isn't a local of this function`, e); return; }
       if (e.kind === 'Field') { if (e.modRec || !T.isStruct(e.obj.ty)) throw new Skip(`field '${e.name}' of something that isn't a struct`, e); place(e.obj); return; }
-      if (e.kind === 'Index') { if (e.obj.ty && e.obj.ty.k === 'map') { if (!isRef(e.obj.ty)) throw new Skip('a map of values that aren\'t numbers, bools or strings', e); facts.maps = true; } ex(e); return; }
+      if (e.kind === 'Index') { if (mapVar(e.obj)) { ex(e.idx); return; } if (e.obj.ty && e.obj.ty.k === 'map') { if (!isRef(e.obj.ty)) throw new Skip('a map of values that aren\'t numbers, bools or strings', e); facts.maps = true; } ex(e); return; }
       throw new Skip('a change to something that isn\'t a variable, field or element', e);
     };
     const rootIsMem = (e) => (e.kind === 'Index' && !(e.obj.ty && e.obj.ty.k === 'map')) || (e.kind === 'Ident' && e.rec.byRef) || (e.kind === 'Field' && rootIsMem(e.obj));
@@ -371,6 +414,7 @@
     // inside loops decide whether a call from JavaScript should enter WebAssembly at all.
     const quants = new Set();   // names bound by the forall/exists being scanned
     const spec = (cs) => live(cs).forEach(c => ex(c.expr));
+    const inJS = (e) => e.kind === 'Call' ? (TCALLS[e.callee.name] ? TCALLS[e.callee.name][2][1] === '_' : e.callee.name === 'str' && e.args[0].ty.k === 'float') : e.kind === 'Bin' && e.op === '+' && (e.l.ty.k === 'float' || e.r.ty.k === 'float');
     const refOp = () => { facts.refs = true; if (loop) facts.loopRef++; };
     const ex = (e) => {
       const was = oldExpr(e);
@@ -380,7 +424,7 @@
         ex(was); return;
       }
       if (loop && (e.kind === 'Bin' || e.kind === 'Unary' || e.kind === 'Field') && sc(e.ty)) facts.loopNum++;
-      if ((e.kind === 'Str') || ((e.kind === 'Index' || e.kind === 'Bin') && ((e.obj && isRef(e.obj.ty)) || (e.l && (isRef(e.l.ty) || isRef(e.r.ty))))) || (e.kind === 'Call' && e.callee.builtin && (SCALLS[e.callee.name] || e.args.some(a => isRef(a.ty))))) refOp();
+      if ((e.kind === 'Str') || ((e.kind === 'Index' || e.kind === 'Bin') && ((e.obj && isRef(e.obj.ty)) || (e.l && (isRef(e.l.ty) || isRef(e.r.ty))))) || (e.kind === 'Call' && e.callee.builtin && (SCALLS[e.callee.name] || e.args.some(a => isRef(a.ty))))) { if (!T.text) refOp(); else if (loop && !inJS(e)) facts.loopNum++; else if (loop) facts.loopRef++; }
       switch (e.kind) {
         case 'Num': if (tooBig(e)) throw new Skip(`${e.raw || e.value} is too large to be exact in WebAssembly`, e); return;
         case 'Bool': case 'Str': return;
@@ -406,7 +450,8 @@
           ex(e.obj); return;
         case 'Index':
           if (e.obj.ty && e.obj.ty.k === 'str' && e.idx.ty && e.idx.ty.k === 'int') { ex(e.obj); ex(e.idx); return; }
-          if (isRef(e.obj.ty) && e.obj.ty.k === 'map' && e.idx.ty && e.idx.ty.k === 'str') { ex(e.obj); ex(e.idx); return; }
+          if (mapVar(e.obj) && e.idx.ty && e.idx.ty.k === 'str') { ex(e.idx); return; }
+          if (!T.text && isRef(e.obj.ty) && e.obj.ty.k === 'map' && e.idx.ty && e.idx.ty.k === 'str') { ex(e.obj); ex(e.idx); return; }
           if (!T.isArr(e.obj.ty)) throw new Skip("indexing something that isn't an array of numbers, bools or structs", e);
           if (!e.idx.ty || e.idx.ty.k !== 'int') throw new Skip('an index that isn\'t an int', e);
           ex(e.obj); ex(e.idx); return;
@@ -432,11 +477,24 @@
           if (c.kind !== 'Ident' && !(c.kind === 'Field' && c.modRec)) throw new Skip('a call through a value', e);
           if (c.builtin) {
             const a = e.args;
-            if (c.name === 'len') { if (!T.isArr(a[0].ty) && !isRef(a[0].ty)) throw new Skip('len() of something that isn\'t an array, string or map', e); ex(a[0]); return; }
+            if (c.name === 'len') { if (mapVar(a[0])) return; if (!T.isArr(a[0].ty) && !(T.text ? T.isText(a[0].ty) : isRef(a[0].ty))) throw new Skip('len() of something that isn\'t an array, string or map', e); ex(a[0]); return; }
             if (c.name === 'str' && a[0] && (sc(a[0].ty) || (a[0].ty && a[0].ty.k === 'str'))) { ex(a[0]); return; }
-            if (c.name === 'slice' && a[0] && a[0].ty && a[0].ty.k === 'str') { a.forEach(x => { if (x !== a[0] && !sc(x.ty)) throw new Skip('slice() bounds that aren\'t numbers', x); ex(x); }); return; }
+            if (c.name === 'slice' && a[0] && a[0].ty && a[0].ty.k === 'str') { a.forEach(x => { if (x !== a[0] && (T.text ? !x.ty || x.ty.k !== 'int' : !sc(x.ty))) throw new Skip('slice() bounds that aren\'t numbers', x); ex(x); }); return; }
             if (c.name === 'concat' && a.every(x => x.ty && x.ty.k === 'str')) { a.forEach(ex); return; }
-            if (SCALLS[c.name]) {
+            if (T.text && TCALLS[c.name]) {
+              const [kinds, res] = TCALLS[c.name];
+              if (c.name === 'dict') throw new Skip('a map that isn\'t made for a variable', e);   // (one that is, `Let` below takes)
+              a.forEach((x, i) => {
+                const k = kinds[i], t = x.ty;
+                if (k === 'm' && mapVar(x)) return;
+                if (!(k === 's' ? T.isText(t) : k === 'n' ? sc(t) && t.k !== 'bool' : k === 'i' ? t && t.k === 'int' : k === 'a' ? T.isArr(t) && T.isText(t.of) : false)) throw new Skip(`${c.name}() of a value that isn't the kind it takes here`, x);
+                ex(x);
+              });
+              if (c.name === 'values' && a[0].ty.of.k === 'bool') throw new Skip('values() of a map of bools', e);
+              if (res === 'a' && !T.isArr(e.wasmTy || e.ty)) throw new Skip(`${c.name}() whose type is not known`, e);
+              return;
+            }
+            if (!T.text && SCALLS[c.name]) {
               const [kinds] = SCALLS[c.name];
               a.forEach((x, i) => {
                 const k = kinds[i], t = x.ty;
@@ -452,7 +510,7 @@
               facts.mutates = true; if (c.name === 'pop') swaps(a[0].ty.of); if (a[1]) typed(a[1], a[0].ty.of); a.forEach(ex); return;
             }
             if (c.name === 'sort') {
-              if (!T.isArr(a[0].ty) || !sc(a[0].ty.of)) throw new Skip("sort() of something that isn't an array of numbers or bools", e);
+              if (!T.isArr(a[0].ty) || !(sc(a[0].ty.of) || T.isText(a[0].ty.of))) throw new Skip("sort() of something that isn't an array of numbers or bools", e);
               facts.mutates = true; loops(() => ex(a[0])); return;
             }
             if (c.name === 'array') {
@@ -494,15 +552,17 @@
       }
       throw new Skip(`${e.kind === 'Lambda' ? 'a function value' : e.kind === 'Unsafe' ? "'unsafe'" : e.kind} isn't compiled yet`, e);
     };
+    const ex2 = (e) => { if (!mapVar(e)) ex(e); };
     const st = (s) => {
       switch (s.kind) {
-        case 'Let': need(s.rec.type, `'${s.name}'`, s); typed(s.value, s.rec.type); ex(s.value); return;
+        case 'Let': if (T.isMap(s.rec.type) && isDict(s.value) && mine(s.rec)) { s.value.wasmTy = s.rec.type; return; } need(s.rec.type, `'${s.name}'`, s); typed(s.value, s.rec.type); ex(s.value); return;
         case 'Assign': {
           const t = s.target;
+          if (mapVar(t) && s.op === '=' && isDict(s.value)) { s.value.wasmTy = t.rec.type; return; }
           if (t.kind === 'Ident' && !local(t.rec)) throw new Skip('it changes something outside the function', s);
           place(t); need(t.ty || t.rec.type, 'the changed value', s);
-          if (t.kind === 'Index' && isRef(t.obj.ty)) refOp(); else if (loop && sc(t.ty || t.rec.type)) facts.loopNum++;
-          if (s.op !== '=' && !sc(t.ty || t.rec.type)) throw new Skip(`'${s.op}' on something that isn't a number`, s);
+          if (!T.text && t.kind === 'Index' && isRef(t.obj.ty)) refOp(); else if (loop && sc(t.ty || t.rec.type)) facts.loopNum++;
+          if (s.op !== '=' && !sc(t.ty || t.rec.type) && !(s.op === '+=' && T.isText(t.ty || t.rec.type))) throw new Skip(`'${s.op}' on something that isn't a number`, s);
           if (rootIsMem(t)) facts.mutates = true;
           if (t.kind !== 'Ident') swaps(t.ty || t.rec.type); else if (t.rec.inout || t.rec.byRef) inner(t.rec.type);   // (`p = v` fills in the struct p already is)
           typed(s.value, t.ty || t.rec.type); ex(s.value); return;
@@ -515,6 +575,7 @@
           loops(() => { spec(s.invariants); ex(s.cond); spec(s.decreases); blk(s.body); }); return;
         case 'For':
           if (s.iter.kind === 'Range') { ex(s.iter.lo); ex(s.iter.hi); loops(() => { spec(s.invariants); blk(s.body); }); return; }
+          if (!s.byRef && (mapVar(s.iter) || T.isText(s.iter.ty))) { ex2(s.iter); loops(() => { spec(s.invariants); blk(s.body); }); return; }
           if (!T.isArr(s.iter.ty)) throw new Skip("'for' over something other than a range or an array of numbers or structs", s);
           ex(s.iter);
           if (s.byRef && T.isStruct(s.rec.type)) { const h = { name: s.rec.type.name, line: s.line, swaps: new Set(), calls: [] }; facts.held.push(h); holding.push(h); }
@@ -565,7 +626,7 @@
           if (c.builtin) {
             if (c.name === 'push' || c.name === 'sort') mem = true;
             if (c.name === 'pop') { failPoint(); mem = true; }
-            if (c.name === 'remove') r.js = true;
+            if (c.name === 'remove') { if (T.text) mem = true; else r.js = true; }
             if (c.name === 'slice' || (SCALLS[c.name] && SCALLS[c.name][3])) failPoint();
             return;
           }
@@ -597,7 +658,7 @@
           const t = s.target;
           if (t.kind === 'Index') { ex(t.obj); ex(t.idx); } else if (t.kind === 'Field') ex(t.obj);
           ex(s.value);
-          if (t.kind === 'Index' && t.obj.ty && t.obj.ty.k === 'map') { if (s.op !== '=') failPoint(); r.js = true; return; }   // `m[k] += 1` fails when k isn't there
+          if (t.kind === 'Index' && t.obj.ty && t.obj.ty.k === 'map') { if (s.op !== '=') failPoint(); if (T.text) mem = true; else r.js = true; return; }   // `m[k] += 1` fails when k isn't there
           if (t.kind === 'Index' || (t.kind === 'Field' && memRoot(t))) failPoint();
           wrote(t); return;
         }
@@ -607,6 +668,7 @@
         case 'While': for (let k = 0; k < 2; k++) { ex(s.cond); blk(s.body); } return;
         case 'For':
           if (s.iter.kind === 'Range') { ex(s.iter.lo); ex(s.iter.hi); } else ex(s.iter);
+          if (T.text && s.iter.ty && s.iter.ty.k === 'map') mem = true;   // the map knows it's being walked
           blk(s.body); blk(s.body); return;
         case 'ExprStmt': ex(s.expr); return;
       }
@@ -653,7 +715,7 @@
   }
   class TooManyLocals extends Error {}
   function bodyOnce(f, env, bopts) {
-    const { T, index, H, typeOf, sigOf } = env;
+    const { index, H, typeOf, sigOf } = env, T = env.TOf(f);
     let code = []; const locals = [];
     let nlocal = 0;
     const newLocal = (t) => { locals.push(t); return nlocal++; };
@@ -673,6 +735,7 @@
     const block = (ts, label) => { op(0x02, ...bt(ts)); labels.push(label); };
     let fails = [], outl = null;
     const failNow = () => {
+      if (loopCtx.slice(fails.length ? failAt.get(fails[fails.length - 1]) || 0 : 0).some(c => c[2] !== undefined)) { op(0x41, 0); gset(G_KEEP); }   // out of a loop that would give memory back: its round's notes are lost
       if (fails.length) op(0x0c, ...uleb(depthTo(fails[fails.length - 1])));
       else if (!f.wasmInfo.soft) { call(IMP.fail); op(0x00); }   // it never comes back: said so, or V8 keeps every register ready for that
       else if (outl) { op(0x41, ST_SOFT); set(outl.S); op(0x0c, ...uleb(depthTo(outl.exit))); }   // the call site does the rest
@@ -707,14 +770,16 @@
       if (k === 'bit') { get(addr); op(0x2d, 0, ...uleb(off)); return; }
       if (k === 'int') { get(addr); op(0x29, ...MA(off)); return; }
       get(addr); op(0x2b, ...MA(off));
-      if (k === 'bool') op(0x44, ...f64(0), 0x62); else if (k === 'arr') op(0xab);
+      if (k === 'bool') op(0x44, ...f64(0), 0x62); else if (k === 'arr' || k === 'str') op(0xab);
     };
-        const storeLeaf = (addr, off, k, val, log) => {      // val: a local holding the value
+    const keepNote = (addr) => { get(addr); gget(G_KEEP); op(0x49, 0x04, EMPTY); labels.push(null); get(addr); gset(G_KEEP); end(); };
+    const storeLeaf = (addr, off, k, val, log, fresh) => {      // val: a local holding the value; fresh: the memory was taken just now
+      if (env.anyText && !fresh && (k === 'arr' || k === 'str')) keepNote(addr);
       if (log) { get(addr); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(addr); if (off) op(0x41, ...sleb(off), 0x6a); call(k === 'bit' ? H.log8 : H.log64); end(); }
       if (k === 'bit') { get(addr); get(val); op(0x3a, 0, ...uleb(off)); return; }
       get(addr); get(val);
       if (k === 'int') { op(0x37, ...MA(off)); return; }
-      if (k === 'bool' || k === 'arr') op(0xb8);
+      if (k === 'bool' || k === 'arr' || k === 'str') op(0xb8);
       op(0x39, ...MA(off));
     };
     const arrStride = (t) => t.of.k === 'bool' ? 1 : T.flat(t.of).length * 8;
@@ -829,6 +894,7 @@
         case 'Num': if (t === I64) op(0x42, ...sleb64(e.value)); else op(0x44, ...f64(e.value)); return;
         case 'Bool': op(0x41, e.value ? 1 : 0); return;
         case 'Str': {
+          if (T.text) { op(0x41, ...sleb(env.textAt(e.value))); return; }
           if (!env.strs.has(e.value)) env.strs.set(e.value, env.strs.size);
           op(0x41, ...sleb(env.strs.get(e.value))); call(IMP.sconst); return;
         }
@@ -840,6 +906,7 @@
           if (isPlace(e)) { readPlace(place(e)); return; }
           { const all = temps(T.tys(e.obj.ty)); expr(e.obj); popTo(all); const [a, b] = T.fieldRange(e.obj.ty, e.name); pushFrom(all.slice(a, b)); return; }
         case 'Index':
+          if (T.text && e.obj.ty && e.obj.ty.k === 'str') { letterAt(e); call(H.tone); return; }
           if (e.obj.ty && e.obj.ty.k === 'str') { expr(e.obj); as(e.idx, F64); call(IMP.sat); nullFails(); return; }
           if (e.obj.ty && e.obj.ty.k === 'map') { mapGet(e); return; }
           readPlace(place(e)); return;
@@ -866,7 +933,7 @@
           const a = newLocal(I32), vals = temps(ets);
           op(0x41, ...sleb(e.items.length), 0x41, ...sleb(stride)); call(H.newarr); set(a);
           const d = newLocal(I32); get(a); op(0x28, 2, 8); set(d);
-          e.items.forEach((it, i) => { as(it, ets); popTo(vals); leaves.forEach((l, k) => storeLeaf(d, i * stride + 8 * k, l.k, vals[k], false)); });
+          e.items.forEach((it, i) => { as(it, ets); popTo(vals); leaves.forEach((l, k) => storeLeaf(d, i * stride + 8 * k, l.k, vals[k], false, true)); });
           get(a); return;
         }
         case 'Unary':
@@ -905,7 +972,7 @@
         gget(G_D); op(0x41, 1, 0x6a); gset(G_D); outerMarks[memDepth++] = [om, on];
       }
       if (r.js) { jmark = newLocal(F64); call(IMP.tx_enter); set(jmark); jsDepth++; }
-      fails.push(failLabel); try { run(); } finally { fails.pop(); if (r.js) jsDepth--; }
+      failAt.set(failLabel, loopCtx.length); fails.push(failLabel); try { run(); } finally { fails.pop(); if (r.js) jsDepth--; }
       if (r.js) call(IMP.tx_ok);
       if (r.mem) { memOk(memDepth - 1); memDepth--; }
       ok();
@@ -932,8 +999,9 @@
       expr(e); op(0x0d, ...uleb(depthTo(label)));
     }
     // ---- strings and maps: JavaScript values, worked on through imports
+    const failAt = new Map();   // where failures go -> how many loops are around that
     let jsDepth = 0;   // open failure contexts that started a JavaScript transaction (map writes)
-    const loopCtx = [];   // for each loop around this code: jsDepth and memDepth outside it
+    const loopCtx = [];   // for each loop around this code: jsDepth and memDepth outside it, and G_KEEP then if its rounds give memory back
     // `return`, `break` and `continue` out of failure contexts: what they wrote stays
     const leave = (js, mem) => { for (let i = js; i < jsDepth; i++) call(IMP.tx_ok); if (memDepth > mem) memOk(mem); };
     const outerMarks = [], markBack = (at) => { op(0x41, 0); get(outerMarks[at][0]); op(0x36, 2, LOG_MARK, 0x41, 0, 0x41, 0, 0x36, 2, HELD_LEN); get(outerMarks[at][1]); gset(G_NEW); };   // LOG_MARK and G_NEW as they were with `at` contexts open
@@ -951,6 +1019,7 @@
       else { as(x, F64); call(IMP.sfrom_n); }
     };
     function strBin(e) {
+      if (T.text) { textBin(e); return; }
       const o = e.op;
       if (o === '+') { toExt(e.l); toExt(e.r); call(IMP.scat); return; }
       expr(e.l); expr(e.r);
@@ -958,7 +1027,128 @@
       call(IMP.scmp); op(0x41, 0, { '<': 0x48, '<=': 0x4c, '>': 0x4a, '>=': 0x4e }[o]);
     }
     const mapVal = (t) => t.of.k;
+    // ---- text in memory
+    const textKid = (e) => e.kind === 'Call' && e.callee.builtin && e.callee.name === 'str' && e.$local === undefined && ['int', 'bool', 'str'].includes(e.args[0].ty.k) ? textKid(e.args[0]) : e;
+    // what a chain of '+' joins, from left to right; what is known now already joined
+    function pieces(e, out = []) {
+      e = textKid(e);
+      if (e.kind === 'Bin' && e.op === '+' && e.$local === undefined && !oldAt.has(e) && (e.l.ty.k === 'str' || e.r.ty.k === 'str')) { pieces(e.l, out); return pieces(e.r, out); }
+      const known = e.$local !== undefined ? null : e.kind === 'Str' ? e.value : e.kind === 'Bool' ? String(!!e.value) : e.kind === 'Num' && e.ty.k === 'int' ? String(e.value) : null, last = out[out.length - 1];
+      if (known !== null && last && last.known !== undefined) last.known += known; else out.push(known !== null ? { known } : { e, k: tyOf(e).k });
+      return out;
+    }
+    const pushText = (p) => {
+      if (p.known !== undefined) op(0x41, ...sleb(env.textAt(p.known)));
+      else if (p.k === 'bool') { op(0x41, ...sleb(env.textAt('true')), 0x41, ...sleb(env.textAt('false'))); expr(p.e); op(0x1b); }
+      else if (p.k === 'float') { as(p.e, F64); call(IMP.x_str); }
+      else { expr(p.e); if (p.k === 'int') call(H.tfromi); }
+    };
+    function join(e) {
+      const ps = pieces(e).filter((p) => p.known !== '');
+      if (!ps.length) { pushText({ known: '' }); return; }
+      if (ps.length === 1) { pushText(ps[0]); return; }
+      if (ps.length === 2) { pushText(ps[0]); if (ps[1].k === 'int') { expr(ps[1].e); call(H.tcati); } else { pushText(ps[1]); call(H.tcat); } return; }
+      // three or more: straight into one new text, if it's going to be a short one
+      let room = 0; const p = newLocal(I32), n = newLocal(I32), at = ps.map((x) => { if (x.known !== undefined) { room += x.known.length; return -1; } const l = newLocal(x.k === 'int' ? I64 : I32); if (x.k === 'int') { room += 20; expr(x.e); } else pushText(x); set(l); return l; });
+      op(0x41, ...sleb(room)); ps.forEach((x, i) => { if (at[i] >= 0 && x.k !== 'int') { get(at[i]); op(0x28, 2, 0, 0x6a); } }); tee(n);
+      const again = (x, i) => { if (at[i] < 0) pushText(x); else get(at[i]); };
+      op(0x41, ...sleb(V.wasmText.JOIN), 0x49, 0x04, I32); labels.push(null);
+      get(n); op(0x41, 1, 0x74, 0x41, 8, 0x6a); call(H.alloc); tee(p); get(p); op(0x41, 8, 0x6a);
+      ps.forEach((x, i) => { again(x, i); call(x.k === 'int' ? H.tint : H.tput); }); call(H.tend); op(0x05);
+      ps.forEach((x, i) => { again(x, i); if (x.k === 'int') { if (i) call(H.tcati); else call(H.tfromi); } else if (i) call(H.tcat); }); end();
+    }
+    // s[i] as the number of its letter: fails when i is out of range
+    function letterAt(e) {
+      const u = newLocal(I32); expr(e.obj); exact(e.idx); call(H.tunit); tee(u); op(0x41, 0, 0x48, 0x04, EMPTY); labels.push(null); failNow(); end(); get(u);
+    }
+    function textBin(e) {
+      const o = e.op;
+      if (o === '+') { join(e.kind ? e : { ...e, kind: 'Bin' }); return; }   // (`s += x` makes one without a kind)
+      if (o === '==' || o === '!=') {
+        const isLit = (x) => x.kind === 'Str' && x.$local === undefined, [x, lit] = isLit(e.r) ? [e.l, e.r] : isLit(e.l) ? [e.r, e.l] : [];
+        if (lit && lit.value.length === 1 && x.kind === 'Index' && x.obj.ty.k === 'str' && !oldAt.has(x)) { letterAt(x); op(0x41, ...sleb(lit.value.charCodeAt(0)), o === '==' ? 0x46 : 0x47); return; }
+        if (lit && lit.value === '') { expr(x); op(0x28, 2, 0); if (o === '==') op(0x45); else op(0x41, 0, 0x47); return; }
+        expr(e.l); expr(e.r); call(H.teq); if (o === '!=') op(0x45); return;
+      }
+      expr(e.l); expr(e.r); call(H.tcmp); op(0x41, 0, { '<': 0x48, '<=': 0x4c, '>': 0x4a, '>=': 0x4e }[o]);
+    }
+    function textCall(e) {   // a builtin that works on text or maps in memory; true if it was one
+      const n = e.callee.name, a = e.args, k0 = a[0] && a[0].ty && a[0].ty.k;
+      if (n === 'len' && isRef(a[0].ty)) { expr(a[0]); op(0x28, 2, 0, 0xad); return true; }
+      if (n === 'str') { if (k0 === 'float') { as(a[0], F64); call(IMP.x_showf); } else join(e); return true; }
+      if (n === 'concat' && k0 === 'str') { join({ kind: 'Bin', op: '+', l: a[0], r: a[1], ty: e.ty }); return true; }
+      if (n === 'slice' && k0 === 'str') { const p = newLocal(I32); expr(a[0]); exact(a[1]); exact(a[2]); call(H.tslice); tee(p); op(0x45, 0x04, EMPTY); labels.push(null); failNow(); end(); get(p); return true; }
+      const d = TCALLS[n];
+      if (!d) return false;
+      if (n === 'code' && a[0].kind === 'Index' && a[0].obj.ty.k === 'str') { letterAt(a[0]); op(0xad); return true; }
+      a.forEach((x, i) => { if (d[0][i] === 'n') as(x, F64); else expr(x); });
+      if (n === 'keys' || n === 'values') op(0x41, n === 'keys' ? 0 : 8);
+      const js = d[2][1] === '_'; call(js ? IMP[d[2]] : H[d[2]]);
+      if (n === 'has') op(0x45, 0x45);
+      if (d[3] && js) { badFails(); if (d[1] === 'n') toSafeInt(); }
+      else if (d[3]) { const v = newLocal(I64); tee(v); op(0x42, 0, 0x53, 0x04, EMPTY); labels.push(null); failNow(); end(); get(v); }
+      return true;
+    }
+    // the entries of a map that are looked up once: `m[k] = (m[k] or 0) + 1` asks for the same one twice
+    const found = new Map(), same = (a, b) => (a.kind === 'Ident' && b.kind === 'Ident' && a.rec === b.rec && !!a.rec && !a.rec.byRef) || (a.kind === 'Str' && b.kind === 'Str' && a.value === b.value);
+    const calm = (e) => ['Num', 'Bool', 'Str', 'Ident'].includes(e.kind) || ((e.kind === 'Bin' || e.kind === 'Or') && calm(e.l) && calm(e.r)) || (e.kind === 'Unary' && calm(e.e)) || (e.kind === 'Index' && calm(e.obj) && calm(e.idx))
+      || (e.kind === 'Call' && !!e.callee.builtin && e.callee.name !== 'pop' && e.args.every(calm));   // changes nothing
+    function entryOf(e) {    // m[k]'s entry, or 0, in a local
+      if (found.has(e)) return found.get(e);
+      const p = newLocal(I32); expr(e.obj); expr(e.idx); call(H.mfind); set(p); return p;
+    }
+    function textMapSet(s) {
+      const t = s.target, vt = T.tys(t.obj.ty.of), k = mapVal(t.obj.ty), m = newLocal(I32), key = newLocal(I32), val = newLocal(vt[0]), en = newLocal(I32);
+      expr(t.obj); set(m); expr(t.idx); set(key);
+      const find = () => { get(m); get(key); call(H.mfind); set(en); };
+      const here = [], steady = calm(s.value), look = (e) => { if (e.kind === 'Index' && e.obj.ty.k === 'map' && same(e.obj, t.obj) && same(e.idx, t.idx)) here.push(e); else ['l', 'r', 'e', 'obj', 'idx'].forEach((x) => { if (e[x]) look(e[x]); }); if (e.args) e.args.forEach(look); };
+      if (steady) look(s.value);
+      if (s.op === '=') { if (here.length) { find(); here.forEach((e) => found.set(e, en)); } as(s.value, vt); here.forEach((e) => found.delete(e)); set(val); if (!here.length) find(); }
+      else {
+        find(); get(en); op(0x45, 0x04, EMPTY); labels.push(null); failNow(); end(); here.forEach((e) => found.set(e, en));
+        const cur = newLocal(vt[0]); loadLeaf(en, 8, k); set(cur);
+        if (vt[0] === F64) { get(cur); as(s.value, F64); op({ '+=': 0xa0, '-=': 0xa1, '*=': 0xa2, '/=': 0xa3 }[s.op]); }
+        else bin({ op: s.op[0], l: { kind: 'Ident', ty: t.obj.ty.of, rec: null, $local: cur }, r: s.value, ty: t.obj.ty.of, idiv: s.op === '/=' || s.op === '%=' }, vt[0]);
+        here.forEach((e) => found.delete(e)); set(val); if (!steady) find();
+      }
+      get(en); op(0x45, 0x04, EMPTY); labels.push(null); get(m); get(key); call(H.madd); set(en); end();
+      storeLeaf(en, 8, k, val, true);
+    }
+    // ---- rounds that give back the memory they took ----
+    // At the end of a round, what it took is no longer needed if it stored no address in a variable from outside
+    // (seen here), nor in memory older than the round (noted in G_KEEP as it runs).
+    const makes = (n) => {   // could it take memory that's soon no longer needed?
+      if (!n || typeof n !== 'object') return false;
+      if (Array.isArray(n)) return n.some(makes);
+      if (n.kind === 'Array' || (n.kind === 'Call' && !(n.callee.builtin && ['len', 'has', 'code', 'starts_with', 'ends_with', 'find', 'push', 'pop', 'sort', 'remove'].includes(n.callee.name) && !n.args.some(makes)) && !(n.callee.builtin && CALLS.has(n.callee.name) && !n.args.some(makes)))) return true;
+      if ((n.kind === 'Bin' && n.op === '+' && T.isText(n.ty)) || (n.kind === 'Index' && T.isText(n.obj.ty))) return true;
+      for (const k in n) if (!NOT_CODE.has(k) && makes(n[k])) return true;
+      return false;
+    };
+    function givesBack(s) {
+      if (!T.text || bopts.noGiveBack || !(makes(s.body) || (s.cond && makes(s.cond)))) return false;
+      const own = new Set(), changed = new Set(), root = (e) => e.kind === 'Ident' ? e.rec : e.kind === 'Field' ? root(e.obj) : null;
+      const walk = (n) => {
+        if (!n || typeof n !== 'object') return;
+        if (Array.isArray(n)) { n.forEach(walk); return; }
+        if (n.kind === 'Let' || n.kind === 'For' || n.bind) own.add(n.rec);
+        if (n.kind === 'Match') n.arms.forEach(a => (a.pat.recs || []).forEach(r => own.add(r)));
+        const t = n.kind === 'Assign' ? n.target : n.kind === 'Ref' ? n.e : null, x = t && root(t);
+        if (x && T.holdsAddr(t.ty || x.type)) changed.add(x);
+        for (const k in n) if (!NOT_CODE.has(k)) walk(n[k]);
+      };
+      walk(s.body); return [...changed].every(x => own.has(x));
+    }
+    const keepLeast = (l) => { gget(G_KEEP); get(l); gget(G_KEEP); get(l); op(0x49, 0x1b); gset(G_KEEP); };
+    const walkNote = (m) => { get(m); op(0x41, 12, 0x6a); call(H.note); };   // a failure in a walk ends it
+    const leaveKeep = (n) => loopCtx.slice(loopCtx.length - n).forEach(c => { if (c[2] !== undefined) keepLeast(c[2]); });   // out of n loops in the middle of a round
+    function roundBack() {
+      const top = newLocal(I32), keep = newLocal(I32);
+      gget(G_HEAP); set(top); gget(G_KEEP); set(keep); op(0x41, ...sleb(-1)); gset(G_KEEP);
+      return { keep, done() { gget(G_KEEP); get(top); op(0x4f, 0x04, EMPTY); labels.push(null); get(top); gset(G_HEAP); end(); keepLeast(keep); } };
+    }
     function mapGet(e) {   // m[k]: fails when the key isn't there
+      if (T.text) { const p = entryOf(e); get(p); op(0x45, 0x04, EMPTY); labels.push(null); failNow(); end(); loadLeaf(p, 8, mapVal(e.obj.ty)); return; }
       expr(e.obj); expr(e.idx);
       const k = mapVal(e.obj.ty);
       if (k === 'str') { call(IMP.m_gets); nullFails(); return; }
@@ -970,6 +1160,7 @@
       if (k === 'str') call(IMP.m_sets); else if (k === 'bool') call(IMP.m_setb); else { if (k === 'int') op(0xb9); call(IMP.m_setn); }
     }
     function refCall(e, ts) {   // a string or map builtin; true if it was one
+      if (T.text) return textCall(e);
       const c = e.callee, n = c.name, a = e.args, k0 = a[0] && a[0].ty && a[0].ty.k;
       if (n === 'len' && isRef(a[0].ty)) { expr(a[0]); call(k0 === 'str' ? IMP.slen : IMP.m_len); op(0xb0); return true; }
       if (n === 'str') {
@@ -989,7 +1180,7 @@
       if (res === 'n') toSafeInt();
       return true;
     }
-    const zeroLeaf = (k) => { if (k === 'int') op(0x42, 0); else if (k === 'bool' || k === 'arr') op(0x41, 0); else op(0x44, ...f64(0)); };
+    const zeroLeaf = (k) => { if (k === 'int') op(0x42, 0); else if (k === 'bool' || k === 'arr' || k === 'str') op(0x41, 0); else op(0x44, ...f64(0)); };
     // match: the case number picks the arm; an arm's names are copies of that case's leaves
     function matchx(e, ts) {
       const valued = ts.length > 0;
@@ -1033,7 +1224,7 @@
         if (!count) return;
         get(a[0]); op(0x42, ...sleb64(vi), 0x52);   // not this case, or ...
         for (let j = start; j < start + count; j++) {
-          get(a[j]); get(b[j]); op(leaves[j].k === 'int' ? 0x51 : leaves[j].k === 'bool' ? 0x46 : 0x61);
+          get(a[j]); get(b[j]); if (leaves[j].k === 'str') call(H.teq); else op(leaves[j].k === 'int' ? 0x51 : leaves[j].k === 'bool' ? 0x46 : 0x61);
           if (j > start) op(0x71);   // and
         }
         op(0x72);   // or
@@ -1141,7 +1332,7 @@
           get(i); get(end_); op(0x4f, 0x0d, ...uleb(depthTo('logged')));
           get(i); call(stride === 1 ? H.log8 : H.log64); get(i); op(0x41, ...sleb(stride), 0x6a); set(i); op(0x0c, 0);
           end(); end(); end();
-          const elsewhere = () => { get(a); op(0x28, 2, 8); get(a); op(0x28, 2, 0, 0x41, { int: 0, float: 1, bool: 2 }[at.of.k]); call(IMP.sort); };
+          const elsewhere = () => { get(a); op(0x28, 2, 8); get(a); op(0x28, 2, 0); if (at.of.k === 'str') { call(IMP.x_sort); return; } op(0x41, { int: 0, float: 1, bool: 2 }[at.of.k]); call(IMP.sort); };
           if (at.of.k !== 'int') { elsewhere(); return; }
           get(a); op(0x28, 2, 0, 0x41, ...sleb(SORT_HERE), 0x4f, 0x04, I32); labels.push(null); get(a); op(0x28, 2, 8); get(a); op(0x28, 2, 0); call(H.sortints); op(0x05, 0x41, 0); end();
           op(0x45, 0x04, EMPTY); labels.push(null); elsewhere(); end(); return;
@@ -1168,7 +1359,7 @@
           if (stride === 1) { get(p); get(vals[0]); get(nl); op(0xa7, 0xfc, 11, 0); get(a); return; }   // memory.fill
           block([], 'fill'); op(0x03, EMPTY); labels.push(null);
           get(p); get(stop); op(0x4f, 0x0d, ...uleb(depthTo('fill')));
-          leaves.forEach((l, k) => storeLeaf(p, 8 * k, l.k, vals[k], false));
+          leaves.forEach((l, k) => storeLeaf(p, 8 * k, l.k, vals[k], false, true));
           get(p); op(0x41, ...sleb(stride), 0x6a); set(p); op(0x0c, 0);
           end(); end(); get(a); return;
         }
@@ -1260,6 +1451,7 @@
         case 'Assign': {
           const tt = s.target.ty || s.target.rec.type;
           if (s.target.kind === 'Index' && s.target.obj.ty && s.target.obj.ty.k === 'map') {
+            if (T.text) { textMapSet(s); return; }
             const t2 = s.target, k = mapVal(t2.obj.ty), vt = T.tys(t2.obj.ty.of);
             const m = newLocal(EXT), key = newLocal(EXT), val = newLocal(vt[0]);
             expr(t2.obj); set(m); expr(t2.idx); set(key);
@@ -1280,7 +1472,7 @@
             const cur = newLocal(T.tys(tt)[0]);
             readPlace(p); set(cur);
             if (T.tys(tt)[0] === F64) { get(cur); as(s.value, F64); op({ '+=': 0xa0, '-=': 0xa1, '*=': 0xa2, '/=': 0xa3 }[s.op]); }
-            else bin({ op: s.op[0], l: { kind: 'Ident', ty: tt, rec: null, $local: cur }, r: s.value, ty: tt, idiv: s.op === '/=' || s.op === '%=' }, I64, s);
+            else bin({ op: s.op[0], l: { kind: 'Ident', ty: tt, rec: null, $local: cur }, r: s.value, ty: tt, idiv: s.op === '/=' || s.op === '%=' }, T.tys(tt)[0], s);
           }
           popTo(vals); writePlace(p, vals); return;
         }
@@ -1288,16 +1480,16 @@
           if (placed.length) { const p = placed[placed.length - 1]; if (s.value) as(s.value, T.tys(p.fn.sig.ret)); op(0x0c, ...uleb(depthTo(p.end))); return; }
           if (outl) {   // leave the outlined loop; the function returns from the call site
             if (s.value) { as(s.value, T.tys(f.sig.ret)); popTo(outl.ret); }
-            leave(outl.jsAt, 0);   // the call site closes the JavaScript ones around the loop
+            leaveKeep(loopCtx.length); leave(outl.jsAt, 0);   // the call site closes the JavaScript ones around the loop
             op(0x41, ST_RET); set(outl.S); op(0x0c, ...uleb(depthTo(outl.exit))); return;
           }
           if (s.value) as(s.value, T.tys(f.sig.ret));
-          atReturn(); leave(0, 0);
+          atReturn(); leave(0, 0); leaveKeep(loopCtx.length);
           inoutOut(); op(0x0f); return;
         }
         case 'Fail': failNow(); op(0x00); return;
         case 'Assert': live([s.clause]).forEach(guard); return;
-        case 'Break': leave(...loopCtx[loopCtx.length - 1]); op(0x0c, ...uleb(depthTo('brk'))); return;
+        case 'Break': leaveKeep(1); leave(...loopCtx[loopCtx.length - 1]); op(0x0c, ...uleb(depthTo('brk'))); return;
         case 'Continue': leave(...loopCtx[loopCtx.length - 1]); op(0x0c, ...uleb(depthTo('cont'))); return;
         case 'While': case 'For': {
           if (checkedOnce(s)) return;
@@ -1421,6 +1613,14 @@
         }
         return ctx;
       }
+      const own = T.text && s.iter.ty.k;
+      if (own === 'str') {   // its characters
+        const p = newLocal(I32), i = newLocal(I32); expr(s.iter); call(H.tflat); set(p); op(0x41, 0); set(i); return { text: p, i, sl: recSlot(s.rec) };
+      }
+      if (own === 'map') {   // its keys, as they are when their turn comes
+        const m = newLocal(I32), i = newLocal(I32); expr(s.iter); set(m); op(0x41, 0); set(i);
+        walkNote(m); get(m); get(m); op(0x28, 2, 12, 0x41, 1, 0x6a, 0x36, 2, 12); return { map: m, i, sl: recSlot(s.rec) };
+      }
       // over an array: the length and data are read again each round, as JavaScript's for-of does
       const at = s.iter.ty, stride = arrStride(at), leaves = elemLeaves(at);
       const a = newLocal(I32), i = newLocal(I32), addr = newLocal(I32);
@@ -1434,7 +1634,9 @@
       const vars = V.stuckVars(s);
       get(ctx.st);
       vars.forEach((r, k) => {
-        const l = recSlot(r).locals[0], ty = T.tys(r.type)[0]; get(l); get(ctx['p' + k]);
+        const l = recSlot(r).locals[0], ty = T.tys(r.type)[0];
+        if (T.isText(r.type)) { get(l); get(ctx['p' + k]); call(H.teq); op(0x71); get(l); set(ctx['p' + k]); return; }
+        get(l); get(ctx['p' + k]);
         if (ty === F64) op(0xbd); if (ty === F64) { const x = newLocal(I64); set(x); op(0xbd); get(x); }
         op(ty === I32 ? 0x46 : 0x51, 0x71); get(l); set(ctx['p' + k]);
       });
@@ -1510,6 +1712,16 @@
         if (s.kind === 'While') {
           const scan = V.planScan(s); if (scan) block([], 'scanned');
           const after = scan && scanAhead(scan);
+          if (givesBack(s)) {
+            block([], 'brk'); op(0x03, EMPTY); labels.push(null); const back = roundBack(), no = {}, whole = {};
+            block([], whole); block([], no); block([], 'cont');
+            live(s.invariants).forEach(guard); condFalse(s.cond, no);
+            if (ctx.dec !== undefined) { const m = newLocal(I64); fails.push('bail'); expr(live(s.decreases)[0].expr); fails.pop(); tee(m); get(ctx.dec); op(0x5a); bailIf(); get(m); set(ctx.dec); }
+            if (ctx.st !== undefined) stuckCheck(s, ctx);
+            loopCtx.push([jsDepth, memDepth, back.keep]); stmts(s.body); loopCtx.pop();
+            end(); op(0x0c, ...uleb(depthTo(whole))); end(); back.done(); op(0x0c, ...uleb(depthTo('brk'))); end();
+            back.done(); backEdge(outer); op(0x0c, 0); end(); end(); if (scan) { after(); end(); } return;
+          }
           block([], 'brk'); op(0x03, EMPTY); labels.push('cont');
           live(s.invariants).forEach(guard);
           condFalse(s.cond, 'brk');
@@ -1529,18 +1741,36 @@
           get(v); get(h); op(0x59, 0x0d, 1);
           if (ctx.wide) wideRounds(s, ctx, outer, again);
           const skip = !ctx.wide && V.planSkip(s); if (skip) skipAhead(skip, v, () => get(h), again);
+          const back = givesBack(s) && roundBack();
           live(s.invariants).forEach(guard);
-          block([], 'cont'); loopCtx.push([jsDepth, memDepth]); stmts(s.body); loopCtx.pop(); end();
+          block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : undefined]); stmts(s.body); loopCtx.pop(); end(); if (back) back.done();
           get(v); op(0x42, 1, 0x7c); set(v); backEdge(outer); op(0x0c, 0);
           end(); end(); return;
         }
         const { a, i, addr, stride, leaves, sl, hd } = ctx;
         block([], 'brk'); op(0x03, EMPTY); labels.push(null);
+        if (ctx.text !== undefined || ctx.map !== undefined) {
+          const back = givesBack(s) && roundBack(), m = ctx.map, over = {}, key = sl.locals[0], out = () => { if (back) back.done(); };
+          block([], over); block([], 'cont');
+          if (m === undefined) { get(i); get(ctx.text); op(0x28, 2, 0, 0x4f, 0x0d, ...uleb(depthTo(over))); get(ctx.text); get(i); call(H.tnext); tee(key); op(0x28, 2, 0); get(i); op(0x6a); set(i); }
+          else {
+            get(i); get(m); op(0x28, 2, 4, 0x4f, 0x0d, ...uleb(depthTo(over)));
+            get(m); op(0x28, 2, 20); get(i); op(0x41, 4, 0x74, 0x6a, 0x28, 2, 0); set(key); get(i); op(0x41, 1, 0x6a); set(i);
+            get(key); op(0x45, 0x0d, ...uleb(depthTo('cont')));     // removed
+          }
+          live(s.invariants).forEach(guard);
+          loopCtx.push([jsDepth, memDepth, back ? back.keep : undefined]); stmts(s.body); loopCtx.pop(); end();
+          out(); backEdge(outer); op(0x0c, 1); end();
+          out(); op(0x0c, ...uleb(depthTo('brk'))); end(); end();
+          if (m !== undefined) { walkNote(m); get(m); get(m); op(0x28, 2, 12, 0x41, 1, 0x6b, 0x36, 2, 12); }
+          return;
+        }
         get(i); if (hd) { get(hd.len); op(0xa7); } else { get(a); op(0x28, 2, 0); } op(0x4f, 0x0d, 1);
         if (sl) { if (hd) get(hd.data); else { get(a); op(0x28, 2, 8); } get(i); op(0x41, ...sleb(stride), 0x6c, 0x6a); set(addr); }
         if (sl) { readPlace(memPlace(addr, leaves)); popTo(sl.locals); }
+        const back = givesBack(s) && roundBack();
         live(s.invariants).forEach(guard);
-        block([], 'cont'); loopCtx.push([jsDepth, memDepth]); stmts(s.body); loopCtx.pop(); end();
+        block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : undefined]); stmts(s.body); loopCtx.pop(); end(); if (back) back.done();
         get(i); op(0x41, 1, 0x6a); set(i); backEdge(outer); op(0x0c, 0);
         end(); end();
       } finally { loopNest--; }
@@ -1774,7 +2004,7 @@
 
   // The exported shim speaks JavaScript's language: ints arrive and leave as doubles.
   function shim(f, env) {
-    const { T, index, sigOf } = env;
+    const { index, sigOf } = env;
     const s = sigOf(f), code = [], locals = [];
     s.params.forEach((t, i) => { code.push(0x20, ...uleb(i)); if (t === I64) code.push(0xb0); });
     code.push(callTo(index.get(f)));
@@ -1800,7 +2030,8 @@
     const call = (fi) => op(callTo(fi));
     // for (; p < end; p += step) body
     const each = (p, end, step, body) => { op(0x02, EMPTY, 0x03, EMPTY); get(p); get(end); op(0x4f, 0x0d, 1); body(); if (step) { get(p); i32(step); op(0x6a); set(p); } op(0x0c, 0, 0x0b, 0x0b); };
-    let locals = [];
+    const lost = () => { if (env.anyText) { i32(0); gset(G_KEEP); } };   // the undo log moved to the end of memory: nothing there can go
+    let locals = V.wasmText.helper(name, { op, get, set, tee, i32, call, H, IMP, gget, gset, G_HEAP, G_NEW, G_KEEP, sleb64, uleb }) || [];
     switch (name) {
       case 'alloc': {   // (bytes) -> address, 8-aligned; grows memory, or reruns on JavaScript when it can't
         locals = [I32];   // 1: result
@@ -1808,9 +2039,9 @@
         gget(G_HEAP); get(0); op(0x6a); i32(7); op(0x6a); i32(-8); op(0x71); gset(G_HEAP);
         gget(G_HEAP); get(1); op(0x49);           // wrapped around: too big
         op(0x04, EMPTY); call(IMP.bail); op(0x00, 0x0b);
-        gget(G_HEAP); op(0x3f, 0); i32(16); op(0x74, 0x4b);   // heap > memory size?
+        gget(G_HEAP); i32(16); op(0x6a, 0x3f, 0); i32(16); op(0x74, 0x4b);   // heap > memory size? (with a little to spare: copying text runs past its end)
         op(0x04, EMPTY);
-        gget(G_HEAP); op(0x3f, 0); i32(16); op(0x74, 0x6b); i32(65535); op(0x6a); i32(16); op(0x76);
+        gget(G_HEAP); i32(16); op(0x6a, 0x3f, 0); i32(16); op(0x74, 0x6b); i32(65535); op(0x6a); i32(16); op(0x76);
         op(0x3f, 0); i32(2); op(0x76); op(0x6a);                 // grow by what's missing plus a quarter
         op(0x40, 0); i32(-1); op(0x46);
         op(0x04, EMPTY); call(IMP.bail); op(0x00, 0x0b);
@@ -1830,6 +2061,7 @@
         get(2); get(3); op(0x4f);
         op(0x04, EMPTY);
         get(3); get(3); op(0x6a); i32(4); get(3); i32(4); op(0x4f, 0x1b); set(3);   // cap = max(4, 2 cap)
+        if (env.anyText) { get(0); gget(G_KEEP); op(0x49, 0x04, EMPTY); get(0); gset(G_KEEP); op(0x0b); }
         get(3); get(1); op(0x6c); call(H.alloc); set(4);
         get(4); get(0); op(0x28, 2, 8); get(2); get(1); op(0x6c); op(0xfc, 10, 0, 0);   // memory.copy
         get(0); gget(G_NEW); op(0x49, 0x04, EMPTY); get(0); i32(4); op(0x6a); call(H.log32); get(0); i32(8); op(0x6a); call(H.log32); op(0x0b);
@@ -1842,7 +2074,7 @@
       }
       case 'log64': case 'log32': case 'log8': {   // (address): remember what's there before it changes
         get(0); i32(0); op(0x28, 2, HELD, 0x6b); i32(0); op(0x28, 2, HELD_LEN, 0x49, 0x04, EMPTY, 0x0f, 0x0b);
-        gget(G_LOG); i32(0); op(0x28, 2, LOG_TO, 0x4f, 0x04, EMPTY); gget(G_LOG); call(IMP.full); gset(G_LOG); op(0x0b);
+        gget(G_LOG); i32(0); op(0x28, 2, LOG_TO, 0x4f, 0x04, EMPTY); gget(G_LOG); call(IMP.full); gset(G_LOG); lost(); op(0x0b);
         gget(G_LOG); get(0); op(0x36, 2, 0);
         gget(G_LOG); i32({ log64: 0, log32: 1, log8: 2 }[name]); op(0x36, 2, 4);
         gget(G_LOG); get(0);
@@ -1856,7 +2088,7 @@
         get(0); op(0x28, 2, 8); set(2); get(0); op(0x28, 2, 0); get(1); op(0x6c); tee(3); op(0x45, 0x04, EMPTY, 0x0f, 0x0b);
         get(3); i32(15); op(0x6a); i32(-16); op(0x71); set(4);
         i32(0); op(0x28, 2, LOG_TO); gget(G_LOG); op(0x6b); get(4); i32(32); op(0x6a); op(0x49, 0x04, EMPTY);
-        i32(0); get(4); i32(32); op(0x6a); op(0x36, 2, LOG_NEED); gget(G_LOG); call(IMP.full); gset(G_LOG); op(0x0b);
+        i32(0); get(4); i32(32); op(0x6a); op(0x36, 2, LOG_NEED); gget(G_LOG); call(IMP.full); gset(G_LOG); lost(); op(0x0b);
         const mark = () => { gget(G_LOG); get(2); op(0x36, 2, 0); gget(G_LOG); i32(BLOCK); op(0x36, 2, 4); gget(G_LOG); get(3); op(0x36, 2, 8); gget(G_LOG); i32(16); op(0x6a); gset(G_LOG); };
         mark(); gget(G_LOG); get(2); get(3); op(0xfc, 10, 0, 0); gget(G_LOG); get(4); op(0x6a); gset(G_LOG); mark();
         break;
@@ -1960,7 +2192,8 @@
   // ---- 3. the JavaScript side ----
   // The wrapper that replaces a compiled function in the JS output. Arguments that don't have the
   // declared shape (untyped callers can pass anything) go to the JavaScript version.
-  function wrapper(f, name, T) {
+  function wrapper(f, name) {
+    const T = f.wasmTypes;
     const ps = f.params.map((p, i) => `a${i}`);
     const checks = [], pre = [], argv = [], post = [];
     const leafExpr = (v, l) => v + l.path.map(p => '.' + p).join('');
@@ -1971,6 +2204,7 @@
     f.params.forEach((p, i) => {
       const a = ps[i], t = p.type;
       if (sc(t)) { checks.push(scalarCheck(a, t.k)); argv.push(a); return; }
+      if (T.isText(t)) { checks.push(`typeof ${a} === 'string'`); pre.push(`const p${i} = $wa.text(${a}); if (p${i} < 0) break w;`); argv.push(`p${i}`); return; }
       if (isRef(t)) { checks.push(t.k === 'str' ? `typeof ${a} === 'string'` : `${a} instanceof Map`); argv.push(a); return; }
       if (T.named(t) && T.hasEnum(t)) {   // holds an enum: flattened by a helper that checks the shape too
         pre.push(`const f${i} = []; if (!${flatFn(t, T)}(${a}, f${i})) break w;`); argv.push(`...f${i}`);
@@ -1978,7 +2212,7 @@
       }
       if (T.isStruct(t)) {
         checks.push(`${a} !== null && typeof ${a} === 'object' && ${a}.$s === ${JSON.stringify(t.name)}`);
-        T.leaves(t.name).forEach((l, j) => { const x = leafExpr(a, l); if (l.k === 'arr') { pre.push(`const p${i}_${j} = $wa.put(${x}, ${layoutJS(l.t.of, T)}); if (p${i}_${j} < 0) break w;`); argv.push(`p${i}_${j}`); return; } pre.push(`if (!(${scalarCheck(x, l.k)})) break w;`); argv.push(l.k === 'bool' ? `(${x} ? 1 : 0)` : x); });
+        T.leaves(t.name).forEach((l, j) => { const x = leafExpr(a, l); if (l.k === 'arr') { pre.push(`const p${i}_${j} = $wa.put(${x}, ${layoutJS(l.t.of, T)}); if (p${i}_${j} < 0) break w;`); argv.push(`p${i}_${j}`); return; } if (l.k === 'str') { pre.push(`if (typeof ${x} !== 'string') break w; const p${i}_${j} = $wa.text(${x}); if (p${i}_${j} < 0) break w;`); argv.push(`p${i}_${j}`); return; } pre.push(`if (!(${scalarCheck(x, l.k)})) break w;`); argv.push(l.k === 'bool' ? `(${x} ? 1 : 0)` : x); });
         return;
       }
       checks.push(`Array.isArray(${a})`);
@@ -2011,6 +2245,7 @@
     let ret = 'undefined';
     if (rt.k !== 'void') {
       if (sc(rt)) ret = rt.k === 'bool' ? `${res(k)} !== 0` : res(k);
+      else if (T.isText(rt)) ret = `$wa.str(${res(k)})`;
       else if (isRef(rt)) ret = res(k);
       else if (T.named(rt)) ret = buildVal(rt, T, (j) => res(k + j), 0);
       else if (deep) ret = `$wa.get(${res(k)}, ${layoutJS(rt.of, T)})`;
@@ -2045,6 +2280,7 @@
   // A JS value of type t from its leaves, leafAt(j0), leafAt(j0 + 1), ...: numbers, structs, enums.
   function buildVal(t, T, leafAt, j0) {
     if (sc(t)) return t.k === 'bool' ? `${leafAt(j0)} !== 0` : leafAt(j0, t.k);
+    if (t.k === 'str') return `$wa.str(${leafAt(j0)})`;
     if (t.k === 'arr') return `$wa.get(${leafAt(j0)}, ${layoutJS(t.of, T)})`;
     if (t.k === 'struct') {
       let j = j0;
@@ -2080,6 +2316,7 @@
         const chk = ft.k === 'bool' ? `typeof ${x} === 'boolean'` : ft.k === 'int' ? `Number.isSafeInteger(${x})` : `typeof ${x} === 'number'`;
         return `if (!(${chk})) return false; o.push(${ft.k === 'bool' ? `${x} ? 1 : 0` : x});`;
       }
+      if (ft.k === 'str') return `if (typeof ${x} !== 'string') return false; { const q = $wa.text(${x}); if (q < 0) return false; o.push(q); }`;
       if (ft.k === 'arr') return `{ const q = $wa.put(${x}, ${layoutJS(ft.of, T)}); if (q < 0) return false; o.push(q); }`;
       return `if (!${flatFn(ft, T)}(${x}, o)) return false;`;
     };
@@ -2109,7 +2346,8 @@
   // How an element looks in memory, for the copy helpers: {n, k} for numbers, or struct readers/writers.
   function layoutJS(et, T) {
     if (sc(et)) return `$wa.L.${et.k}`;
-    if (T.holdsArr(et)) {   // F is read again after each put: copying an inner array in can move it
+    if (et.k === 'str') return '$wa.words';
+    if (T.holdsAddr(et)) {   // F is read again after each put: copying an inner array in can move it
       T.layouts = T.layouts || new Map(); T.deepKeys = T.deepKeys || new Map();
       const ty = V.showType(et); if (T.deepKeys.has(ty)) return T.deepKeys.get(ty);
       const key = `$wa.L.d_${T.deepKeys.size}`; T.deepKeys.set(ty, key);
@@ -2177,15 +2415,39 @@ const $imp = { fail: () => { throw $FAIL; }, bail: () => { throw $BAIL; }, fmod:
       else if (z & 1) { const z = f.filter((x) => x === 0); f.sort(); f.set(z, f.indexOf(0)); }   // 0.0 and -0.0 are equal, so they keep their order
       else f.sort(); },
     full: (end) => $wa.full(end),
+    x_str: (x) => $wa.made(String(x)), x_showf: (x) => $wa.made($showf(x)), x_trim: (p) => $wa.made($wa.str(p).trim()), x_lower: (p) => $wa.made($wa.str(p).toLowerCase()), x_upper: (p) => $wa.made($wa.str(p).toUpperCase()),
+    x_replace: (p, a, b) => $wa.made($b.replace($wa.str(p), $wa.str(a), $wa.str(b))), x_repeat: (p, n) => $wa.made($b.repeat($wa.str(p), n)), x_char: (n) => $wa.made($b.char(n)),
+    x_toint: $fl((p) => $b.to_int($wa.str(p))), x_tofloat: $fl((p) => $b.to_float($wa.str(p))),
+    x_split: (p, sep) => {
+      const a = $wa.str(p).split($wa.str(sep)), n = a.length, h = $wa.x.alloc(16), d = $wa.x.alloc(8 * n);
+      for (let i = 0; i < n; i++) { const q = $wa.made(a[i]); $wa.view(); $wa.F[d / 8 + i] = q; }
+      $wa.view(); const I = $wa.I; I[h / 4] = n; I[h / 4 + 1] = n; I[h / 4 + 2] = d; return h; },
+    x_join: (p, sep) => { $wa.view(); const n = $wa.I[p / 4], d = $wa.I[p / 4 + 2] / 8, a = []; for (let i = 0; i < n; i++) { $wa.view(); a.push($wa.str($wa.F[d + i])); } return $wa.made(a.join($wa.str(sep))); },
+    x_sort: (d, n) => {
+      const a = [], o = d / 8; for (let i = 0; i < n; i++) { $wa.view(); const p = $wa.F[o + i]; a.push([$wa.str(p), p]); }
+      a.sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0)); $wa.view(); a.forEach((x, i) => { $wa.F[o + i] = x[1]; }); },
     tx_enter: () => $enter(), tx_ok: () => $ok(), tx_undo: (mk) => $undo(mk) };
 const $chars = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));   // see wasmChars
-const $wasmInit = async (bytes, strs) => {
+const $wasmInit = async (bytes, strs, base) => {
   if (typeof WebAssembly === 'undefined') return null;
-  $wa.strs = strs || [];
+  $wa.strs = strs || []; if (base) $wa.base = base;
   try { const x = (await WebAssembly.instantiate(bytes, { m: $imp })).instance.exports; $wa.x = x; $wa.mem = x.mem; $wa.view(); return x; } catch (e) { return null; }
 };
 // Arrays cross into WebAssembly memory as {len, cap, data} + 8 bytes per number, or 1 per bool.
 const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmStats) || { calls: 0, bails: 0 }, buf: null, F: null, I: null, U: null, strs: [], bad: 0,
+  // Text in memory (see text.js). words: how a list of it looks there.
+  words: { deep: true, n: 1, put: (o, v) => { if (typeof v !== 'string') return false; const p = $wa.text(v); if (p < 0) return false; $wa.F[o] = p; return true; }, get: (F, o) => $wa.str(F[o]) },
+  letters: null, units() { const b = this.mem.buffer; if (b !== this.letters?.buffer) this.letters = new Uint16Array(b); return this.letters; },
+  write(p, s) { const W = this.units(), n = s.length, o = p / 2 + 4; for (let i = 0; i < n; i++) W[o + i] = s.charCodeAt(i); return p; },
+  text(s) { const p = this.h, end = p + 8 + 2 * s.length; if (end > 2e9) return -1; this.h = end + 15 & ~15; this.room(this.h); this.I[p / 4] = s.length; this.I[p / 4 + 1] = 0; return this.write(p, s); },   // before a call
+  made(s) { return this.write(this.x.tnew(s.length), s); },   // during one
+  str(p) {
+    let W = this.units(); if (W[p / 2 + 3] > 32767) { p = this.x.tflat(p); W = this.units(); }
+    const o = p / 2 + 4, end = o + W[p / 2] + 65536 * W[p / 2 + 1]; let s = '';
+    if (end - o < 24) { for (let i = o; i < end; i++) s += String.fromCharCode(W[i]); return s; }
+    for (let i = o; i < end; i += 8192) s += String.fromCharCode.apply(null, W.subarray(i, Math.min(end, i + 8192)));
+    return s;
+  },
   // Sorting numbers without comparing them: 11 bits at a time from the lowest, into a copy and back,
   // skipping digits that are the same in every number. Numbers here are pairs of 32-bit halves, starting at I[at].
   zeros: (at, n) => { let r = 0; const I = $wa.I; for (let q = at, e = at + 2 * n; q < e; q += 2) { const h = I[q + 1], u = h & 0x7fffffff; if (h < 0 && u === 0 && I[q] === 0) r |= 1; else if (u > 0x7ff00000 || (u === 0x7ff00000 && I[q] !== 0)) r |= 2; } return r; },   // 1: has -0.0, 2: has NaN
@@ -2260,7 +2522,7 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
     return q;
   },
   commit(d0) { while ($D > d0) $ok(); },   // the call's own transaction, and any a return left open
-  rollback(d0, m0) { while ($L.length > m0) $L.pop()(); while ($D > d0) { $TX = $S.pop(); $D--; } if ($D === 0) $L.length = 0; $why = null; this.bad = 0; },
+  rollback(d0, m0) { while ($L.length > m0) $L.pop()(); while ($R.length) $R.pop()(); while ($D > d0) { $TX = $S.pop(); $D--; } if ($D === 0) $L.length = 0; $why = null; this.bad = 0; },
   view() { const b = this.mem.buffer; if (b !== this.buf) { this.buf = b; this.F = new Float64Array(b); this.I = new Int32Array(b); this.U = new Uint8Array(b); } },
   room(end) { const have = this.mem.buffer.byteLength; if (end > have) this.mem.grow(Math.ceil((end - have) / 65536)); this.view(); },
   L: { float: { n: 1 }, int: { n: 1, int: true }, bool: { n: 1 / 8, bool: true } },

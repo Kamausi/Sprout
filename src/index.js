@@ -89,7 +89,7 @@
     const errors = V.check(ast).filter(e => { const k = `${e.file}:${e.line}:${e.col}:${e.message}`; return !seen.has(k) && seen.add(k); });
     if (errors.length || opts.checkOnly) return { ast, errors };   // checkOnly: an editor wants the types, not the code
     // Mixed mode: typed numeric functions also compile to WebAssembly (opts.wasm === false turns it off).
-    if (opts.wasm !== false && V.genWasm) { try { ast.wasm = V.genWasm(ast, { always: opts.wasm === 'always', noChunk: !!opts.wasmNoChunk, simd: opts.simd }); } catch (e) { ast.wasm = { bytes: null, fns: [], skipped: [], error: String(e && e.message || e) }; } }
+    if (opts.wasm !== false && V.genWasm) { try { ast.wasm = V.genWasm(ast, { always: opts.wasm === 'always', noChunk: !!opts.wasmNoChunk, simd: opts.simd, text: opts.wasmText }); } catch (e) { ast.wasm = { bytes: null, fns: [], skipped: [], error: String(e && e.message || e) }; } }
     return { ast, errors, js: V.toJS(ast, opts.comptimeDepth ? CT_STEPS : opts.steps || 0), wasm: ast.wasm };
   }
   // comptime: evaluate each `comptime <expr>` while compiling, by compiling and running a small

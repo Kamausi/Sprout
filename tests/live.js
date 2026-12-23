@@ -71,6 +71,29 @@ const fails = (what, f, re) => { done++; try { f(); } catch (e) { if (!re.test(e
   }
   // what isn't used any more is let go
   { const p = await S.open(src, { slack: 0 }), f = p.fns; for (let i = 0; i < 2000; i++) { f.make(50); if (i % 200 === 0) await new Promise((r) => setTimeout(r)); } await new Promise((r) => setTimeout(r)); if (global.gc) global.gc(); done++; if (global.gc && p.collect() > 200000) wrong('memory let go', p.memory.used, 'little'); }
+  // strings: in lists, structs and enums, put together from pieces, and moved when memory is cleaned up
+  { const text = `struct P { name: str, tags: [str], n: int }
+enum E { None, Named(s: str), Both(a: str, xs: [int]) }
+struct W { ps: [P], log: str, es: [E], words: [[str]] }
+fn make() -> W { W { ps: [], log: "start", es: [], words: [] } }
+fn add(w: inout W, name: str) <fails> { w.log = w.log + "," + name; push(w.ps, P { name: name, tags: [name + "!", "lit"], n: len(name) }); push(w.es, if len(name) % 2 == 0 { E.Named(name) } else { E.Both(name, [1]) }); push(w.words, split(name, "a")); if len(name) % 5 == 4 { fail } }
+fn all(w: W) -> str { var s = ""; for p in w.ps { s = s + p.name + join(p.tags, "+") }; s }
+fn shout(s: str) -> str { upper(s) + "!" }
+fn twice(xs: [str]) -> [str] { let o: [str] = []; for x in xs { push(o, x + x) }; o }`;
+    const j = (await S.load(text + '\nfn try_add(w: inout W, s: str) -> bool { try { add(&w, s); true } else { false } }', { wasm: false })).fns;
+    for (let r = 0; r < 6; r++) {
+      const p = await S.open(text, { slack: r % 2 ? 0 : 3000 }), f = p.fns, b = f.make(); let a = j.make();
+      for (let i = 0; i < 60; i++) {
+        const n = 'na' + rnd(1000) + 'é😀'.repeat(rnd(4)) + 'x'.repeat(rnd(30) ? 0 : 400), u = j.try_add(a, n); let v = true; try { f.add(b, n); } catch (e) { v = false; }
+        if (Array.isArray(u)) a = u[1] || a;
+        if (rnd(3) === 0) cleaned += p.collect() > 0;
+        if (i % 10 === 9) { same('text', plain(b.read()), plain(a)); same('joined', f.all(b), j.all(a)); same('one', plain(b.ps.at(3).tags.read()), plain(a.ps[3].tags)); same('case', plain(b.es.at(2).read()), plain(a.es[2])); }
+        if (bad > 5) process.exit(1);
+      }
+      same('text in and out', plain([f.shout('hé😀'), f.shout(''), f.twice(['a', 'b']).read(), f.twice(b.words.at(1)).read()]), plain([j.shout('hé😀'), j.shout(''), j.twice(['a', 'b']), j.twice(a.words[1])]));
+      const one = b.ps.at(0); one.name = 'new'; p.collect(); same('a field set', one.name, 'new');
+      fails('view of text', () => b.words.at(0).view(), /needs a list of numbers/); fails('a number for text', () => f.twice([1]), /takes str/);
+    } }
   // arrays from JavaScript: typed ones too, and one array passed twice is one list
   { const f = (await S.open(src)).fns; same('typed array', f.total(new Float32Array([1, 2.5]), [true, false]), 4.5);
     const w = f.make(3), o = w.read(); same('a copy goes back in', f.total(o.fs, o.bs), f.total(w.fs, w.bs)); w.fs.view()[0] = 9; same('writing in place', w.fs.at(0), 9);

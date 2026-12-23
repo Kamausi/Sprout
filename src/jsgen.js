@@ -14,7 +14,8 @@ const $new = (x) => { if ($D) x.$tx = $TX; return x; };
 const $logs = (o) => $D && o.$tx !== $TX;
 const $enter = () => { $D++; $S.push($TX); $TX = ++$T; return $L.length; };
 const $ok = () => { $TX = $S.pop(); if (--$D === 0) $L.length = 0; };
-const $undo = (m) => { while ($L.length > m) $L.pop()(); $TX = $S.pop(); if (--$D === 0) $L.length = 0; $why = null; };
+const $R = [];   // what's left to do once everything is undone
+const $undo = (m) => { while ($L.length > m) $L.pop()(); while ($R.length) $R.pop()(); $TX = $S.pop(); if (--$D === 0) $L.length = 0; $why = null; };
 // Checked boundaries: an untyped value going into a typed function's parameter is checked first.
 let $why = null;
 const $ck = (v, ok, fn, i, p, want, line) => ok(v) ? v : $bad(fn, i, p, want, v, line);
@@ -31,10 +32,35 @@ const $sm = (m, k, v) => { if ($D !== 0) $set(m, k, v); else m.set(k, v); };
 const $lg = (a, i) => { const o = a[i]; $L.push(() => { a[i] = o; }); };   // cold: writes are inlined, logging isn't
 const $set = (a, i, v) => {
   if (a instanceof Map) {
-    if ($logs(a)) { const had = a.has(i), o = a.get(i); $L.push(() => { if (had) a.set(i, o); else a.delete(i); }); }
+    if ($logs(a)) { const had = a.has(i), o = a.get(i); $L.push(() => { if (had) a.set(i, o); else $mdel(a, i); }); }
     a.set(i, v); return; }
   if (!(Number.isInteger(i) && i >= 0 && i < a.length)) throw $FAIL;
   if ($logs(a)) { const o = a[i]; $L.push(() => { a[i] = o; }); } a[i] = v; };
+// A removal that's undone puts the key back where it was, and a JavaScript Map only adds at the end. So a map
+// that had a removal to undo gets numbers for its keys, in order (m.$o: how far 'it' has got): $order sorts by
+// them. Loops over the map (m.$w) hold their place: 'cur' is the last key they gave, 'at' its number.
+const $mdel = (m, k) => { m.delete(k); if (m.$o) m.$o.n.delete(k); };
+const $num = (m, k) => {
+  const o = m.$o || (m.$o = { n: new Map(), c: 0, it: m.keys(), low: Infinity });
+  while (!o.n.has(k)) { const x = o.it.next().value; if (!o.n.has(x)) o.n.set(x, ++o.c); }
+  return o.n.get(k); };
+const $order = (m) => {
+  const o = m.$o, low = o.low, num = (k) => { const x = o.n.get(k); return x === undefined ? Infinity : x; }; if (low === Infinity) return;
+  o.low = Infinity;
+  const walks = (m.$w || []).map((w) => { const at = w.at !== undefined ? w.at : m.has(w.cur) ? $num(m, w.cur) : Infinity; return [w, [...w.it].filter((k) => !(num(k) <= at)).length]; });
+  const late = [...m].filter(([k]) => !(num(k) < low)).sort(([a], [b]) => { const x = num(a), y = num(b); return x < y ? -1 : x > y ? 1 : 0; });
+  for (const [k] of late) m.delete(k);
+  for (const [k, v] of late) m.set(k, v);
+  for (const [w, left] of walks) { w.it = m.keys(); for (let i = m.size - left; i > 0; i--) w.it.next(); } };
+const $remove = (m, k) => {
+  if (!m.has(k)) return;
+  if (m.$w) for (const w of m.$w) if (w.cur === k && w.at === undefined) w.at = $num(m, k);
+  if ($logs(m)) { const v = m.get(k), n = $num(m, k); $L.push(() => { m.set(k, v); m.$o.n.set(k, n); if (n < m.$o.low) { if (m.$o.low === Infinity) $R.push(() => $order(m)); m.$o.low = n; } }); }
+  $mdel(m, k); };
+const $walk = (m) => {
+  const w = { it: m.keys(), cur: undefined, at: 0 }, off = () => { const i = m.$w.indexOf(w); if (i >= 0) m.$w.splice(i, 1); };
+  (m.$w || (m.$w = [])).push(w);
+  return { [Symbol.iterator]() { return this; }, next() { const r = w.it.next(); w.cur = r.value; w.at = undefined; if (r.done) off(); return r; }, return() { off(); return { done: true, value: undefined }; } }; };
 // Structs are values: storing one copies it (nested structs too; arrays stay shared).
 const $cp = (v) => {
   if (v === null || typeof v !== 'object' || v.$s === undefined || v.$v !== undefined) return v;   // enum values never change: shared
@@ -81,7 +107,7 @@ const $eq = (a, b) => {
   return false; };
 const $nm = (s) => { const i = s.indexOf('$'); return i < 0 ? s : s.slice(0, i); };   // see src/names.js
 const $isv = (v, e, c) => v !== null && typeof v === 'object' && v.$s === e && v.$v === c;
-const $iter = (x) => x instanceof Map ? x.keys() : x;
+const $iter = (x) => x instanceof Map ? $walk(x) : x;
 const $kind = (v) => v === null || v === undefined ? 'null' : typeof v === 'string' ? 'str' : typeof v === 'boolean' ? 'bool'
   : typeof v === 'number' ? (Number.isInteger(v) ? 'int' : 'float') : Array.isArray(v) ? 'array' : v instanceof Map ? 'map'
   : v instanceof Uint8Array ? 'bytes' : typeof v === 'function' ? 'fn' : v.$s ? $nm(v.$s) : 'object';
@@ -154,7 +180,7 @@ const $b = {
   keys: (m) => [...m.keys()],
   values: (m) => [...m.values()],
   has: (m, k) => m.has(k),
-  remove: (m, k) => { if ($logs(m) && m.has(k)) { const o = m.get(k); $L.push(() => { m.set(k, o); }); } m.delete(k); },
+  remove: (m, k) => $remove(m, k),
   kind: (v) => $kind(v),
   split: (s, sep) => $new(s.split(sep)),
   join: (xs, sep) => xs.map(x => typeof x === 'string' ? x : $show(x)).join(sep),
@@ -317,7 +343,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           let name = s.rec.js || declare(s.rec);
           if (s.wasmName && prog.wasm && prog.wasm.bytes) {
             // Mixed mode: call the WebAssembly version; untyped callers passing other values get the JS one.
-            pushLines(V.wasmWrapper(s, name, prog.wasm.types).split('\n'));
+            pushLines(V.wasmWrapper(s, name).split('\n'));
             name += '$js';
           }
           if (s.params.some(p => p.inout && replaced(p.type))) {
@@ -772,7 +798,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     const limit = steps ? `let $steps = 0; const $tick = () => { if (++$steps > ${steps}) $steps = $host.$tooLong(); };\n` : '';
     const hasW = prog.wasm && prog.wasm.bytes;
     const w = hasW ? `${V.WASM_RUNTIME}\n${V.wasmLayouts(prog.wasm.types)}\n` : '';
-    const init = hasW ? `  const $W = await $wasmInit(${prog.forWeb ? `$chars("${V.wasmChars(prog.wasm.bytes)}")` : `$b64(${JSON.stringify(V.wasmB64(prog.wasm.bytes))})`}, ${JSON.stringify(prog.wasm.strs || [])});\n` : '';
+    const init = hasW ? `  const $W = await $wasmInit(${prog.forWeb ? `$chars("${V.wasmChars(prog.wasm.bytes)}")` : `$b64(${JSON.stringify(V.wasmB64(prog.wasm.bytes))})`}, ${JSON.stringify(prog.wasm.strs || [])}${prog.wasm.base ? `, ${prog.wasm.base}` : ''});\n` : '';
     return `${runtime}\n${limit}${w}async function $main($t) {\n${init}${body}\n}\nreturn $main({ c: false, p: null }).then(() => Promise.all($tasks)).catch(e => { throw e === $FAIL ? new Error('unhandled failure' + ($why ? ': ' + $why : '')) : e; });`;
   }
 
