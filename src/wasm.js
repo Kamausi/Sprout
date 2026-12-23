@@ -303,14 +303,14 @@
     const n = list.length, base = IMPORTS.length;
     const index = new Map(list.map((f, i) => [f, base + i]));
     const H = {}; // helper functions, after the shims
-    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'hold', 'top', 'guard', 'sortfit', 'sortback', 'sortrange', 'sorted', 'sortcount', 'sortdeal', 'sortnext', 'sortless', 'sortout', 'sortstarts', 'sortshare', 'sortints', ...Object.keys(V.wasmText.TYPES)];
+    const HELPERS = ['alloc', 'grow', 'newarr', 'newzero', 'refill', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'hold', 'top', 'guard', 'sortfit', 'sortback', 'sortrange', 'sorted', 'sortcount', 'sortdeal', 'sortnext', 'sortless', 'sortout', 'sortstarts', 'sortshare', 'sortints', ...Object.keys(V.wasmText.TYPES)];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
     const texts = new Map(); let textEnd = HEAP0;   // the text in the program -> where it lies
     const textAt = (s) => { if (!texts.has(s)) { texts.set(s, { at: textEnd, bytes: V.wasmText.constant(s) }); textEnd += texts.get(s).bytes.length; } return texts.get(s).at; };
-    const env = { TOf, simd: opts.simd !== false && hasSimd(), anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
+    const env = { TOf, R: V.ranges(prog), simd: opts.simd !== false && hasSimd(), anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
     const helperTypes = {
-      alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
+      alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], newzero: [[I32, I32], [I32]], refill: [[I32, I32, I32], []], log64: [[I32], []], log32: [[I32], []],
       unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], hold: [[I32, I32], [I32]], top: [[], [I32]], guard: [[], []],
       ...V.wasmText.TYPES,
       sortfit: [[I32, I32, I32, I64, I32], [I32]], sortback: [[I32, I32, I64], []], sortrange: [[I32, I32, I32], []], sorted: [[I32, I32], [I32]], sortcount: [[I32, I32, I32, I32, I32, I32], []], sortdeal: [[I32, I32, I32, I32, I32], []],
@@ -798,13 +798,15 @@
     };
     // Ints held in locals and memory are within 2^53, so a few steps of arithmetic can't leave 64 bits: an
     // index or a comparison can use the exact answer as it is, and longer sums need one check at the end.
-    // most(e): how big e can get if no step in it is checked, or SAFE if it has to be.
+    // most(e): how big e can get if no step in it is checked, or SAFE if it has to be. What the program ever gives its
+    // variables (V.ranges) can say less than that.
     const FITS = 2 ** 62, intBin = (e, ops) => e.kind === 'Bin' && ops.includes(e.op) && !oldAt.has(e) && T.tys(e.l.ty)[0] === I64 && T.tys(e.r.ty)[0] === I64;
-    const step = (o, a, b) => o === '*' ? a * b : a + b;
+    const step = (o, a, b) => o === '*' ? a * b : a + b, size = (r) => Math.max(-r[0], r[1]);
     function most(e) {
       if (e.kind === 'Num') return Math.abs(e.value);
       if (e.kind === 'Ident' && e.rec && e.rec.wasmConst) return Math.abs(e.rec.wasmConst.value);
-      if (!intBin(e, ['+', '-', '*']) || (nest && nest.nsw.has(e))) return SAFE;
+      const r = Math.min(SAFE, size(env.R.of(e)));
+      if (r < SAFE || !intBin(e, ['+', '-', '*']) || (nest && nest.nsw.has(e))) return r;
       const m = step(e.op, most(e.l), most(e.r)); return m <= FITS ? m : SAFE;
     }
     const unchecked = (e) => intBin(e, ['+', '-', '*']) && !(nest && nest.nsw.has(e)) && step(e.op, most(e.l), most(e.r)) <= FITS;
@@ -1253,6 +1255,33 @@
       });
       if (e.op === '!=') op(0x45);
     }
+    // Dividing whole numbers, `e.l / e.r` or `e.l % e.r`. A processor's divide is slow, and V8 only avoids it for a fixed number
+    // on the right, with some work for signs. Not below 0, small, or by 2^k or 2^k - 1: there are cheaper ways.
+    function divide(e, rem) {
+      const c = e.r.kind === 'Num' && e.r.value !== 0 ? e.r.value : null, [lo, hi] = env.R.of(e.l), top = Math.min(hi, most(e.l));   // top: the most it can be
+      const n = (x) => op(0x42, ...sleb64(x)), DIV = rem ? 0x81 : 0x7f, half = (a, b) => { a(); op(0xa7); b(); op(0xa7, rem ? 0x70 : 0x6e, 0xad); }, W = 2 ** 32;    // half: 32 bits wide, which takes half the time
+      if (c === null) {
+        const a = newLocal(I64), b = newLocal(I64), l = () => get(a), r = () => get(b), [from, to] = env.R.of(e.r);
+        expr(e.l); set(a); expr(e.r); set(b);
+        if (from <= 0 && to >= 0) { r(); op(0x50, 0x04, EMPTY); labels.push(null); failNow(); end(); }
+        if (lo >= 0 && top < W && from >= 0 && to < W) { half(l, r); return; }
+        if (hi < 0 || to < 0) { l(); r(); op(DIV); return; }
+        l(); r(); op(0x84); n(32); op(0x88, 0x50, 0x04, I64); labels.push(null); half(l, r); op(0x05); l(); r(); op(DIV); end(); return;
+      }
+      if (rem || most(e.l) / Math.abs(c) <= SAFE) exact(e.l); else expr(e.l);
+      const k = V.log2(c), k1 = V.log2(c + 1);
+      if (lo < 0 || c < 0) { n(c); op(DIV); return; }
+      if (rem && top < c) return;
+      if (k >= 0) { if (rem) { n(c - 1); op(0x83); } else { n(k); op(0x88); } return; }
+      if (rem && k1 > 0 && Math.floor(top / 2 ** k1) < c) {         // x = h * 2^k + l, so h + l has the same remainder; and that's less than two times c
+        const x = newLocal(I64); tee(x); n(c); op(0x83); get(x); n(k1); op(0x88, 0x7c); n(c); op(0x7d); tee(x); n(63); op(0x87); n(c); op(0x83); get(x); op(0x7c); return;
+      }
+      if (top < 2 ** 31 && c < 2 ** 31) {     // times 2^p / c, rounded up: exact this far
+        const p = 63 - Math.clz32(c), m = Number((1n << BigInt(p)) / BigInt(c)) + 1, x = newLocal(I64);
+        if (rem) { tee(x); get(x); } n(m); op(0x7e); n(p); op(0x88); if (rem) { n(c); op(0x7e, 0x7d); } return;
+      }
+      n(c); op(DIV);
+    }
     function bin(e, t, node = e) {   // node: what the program wrote ('x += 1' comes here as x + 1)
       const o = e.op, lt = T.tys(e.l.ty)[0], rt = T.tys(e.r.ty)[0];
       if ((o === '==' || o === '!=') && T.isEnum(e.l.ty)) return enumEq(e);
@@ -1273,26 +1302,22 @@
       const bits = { '&': 0x71, '|': 0x72, '^': 0x73, '<<': 0x74, '>>': 0x75 }[o];
       if (bits) { expr(e.l); op(0xa7); expr(e.r); op(0xa7, bits, 0xac); return; }   // JavaScript's 32-bit ops
       if (t === I64) {
-        if (e.idiv) {
-          const safe = e.r.kind === 'Num' && e.r.value !== 0;
-          expr(e.l);
-          if (safe) expr(e.r);
-          else { const b = newLocal(I64); expr(e.r); tee(b); op(0x50, 0x04, EMPTY); labels.push(null); failNow(); end(); get(b); }
-          op(o === '/' ? 0x7f : 0x81); return;
-        }
+        if (e.idiv) return divide(e, o === '%');
         const tested = nest && nest.nsw.has(node);   // its whole range was tested before the loop
         if (tested) { expr(e.l); expr(e.r); op({ '+': 0x7c, '-': 0x7d, '*': 0x7e }[o]); return; }
         const x = most(e.l), y = most(e.r), fits = step(o, x, y) <= FITS, side = fits ? exact : expr;   // one check for all of it
-        if (o === '*' && fits) { exact(e.l); exact(e.r); op(0x7e); checkSafe(null); return; }
+        const sure = size(env.R.bin(o, e.l, e.r)) < SAFE;                                              // or none
+        if (o === '*' && fits) { exact(e.l); exact(e.r); op(0x7e); if (!sure) checkSafe(null); return; }
         if (o === '*') {
           const a = newLocal(I64), b = newLocal(I64);
           expr(e.l); set(a); expr(e.r); set(b);
-          get(a); get(b); op(0x84, 0x42, 31, 0x88, 0x50, 0x45, 0x04, EMPTY); labels.push(null);   // both from 0 to 2^31: nothing to check
+          get(a); get(b); op(0x84, 0x42, 31, 0x88, 0x50, 0x04, EMPTY); labels.push(null);         // both from 0 to 2^31: 64 bits hold the answer, which is easy to check
+          get(a); get(b); op(0x7e, 0x42, 53, 0x88, 0x50, 0x45); bailIf(); op(0x05);
           get(a); op(0xb9); get(b); op(0xb9, 0xa2, 0x99, 0x44, ...f64(SAFE), 0x64); bailIf(); end();
           get(a); get(b); op(0x7e); return;
         }
         const k = !unchecked(e.l) && e.r.kind === 'Num' && Math.abs(e.r.value) < 2 ** 31 ? (o === '+' ? e.r.value : -e.r.value) : null;
-        side(e.l); side(e.r); op(o === '+' ? 0x7c : 0x7d); checkSafe(k); return;
+        side(e.l); side(e.r); op(o === '+' ? 0x7c : 0x7d); if (!sure) checkSafe(k); return;
       }
       as(e.l, F64); as(e.r, F64);
       if (o === '%') { call(IMP.fmod); return; }
@@ -1369,19 +1394,15 @@
         }
         if (n === 'array') {
           const at = e.ty, stride = arrStride(at), leaves = elemLeaves(at), ets = T.tys(at.of);
-          const nl = newLocal(I64), a = newLocal(I32), vals = temps(ets), p = newLocal(I32), stop = newLocal(I32);
-          as(args[0], I64); set(nl); as(args[1], ets); popTo(vals);
+          const nl = newLocal(I64), a = newLocal(I32), vals = temps(ets), p = newLocal(I32), v = args[1], zero = (v.kind === 'Num' && Object.is(Number(v.value), 0)) || (v.kind === 'Bool' && !v.value);
+          as(args[0], I64); set(nl); if (!zero) { as(v, ets); popTo(vals); }
           // n < 0 makes an empty array; more than memory can hold reruns on JavaScript
           get(nl); op(0x42, 0, 0x53, 0x04, EMPTY); labels.push(null); op(0x42, 0); set(nl); end();
           get(nl); op(0x42, ...sleb64(2 ** 28), 0x55); bailIf();
-          get(nl); op(0xa7, 0x41, ...sleb(stride)); call(H.newarr); set(a);
-          get(a); op(0x28, 2, 8); tee(p); get(nl); op(0xa7, 0x41, ...sleb(stride), 0x6c, 0x6a); set(stop);
+          get(nl); op(0xa7, 0x41, ...sleb(stride)); call(zero ? H.newzero : H.newarr); if (zero) return; tee(a); op(0x28, 2, 8); set(p);
           if (stride === 1) { get(p); get(vals[0]); get(nl); op(0xa7, 0xfc, 11, 0); get(a); return; }   // memory.fill
-          block([], 'fill'); op(0x03, EMPTY); labels.push(null);
-          get(p); get(stop); op(0x4f, 0x0d, ...uleb(depthTo('fill')));
-          leaves.forEach((l, k) => storeLeaf(p, 8 * k, l.k, vals[k], false, true));
-          get(p); op(0x41, ...sleb(stride), 0x6a); set(p); op(0x0c, 0);
-          end(); end(); get(a); return;
+          get(nl); op(0x50, 0x45, 0x04, EMPTY); labels.push(null); leaves.forEach((l, k) => storeLeaf(p, 8 * k, l.k, vals[k], false, true));
+          get(p); get(nl); op(0xa7, 0x41, ...sleb(stride)); call(H.refill); end(); get(a); return;
         }
         if (n === 'int') { if (T.tys(args[0].ty)[0] === I64) expr(args[0]); else { as(args[0], F64); op(0x9d); toSafeInt(); } return; }
         if (n === 'float') { as(args[0], F64); return; }
@@ -1492,7 +1513,7 @@
             const cur = newLocal(T.tys(tt)[0]);
             readPlace(p); set(cur);
             if (T.tys(tt)[0] === F64) { get(cur); as(s.value, F64); op({ '+=': 0xa0, '-=': 0xa1, '*=': 0xa2, '/=': 0xa3 }[s.op]); }
-            else bin({ op: s.op[0], l: { kind: 'Ident', ty: tt, rec: null, $local: cur }, r: s.value, ty: tt, idiv: s.op === '/=' || s.op === '%=' }, T.tys(tt)[0], s);
+            else bin({ op: s.op[0], l: { kind: 'Ident', ty: tt, rec: null, $local: cur, range: env.R.of(s.target) }, r: s.value, ty: tt, idiv: s.op === '/=' || s.op === '%=' }, T.tys(tt)[0], s);
           }
           popTo(vals); writePlace(p, vals); return;
         }
@@ -2519,6 +2540,22 @@
         get(2); get(0); get(1); op(0x6c); call(H.alloc); op(0x36, 2, 8);
         get(2); break;
       }
+      case 'newzero':   // (len, stride) -> header, with every element 0. Memory that had to be added for it holds zeros already
+        locals = [I32, I32, I32];   // 2: pages before, then where the new ones start, 3: header, 4: data
+        op(0x3f, 0); set(2); get(0); get(1); call(H.newarr); tee(3); op(0x28, 2, 8); set(4);
+        get(2); i32(16); op(0x74); set(2); get(4); get(0); get(1); op(0x6c, 0x6a); tee(0); get(2); get(0); get(2); op(0x49, 0x1b); set(0);       // 0: where to stop
+        get(0); get(4); op(0x4b, 0x04, EMPTY); get(0); get(4); op(0x6b); i32(128); op(0x4b, 0x04, EMPTY);
+        get(4); i32(0); get(0); get(4); op(0x6b, 0xfc, 11, 0); op(0x05); each(4, 0, 8, () => { get(4); op(0x42, 0, 0x37, 3, 0); }); op(0x0b, 0x0b);
+        get(3); break;
+      case 'refill':    // (data, len, stride): every element from the second on is a copy of the first
+        locals = [I32, I32, I32, I64];   // 3: here, 4: end, 5: how much there is to copy from, 6: value
+        get(0); get(1); get(2); op(0x6c, 0x6a); set(4); get(0); get(2); op(0x6a); set(3);
+        i32(1024); get(2); i32(5); op(0x74); get(2); i32(8); op(0x46, 0x1b); set(5);
+        get(4); get(0); get(5); op(0x6a, 0x4d, 0x04, I32); get(4); op(0x05); get(0); get(5); op(0x6a, 0x0b); set(1);         // 1: up to here, one by one
+        get(2); i32(8); op(0x46, 0x04, EMPTY); get(0); op(0x29, 3, 0); set(6); each(3, 1, 8, () => { get(3); get(6); op(0x37, 3, 0); });
+        op(0x05); each(3, 1, 8, () => { get(3); get(3); get(2); op(0x6b, 0x29, 3, 0, 0x37, 3, 0); }); op(0x0b);
+        each(3, 4, 0, () => { get(3); get(0); get(5); get(4); get(3); op(0x6b); tee(1); get(5); get(1); op(0x49, 0x1b); tee(1); op(0xfc, 10, 0, 0);
+          get(3); get(1); op(0x6a); set(3); get(5); get(5); i32(32768); op(0x49, 0x74); set(5); }); break;
       case 'grow': {    // (header, stride) -> address of a new last element (len += 1, logged)
         locals = [I32, I32, I32];   // 2: len, 3: cap, 4: new data
         get(0); op(0x28, 2, 0); set(2); get(0); op(0x28, 2, 4); set(3);

@@ -2,7 +2,7 @@
 //   const Sprout = require('./src/load.js')
 const fs = require('fs'), path = require('path');
 delete globalThis.Sprout;
-for (const m of ['lexer', 'parser', 'names', 'checker', 'jsgen', 'comptime', 'lanes', 'small', 'fastloops', 'text', 'wasm', 'shrink', 'live', 'page', 'llvm', 'floatfacts', 'verify', 'smt', 'fmt', 'lint', 'index'])
+for (const m of ['lexer', 'parser', 'names', 'checker', 'jsgen', 'comptime', 'ranges', 'lanes', 'small', 'fastloops', 'text', 'wasm', 'shrink', 'live', 'page', 'llvm', 'floatfacts', 'verify', 'smt', 'fmt', 'lint', 'index'])
   (0, eval)(fs.readFileSync(path.join(__dirname, m + '.js'), 'utf8'));
 (0, eval)(fs.readFileSync(path.join(__dirname, 'stdlib_bundle.js'), 'utf8'));
 // standard modules written as files (std/*.sp), each proven by the test suite

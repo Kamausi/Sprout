@@ -42,7 +42,7 @@
     const STR = { k: 'str' };
     const zero = (t) => t === 'double' ? '0.0' : t === 'ptr' ? 'null' : '0';
     const countedGlobals = [], globals = [], strings = new Map(), decls = new Set(), fns = [], libs = new Set();
-    let tmp = 0, lbl = 0;
+    let tmp = 0, lbl = 0; const R = V.ranges(prog);
     const names = new Map(), uniq = new Map();
     const nameOf = (rec, prefix) => {
       if (!names.has(rec)) {
@@ -66,15 +66,41 @@
       call('void', '@sprout_contract_fail', `ptr ${strConst(msg)}`); emit('unreachable');
       label(ok);
     }
-    // int arithmetic that stops the program when the result doesn't fit in 64 bits
-    function intOp(op, a, b, line, node) {
-      if (fast && node && fast.nsw.has(node)) { const r = t(); emit(`${r} = ${{ '+': 'add', '-': 'sub', '*': 'mul' }[op]} nsw i64 ${a}, ${b}`); return r; }   // its whole range was tested before the loop
+    const fits = ([lo, hi]) => lo > -Infinity && hi < Infinity;
+    // int arithmetic that stops the program when the result doesn't fit in 64 bits. `range`: what the result can be
+    function intOp(op, a, b, line, node, range) {
+      if (fits(range) || (fast && node && fast.nsw.has(node))) { const r = t(); emit(`${r} = ${{ '+': 'add', '-': 'sub', '*': 'mul' }[op]} nsw i64 ${a}, ${b}`); return r; }   // known to fit, or its whole range was tested before the loop
       const name = { '+': 'sadd', '-': 'ssub', '*': 'smul' }[op], p = t(), r = t(), o = t(), bad = L('ovf'), ok = L('ok');
       emit(`${p} = call { i64, i1 } @llvm.${name}.with.overflow.i64(i64 ${a}, i64 ${b})`);
       emit(`${r} = extractvalue { i64, i1 } ${p}, 0`); emit(`${o} = extractvalue { i64, i1 } ${p}, 1`);
       emit(`br i1 ${o}, label %${bad}, label %${ok}, !prof !910`);
       label(bad); overflowed(op, a, b, line); label(ok);
       return r;
+    }
+    // a / b or a % b, for whole numbers. What's known about them saves checks, and there are quicker ways than a processor's
+    // 64-bit divide with a sign: LLVM finds them for a fixed number on the right, given that the left isn't below 0, and small.
+    function divide(e, a, b) {
+      const rem = e.op === '%', c = e.r.kind === 'Num' && e.r.value !== 0 ? Number(e.r.value) : null, [lo, hi] = R.of(e.l), [from, to] = c === null ? R.of(e.r) : [c, c], W = 2 ** 32;
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; };
+      if (from <= 0 && to >= 0) { const ok = L('div.ok'), bad = L('div.zero'); emit(`br i1 ${ins(`icmp eq i64 ${b}, 0`)}, label %${bad}, label %${ok}`); label(bad); failHere(e); label(ok); }
+      // the smallest int divided by -1 doesn't fit (and would crash the CPU's divide)
+      if (from <= -1 && to >= -1 && lo === -Infinity) {
+        const m1 = ins(`icmp eq i64 ${b}, -1`);
+        if (rem) b = ins(`select i1 ${m1}, i64 1, i64 ${b}`);     // x % -1 is 0, as x % 1 is
+        else {
+          const bad = L('ovf'), ok = L('ok'), z = ins(`and i1 ${m1}, ${ins(`icmp eq i64 ${a}, -9223372036854775808`)}`);
+          emit(`br i1 ${z}, label %${bad}, label %${ok}, !prof !910`); label(bad); overflowed('/', a, b, e.line); label(ok);
+        }
+      }
+      if (lo < 0 || from < 0) return ins(`${rem ? 'srem' : 'sdiv'} i64 ${a}, ${b}`);
+      if (rem && hi < from) return a;
+      const k = V.log2(c + 1);
+      if (rem && c > 1 && k > 0 && c < 2 ** 53 && Math.floor(hi / 2 ** k) < c) {      // a = h * 2^k + l, so h + l has the same remainder; and that's less than two times c
+        const x = ins(`add nuw nsw i64 ${ins(`and i64 ${a}, ${c}`)}, ${ins(`lshr i64 ${a}, ${k}`)}`);
+        return ins(`select i1 ${ins(`icmp ult i64 ${x}, ${c}`)}, i64 ${x}, i64 ${ins(`sub i64 ${x}, ${c}`)}`);
+      }
+      const how = rem ? 'urem' : 'udiv'; if (hi >= W || to >= W) return ins(`${how} i64 ${a}, ${b}`);
+      return ins(`zext i32 ${ins(`${how} i32 ${ins(`trunc i64 ${a} to i32`)}, ${ins(`trunc i64 ${b} to i32`)}`)} to i64`);
     }
     function overflowed(op, a, b, line) { call('void', '@sprout_overflow', `i32 ${op.charCodeAt(0)}, i64 ${a}, i64 ${b}, i64 ${line || 0}`); emit('unreachable'); }
     // A loop none of whose deciding variables moved in a whole round will never end (see V.stuckVars).
@@ -694,24 +720,7 @@
       const r = t();
       const cmp = { '==': ['eq', 'oeq'], '!=': ['ne', 'une'], '<': ['slt', 'olt'], '<=': ['sle', 'ole'], '>': ['sgt', 'ogt'], '>=': ['sge', 'oge'] }[e.op];
       if (cmp) { emit(isF ? `${r} = fcmp ${cmp[1]} double ${a.v}, ${b.v}` : `${r} = icmp ${cmp[0]} ${a.t} ${a.v}, ${b.v}`); return { v: r, t: 'i1' }; }
-      if ((e.op === '/' || e.op === '%') && !isF) {
-        if (!(e.r.kind === 'Num' && e.r.value !== 0)) {
-          const z = t(), ok = L('div.ok'), bad = L('div.zero');
-          emit(`${z} = icmp eq i64 ${b.v}, 0`); emit(`br i1 ${z}, label %${bad}, label %${ok}`);
-          label(bad); failHere(e); label(ok);
-        }
-        // the smallest int divided by -1 doesn't fit (and would crash the CPU's divide)
-        let by = b.v;
-        if (e.r.kind !== 'Num') {
-          const m1 = t(); emit(`${m1} = icmp eq i64 ${b.v}, -1`);
-          if (e.op === '%') { by = t(); emit(`${by} = select i1 ${m1}, i64 1, i64 ${b.v}`); }   // x % -1 is 0, as x % 1 is
-          else {
-            const mn = t(), z = t(), bad = L('ovf'), ok = L('ok'); emit(`${mn} = icmp eq i64 ${a.v}, -9223372036854775808`); emit(`${z} = and i1 ${m1}, ${mn}`);
-            emit(`br i1 ${z}, label %${bad}, label %${ok}, !prof !910`); label(bad); overflowed('/', a.v, b.v, e.line); label(ok);
-          }
-        }
-        emit(`${r} = ${e.op === '/' ? 'sdiv' : 'srem'} i64 ${a.v}, ${by}`); return { v: r, t: 'i64' };
-      }
+      if ((e.op === '/' || e.op === '%') && !isF) return { v: divide(e, a.v, b.v), t: 'i64' };
       const bits = { '&': 'and', '|': 'or', '^': 'xor', '<<': 'shl', '>>': 'ashr' }[e.op];
       if (bits) {   // 32-bit, with the shift distance taken mod 32: the same as the JS and WebAssembly backends
         const x = t(), y = t(), z = t(); let by = y; emit(`${x} = trunc i64 ${a.v} to i32`); emit(`${y} = trunc i64 ${b.v} to i32`);
@@ -720,7 +729,7 @@
       }
       const op = { '+': ['add', 'fadd'], '-': ['sub', 'fsub'], '*': ['mul', 'fmul'], '/': [null, 'fdiv'], '%': [null, 'frem'] }[e.op];
       if (!op) no(`operator '${e.op}' isn't native yet`, e);
-      if (!isF && a.t === 'i64' && op[0]) return { v: intOp(e.op, a.v, b.v, e.line, e), t: 'i64' };
+      if (!isF && a.t === 'i64' && op[0]) return { v: intOp(e.op, a.v, b.v, e.line, e, R.bin(e.op, e.l, e.r)), t: 'i64' };
       emit(`${r} = ${isF ? op[1] : op[0]} ${a.t} ${a.v}, ${b.v}`);
       return { v: r, t: a.t };
     }
@@ -1737,7 +1746,7 @@
         if (s.op === '=') return v;
         const r = t(); const op = { '+=': ['add', 'fadd'], '-=': ['sub', 'fsub'], '*=': ['mul', 'fmul'] }[s.op];
         if (type === 'ptr') { if (s.op !== '+=') no('only += works on text', s); return call('ptr', '@sprout_str_concat', `ptr ${cur}, ptr ${v}`); }
-        if (type === 'i64') return intOp(s.op[0], cur, v, s.line, s);
+        if (type === 'i64') return intOp(s.op[0], cur, v, s.line, s, R.bin(s.op[0], s.target, s.value));
         emit(`${r} = ${type === 'double' ? op[1] : op[0]} ${type} ${cur}, ${v}`); return r;
       };
       // s += x on a string that isn't a plain append: the new string replaces the old reference

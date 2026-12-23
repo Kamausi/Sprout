@@ -96,7 +96,7 @@ const $int = (x, l) => { const r = typeof x === 'number' ? Math.trunc(x) : x; re
 const $floor = (x, l) => { const r = typeof x === 'number' ? Math.floor(x) : x; return r >= -$MS && r <= $MS ? Number(r) + 0 : $toi(r, x, 'floor', l); };
 const $round = (x, l) => { const r = typeof x === 'number' ? Math.round(x) : x; return r >= -$MS && r <= $MS ? Number(r) + 0 : $toi(r, x, 'round', l); };
 const $imin = (a, b) => (a < b ? a : b), $imax = (a, b) => (a > b ? a : b);
-const $i32 = (x) => (typeof x === 'bigint' ? Number(BigInt.asIntN(32, x)) : x);   // bit operations work on 32 bits
+const $bits = (x) => (typeof x === 'bigint' ? Number(BigInt.asIntN(32, x)) : x);   // bit operations work on 32 bits
 const $div = (a, b) => { if (b === 0) throw $FAIL; return Math.trunc(a / b); };
 const $mod = (a, b) => { if (b === 0) throw $FAIL; return a % b; };
 const $eq = (a, b) => {
@@ -685,7 +685,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             if (e.op === '+') return `${P}add(${a}, ${b}${at})`;
             if (e.op === '-') return `${P}sub(${a}, ${b}${at})`;
             if (e.op === '*') return `${P}mul(${a}, ${b}${at})`;
-            if (['&', '|', '^', '<<', '>>'].includes(e.op)) return `($i32(${a}) ${e.op} $i32(${b}))`;
+            if (['&', '|', '^', '<<', '>>'].includes(e.op)) return `($bits(${a}) ${e.op} $bits(${b}))`;
           }
           // an int beyond 2^53 is a BigInt, which doesn't mix with floats
           const ff = (k) => (k.ty && k.ty.k) === 'float', f = (x, k, other) => (isInt(k) && k.kind !== 'Num' && ff(other) ? num(x, k) : x);
