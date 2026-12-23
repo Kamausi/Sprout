@@ -7,10 +7,15 @@ What Sprout is built on, and what looks worth building next. Nothing here is cop
 | Where | Method | Source |
 |---|---|---|
 | Text of a float (native) | Schubfach: the shortest digits that read back exactly, using one 128-bit table | Raffaello Giulietti, *The Schubfach way to render doubles* |
-| `sort` on numbers (native) | Radix sort | |
+| `sort` on numbers (native and WebAssembly) | Radix sort, 4 bytes a number where they lie close enough together | |
 | `sort` on text (native) | Merge sort | |
 | Loop index checks (native and WebAssembly) | Interval analysis, tested once before the loop; the loop then runs unchecked | `src/fastloops.js` |
 | Loops over floats with an inner loop (native and WebAssembly) | Eight rounds of the *outer* loop at once, one per vector lane, with a mask for the ones still going; the part of the body with effects then runs in order | `src/lanes.js` |
+| Overflow checks and division (native and WebAssembly) | Interval analysis of the whole program, with widening: the smallest and largest value of every whole number | `src/ranges.js`; Patrick and Radhia Cousot, *Abstract interpretation* |
+| Loops over small lists (native and WebAssembly) | One round played through while compiling, the lists kept in registers, equal steps paired up in vectors | `src/small.js`; Larsen and Amarasinghe, *Exploiting superword level parallelism with multimedia instruction sets* |
+| Functions that call themselves (native and WebAssembly) | Recursion unrolling: copies in place of the calls | `src/calls.js`; Rugina and Rinard, *Recursion unrolling for divide and conquer programs* |
+| Quicksort's inner loop (native and WebAssembly) | The answers of a block of comparisons first, then the swaps, so there's nothing to guess | `planSplit` in `src/lanes.js`; Edelkamp and Weiß, *BlockQuicksort: avoiding branch mispredictions in quicksort* |
+| Flags crossed out at steps (native and WebAssembly) | 64 to a word, a word's worth at a time | `planPacked` in `src/lanes.js` |
 | `sprout verify` | Weakest preconditions and a small SMT solver | `src/verify.js`, `src/smt.js` |
 | `rand` | MRG32k3a: two combined recurrences, exact in 53 bits, proven never to overflow | Pierre L'Ecuyer, *Good parameters and implementations for combined multiple recursive random number generators* |
 | `stats` | Neumaier's sum; variance corrected for the rounded mean | |

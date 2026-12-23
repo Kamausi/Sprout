@@ -2,7 +2,8 @@
 """The programs of ../programs in the other languages people use: one file per language here.
 
     python3 run.py --check          build everything and run each program once: right answers?
-    python3 run.py [ROUNDS]         time them, taking turns (default 5; slow ones run once)
+    python3 run.py [ROUNDS]         time them, taking turns (default 5; ones over 3 seconds run twice)
+    python3 run.py Julia R [ROUNDS] only these, put in the place of their old times
 
 Languages whose tools aren't installed are left out and listed. Tools are looked for on PATH, or in
 SWIFTC, KOTLINC, DART and JULIA. Only a run that prints the expected answer counts. Writes results.json."""
@@ -13,7 +14,7 @@ PROGRAMS = ['fib', 'sieve', 'mandelbrot', 'nbody', 'quicksort', 'sort', 'words']
 EXPECT = {'fib': '2178309', 'sieve': '1270607', 'mandelbrot': '254537', 'nbody': '[-169075164, -169026286]', 'quicksort': '278624831', 'sort': '278624831', 'words': '242500917'}
 ENV = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT='1', DOTNET_NOLOGO='1', DOTNET_TieredPGO='1'); ENV.pop('JAVA_TOOL_OPTIONS', None)
 SWIFTC, KOTLINC, DART, JULIA = (os.environ.get(k) or shutil.which(k.lower()) or '' for k in ('SWIFTC', 'KOTLINC', 'DART', 'JULIA'))
-LIMIT, SLOW = 100, 3   # seconds: give up after LIMIT; run a program slower than SLOW only once
+LIMIT, SLOW = 100, 3   # seconds: give up after LIMIT; run a program slower than SLOW only twice (the first one may have to wait for the disk)
 def sh(cmd, timeout=600, cwd=None): return subprocess.run(cmd, capture_output=True, text=True, env=ENV, timeout=timeout, cwd=cwd)
 def dotnet(ext, out, extra=''):
     def go():
@@ -71,11 +72,11 @@ def main():
     else:
         for k in range(rounds):
             for j in jobs:
-                if j not in bad and (k == 0 or best[j] < SLOW * 1000): take(*j)
+                if j not in bad and (k < 2 or best[j] < SLOW * 1000): take(*j)
     print('ms'.ljust(14) + ''.join(p.rjust(11) for p in PROGRAMS))
     for l in have: print(l.ljust(14) + ''.join((f'{best[l, p]:.0f}' if (l, p) in best else 'BAD' if (l, p) in bad else '-').rjust(11) for p in PROGRAMS))
     for (l, p), o in bad.items(): print(f'{l} {p}: {o!r}')
-    if check or only: return
+    if check: return
     def version(cmd):
         r = sh(cmd); return next((x.strip() for x in (r.stdout + r.stderr).splitlines() if re.search(r'\d+\.\d+', x)), '?')[:90]
     inside = {}   # Julia compiles as it starts: also the time of the work alone, the best of 5 once it's compiled
@@ -83,7 +84,9 @@ def main():
         for p in PROGRAMS: m = re.search(r'inside: ([\d.]+)', sh(command('Julia', p) + ['inside']).stderr); inside[p] = float(m[1]) if m else None
     V = {'Julia': [JULIA, '--version'], 'C++': ['clang++', '--version'], 'C#': ['dotnet', '--version'], 'Kotlin': [KOTLINC, '-version'], 'Swift': [SWIFTC, '--version'], 'Dart': [DART, '--version'], 'Fortran': ['gfortran', '--version'], 'Object Pascal': ['fpc', '-iV'],
          'PHP': ['php', '-v'], 'Perl': ['perl', '-v'], 'Ruby': ['ruby', '-v'], 'Lua': ['lua5.4', '-v'], 'LuaJIT': ['luajit', '-v'], 'R': ['Rscript', '--version'], 'Octave': ['octave-cli', '--version'], 'SQL (SQLite)': ['sqlite3', '--version']}
-    json.dump({'meta': {'julia_inside': inside, 'rounds': rounds, 'limit': LIMIT, 'missing': missing, 'versions': {l: version(V[l]) for l in have if l in V}},
-               'results': {l: {p: {'ms': round(best[l, p], 1)} if (l, p) in best else {'why': LANGS[l][3].get(p) or bad.get((l, p))} for p in PROGRAMS} for l in have}},
-              open(f'{H}/results.json', 'w'), indent=1)
+    new = {'meta': {'julia_inside': inside, 'rounds': rounds, 'limit': LIMIT, 'missing': missing, 'versions': {l: version(V[l]) for l in have if l in V}},
+           'results': {l: {p: {'ms': round(best[l, p], 1)} if (l, p) in best else {'why': LANGS[l][3].get(p) or bad.get((l, p))} for p in PROGRAMS} for l in have}}
+    if only:
+        old = json.load(open(f'{H}/results.json')); old['results'].update(new['results']); old['meta']['versions'].update(new['meta']['versions']); old['meta']['julia_inside'].update(inside); new = old
+    json.dump(new, open(f'{H}/results.json', 'w'), indent=1)
 if __name__ == '__main__': main()

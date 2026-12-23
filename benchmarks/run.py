@@ -2,8 +2,8 @@
 """Run the same seven programs in Sprout (3 backends) and in C, Rust, Go, Java, JavaScript and Python.
 
 Every program prints a checksum; a run only counts if its output matches the expected one.
-Times are the fastest of 25 interleaved runs (Python: 1 run, capped at 180 s) of a whole command, starting up
-included. Sprout's JS and mixed modes are compiled to one JavaScript file first (sprout_run.js), like the native
+Times are the fastest of 25 interleaved runs of a whole command, starting up included (of 2 for one that takes over
+3 seconds, as some do in Python). Sprout's JS and mixed modes are compiled to one JavaScript file first (sprout_run.js), like the native
 builds: what's timed is `node that-file.js`, next to `node file.js` for the JavaScript written by hand.
 Writes benchmarks/results.json; report.py makes docs/benchmarks.md from it."""
 import json, os, re, subprocess, sys, time, platform
@@ -46,7 +46,6 @@ def build():
     return log
 def main():
     print('building...'); blog = build()
-    node0 = min(timed(['node', '-e', ''], 30)[0] for _ in range(5))
     impls = [      # command, seconds it may take
         ('Sprout native', lambda p: ([f'{BIN}/sp_{p}'], 120)),
         ('Sprout mixed (Wasm)', lambda p: (['node', f'{BIN}/sp_{p}.mixed.js'], 300)),
@@ -60,15 +59,16 @@ def main():
         ('JavaScript (Node)', lambda p: (['node', f'{O}/js/{p}.js'], 120)),
         ('Python', lambda p: (['python3', f'{O}/py/{p}.py'], 180)),
     ]
-    res = {}
+    res = {}; node = []
     # Shared machines have slow spells that last longer than a few runs. So the implementations take
     # turns, ROUNDS times each, and the best time counts: a slow spell then hits all of them, not one.
     for p in PROGRAMS:
         best_of = {}
         for k in range(ROUNDS):
+            node.append(timed(['node', '-e', ''], 30)[0])
             for name, mk in impls:
                 cmd, to = mk(p)
-                if name == 'Python' and k: continue   # slow enough that one run is representative
+                if k and best_of[name]['ms'] is None or k > 1 and best_of[name]['ms'] > 3000: continue
                 ms, out = best(cmd, 1, to)
                 b = best_of.setdefault(name, {'ms': None, 'ok': True, 'out': None})
                 if out != EXPECT[p]: b.update(ok=False, out=out)
@@ -84,7 +84,7 @@ def main():
         t, out = best([f'{BIN}/sp_sieve_bytes'], ROUNDS, 120)
         extra['sieve over bytes, native'] = {'ms': t, 'ok': out == EXPECT['sieve']}
         print('sieve_bytes native', t, out == EXPECT['sieve'])
-    meta = {'machine': platform.machine(), 'cpus': os.cpu_count(), 'node_startup_ms': node0,
+    meta = {'machine': platform.machine(), 'cpus': os.cpu_count(), 'node_startup_ms': min(node),
             'versions': {k: sh(v).stdout.split('\n')[0] or sh(v).stderr.split('\n')[0] for k, v in {
                 'clang': ['clang', '--version'], 'rustc': ['rustc', '--version'], 'go': ['go', 'version'],
                 'java': ['java', '-version'], 'node': ['node', '--version'], 'python': ['python3', '--version']}.items()},
