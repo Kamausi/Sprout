@@ -3174,7 +3174,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     if (a.kind !== 'Assign' || !['+=', '-='].includes(a.op) || !one(a.value) || a.target.kind !== 'Ident') return null;
     const rec = a.target.rec; if (!rec || !rec.type || rec.type.k !== 'int' || rec.global || rec.inout || rec.byRef) return null;
     const NO = {}, up = a.op === '+=', KINDS = ['int', 'float', 'bool'], limits = [], me = (y) => y.kind === 'Ident' && y.rec === rec; let found = null;
-    const steady = (e) => KINDS.includes(k(e)) && (e.kind === 'Num' || e.kind === 'Bool' || (e.kind === 'Ident' && !!e.rec && e.rec !== rec && !!e.rec.type && e.rec.type.k === k(e)));
+    const steady = (e) => KINDS.includes(k(e)) && (e.kind === 'Num' || e.kind === 'Bool' || (e.kind === 'Unary' && e.op === '-' && e.e.kind === 'Num') || (e.kind === 'Ident' && !!e.rec && e.rec !== rec && !!e.rec.type && e.rec.type.k === k(e)));
     const list = (e) => e.kind === 'Ident' && !!e.rec && k(e) === 'arr';
     const isLen = (e) => e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args.length === 1 && list(e.args[0]);
     // the element, whatever it falls back to: that's only for places outside the list
@@ -3211,12 +3211,73 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
   // bits round by two changes nothing): the loop as written runs. A search that goes further than SCAN places
   // leaves this in their place, in which no two that follow each other are the same.
   const SCAN_MIXED = 0x1b1b;
+  // ---- sharing a list out around a value ----
+  // The loop inside quicksort: `i` climbs past the small ones, `j` comes down past the big ones, the two they stop
+  // at change places, and so on until they meet. Where each search stops is a coin toss, so most of the time goes
+  // to the processor's wrong guesses. So first look at 64 places at each end, without a branch for any: one bit for
+  // each place that would stop its search. The first bit on the left goes with the first on the right, the second
+  // with the second: those are the swaps the loop as written makes, in the same order. What's left at the end is
+  // where both searches would stop, and the loop as written goes on from there.
+  // That looks at every place between i and j, so all of them must be inside the list. A limit may stop i at the
+  // last of them, though: if j is still there, i's search has found nothing at all, which leaves the loop as written
+  // to do it, and if j has gone on, then what's there now stops i anyway.
+  //   while i <= j { while a[i] < p { i += 1 }; while a[j] > p { j -= 1 }; if i <= j { swap a[i], a[j]; i += 1; j -= 1 } }
+  // or `while true` with a way out once they have met, or with both steps before the searches (Hoare's own way).
+  // Returns null, or { i, j, obj: the list, left, right: the comparison that lets i, or j, go on, by: what the
+  // elements are compared with, early: both steps come first, limits: [{ e, last, up }]: i (up) or j stays on
+  // this side of e, or may reach it (last) }.
+  const SPLIT_LEAST = 8;
+  function planSplit(s) {
+    if (s.kind !== 'While' || (s.invariants || []).some((c) => !c.proven) || (s.decreases || []).some((c) => !c.proven)) return null;
+    const TURN = { '<': '>', '>': '<', '<=': '>=', '>=': '<=' }, st = s.body.stmts, is = (e, r) => !!e && e.kind === 'Ident' && !!e.rec && e.rec === r;
+    // the two searches, and any steps before them
+    const scans = [], steps = []; let at = 0;
+    for (; at < st.length && scans.length < 2; at++) {
+      if (st[at].kind === 'While') { const p = planScan(st[at]); if (!p || p.at || p.not || !TURN[p.op] || !p.by) return null; scans.push(p); } else steps.push(st[at]);
+    }
+    if (scans.length < 2 || scans[0].up === scans[1].up) return null;
+    const l = scans.find((p) => p.up), r = scans.find((p) => !p.up), i = l.rec, j = r.rec, op = (p) => (p.flip ? TURN[p.op] : p.op), left = op(l), right = op(r);
+    if (i === j || l.read.obj.rec !== r.read.obj.rec || left[0] === right[0] || (left.length === 2 && right.length === 2)) return null;      // nothing lets both go on
+    const same = (a, b) => (a.kind === 'Unary' && b.kind === 'Unary' && same(a.e, b.e)) || (a.kind === 'Num' && b.kind === 'Num' && a.value === b.value) || (a.kind === 'Ident' && is(b, a.rec) && a.rec !== i && a.rec !== j);
+    if (!same(l.by, r.by) || !['int', 'float'].includes(l.read.ty.k)) return null;
+    const alias = (e) => e.kind === 'Ident' && !!(e.rec.inout || e.rec.byRef); if ([l.by, ...l.limits.map((x) => x.e), ...r.limits.map((x) => x.e)].some(alias)) return null;      // it could be an element that a swap changes
+    // `i <= j`, however it's written: { o, a, b } with i on the left
+    const meet = (c) => { if (c.kind !== 'Bin' || !TURN[c.op]) return null; return is(c.l, i) && is(c.r, j) ? c.op : is(c.l, j) && is(c.r, i) ? TURN[c.op] : null; };
+    const always = s.cond.kind === 'Bool' && s.cond.value === true; if (!always && meet(s.cond) !== '<=') return null;
+    const one = (x, rec, o) => x.kind === 'Assign' && x.op === o && is(x.target, rec) && x.value.kind === 'Num' && x.value.ty.k === 'int' && Number(x.value.value) === 1;
+    const both = (xs) => xs.length === 2 && ((one(xs[0], i, '+=') && one(xs[1], j, '-=')) || (one(xs[1], i, '+=') && one(xs[0], j, '-=')));
+    // each step comes before its own search, and nothing else does
+    const early = steps.length > 0; if (early && !(always && both(steps) && st.indexOf(steps.find((x) => one(x, i, '+='))) < st.findIndex((x) => x.kind === 'While' && planScan(x).up) && st.indexOf(steps.find((x) => one(x, j, '-='))) < st.findIndex((x) => x.kind === 'While' && !planScan(x).up))) return null;
+    // `let t = a[x]; a[x] = a[y]; a[y] = t`, where x and y are the two counters, or a call of a function that does just that
+    const swaps = (xs, list, x, y) => {
+      const el = (e) => { if (e.kind === 'Or') e = e.l; return e.kind === 'Index' && is(e.obj, list) ? (is(e.idx, x) ? x : is(e.idx, y) ? y : null) : null; };
+      if (xs.length === 1 && xs[0].kind === 'ExprStmt' && xs[0].expr.kind === 'Call' && list === l.read.obj.rec) {
+        const c = xs[0].expr, f = c.callee.kind === 'Ident' && !c.callee.builtin && c.callee.rec && c.callee.rec.kind === 'fn' && c.callee.rec.fn; if (!f || f.params.length !== 3 || c.args.length !== 3 || f.params.some((p) => p.inout) || (f.requires || []).some((q) => !q.proven) || (f.ensures || []).some((q) => !q.proven)) return false;
+        const as = (e) => c.args.findIndex((a) => is(a, e)), a = as(list), b = as(x), d = as(y); if (a < 0 || b < 0 || d < 0) return false;
+        const ps = f.params.map((p) => p.rec); return swaps(f.body.stmts, ps[a], ps[b], ps[d]);
+      }
+      const [k, u, v] = xs; if (xs.length !== 3 || k.kind !== 'Let' || !k.rec || !k.rec.type || k.rec.type.k !== l.read.ty.k || k.rec.global) return false;
+      const from = el(k.value); if (!from) return false; const to = from === x ? y : x, set = (z, w) => z.kind === 'Assign' && z.op === '=' && z.target.kind === 'Index' && el(z.target) === w;
+      return set(u, from) && el(u.value) === to && set(v, to) && is(v.value, k.rec);
+    };
+    // the rest of a round in which i is still below j
+    const rest = (xs) => { const n = early ? 0 : 2; return (early || both(xs.slice(-2))) && swaps(n ? xs.slice(0, -2) : xs, l.read.obj.rec, i, j); };
+    const f = st[at] && st[at].kind === 'ExprStmt' && st[at].expr.kind === 'If' ? st[at].expr : null; if (!f || f.bind || f.condFails) return null;
+    const o = meet(f.cond), after = st.slice(at + 1);
+    if (o === '<=' || (o === '<' && always)) { if (after.length || (f.else && !always) || !rest(f.then.stmts)) return null; }
+    else if ((o === '>=' || o === '>') && always) { if (f.else || !rest(after)) return null; }
+    else return null;
+    const limits = [];
+    for (const p of [l, r]) for (const { e, last } of p.limits) { if (is(e, p.up ? j : i)) { if (!last) return null; } else limits.push({ e, last, up: p.up }); }
+    return { i, j, obj: l.read.obj, ty: l.read.ty, left, right, by: l.by, early, limits };
+  }
   // ---- passing over what's switched off ----
   // `for i in a..b { if on[i] { ...something big... } }`, or the same with a while that counts up by 1: where
   // `on` is a list of bools, eight of them are one 8-byte number, so one test passes over eight rounds that would
   // do nothing. Only when what's inside has a loop or a call in it: LLVM does the simple ones better its own way.
+  // (In a packed list, see below, 64 flags are one number, and the simple ones gain too.)
   // Returns null, or { rec: what counts, read: the Index node, not, limit: { e, last } } (see planScan).
-  function planSkip(s) {
+  function planSkip(s, packed) {
     if ((s.invariants || []).some((c) => !c.proven) || (s.decreases || []).some((c) => !c.proven) || s.byRef) return null;
     const k = (e) => e.ty && e.ty.k, st = s.body.stmts; let rec, limit;
     if (s.kind === 'For') { if (s.iter.kind !== 'Range' || st.length !== 1) return null; rec = s.rec; limit = { e: s.iter.hi, last: false }; }
@@ -3227,10 +3288,99 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       limit = { e: c.r, last: c.op === '<=' };
     }
     const f = st[0].kind === 'ExprStmt' ? st[0].expr : st[0]; if (f.kind !== 'If' || f.bind || f.else) return null;
-    let e = f.cond, not = false; while (e.kind === 'Unary' && e.op === '!') { not = !not; e = e.e; }
+    let e = first(f.cond), not = false; while (e.kind === 'Unary' && e.op === '!') { not = !not; e = e.e; }
     if (e.kind !== 'Index' || e.obj.kind !== 'Ident' || !e.obj.rec || k(e.obj) !== 'arr' || k(e) !== 'bool' || e.idx.kind !== 'Ident' || e.idx.rec !== rec) return null;
-    let big = false; walk(f.then, (n) => { if (n.kind === 'For' || n.kind === 'While' || n.kind === 'Call') big = true; });
-    return big ? { rec, read: e, not, limit } : null;
+    return packed || e.obj.rec.packed || busy(f.then) ? { rec, read: e, not, limit } : null;
+  }
+  const first = (e) => { while (e.kind === 'Bin' && e.op === '&&') e = e.l; return e; };      // what's looked at first, and alone if it's false
+  const busy = (b) => { let big = false; walk(b, (n) => { if (n.kind === 'For' || n.kind === 'While' || n.kind === 'Call') big = true; }); return big; };
+  // ---- flags kept as bits ----
+  // A sieve: a list of bools that one function makes and nobody else ever sees, where an inner loop switches every
+  // so-manieth one. Such a list is "packed": 64 flags to a word instead of one to a byte. It takes an eighth of the
+  // memory, so that a long one fits the processor's cache; a word of flags that are off is passed over with one
+  // test (planSkip); and every 2nd, 3rd, ... flag is switched a word at a time (planFill).
+  // `while j < n { on[j] = false; j += step }`. Returns null, or { rec: j, obj: the list, on: true or false, step, limit: { e, last } }.
+  const FILL_LEAST = 16;        // steps that have to fit, or the loop as written does it all
+  function planFill(s) {
+    if (s.kind !== 'While' || s.body.stmts.length !== 2 || (s.invariants || []).some((c) => !c.proven) || (s.decreases || []).some((c) => !c.proven)) return null;
+    const [a, b] = s.body.stmts, c = s.cond, k = (e) => e.ty && e.ty.k;
+    if (a.kind !== 'Assign' || a.op !== '=' || a.target.kind !== 'Index' || a.target.obj.kind !== 'Ident' || !a.target.obj.rec || k(a.target.obj) !== 'arr' || a.target.obj.ty.of.k !== 'bool' || a.value.kind !== 'Bool' || a.target.idx.kind !== 'Ident') return null;
+    const rec = a.target.idx.rec, me = (e) => e.kind === 'Ident' && e.rec === rec; if (!rec || !rec.type || rec.type.k !== 'int' || rec.global || rec.inout || rec.byRef) return null;
+    // stays the same while the loop runs, and can do nothing but overflow
+    const steady = (e) => k(e) === 'int' && (e.kind === 'Num' || (e.kind === 'Ident' && !!e.rec && !me(e) && !!e.rec.type) || (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && steady(e.l) && steady(e.r)) || (e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args[0].kind === 'Ident' && k(e.args[0]) === 'arr'));
+    if (b.kind !== 'Assign' || b.op !== '+=' || !me(b.target) || !steady(b.value) || c.kind !== 'Bin' || !['<', '<='].includes(c.op) || !me(c.l) || !steady(c.r)) return null;
+    return { rec, obj: a.target.obj, on: a.value.value === true, step: b.value, limit: { e: c.r, last: c.op === '<=' } };
+  }
+  // `for x in on { if x { ... } }`: only the rounds where x is on do something (or off, with `not`).
+  function planOver(s) {
+    if (s.byRef || s.iter.kind !== 'Ident' || s.body.stmts.length !== 1 || (s.invariants || []).some((c) => !c.proven)) return null;
+    const st = s.body.stmts[0], f = st.kind === 'ExprStmt' ? st.expr : st; if (f.kind !== 'If' || f.bind || f.else) return null;
+    let e = first(f.cond), not = false; while (e.kind === 'Unary' && e.op === '!') { not = !not; e = e.e; }
+    return e.kind === 'Ident' && e.rec === s.rec ? { not } : null;
+  }
+  // Marks a function's packed lists (rec.packed), once. A backend then keeps such a list as one of ints, and its
+  // length in a variable of its own. What it takes:
+  //   - it's made by `let on = array(n, true)`, and every other mention is `on[i]`, `on[i] = v`, `len(on)` or `for x in on`,
+  //     none of them in a contract or in a function inside this one. Or it's what the function returns, in the end:
+  //     then the flags are written out into an ordinary list there (such a mention gets `opened`);
+  //   - no write is in a failure context opened after it was made, so nothing about it ever has to be undone;
+  //   - some loop inside another one is a planFill; and any loop that only goes over it place by place is one of the
+  //     kinds that are quick with bits, because with a byte each those run many at a time.
+  function planPacked(f) {
+    if (f.packedDone) return; Object.defineProperty(f, 'packedDone', { value: true, enumerable: false });
+    const lists = new Map(), drop = (rec) => { const l = lists.get(rec); if (l) l.no = true; }, k = (e) => e.ty && e.ty.k;
+    const mine = (e) => e.kind === 'Ident' && !!e.rec && lists.has(e.rec) && !e.rec.global;
+    const isBuiltin = (e, name) => e.kind === 'Call' && e.callee.kind === 'Ident' && !!e.callee.builtin && e.callee.name === name;
+    const end = f.body.stmts[f.body.stmts.length - 1], outs = new Set(end && end.kind === 'ExprStmt' ? [end.expr] : []);
+    // at: { fn, ctx: the innermost failure context, loop: the innermost loop, bare: this isn't worth reading, only a reason to drop }
+    const go = (n, at) => {
+      if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) go(x, at); return; }
+      const use = (rec, node, write, loop = at.loop) => { const l = lists.get(rec); if (at.bare || l.fn !== at.fn || (write && l.ctx !== at.ctx)) l.no = true; else l.uses.push({ node, write, loop }); };
+      const rest = (o, at2, ...not) => { for (const key in o) if (!SKIP.has(key) && !not.includes(key)) go(o[key], at2); }, inner = { ...at, ctx: n };
+      switch (n.kind) {
+        case 'Let':
+          if (n.rec && !n.rec.global && n.rec.type && n.rec.type.k === 'arr' && n.rec.type.of.k === 'bool' && isBuiltin(n.value, 'array') && k(n.value) === 'arr' && n.value.ty.of.k === 'bool') { go(n.value.args, at); lists.set(n.rec, { fn: at.fn, ctx: at.ctx, uses: [], opens: [], fill: false, no: at.bare }); return; }
+          break;
+        case 'Ident': if (mine(n)) { if (outs.has(n) && !at.bare && lists.get(n.rec).fn === at.fn && at.fn === f) lists.get(n.rec).opens.push(n); else drop(n.rec); } return;
+        case 'Return': if (n.value) { outs.add(n.value); go(n.value, at); } return;
+        case 'Index': if (mine(n.obj)) { use(n.obj.rec, n, false); go(n.idx, at); return; } break;
+        case 'Assign': if (n.target.kind === 'Index' && mine(n.target.obj)) { if (n.op !== '=') drop(n.target.obj.rec); use(n.target.obj.rec, n.target, true); go(n.target.idx, at); go(n.value, at); return; } break;
+        case 'Call': if (isBuiltin(n, 'len') && mine(n.args[0])) { if (at.bare || lists.get(n.args[0].rec).fn !== at.fn) drop(n.args[0].rec); return; } break;
+        case 'While': case 'For': {
+          for (const c of [...(n.invariants || []), ...(n.decreases || [])]) if (!c.proven) go(c.expr, { ...at, bare: true });
+          const p = planFill(n), l = p && lists.get(p.obj.rec); if (l && at.loop && p.step.kind !== 'Num') l.fill = true;
+          if (n.kind === 'For') { if (mine(n.iter) && !n.byRef) use(n.iter.rec, n.iter, false, n); else go(n.iter, at); } go(n.kind === 'While' ? [n.cond, n.body] : n.body, { ...at, loop: n }); return;
+        }
+        case 'Assert': if (!n.clause.proven) go(n.clause.expr, { ...at, bare: true }); return;
+        case 'Or': go(n.l, inner); go(n.r, at); return;
+        case 'If': go(n.cond, n.bind || n.condFails ? inner : at); go(n.then, at); go(n.else, at); return;
+        case 'Try': rest(n, inner); return;
+        case 'Fn': case 'Lambda': case 'Spawn': case 'Race': case 'Sync': rest(n, { fn: n, ctx: n, loop: null, bare: at.bare }); return;
+      }
+      rest(n, at);
+    };
+    go(f.body, { fn: f, ctx: null, loop: null, bare: false });
+    // how far an index moves when `v` goes up by one: 0, 1, -1, or something else (2)
+    const moves = (e, v) => {
+      if (e.kind === 'Ident') return e.rec === v ? 1 : 0;
+      if (e.kind === 'Bin' && (e.op === '+' || e.op === '-')) { const a = moves(e.l, v), b = moves(e.r, v); return Math.abs(a) === 2 || Math.abs(b) === 2 ? 2 : e.op === '+' ? a + b : a - b; }
+      let has = false; walk(e, (x) => { if (x.kind === 'Ident' && x.rec === v) has = true; }); return has ? 2 : 0;
+    };
+    const LIGHT = ['len', 'min', 'max', 'abs', 'floor', 'ceil', 'round', 'sqrt', 'int', 'float'], one = (e) => e.kind === 'Num' && Number(e.value) === 1;
+    const quick = (rec, { node, write, loop }) => {
+      if (!loop) return true;
+      let big = false; const by1 = loop.kind === 'For' && loop.iter.kind === 'Range' ? [loop.rec] : [];
+      walk(loop.body, (x) => {
+        if (x.kind === 'For' || x.kind === 'While' || (x.kind === 'Call' && !LIGHT.some((b) => isBuiltin(x, b)))) big = true;
+        if (x.kind === 'Assign' && x.target.kind === 'Ident' && (x.op === '=' ? x.value.kind === 'Bin' && (one(x.value.l) || one(x.value.r)) : one(x.value))) by1.push(x.target.rec);
+      });
+      if (big || (node.kind === 'Index' && !by1.some((v) => Math.abs(moves(node.idx, v)) === 1))) return true;
+      if (node.kind === 'Ident') return !!planOver(loop);
+      const a = planSkip(loop, true); if (a && a.read.obj.rec === rec) return true;       // (nothing else in there runs while it's off)
+      if (write) return !!planFill(loop);
+      const b = loop.kind === 'While' && planScan(loop); return !!(b && b.read === node && b.up && !b.at && !b.by);
+    };
+    for (const [rec, l] of lists) if (!l.no && l.fill && l.uses.every((u) => quick(rec, u))) { rec.packed = true; for (const n of l.opens) n.opened = true; }
   }
   // ---- two rounds at once in a float loop over lists ----
   // `for j in a..b { ...; v[j] = v[j] + dx * m[i]; v[i] = v[i] - dx * m[j] }`: an innermost loop that does float
@@ -3334,7 +3484,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     }
     return { body: out, places: all, apart: [...apart.values()], clear, least: heavy ? 2 : 5, still, key, place };
   }
-  Object.assign(V, { planPairs, planSkip, planLanes, laneBreaks, laneFreeStep, laneWalk: walk, planScan, SCAN, SCAN_MIXED });
+  Object.assign(V, { planPairs, planSkip, planOver, planFill, planPacked, FILL_LEAST, planLanes, laneBreaks, laneFreeStep, laneWalk: walk, planScan, planSplit, SPLIT_LEAST, SCAN, SCAN_MIXED });
 })(globalThis.Sprout = globalThis.Sprout || {});
 // Which array indexes in a loop nest can be checked once, before it starts: shared by the native and WebAssembly backends.
 (function (V) {
@@ -4096,7 +4246,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     const n = list.length, base = IMPORTS.length;
     const index = new Map(list.map((f, i) => [f, base + i]));
     const H = {}; // helper functions, after the shims
-    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'top', 'guard', 'sortrange', 'sortcount', 'sortdeal', 'sortshare', 'sortints', ...Object.keys(V.wasmText.TYPES)];
+    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'hold', 'top', 'guard', 'sortrange', 'sortcount', 'sortdeal', 'sortshare', 'sortints', ...Object.keys(V.wasmText.TYPES)];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
     const texts = new Map(); let textEnd = HEAP0;   // the text in the program -> where it lies
@@ -4104,7 +4254,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     const env = { TOf, anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, outlinedBase: base + 2 * n + HELPERS.length };
     const helperTypes = {
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
-      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], top: [[], [I32]], guard: [[], []],
+      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], hold: [[I32, I32], [I32]], top: [[], [I32]], guard: [[], []],
       ...V.wasmText.TYPES,
       sortrange: [[I32, I32, I32], []], sortcount: [[I32, I32, I32, I32, I32], []], sortdeal: [[I32, I32, I32, I32, I32], []], sortshare: [[I32, I32, I32, I32, I32, I64], []], sortints: [[I32, I32], [I32]],
     };
@@ -4509,6 +4659,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
   class TooManyLocals extends Error {}
   function bodyOnce(f, env, bopts) {
     const { index, H, typeOf, sigOf } = env, T = env.TOf(f);
+    V.planPacked(f);
     let code = []; const locals = [];
     let nlocal = 0;
     const newLocal = (t) => { locals.push(t); return nlocal++; };
@@ -4516,6 +4667,10 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     const slot = new Map();
     f.params.forEach(p => { slot.set(p.rec, { locals: T.tys(p.type).map(() => nlocal++) }); });
     const paramLocals = nlocal;
+    // A packed list (planPacked in lanes.js): 64 flags to each element of what is otherwise a list of ints, and how many
+    // flags there are in a local of its own. Nothing about it ever has to be undone.
+    const packed = (e) => e.kind === 'Ident' && !!e.rec && !!e.rec.packed;
+    const flagLen = (rec) => { const sl = recSlot(rec); if (sl.flags === undefined) sl.flags = newLocal(I64); return sl.flags; };
     const recSlot = (rec) => { if (!slot.has(rec)) slot.set(rec, { locals: T.tys(rec.type).map(t => newLocal(t)) }); return slot.get(rec); };
     const op = (...b) => code.push(...b);
     let fails = [], outl = null;
@@ -4604,6 +4759,14 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     // emits the element's address into base.addr (bounds-checked for a[i]). Resolving late, right
     // before the access, keeps the address right even if the array moved since. ----
     function place(e) {
+      if (e.kind === 'Index' && packed(e.obj)) {
+        const rec = e.obj.rec, hd = nest && nest.arrays.get(rec), sure = nest && nest.ok.has(e), il = newLocal(I64), addr = newLocal(I32);
+        if (sure) expr(e.idx); else exact(e.idx); set(il);
+        return { flag: { addr, il }, base: { addr, resolve() {
+          if (!sure) { get(il); get(flagLen(rec)); op(0x54, 0x45, 0x04, EMPTY); labels.push(null); failNow(); end(); }
+          if (hd) get(hd.data); else { get(recSlot(rec).locals[0]); op(0x28, 2, 8); } get(il); op(0x42, 3, 0x88, 0xa7, 0x6a); set(addr);
+        } } };
+      }
       if (e.kind === 'Ident') {
         const s = recSlot(e.rec), ls = T.flat(e.rec.type);
         if (s.ref) {
@@ -4634,11 +4797,16 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     const readPlace = (p) => {
       if (p.locals) { pushFrom(p.locals); return; }
       if (p.base.resolve) p.base.resolve();
+      if (p.flag) { get(p.flag.addr); op(0x2d, 0, 0); get(p.flag.il); op(0xa7, 0x41, 7, 0x71, 0x76, 0x41, 1, 0x71); return; }
       p.leaves.forEach((l, i) => loadLeaf(p.base.addr, p.off + 8 * i, l.k));
     };
     const writePlace = (p, vals) => {   // vals: locals holding the new leaves
       if (p.locals) { p.locals.forEach((l, i) => { get(vals[i]); set(l); }); return; }
       if (p.base.resolve) p.base.resolve();
+      if (p.flag) {
+        const { addr, il } = p.flag, k = newLocal(I32); get(il); op(0xa7, 0x41, 7, 0x71); set(k);
+        get(addr); get(addr); op(0x2d, 0, 0); op(0x41, ...sleb(-2)); get(k); op(0x77, 0x71); get(vals[0]); get(k); op(0x74, 0x72, 0x3a, 0, 0); return;
+      }
       p.leaves.forEach((l, i) => storeLeaf(p.base.addr, p.off + 8 * i, l.k, vals[i], !(nest && nest.noLog)));
     };
     const memPlace = (addr, leaves) => ({ base: { addr }, off: 0, leaves });
@@ -4695,6 +4863,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         case 'Ident':
           if (e.constPI) { op(0x44, ...f64(Math.PI)); return; }
           if (e.rec && e.rec.wasmConst) { const v = e.rec.wasmConst.value; if (t === I64) op(0x42, ...sleb64(v)); else if (t === I32) op(0x41, v ? 1 : 0); else op(0x44, ...f64(v)); return; }
+          if (e.opened && packed(e)) { get(recSlot(e.rec).locals[0]); op(0x28, 2, 8); get(flagLen(e.rec)); op(0xa7, callTo(opener(env, typeOf))); return; }
           readPlace(place(e)); return;
         case 'Field':
           if (isPlace(e)) { readPlace(place(e)); return; }
@@ -5099,7 +5268,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       if (c.builtin) {
         const n = c.name, args = e.args;
         if (refCall(e, ts)) return;
-        if (n === 'len') { const hd = args[0].kind === 'Ident' && nest && nest.arrays.get(args[0].rec); if (hd) { get(hd.len); return; } expr(args[0]); op(0x28, 2, 0, 0xad); return; }
+        if (n === 'len') { const hd = args[0].kind === 'Ident' && nest && nest.arrays.get(args[0].rec); if (hd) { get(hd.len); return; } if (packed(args[0])) { get(flagLen(args[0].rec)); return; } expr(args[0]); op(0x28, 2, 0, 0xad); return; }
         if (n === 'push') {
           const at = args[0].ty, stride = arrStride(at), leaves = elemLeaves(at);
           const a = newLocal(I32), vals = temps(T.tys(at.of));
@@ -5241,7 +5410,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     function stmts(b) { b.stmts.forEach(stmt); }
     function stmt(s) {
       switch (s.kind) {
-        case 'Let': { const sl = recSlot(s.rec); as(s.value, T.tys(s.rec.type)); popTo(sl.locals); return; }
+        case 'Let': if (s.rec.packed) { newFlags(s); return; } else { const sl = recSlot(s.rec); as(s.value, T.tys(s.rec.type)); popTo(sl.locals); return; }
         case 'Assign': {
           const tt = s.target.ty || s.target.rec.type;
           if (s.target.kind === 'Index' && s.target.obj.ty && s.target.obj.ty.k === 'map') {
@@ -5286,9 +5455,12 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         case 'Break': leaveKeep(1); leave(...loopCtx[loopCtx.length - 1]); op(0x0c, ...uleb(depthTo('brk'))); return;
         case 'Continue': leave(...loopCtx[loopCtx.length - 1]); op(0x0c, ...uleb(depthTo('cont'))); return;
         case 'While': case 'For': {
+          const split = s.kind === 'While' && ahead !== s && !bopts.noSimd && hasSimd() && V.planSplit(s);
+          if (split) { splitAhead(split); const had = ahead; ahead = s; try { stmt(s); } finally { ahead = had; } return; }
           if (checkedOnce(s)) return;
+          const fill = V.planFill(s), filled = fill && packed(fill.obj); if (filled) fillAhead(fill);
           const ctx = loopInit(s);
-          const how = bopts.noChunk || outl ? null : budget ? mayBeLong(s) : 'any';
+          const how = bopts.noChunk || outl || filled ? null : budget ? mayBeLong(s) : 'any';
           if (how) chunkedLoop(s, ctx, how === 'ahead');
           else loopPart(s, ctx, false);
           return;
@@ -5302,6 +5474,14 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         }
       }
       throw new Error('wasm: ' + s.kind);
+    }
+    function newFlags(s) {     // `let on = array(n, v)`: every word all on or all off
+      const [n, v] = s.value.args, len = flagLen(s.rec), a = recSlot(s.rec).locals[0], nl = newLocal(I64), on = newLocal(I32), words = newLocal(I32);
+      as(n, I64); set(nl); expr(v); set(on);
+      get(nl); op(0x42, 0, 0x53, 0x04, EMPTY); labels.push(null); op(0x42, 0); set(nl); end();
+      get(nl); op(0x42, ...sleb64(2 ** 31), 0x55); bailIf();           // more than memory can hold: see `array`
+      get(nl); op(0x42, 63, 0x7c, 0x42, 6, 0x88, 0xa7); tee(words); op(0x41, 8); call(H.newarr); set(a); get(nl); set(len);
+      get(a); op(0x28, 2, 8, 0x41, 0); get(on); op(0x6b); get(words); op(0x41, 3, 0x74, 0xfc, 11, 0);      // memory.fill
     }
     // ---- loops over arrays that stay put: read where they are once, check their indexes once ----
     // An outermost loop nest that can't resize an array (see planFast) keeps each array's address and
@@ -5319,8 +5499,8 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       if (!plan) return false;
       const arrays = new Map(), at = (rec) => {
         if (!arrays.has(rec)) {
-          const a = slot.get(rec).locals[0], hd = { data: newLocal(I32), len: newLocal(I64) };
-          get(a); op(0x28, 2, 8); set(hd.data); get(a); op(0x28, 2, 0, 0xad); set(hd.len); arrays.set(rec, hd);
+          const a = slot.get(rec).locals[0], hd = { data: newLocal(I32), len: rec.packed ? flagLen(rec) : newLocal(I64) };
+          get(a); op(0x28, 2, 8); set(hd.data); if (!rec.packed) { get(a); op(0x28, 2, 0, 0xad); set(hd.len); } arrays.set(rec, hd);
         }
         return arrays.get(rec);
       };
@@ -5334,8 +5514,9 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         for (const rec of [...slot.keys()]) if (!had.has(rec)) slot.delete(rec);   // the other copy has its own
       };
       env.nests = (env.nests || 0) + 1;
-      const whole = plan.wrote && plan.covers && plan.rounds;
-      if (!plan.known.length && !plan.wrote) { emitWith(slow); return true; }
+      const writes = plan.writes.filter((rec) => !rec.packed), wrote = plan.wrote && !(plan.covers && !writes.length);   // (a write to a packed list never has to be undone)
+      const whole = wrote && plan.covers && plan.rounds;
+      if (!plan.known.length && !wrote) { emitWith(slow); return true; }
       const ok = newLocal(I32); op(0x41, 1); set(ok);
       const and = () => { get(ok); op(0x71); set(ok); };   // i32 on the stack: one more thing that must hold
       const seen = new Set(), need = (key, test) => { if (!seen.has(key)) { seen.add(key); test(); and(); } };
@@ -5364,12 +5545,12 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         need(`< ${typeof to} ${to} ${len}`, () => { put(to); get(len); op(0x53); });
       }
       const moving = plan.finish(w);
-      if (plan.wrote) {
+      if (wrote) {
         if (!plan.covers) { gget(G_NEW); op(0x45); }   // no failure context
-        else { op(0x41, 1); plan.writes.forEach(rec => { get(at(rec).data); gget(G_NEW); op(0x4f, 0x71); }); }   // or everything it writes is new
+        else { op(0x41, 1); writes.forEach(rec => { get(at(rec).data); gget(G_NEW); op(0x4f, 0x71); }); }   // or everything it writes is new
         if (whole) {
           whole.forEach(({ lo, hi }, i) => { put(hi(w)); op(0xb9); put(lo(w)); op(0xb9, 0xa1, 0x44, ...f64(0), 0xa5); if (i) op(0xa2); });
-          plan.writes.forEach((rec, i) => { get(at(rec).len); op(0xb9, 0x44, ...f64(elemLeaves(rec.type).length), 0xa2); if (i) op(0xa0); });
+          writes.forEach((rec, i) => { get(at(rec).len); op(0xb9, 0x44, ...f64(elemLeaves(rec.type).length), 0xa2); if (i) op(0xa0); });
           op(0x44, ...f64(0.125), 0xa2, 0x66, 0x72);   // recording an array is a plain copy: 8 numbers for the price of a round
         }
         and();
@@ -5385,7 +5566,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       env.fast = (env.fast || 0) + 1;
       get(ok); op(0x04, EMPTY); labels.push(null);
       if (whole) {
-        plan.writes.forEach(rec => { get(at(rec).data); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(slot.get(rec).locals[0]); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); end(); });
+        writes.forEach(rec => { get(at(rec).data); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(slot.get(rec).locals[0]); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); end(); });
       }
       emitWith({ arrays, ok: sure, nsw: plan.nsw, moving, noLog: true, pairs });
       op(0x05); emitWith({ ...slow, second: true }); end();
@@ -5416,6 +5597,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         }
         return ctx;
       }
+      if (packed(s.iter)) { const v = newLocal(I64); op(0x42, 0); set(v); return { v, h: flagLen(s.iter.rec), over: V.planOver(s) || {} }; }
       const own = T.text && s.iter.ty.k;
       if (own === 'str') {   // its characters
         const p = newLocal(I32), i = newLocal(I32); expr(s.iter); call(H.tflat); set(p); op(0x41, 0); set(i); return { text: p, i, sl: recSlot(s.rec) };
@@ -5448,6 +5630,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     // At the start of a round: pass over rounds that would do nothing (see planSkip). If the next eight all would,
     // back to `head`; otherwise on with the first that does something. `i` holds the counter.
     function skipAhead({ read, not, limit }, i, value, head) {
+      if (packed(read.obj)) { const go = {}; block([], go); skipBits(read.obj, not, i, [{ last: limit.last, value: () => value(limit.e) }], go, head); end(); return; }
       const hd = nest && nest.arrays.get(read.obj.rec), data = newLocal(I32), room = newLocal(I64), x = newLocal(I64), go = {};
       block([], go);
       if (hd) { get(hd.data); set(data); get(hd.len); } else { const a = newLocal(I32); expr(read.obj); tee(a); op(0x28, 2, 8); set(data); get(a); op(0x28, 2, 0, 0xad); }
@@ -5459,10 +5642,41 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       get(i); get(x); op(0x7a, 0x42, 3, 0x88, 0x7c); set(i);
       end();
     }
+    // The same in a packed list, for what's left of the word of 64 flags that the counter is at. If none of them is on
+    // (or off, with `not`): on to the next word, and `none`. Too close to the end of the list or to a limit for a whole
+    // word: `rest`. Otherwise it goes on here, with the counter at the first that is.
+    function skipBits(obj, not, i, limits, rest, none) {
+      const rec = obj.rec, hd = nest && nest.arrays.get(rec), far = newLocal(I64), x = newLocal(I64);
+      get(i); op(0x42, 63, 0x84); tee(far); get(flagLen(rec)); op(0x5a, 0x0d, ...uleb(depthTo(rest)));
+      for (const { last, value } of limits) { get(far); value(); op(last ? 0x55 : 0x59, 0x0d, ...uleb(depthTo(rest))); }
+      if (hd) get(hd.data); else { get(recSlot(rec).locals[0]); op(0x28, 2, 8); }
+      get(i); op(0x42, 3, 0x88, 0xa7, 0x41, ...sleb(-8), 0x71, 0x6a, 0x29, 3, 0); if (not) op(0x42, ...sleb64(-1), 0x85); get(i); op(0x88); tee(x);
+      op(0x50, 0x04, EMPTY); labels.push(null); get(far); op(0x42, 1, 0x7c); set(i); op(0x0c, ...uleb(depthTo(none))); end();
+      get(i); get(x); op(0x7a, 0x7c); set(i);
+    }
+    // A loop that switches every so-manieth flag of a packed list (see planFill): all but the last of them by a function of
+    // its own (`filler`), a word or eight flags at a time. The loop as written starts at that last one (switching it once
+    // more changes nothing), and so does what comes after it: working out the next place, or failing because it isn't in the list.
+    function fillAhead({ rec, obj, on, step, limit }) {
+      const j = recSlot(rec).locals[0], top = newLocal(I64), s = newLocal(I64), len = flagLen(obj.rec), hd = nest && nest.arrays.get(obj.rec), no = {};
+      block([], no);
+      exact(limit.e); if (limit.last) op(0x42, 1, 0x7c); tee(top); get(len); get(top); get(len); op(0x53, 0x1b); set(top);
+      get(j); op(0x42, 0, 0x53, 0x0d, 0); get(j); get(top); op(0x59, 0x0d, 0);
+      exact(step); tee(s); op(0x42, 1, 0x7d, 0x42, ...sleb64(2 ** 40), 0x5a, 0x0d, 0);
+      get(j); get(s); op(0x42, ...sleb64(V.FILL_LEAST), 0x7e, 0x7c); get(top); op(0x59, 0x0d, 0);
+      if (hd) get(hd.data); else { get(recSlot(obj.rec).locals[0]); op(0x28, 2, 8); }
+      get(j); get(top); get(s); op(callTo(filler(on, !bopts.noSimd && hasSimd(), env, typeOf))); set(j);
+      end();
+    }
     // A loop that looks for a place in a list, several places at a time (see planScan). Leaves the block `scanned`
     // with the answer, or falls through to the loop as written when there are too few places left, or when the
     // searches here keep stopping at the same place. Returns what to emit after that loop.
     function scanAhead({ rec, up, read, at, op: cmp, by, flip, not, limits }) {
+      if (packed(read.obj)) {          // (upwards, at the counter itself: `quick` in planPacked)
+        const rest = {}, on = {}; block([], rest); op(0x03, EMPTY); labels.push(on);
+        skipBits(read.obj, !not, recSlot(rec).locals[0], limits.map(({ e, last }) => ({ last, value: () => expr(e) })), rest, on);
+        op(0x0c, ...uleb(depthTo('scanned'))); end(); end(); return () => {};
+      }
       const N = V.SCAN, i = recSlot(rec).locals[0], type = T.tys(read.ty)[0], stride = arrStride(read.obj.ty), leaf = elemLeaves(read.obj.ty)[0].k, simd = !bopts.noSimd && hasSimd() && leaf !== 'bit';
       const from = newLocal(I64), was = newLocal(I32), seen = newLocal(I32), data = newLocal(I32), room = newLocal(I64), addr = newLocal(I32), stops = newLocal(I32), rest = {}, again = {};
       const past = FIXED_GLOBALS + env.scans++, note = (k) => { op(0x41, 2, 0x74); k(); op(0x72); gset(past); };   // where the last eight stopped (see SCAN_MIXED)
@@ -5508,9 +5722,30 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         get(was); op(0x41, ...sleb(V.SCAN_MIXED)); get(n); op(0x42, N, 0x54, 0x1b); note(() => { get(n); op(0xa7, 0x41, N - 1, 0x71); });
       };
     }
+    // Quicksort's inner loop, 64 places at a time (see planSplit in lanes.js). Before the loop as written, which does the rest.
+    let ahead = null;                // the loop it has been done for
+    function splitAhead({ i, j, obj, ty, left, right, by, early, limits }) {
+      const vi = recSlot(i).locals[0], vj = recSlot(j).locals[0], type = T.tys(ty)[0], hd = nest && nest.arrays.get(obj.rec), skip = {}, again = {};
+      const a = newLocal(I32), data = newLocal(I32), len = newLocal(I64), lo = newLocal(I64), hi = newLocal(I64), p = newLocal(type), x = newLocal(I32), y = newLocal(I32), u = newLocal(I32), v = newLocal(I32);
+      const out = () => op(0x0d, ...uleb(depthTo(skip)));
+      block([], skip);
+      get(vi); if (early) op(0x42, 1, 0x7c); set(lo); get(vj); if (early) op(0x42, 1, 0x7d); set(hi);
+      expr(obj); set(a); if (hd) { get(hd.data); set(data); get(hd.len); } else { get(a); op(0x28, 2, 8); set(data); get(a); op(0x28, 2, 0, 0xad); } set(len);
+      get(lo); get(len); op(0x5a); out(); get(hi); get(len); op(0x5a); out(); get(hi); get(lo); op(0x7d, 0x42, V.SPLIT_LEAST - 1, 0x53); out();
+      for (const { e, last, up } of limits) { get(up ? hi : lo); if (last) op(0x42, 1, up ? 0x7d : 0x7c); expr(e); op(up ? 0x55 : 0x53); out(); }
+      get(data); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(a); get(hi); get(lo); op(0x7d, 0xa7); call(H.hold); op(0x45); out(); end();       // writes that may have to be undone
+      const at = (l) => { get(data); get(l); op(0xa7, 0x41, 3, 0x74, 0x6a); };
+      at(lo); set(x); at(hi); set(y); expr(by); set(p);
+      op(0x03, EMPTY); labels.push(again);          // a stretch at a time, so that V8 can go over to its quick version of the function
+      get(x); get(y); get(p); op(0x41, ...sleb(SPLIT_ROUNDS)); op(callTo(splitter(type, left, right, env, typeOf))); set(v); set(u);
+      get(u); get(x); op(0x47); get(v); get(y); op(0x47, 0x72); get(u); set(x); get(v); tee(y); get(u); op(0x6b, 0x41, 8 * (V.SPLIT_LEAST - 1), 0x4e, 0x71, 0x0d, ...uleb(depthTo(again))); end();
+      const back = (l, n) => { get(l); get(data); op(0x6b, 0x41, 3, 0x75, 0xac); if (early) op(0x42, 1, n); };
+      back(x, 0x7d); set(vi); back(y, 0x7c); set(vj);
+      end();
+    }
     function loopPart(s, ctx, outer) {   // outer: a chunk may end between its rounds
         if (s.kind === 'While') {
-          const scan = V.planScan(s); if (scan) block([], 'scanned');
+          const scan = !ahead && V.planScan(s); if (scan) block([], 'scanned');        // (few places are left after splitAhead)
           const after = scan && scanAhead(scan);
           if (givesBack(s)) {
             block([], 'brk'); op(0x03, EMPTY); labels.push(null); const back = roundBack(), no = {}, whole = {};
@@ -5544,6 +5779,18 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
           const skip = !ctx.wide && V.planSkip(s); if (skip) skipAhead(skip, v, () => get(h), again);
           const back = givesBack(s) && roundBack();
           live(s.invariants).forEach(guard);
+          block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : undefined]); stmts(s.body); loopCtx.pop(); end(); if (back) back.done();
+          get(v); op(0x42, 1, 0x7c); set(v); backEdge(outer); op(0x0c, 0);
+          end(); end(); return;
+        }
+        if (ctx.over) {     // the flags of a packed list
+          const { v, h, over: { not } } = ctx, again = {}, go = {}, hd = nest && nest.arrays.get(s.iter.rec);
+          block([], 'brk'); op(0x03, EMPTY); labels.push(again);
+          if (not !== undefined) { block([], go); skipBits(s.iter, not, v, [], go, again); end(); }
+          get(v); get(h); op(0x59, 0x0d, 1);
+          if (hd) get(hd.data); else { get(recSlot(s.iter.rec).locals[0]); op(0x28, 2, 8); }
+          get(v); op(0x42, 3, 0x88, 0xa7, 0x6a, 0x2d, 0, 0); get(v); op(0xa7, 0x41, 7, 0x71, 0x76, 0x41, 1, 0x71); set(recSlot(s.rec).locals[0]);
+          const back = givesBack(s) && roundBack(); live(s.invariants).forEach(guard);
           block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : undefined]); stmts(s.body); loopCtx.pop(); end(); if (back) back.done();
           get(v); op(0x42, 1, 0x7c); set(v); backEdge(outer); op(0x0c, 0);
           end(); end(); return;
@@ -5816,7 +6063,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       // return value. Everything else is a temporary, written before it's read within a round, so the
       // outlined copy doesn't hand it back (returning it would keep it alive across the whole loop).
       const keep = new Set([...retLocals, ...Object.values(ctx).filter(x => typeof x === 'number')]);
-      for (const v of slot.values()) { (v.locals || []).forEach(l => keep.add(l)); if (v.ref) { keep.add(v.ref.arr); keep.add(v.ref.idx); } }
+      for (const v of slot.values()) { (v.locals || []).forEach(l => keep.add(l)); if (v.flags !== undefined) keep.add(v.flags); if (v.ref) { keep.add(v.ref.arr); keep.add(v.ref.idx); } }
       const out = { fn: f, index: env.outlinedBase + env.outlined.length, B, S, jsAt, outerFails, before: nlocal, keep: around ? null : keep };
       env.outlined.push(out); mine.push(out);
       block([], 'chunk.done');
@@ -5930,6 +6177,148 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     return [...vec(locals.map(t => [1, t])), ...code, 0x0b];
   }
 
+  // (address of a[i], address of a[j], p, how many rounds of blocks) -> the two addresses then: the function behind splitAhead.
+  // At least SPLIT_LEAST places from i to j. When neither search would stop on its side it gives back what it got.
+  // Made once for each kind of number and pair of comparisons.
+  const SPLIT_ROUNDS = 256;
+  function splitter(type, left, right, env, typeOf) {
+    const key = type + left + right, made = env.splitters || (env.splitters = new Map()), had = made.get(key);
+    if (had && env.outlined[had.index - env.outlinedBase] === had) return had.index;
+    const c = [], locals = [], labels = [], op = (...b) => { for (const x of b) c.push(x); }, local = (t) => { locals.push(t); return 3 + locals.length; };
+    const get = (...l) => l.forEach((x) => op(0x20, ...uleb(x))), set = (l) => op(0x21, ...uleb(l)), tee = (l) => op(0x22, ...uleb(l)), i32 = (n) => op(0x41, ...sleb(n)), i64 = (n) => op(0x42, ...sleb64(n)), sd = (n, ...imm) => op(0xfd, ...uleb(n), ...imm);
+    const open = (kind, f) => { const l = {}; op(kind, EMPTY); labels.push(l); f(l); labels.pop(); op(0x0b); }, block = (f) => open(0x02, f), loop = (f) => open(0x03, f), iff = (f) => open(0x04, f);
+    const to = (l) => op(0x0c, labels.length - 1 - labels.lastIndexOf(l)), toIf = (l) => op(0x0d, labels.length - 1 - labels.lastIndexOf(l));
+    const I = 0, J = 1, p = 2, rounds = 3, i = local(I32), j = local(I32), l0 = local(I32), r0 = local(I32), m = local(I32), k = local(I32), u = local(I32), v = local(I32), e = local(I32), bl = local(I64), br = local(I64), h = local(I64), x = local(I64), P = local(V128), at = [0, 1, 2, 3].map(() => local(V128));
+    const VC = type === F64 ? { '<': 73, '>': 74, '<=': 75, '>=': 76 } : { '<': 216, '>': 217, '<=': 218, '>=': 219 };
+    const EVEN = [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27];
+    // one bit for each of 8 places that lets the search go on, from four vectors
+    const eight = (vec, o) => { for (const a of [0, 2]) { vec(a); get(P); sd(VC[o]); vec(a + 1); get(P); sd(VC[o]); sd(13, ...EVEN); } sd(133); sd(132); op(0xad); };
+    const load = (l) => (n) => { get(l); sd(0, 3, ...uleb(16 * n)); };
+    const stops = (from, o, out) => {            // one bit for each of the 64 places at `from` that stops it
+      i64(0); set(out); get(from); i32(448); op(0x6a); set(k);
+      loop((l) => { get(out); i64(8); op(0x86); eight(load(k), o); op(0x84); set(out); get(k); i32(64); op(0x6b); tee(k); get(from); op(0x4f); toIf(l); });
+      get(out); i64(-1); op(0x85); set(out);
+    };
+    const first = (b, base) => { get(base, b); op(0x7a, 0xa7); i32(3); op(0x74, 0x6a); };                        // where the first bit's place is (just past the 64 if there's none)
+    const last = (b, base) => { get(base); i64(63); get(b); op(0x79, 0x7d); tee(h); op(0xa7); i32(3); op(0x74, 0x6a); };  // ... the last one's (just before them)
+    const swap = () => {
+      get(u); op(0x29, 3, 0); set(x); get(u, v); op(0x29, 3, 0, 0x37, 3, 0); get(v, x); op(0x37, 3, 0);
+      get(bl, bl); i64(1); op(0x7d, 0x83); set(bl); get(br); i64(1); get(h); op(0x86, 0x85); set(br);
+    };
+    const size = () => { get(j, i); op(0x6b); i32(8); op(0x6a); };       // bytes that haven't been looked at
+    const pick = (b, yes, no) => { yes(); no(); get(b); i64(0); op(0x52, 0x1b); };
+    const ends = () => { pick(bl, () => first(bl, l0), () => get(i)); pick(br, () => last(br, r0), () => get(j)); };
+    const leave = (b, l) => {                    // no more blocks for this side: fewer than 64 places are left, and the other side has run out too or there are none
+      get(m); i32(512); op(0x48); get(b); op(0x50); get(m); op(0x45, 0x72, 0x71); toIf(l);
+    };
+    const some = () => { get(m); i32(512); get(m); i32(512); op(0x48, 0x1b); set(e); };       // e: what this side takes, at most 64 places
+    const spare = () => { i64(64); get(e); i32(3); op(0x76, 0xad, 0x7d); };
+    get(p); sd(type === F64 ? 20 : 18); set(P); get(I); set(i); get(J); set(j);
+    get(J, I); op(0x6b); i32(504); op(0x4a); iff(() => block((small) => loop((big) => {
+      // Blocks of 64 from both ends, or what's left of the middle for the side that has run out. (Those reads reach
+      // back into places the other side has looked at already, and leave them out.)
+      size(); tee(m); i32(512); op(0x4e); iff(() => { get(rounds); op(0x45); iff(() => { ends(); op(0x0f); }); get(rounds); i32(1); op(0x6b); set(rounds); });
+      get(bl); op(0x50); iff(() => { leave(br, small); some(); get(i); set(l0); stops(l0, left, bl); get(bl); i64(-1); spare(); op(0x88, 0x83); set(bl); get(i, e); op(0x6a); set(i); size(); set(m); });
+      get(br); op(0x50); iff(() => { leave(bl, small); some(); get(j); i32(504); op(0x6b); set(r0); stops(r0, right, br); get(br); i64(-1); spare(); op(0x86, 0x83); set(br); get(j, e); op(0x6b); set(j); });
+      loop((pair) => { get(bl); op(0x50); get(br); op(0x50, 0x72); toIf(big); first(bl, l0); set(u); last(br, r0); set(v); swap(); to(pair); });
+    })));
+    // At most 64 are left that could still stop a search: look at them from both sides.
+    ends(); set(j); set(i); size(); set(m);
+    get(i); set(l0); get(m); i32(64); op(0x48); iff(() => { get(i); get(J); i32(56); op(0x6b); tee(l0); get(i, l0); op(0x49, 0x1b); set(l0); });
+    get(m); i32(64); op(0x6b); tee(e); i32(0); get(e); i32(0); op(0x4a, 0x1b); set(e);
+    i64(0); set(bl); i64(0); set(br); i32(0); set(k);
+    loop((more) => {
+      get(l0, k); op(0x6a); set(u); at.forEach((l, n) => { load(u)(n); set(l); });
+      for (const [b, o] of [[bl, left], [br, right]]) { get(b); eight((n) => get(at[n]), o); get(k); i32(3); op(0x76, 0xad, 0x86, 0x84); set(b); }
+      get(k, e); op(0x49); iff(() => { get(k); i32(64); op(0x6a); tee(k); get(e, k, e); op(0x49, 0x1b); set(k); to(more); });
+    });
+    const inside = () => { get(m); op(0x45); iff(() => { i64(0); set(x); }); get(m); iff(() => { i64(-1); i64(64); get(m); i32(3); op(0x76, 0xad, 0x7d, 0x88); get(i, l0); op(0x6b); i32(3); op(0x76, 0xad, 0x86); set(x); }); };
+    inside(); for (const b of [bl, br]) { get(b); i64(-1); op(0x85); get(x); op(0x83); set(b); }
+    loop((look) => {
+      first(bl, l0); set(u); last(br, l0); set(v);
+      get(bl); i64(0); op(0x52); get(br); i64(0); op(0x52, 0x71); get(u, v); op(0x49, 0x71);
+      iff(() => { swap(); get(u); i32(8); op(0x6a); set(i); get(v); i32(8); op(0x6b); set(j); to(look); });
+    });
+    // Where both searches would stop now. A place one of them has passed stops the other, and so does one that was swapped.
+    get(bl); i64(0); op(0x52); get(j, J); op(0x49, 0x72); get(br); i64(0); op(0x52); get(i, I); op(0x4b, 0x72, 0x71);
+    iff(() => { get(j); i32(8); op(0x6a); tee(k); get(u, k, u); op(0x49, 0x1b); get(i); i32(8); op(0x6b); tee(k); get(v, k, v); op(0x4b, 0x1b, 0x0f); });
+    get(I, J);
+    const o = { index: env.outlinedBase + env.outlined.length, type: typeOf([I32, I32, type, I32], [I32, I32]), bytes: [...vec(locals.map((t) => [1, t])), ...c, 0x0b] };
+    env.outlined.push(o); made.set(key, o); return o.index;
+  }
+
+  // (data, j, top, s) -> the last of j, j + s, j + 2s, ... below top, with all before it (it too, perhaps) switched on or
+  // off: flags, 64 to a word. The same as bits_fill in the native runtime. Small steps go a word at a time (which flags of a
+  // word are switched comes round again after s words, so 2 s of them are worked out once), big ones eight flags at a time
+  // (together those move on by s bytes, so they keep their places in the bytes).
+  function filler(on, simd, env, typeOf) {
+    const key = `fill ${on}`, made = env.splitters || (env.splitters = new Map()), had = made.get(key);
+    if (had && env.outlined[had.index - env.outlinedBase] === had) return had.index;
+    const c = [], locals = [], labels = [], op = (...b) => { for (const x of b) c.push(x); }, local = (t) => { locals.push(t); return 3 + locals.length; };
+    const get = (...l) => l.forEach((x) => op(0x20, ...uleb(x))), set = (l) => op(0x21, ...uleb(l)), tee = (l) => op(0x22, ...uleb(l)), i32 = (n) => op(0x41, ...sleb(n)), i64 = (n) => op(0x42, ...sleb64(n));
+    const open = (kind, f) => { const l = {}; op(kind, EMPTY); labels.push(l); f(l); labels.pop(); op(0x0b); }, block = (f) => open(0x02, f), loop = (f) => open(0x03, f), iff = (f) => open(0x04, f);
+    const toIf = (l) => op(0x0d, labels.length - 1 - labels.lastIndexOf(l)), to = (l) => op(0x0c, labels.length - 1 - labels.lastIndexOf(l));
+    const data = 0, j = 1, top = 2, s = 3, w = local(I32), e = local(I32), t = local(I32), k = local(I32), size = local(I32), p = local(I64), o = local(I64), r = local(I64), at = Array.from({ length: 8 }, () => local(I32)), m = Array.from({ length: 8 }, () => local(I32));
+    const step = simd ? 16 : 8;
+    const mask = () => { get(p, o); op(0x86); if (!on) { i64(-1); op(0x85); } };                                // which of a word's flags: the first of them is flag o
+    const word = () => { get(w, w); op(0x29, 3, 0); mask(); op(on ? 0x84 : 0x83, 0x37, 3, 0); get(w); i32(8); op(0x6a); set(w); };
+    const next = () => { get(o, r); op(0x7d); tee(o); get(o); i64(63); op(0x87); get(s); op(0x83, 0x7c); set(o); };      // o -= r, and back up by s if that's below 0
+    const one = (addr, m) => { addr(); addr(); op(0x2d, 0, 0); m(); op(on ? 0x72 : 0x71, 0x3a, 0, 0); };
+    get(s); i64(32); op(0x57); op(0x04, EMPTY); labels.push(null);
+    get(data, j); i64(6); op(0x88, 0xa7); i32(3); op(0x74, 0x6a); set(w); get(data, top); i64(6); op(0x88, 0xa7); i32(3); op(0x74, 0x6a); set(e);
+    get(w, e); op(0x49); iff(() => {
+      loop((l) => { get(p); i64(1); get(o); op(0x86, 0x84); set(p); get(o, s); op(0x7c); tee(o); i64(64); op(0x53); toIf(l); });
+      i64(64); get(s); op(0x82); set(r); get(j); i64(63); op(0x83); set(o); word();
+      get(o); i64(63); get(o); op(0x7d); get(s); op(0x80); i64(1); op(0x7c); get(s); op(0x7e, 0x7c); i64(64); op(0x7d); set(o);
+      get(s); op(0xa7); i32(4); op(0x74); set(size);                                                             // 2 s words, in bytes
+      get(e, w); op(0x6b); get(size); i32(1); op(0x74, 0x4e); iff(() => {
+        op(0x23, ...uleb(G_HEAP)); set(k); get(size); op(callTo(env.H.alloc)); set(t); get(k); op(0x24, ...uleb(G_HEAP)); i32(0); set(k);     // (only for a moment)
+        loop((l) => { get(t, k); op(0x6a); mask(); op(0x37, 3, 0); next(); get(k); i32(8); op(0x6a); tee(k); get(size); op(0x49); toIf(l); });
+        loop((l) => {
+          i32(0); set(k);
+          loop((n) => {
+            get(w, k); op(0x6a); tee(at[0]); get(at[0]); if (simd) op(0xfd, 0, 3, 0); else op(0x29, 3, 0); get(t, k); op(0x6a); if (simd) op(0xfd, 0, 3, 0, 0xfd, ...uleb(on ? 80 : 78), 0xfd, 11, 3, 0); else op(0x29, 3, 0, on ? 0x84 : 0x83, 0x37, 3, 0);
+            get(k); i32(step); op(0x6a); tee(k); get(size); op(0x49); toIf(n);
+          });
+          get(w, size); op(0x6a); tee(w); get(size); op(0x6a); get(e); op(0x4d); toIf(l);
+        });
+      });
+      block((done) => loop((l) => { get(w, e); op(0x4f); toIf(done); word(); next(); to(l); }));
+      get(w, data); op(0x6b, 0xad); i64(3); op(0x86); get(o); op(0x7c); tee(j); get(top); op(0x59); iff(() => { get(j, s); op(0x7d, 0x0f); });
+    });
+    op(0x05);
+    get(j, s); i64(3); op(0x86, 0x7c); get(top); op(0x53); iff(() => {
+      get(j); i64(7); op(0x83); set(o);
+      at.forEach((a, n) => { if (n) { get(o); i64(3); op(0x88, 0xa7); set(a); } i32(on ? 1 : -2); get(o); op(0xa7); i32(7); op(0x71, on ? 0x74 : 0x77); set(m[n]); if (n < 7) { get(o, s); op(0x7c); set(o); } });
+      get(data, j); i64(3); op(0x88, 0xa7, 0x6a); set(w); get(s); op(0xa7); set(size);
+      get(top); i64(1); op(0x7d); get(j); op(0x7d); get(s); i64(3); op(0x86, 0x80); set(o);                     // rounds: that leaves at least one for below
+      get(j, o); get(s); op(0x7e); i64(3); op(0x86, 0x7c); set(j); get(w, o); op(0xa7); get(size); op(0x6c, 0x6a); set(e);
+      loop((l) => { at.forEach((a, n) => one(() => { get(w); if (n) { get(a); op(0x6a); } }, () => get(m[n]))); get(w, size); op(0x6a); tee(w); get(e); op(0x47); toIf(l); });
+    });
+    labels.pop(); op(0x0b);
+    loop((l) => {
+      get(data, j); i64(3); op(0x88, 0xa7, 0x6a); set(w); one(() => get(w), () => { i32(on ? 1 : -2); get(j); op(0xa7); i32(7); op(0x71, on ? 0x74 : 0x77); });
+      get(top, j); op(0x7d); get(s); op(0x57); iff(() => { get(j); op(0x0f); });
+      get(j, s); op(0x7c); set(j); to(l);
+    });
+    op(0x00);
+    const o2 = { index: env.outlinedBase + env.outlined.length, type: typeOf([I32, I64, I64, I64], [I64]), bytes: [...vec(locals.map((x) => [1, x])), ...c, 0x0b] };
+    env.outlined.push(o2); made.set(key, o2); return o2.index;
+  }
+
+  // (words, n) -> an ordinary list of the n flags in them, a byte each. Eight at a time; what's past the end is in the room `alloc` rounds up to.
+  function opener(env, typeOf) {
+    const made = env.splitters || (env.splitters = new Map()), had = made.get('open');
+    if (had && env.outlined[had.index - env.outlinedBase] === had) return had.index;
+    const c = [], op = (...b) => { for (const x of b) c.push(x); }, get = (l) => op(0x20, l), set = (l) => op(0x21, l), ONES = sleb64('72340172838076673');
+    get(1); op(0x41, 1, callTo(env.H.newarr)); set(2); get(2); op(0x28, 2, 8); set(3); get(3); get(1); op(0x6a); set(4);
+    op(0x02, EMPTY, 0x03, EMPTY); get(3); get(4); op(0x4f, 0x0d, 1);
+    get(3); get(0); op(0x31, 0, 0, 0x42, ...ONES, 0x7e, 0x42, ...sleb64('-9205322385119247871'), 0x83, 0x42, ...sleb64('9187201950435737471'), 0x7c, 0x42, 7, 0x88, 0x42, ...ONES, 0x83, 0x37, 0, 0);
+    get(3); op(0x41, 8, 0x6a); set(3); get(0); op(0x41, 1, 0x6a); set(0); op(0x0c, 0, 0x0b, 0x0b); get(2);
+    const o = { index: env.outlinedBase + env.outlined.length, type: typeOf([I32, I32], [I32]), bytes: [1, 3, I32, ...c, 0x0b] };
+    env.outlined.push(o); made.set('open', o); return o.index;
+  }
+
   // Runtime helpers, written as wasm. Locals: params first.
   function helper(name, env) {
     const { H } = env;
@@ -5994,7 +6383,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         gget(G_LOG); i32(16); op(0x6a); gset(G_LOG);
         break;
       }
-      case 'logall': {  // (header, stride): remember a whole array, as one block
+      case 'logall': {  // (header, stride): remember a whole array, as one block. Writes to it then need no log.
         locals = [I32, I32, I32];   // 2: data, 3: bytes, 4: bytes rounded up to whole entries
         get(0); op(0x28, 2, 8); set(2); get(0); op(0x28, 2, 0); get(1); op(0x6c); tee(3); op(0x45, 0x04, EMPTY, 0x0f, 0x0b);
         get(3); i32(15); op(0x6a); i32(-16); op(0x71); set(4);
@@ -6002,8 +6391,15 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         i32(0); get(4); i32(32); op(0x6a); op(0x36, 2, LOG_NEED); gget(G_LOG); call(IMP.full); gset(G_LOG); lost(); op(0x0b);
         const mark = () => { gget(G_LOG); get(2); op(0x36, 2, 0); gget(G_LOG); i32(BLOCK); op(0x36, 2, 4); gget(G_LOG); get(3); op(0x36, 2, 8); gget(G_LOG); i32(16); op(0x6a); gset(G_LOG); };
         mark(); gget(G_LOG); get(2); get(3); op(0xfc, 10, 0, 0); gget(G_LOG); get(4); op(0x6a); gset(G_LOG); mark();
+        i32(0); get(2); op(0x36, 2, HELD); i32(0); get(3); op(0x36, 2, HELD_LEN);
         break;
       }
+      case 'hold':      // (header of a list of ints or floats, how many are about to change) -> can they be written without a log? If they're a good part of it, remembers all of it first
+        locals = [I32, I32, I32];   // 2: data, 3: bytes, 4: how far into the stretch that's been recorded
+        get(0); op(0x28, 2, 8); tee(2); gget(G_NEW); op(0x4f, 0x04, EMPTY); i32(1); op(0x0f, 0x0b);
+        get(0); op(0x28, 2, 0); i32(3); op(0x74); set(3); get(2); i32(0); op(0x28, 2, HELD, 0x6b); tee(4); i32(0); op(0x28, 2, HELD_LEN, 0x4d); get(3); i32(0); op(0x28, 2, HELD_LEN); get(4); op(0x6b, 0x4d, 0x71, 0x04, EMPTY); i32(1); op(0x0f, 0x0b);
+        get(1); i32(5); op(0x74); get(3); op(0x49); get(3); i32(2 ** 25); op(0x4b, 0x72, 0x04, EMPTY); i32(0); op(0x0f, 0x0b);
+        get(0); i32(8); call(H.logall); i32(1); break;
       case 'unwind': {  // (mark, counted from the log's start): undo logged writes back to it
         locals = [I32, I32, I32];
         get(0); i32(0); op(0x28, 2, LOG_AT, 0x6a); set(0);
@@ -7204,7 +7600,7 @@ ${safe(js)}
           const cmp = (op, a, b) => { const r = t(); emit(`${r} = icmp ${op} i64 ${a}, ${b}`); return r; };
           const w = {
             start(rec) { const r = t(); emit(`${r} = load i64, ptr ${slot(rec, 'i64')}`); return r; },
-            len: (rec) => alen(arrOf(rec)),
+            len: (rec) => (rec.packed ? bitLen(rec) : alen(arrOf(rec))),
             op(o, a, b) {   // exact, or the fast copy is off
               if (o === 'min' || o === 'max') { if (a === b) return a; const c = cmp(o === 'min' ? 'slt' : 'sgt', a, b), r = t(); emit(`${r} = select i1 ${c}, i64 ${a}, i64 ${b}`); return r; }
               if (/^-?\d+$/.test(a) && /^-?\d+$/.test(b)) { const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y; if (z >= -(2n ** 63n) && z < 2n ** 63n) return String(z); }
@@ -7216,15 +7612,16 @@ ${safe(js)}
             atLeast1(v) { if (/^[1-9]\d*$/.test(v)) return; need('q' + v, () => cmp('sge', v, '1')); },
             atLeast0(v) { if (/^\d+$/.test(v)) return; need('p' + v, () => cmp('sge', v, '0')); },
           };
-          const lens = new Map(), len = (rec) => { if (!lens.has(rec)) lens.set(rec, alen(arrOf(rec))); return lens.get(rec); };
+          const lens = new Map(), len = (rec) => { if (!lens.has(rec)) lens.set(rec, rec.packed ? bitLen(rec) : alen(arrOf(rec))); return lens.get(rec); };
           for (const { n, lo: from, hi: to } of known) {
             const lo = from(w), hi = to(w); w.atLeast0(lo);
             need(`${hi}<${len(n.obj.rec)}`, () => cmp('slt', hi, len(n.obj.rec)));
           }
           const moving = plan.finish(w);
-          if (logs && W.length) {
+          const logged = W.filter((rec) => !rec.packed);
+          if (logs && logged.length) {
             const d = t(), dz = t(), inn = t(); emit(`${d} = load i64, ptr @sprout_tx_depth`); emit(`${dz} = icmp eq i64 ${d}, 0`); emit(`${inn} = load i64, ptr @sprout_tx_inner`);
-            for (const rec of W) { const born = field(arrOf(rec), '%VAF', 5, 'i64'), f = cmp('sge', born, inn), g = t(); emit(`${g} = or i1 ${dz}, ${f}`); and(g); }
+            for (const rec of logged) { const born = field(arrOf(rec), '%VAF', 5, 'i64'), f = cmp('sge', born, inn), g = t(); emit(`${g} = or i1 ${dz}, ${f}`); and(g); }
           }
           for (const a of W) for (const b of all) if (a !== b && !(W.includes(b) && all.indexOf(b) < all.indexOf(a))) { const r = t(); emit(`${r} = icmp ne ptr ${arrOf(a)}, ${arrOf(b)}`); and(r); }
           const dom = scopeId++, ids = new Map(all.map((r) => [r, scopeId++]));
@@ -7477,7 +7874,18 @@ ${safe(js)}
     const toBits = (v, tt) => { if (tt === 'i64') return v; const r = t(); emit(tt === 'double' ? `${r} = bitcast double ${v} to i64` : tt === 'ptr' ? `${r} = ptrtoint ptr ${v} to i64` : `${r} = zext i1 ${v} to i64`); return r; };
     const fromBits = (v, tt) => { if (tt === 'i64') return v; const r = t(); emit(tt === 'double' ? `${r} = bitcast i64 ${v} to double` : tt === 'ptr' ? `${r} = inttoptr i64 ${v} to ptr` : `${r} = trunc i64 ${v} to i1`); return r; };
 
-    const inBounds = (i, arr, idxNode) => { if (!(fast && fast.ok.has(idxNode))) checkBounds(i, alen(arr), idxNode); };
+    // A packed list (planPacked in lanes.js): an ordinary list of ints that holds 64 flags each, and how many flags
+    // there are in a variable of its own. Nothing about it ever has to be undone.
+    const packed = (node) => node.kind === 'Ident' && !!node.rec && !!node.rec.packed;
+    const bitLens = new Map(), bitLenAt = (rec) => { if (!bitLens.has(rec)) bitLens.set(rec, alloca('i64')); return bitLens.get(rec); };
+    const bitLen = (rec) => { const r = t(); emit(`${r} = load i64, ptr ${bitLenAt(rec)}`); return r; };
+    const lenOf = (node, a) => (packed(node) ? bitLen(node.rec) : alen(a));
+    const bitAt = (i) => { const a = t(), k = t(); emit(`${a} = trunc i64 ${i} to i8`); emit(`${k} = and i8 ${a}, 7`); return k; };      // which of the byte's flags
+    const loadBit = (p, i) => { const x = t(), s = t(), b = t(); emit(`${x} = load i8, ptr ${p}`); emit(`${s} = lshr i8 ${x}, ${bitAt(i)}`); emit(`${b} = trunc i8 ${s} to i1`); return b; };
+    const flagPtr = (objNode, a, i) => { let k = i; if (packed(objNode)) { k = t(); emit(`${k} = lshr i64 ${i}, 3`); } const p = scoped(elt(t()), objNode); emit(`${p} = getelementptr i8, ptr ${adata(a)}, i64 ${k}`); return p; };
+    const loadFlag = (objNode, p, i) => (packed(objNode) ? loadBit(p, i) : loadBool(p));
+
+    const inBounds = (i, arr, idxNode, objNode) => { if (!(fast && fast.ok.has(idxNode))) checkBounds(i, lenOf(objNode, arr), idxNode); };
     const scoped = (p, objNode) => { const m = fast && objNode.kind === 'Ident' && fast.scopes.get(objNode.rec); if (m) eltScope.set(p, m); return p; };
     // xs[i] on a named array of plain values, where neither part can itself fail
     const cantFail = (e) => e.kind === 'Num' || (e.kind === 'Ident' && e.ty && e.ty.k === 'int') || (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && cantFail(e.l) && cantFail(e.r));
@@ -7487,8 +7895,8 @@ ${safe(js)}
     function elemAt(objNode, idxNode, o, i) {
       const k = objNode.ty.k;
       if (k === 'bytes') { checkBounds(i.v, blen(o.v), idxNode); const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${bdata(o.v)}, i64 ${i.v}`); return { p, kind: 'bytes', vb: o.v }; }
-      if (k === 'arr' && boolArr(objNode.ty)) { inBounds(i.v, o.v, idxNode); const p = scoped(elt(t()), objNode); emit(`${p} = getelementptr i8, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'bools', arr: o.v, i: i.v }; }
-      if (k === 'arr') { inBounds(i.v, o.v, idxNode); const p = scoped(elt(t()), objNode); emit(`${p} = getelementptr i64, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'arr', elt: ty(objNode.ty.of, objNode), arr: o.v, i: i.v }; }
+      if (k === 'arr' && boolArr(objNode.ty)) { inBounds(i.v, o.v, idxNode, objNode); const p = flagPtr(objNode, o.v, i.v); return { p, kind: 'bools', arr: o.v, i: i.v, bits: packed(objNode) }; }
+      if (k === 'arr') { inBounds(i.v, o.v, idxNode, objNode); const p = scoped(elt(t()), objNode); emit(`${p} = getelementptr i64, ptr ${adata(o.v)}, i64 ${i.v}`); return { p, kind: 'arr', elt: ty(objNode.ty.of, objNode), arr: o.v, i: i.v }; }
       return no(`indexing ${V.showType(objNode.ty)} isn't native yet`, objNode);
     }
 
@@ -7590,6 +7998,7 @@ ${safe(js)}
         case 'Str': return { v: strConst(e.value), t: 'ptr' };
         case 'Null': return no('null has no native form; use null_ptr() for C pointers', e);
         case 'Ident': {
+          if (e.opened && packed(e)) { const a = t(); emit(`${a} = load ptr, ptr ${slot(e.rec, 'ptr')}`); return { v: call('ptr', '@sprout_bits_open', `ptr ${adata(a)}, i64 ${bitLen(e.rec)}`), t: 'ptr', own: true }; }
           if (e.constPI) return { v: fmtF(Math.PI), t: 'double' };
           if (e.constInt) return { v: e.constInt, t: 'i64' };
           if (!e.rec || e.rec.kind) no(`'${e.name}' can't be used as a value natively`, e);
@@ -7621,7 +8030,7 @@ ${safe(js)}
           }
           const ep = elemPtr(e.obj, e.idx); const r = t();
           if (ep.kind === 'bytes') { const x = t(); emit(`${x} = load i8, ptr ${ep.p}`); emit(`${r} = zext i8 ${x} to i64`); return { v: r, t: 'i64' }; }
-          if (ep.kind === 'bools') return { v: loadBool(ep.p), t: 'i1' };
+          if (ep.kind === 'bools') return { v: loadFlag(e.obj, ep.p, ep.i), t: 'i1' };
           emit(`${r} = load i64, ptr ${ep.p}`); return { v: fromBits(r, ep.elt), t: ep.elt };
         }
         case 'Array': {
@@ -7649,9 +8058,9 @@ ${safe(js)}
           const rt = ty(e.ty, e); const sl = alloca(rt);
           if (plainIndex(e.l)) {   // `xs[i] or d`: a bounds test and nothing else
             const o = expr(e.l.obj), i = expr(e.l.idx), c = t(), yes = L('at'), no2 = L('past'), end = L('or.end');
-            emit(`${c} = icmp ult i64 ${i.v}, ${alen(o.v)}`); emit(`br i1 ${c}, label %${yes}, label %${no2}`);
+            emit(`${c} = icmp ult i64 ${i.v}, ${lenOf(e.l.obj, o.v)}`); emit(`br i1 ${c}, label %${yes}, label %${no2}`);
             label(yes); const x = t(); let v;
-            if (boolArr(e.l.obj.ty)) { const p = scoped(elt(t()), e.l.obj); emit(`${p} = getelementptr i8, ptr ${adata(o.v)}, i64 ${i.v}`); v = { v: loadBool(p), t: 'i1' }; }
+            if (boolArr(e.l.obj.ty)) v = { v: loadFlag(e.l.obj, flagPtr(e.l.obj, o.v, i.v), i.v), t: 'i1' };
             else { const p = scoped(elt(t()), e.l.obj), et = ty(e.l.obj.ty.of, e); emit(`${p} = getelementptr i64, ptr ${adata(o.v)}, i64 ${i.v}`); emit(`${x} = load i64, ptr ${p}`); v = { v: fromBits(x, et), t: et }; }
             emit(`store ${rt} ${conv(v.v, v.t, rt, e)}, ptr ${sl}`); emit(`br label %${end}`);
             label(no2); const b = expr(e.r); emit(`store ${rt} ${conv(b.v, b.t, rt, e)}, ptr ${sl}`); emit(`br label %${end}`);
@@ -7942,7 +8351,7 @@ ${safe(js)}
           const x = A(0);
           if (K(0) === 'str') return { v: call('i64', '@sprout_str_len', `ptr ${x.v}`), t: 'i64' };
           if (K(0) === 'bytes') return { v: blen(x.v), t: 'i64' };
-          if (K(0) === 'arr') return { v: alen(x.v), t: 'i64' };
+          if (K(0) === 'arr') return { v: lenOf(e.args[0], x.v), t: 'i64' };
           if (K(0) === 'map') { ty(e.args[0].ty, e); return { v: call('i64', '@sprout_map_len', `ptr ${x.v}`), t: 'i64' }; }
           return no(`len of ${V.showType(e.args[0].ty)} isn't native yet`, e);
         }
@@ -8324,6 +8733,7 @@ ${safe(js)}
     // At the start of a round: pass over rounds that would do nothing (see planSkip). If the next eight all would,
     // back to `head`; otherwise on with the first that does something. `p` holds the counter.
     function skipAhead({ read, not, limit }, p, value, head) {
+      if (packed(read.obj)) { const go = L('skip.go'); skipBits(read.obj, not, p, [{ last: limit.last, v: value(limit.e) }], go, head, go); label(go); return; }
       const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, go = L('skip.go'), look = L('skip.look'), all = L('skip.all'), some = L('skip.some');
       const arr = expr(read.obj).v, i = ins(`load i64, ptr ${p}`), l = ins(`sub i64 ${alen(arr)}, 7`), room = ins(`select i1 ${ins(`icmp sgt i64 ${l}, 0`)}, i64 ${l}, i64 0`);
       laneFns.add('declare i64 @llvm.ssub.sat.i64(i64, i64)'); laneFns.add('declare i64 @llvm.cttz.i64(i64, i1)');
@@ -8337,12 +8747,44 @@ ${safe(js)}
       label(go);
     }
 
+    // The same in a packed list, for what's left of the word of 64 flags that the counter is at. If none of them is on
+    // (or off, with `not`): on to the next word, and `none`. Otherwise to the first that is, and `some`. Too close to the
+    // end of the list or to a limit for a whole word: `rest`, with the counter as it was.
+    function skipBits(obj, not, p, limits, rest, none, some) {
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, look = L('bits.look'), all = L('bits.all'), found = L('bits.some');
+      const arr = expr(obj).v, i = ins(`load i64, ptr ${p}`), far = ins(`or i64 ${i}, 63`); laneFns.add('declare i64 @llvm.cttz.i64(i64, i1)');
+      let ok = ins(`icmp ult i64 ${far}, ${bitLen(obj.rec)}`); for (const { v, last } of limits) ok = ins(`and i1 ${ok}, ${ins(`icmp ${last ? 'sle' : 'slt'} i64 ${far}, ${v}`)}`);
+      emit(`br i1 ${ok}, label %${look}, label %${rest}`); label(look);
+      const q = scoped(elt(t()), obj); emit(`${q} = getelementptr i64, ptr ${adata(arr)}, i64 ${ins(`lshr i64 ${i}, 6`)}`);
+      let x = ins(`load i64, ptr ${q}`); if (not) x = ins(`xor i64 ${x}, -1`); x = ins(`lshr i64 ${x}, ${ins(`and i64 ${i}, 63`)}`);
+      emit(`br i1 ${ins(`icmp eq i64 ${x}, 0`)}, label %${all}, label %${found}`);
+      label(all); emit(`store i64 ${ins(`add i64 ${far}, 1`)}, ptr ${p}`); emit(`br label %${none}`);
+      label(found); emit(`store i64 ${ins(`add i64 ${i}, ${ins(`call i64 @llvm.cttz.i64(i64 ${x}, i1 true)`)}`)}, ptr ${p}`); emit(`br label %${some}`);
+    }
+    // A loop that switches every so-manieth flag of a packed list (see planFill): all but the last of them by the runtime,
+    // which goes a word or eight flags at a time. The loop as written starts at that last one (switching it once more
+    // changes nothing), and so does what comes after it: working out the next place, or stopping because it isn't in the list.
+    function fillAhead({ rec, obj, on, step, limit }) {
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, p = slot(rec, 'i64'), some = L('fill.some'), go = L('fill.go'), end = L('fill.end');
+      const j = ins(`load i64, ptr ${p}`), lim = expr(limit.e).v, len = bitLen(obj.rec); laneFns.add('declare i64 @llvm.smin.i64(i64, i64)');
+      const top = limit.last ? ins(`add i64 ${ins(`call i64 @llvm.smin.i64(i64 ${lim}, i64 ${ins(`sub i64 ${len}, 1`)})`)}, 1`) : ins(`call i64 @llvm.smin.i64(i64 ${lim}, i64 ${len})`);
+      emit(`br i1 ${ins(`and i1 ${ins(`icmp sge i64 ${j}, 0`)}, ${ins(`icmp slt i64 ${j}, ${top}`)}`)}, label %${some}, label %${end}`); label(some);     // the first round happens: its step is worked out
+      const s = expr(step).v, near = ins(`icmp ult i64 ${ins(`sub i64 ${s}, 1`)}, ${2 ** 40}`);
+      emit(`br i1 ${ins(`and i1 ${near}, ${ins(`icmp slt i64 ${ins(`add i64 ${j}, ${ins(`mul i64 ${s}, ${V.FILL_LEAST}`)}`)}, ${top}`)}`)}, label %${go}, label %${end}`); label(go);
+      emit(`store i64 ${call('i64', '@sprout_bits_fill', `ptr ${adata(expr(obj).v)}, i64 ${j}, i64 ${top}, i64 ${s}, i1 zeroext ${on}`)}, ptr ${p}`); emit(`br label %${end}`); label(end);
+    }
+
     // A loop that looks for a place in a list, several places at a time (see planScan). Goes to the end
     // with the answer, or falls through to the loop as written when there are too few places left, or when the searches
     // here keep stopping at the same place. Returns what to emit after
     // that loop: it remembers where this search stopped.
     let scans = 0;
     function scanAhead({ rec, up, read, at, op, by, flip, not, limits }) {
+      if (packed(read.obj)) {          // (upwards, at the counter itself: `quick` in planPacked)
+        const head = L('scan.head'), rest = L('scan.rest'), done = L('scan.end'); emit(`br label %${head}`); label(head);
+        skipBits(read.obj, !not, slot(rec, 'i64'), limits.map(({ e, last }) => ({ last, v: expr(e).v })), rest, head, done); label(rest);
+        return () => { emit(`br label %${done}`); label(done); };
+      }
       const N = V.SCAN, p = slot(rec, 'i64'), elt0 = ty(read.ty, read), bools = boolArr(read.obj.ty), cell = bools ? 'i8' : 'i64', id = scans++;
       const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, add = (a, b) => (b ? ins(`add i64 ${a}, ${b}`) : a);
       const past = `@sprout.scan${id}`, seen = alloca('i16');       // where the last eight stopped (see SCAN_MIXED)
@@ -8392,7 +8834,77 @@ ${safe(js)}
       };
     }
 
+    // Quicksort's inner loop, 64 places at a time (see planSplit). Before the loop as written, which does the rest.
+    function splitAhead({ i, j, obj, ty: et, left, right, by, early, limits }) {
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, pi = slot(i, 'i64'), pj = slot(j, 'i64'), type = ty(et, obj), may = L('split.may'), undo = L('split.undo'), keep = L('split.keep'), go = L('split.go'), done = L('split.end');
+      const arr = expr(obj).v, len = alen(arr), p = expr(by).v, a = ins(`load i64, ptr ${pi}`), b = ins(`load i64, ptr ${pj}`), lo = early ? ins(`add i64 ${a}, 1`) : a, hi = early ? ins(`sub i64 ${b}, 1`) : b;
+      let ok = ins(`icmp ult i64 ${lo}, ${len}`); const and = (c) => { ok = ins(`and i1 ${ok}, ${c}`); };
+      and(ins(`icmp ult i64 ${hi}, ${len}`)); and(ins(`icmp sge i64 ${ins(`sub i64 ${hi}, ${lo}`)}, ${V.SPLIT_LEAST - 1}`));
+      for (const { e, last, up } of limits) and(ins(`icmp ${up ? 'sle' : 'sge'} i64 ${last ? ins(up ? `sub i64 ${hi}, 1` : `add i64 ${lo}, 1`) : up ? hi : lo}, ${expr(e).v}`));
+      emit(`br i1 ${ok}, label %${may}, label %${done}`); label(may);
+      // writes that may have to be undone: remember the whole list first, if this is a good part of it
+      const inside = ins(`icmp ne i64 ${ins('load i64, ptr @sprout_tx_depth')}, 0`), older = ins(`icmp slt i64 ${field(arr, '%VAF', 5, 'i64')}, ${ins('load i64, ptr @sprout_tx_inner')}`);
+      emit(`br i1 ${ins(`and i1 ${inside}, ${older}`)}, label %${undo}, label %${go}, !prof !910`); label(undo);
+      emit(`br i1 ${ins(`icmp sge i64 ${ins(`shl i64 ${ins(`sub i64 ${hi}, ${lo}`)}, 2`)}, ${len}`)}, label %${keep}, label %${done}`); label(keep);
+      call('void', '@sprout_arr_whole', `ptr ${arr}`); emit(`br label %${go}`); label(go);
+      const r = ins(`call { i64, i64 } ${splitter(type, left, right)}(ptr ${adata(arr)}, i64 ${lo}, i64 ${hi}, ${type} ${p})`), x = ins(`extractvalue { i64, i64 } ${r}, 0`), y = ins(`extractvalue { i64, i64 } ${r}, 1`);
+      emit(`store i64 ${early ? ins(`sub i64 ${x}, 1`) : x}, ptr ${pi}`); emit(`store i64 ${early ? ins(`add i64 ${y}, 1`) : y}, ptr ${pj}`); emit(`br label %${done}`); label(done);
+    }
+    // The function that does it: (list's elements, i, j, p) -> where i and j are then. At least SPLIT_LEAST places from i to j, all in the list.
+    const splitters = new Map();
+    function splitter(type, left, right) {
+      const key = type + left + right; if (splitters.has(key)) return splitters.get(key);
+      const name = `@sprout.split${splitters.size}`, saved = F; splitters.set(key, name);
+      laneFns.add('declare i64 @llvm.cttz.i64(i64, i1)'); laneFns.add('declare i64 @llvm.ctlz.i64(i64, i1)');
+      F = newF('{ i64, i64 }', false);
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, add = (a, b) => ins(`add i64 ${a}, ${b}`), sub = (a, b) => ins(`sub i64 ${a}, ${b}`), and = (a, b) => ins(`and i64 ${a}, ${b}`), is = (o, a, b) => ins(`icmp ${o} i64 ${a}, ${b}`), pick = (c, a, b) => ins(`select i1 ${c}, i64 ${a}, i64 ${b}`);
+      const cell = (init) => { const s = alloca('i64'); if (init !== undefined) emit(`store i64 ${init}, ptr ${s}`); return { get v() { return ins(`load i64, ptr ${s}`); }, set v(x) { emit(`store i64 ${x}, ptr ${s}`); } }; };
+      const jump = (c, a, b) => emit(`br i1 ${c}, label %${a}, label %${b}`), to = (l) => emit(`br label %${l}`), at = (x) => { const q = elt(t()); emit(`${q} = getelementptr ${type}, ptr %data, i64 ${x}`); return q; };
+      const first = (b) => ins(`call i64 @llvm.cttz.i64(i64 ${b}, i1 true)`), last = (b) => ins(`xor i64 ${ins(`call i64 @llvm.ctlz.i64(i64 ${b}, i1 true)`)}, 63`);
+      const vt = `<8 x ${type}>`, P = ins(`shufflevector ${vt} ${ins(`insertelement ${vt} poison, ${type} %p, i64 0`)}, ${vt} poison, <8 x i32> zeroinitializer`);
+      const OP = type === 'double' ? { '<': 'fcmp olt', '<=': 'fcmp ole', '>': 'fcmp ogt', '>=': 'fcmp oge' } : { '<': 'icmp slt', '<=': 'icmp sle', '>': 'icmp sgt', '>=': 'icmp sge' };
+      // one bit for each of the 8 places at x that lets the search go on
+      const load = (x) => { const q = elt(t()); emit(`${q} = getelementptr ${type}, ptr %data, i64 ${x}`); return ins(`load ${vt}, ptr ${q}, align 8`); };
+      const eight = (v, o) => ins(`zext i8 ${ins(`bitcast <8 x i1> ${ins(`${OP[o]} ${vt} ${v}, ${P}`)} to i8`)} to i64`);
+      const stops = (x, o) => { let m = null; for (let k = 0; k < 64; k += 8) { const b = eight(load(k ? add(x, k) : x), o), s = k ? ins(`shl i64 ${b}, ${k}`) : b; m = m ? ins(`or i64 ${m}, ${s}`) : s; } return ins(`xor i64 ${m}, -1`); };
+      const i = cell('%i'), j = cell('%j'), l0 = cell('0'), r0 = cell('0'), bl = cell('0'), br = cell('0');         // i..j: not looked at yet; l0 and r0: where the bits bl and br start
+      const swap = () => { const l = bl.v, r = br.v, h = last(r), u = add(l0.v, first(l)), v = add(r0.v, h), pu = at(u), pv = at(v), x = ins(`load ${type}, ptr ${pu}`), y = ins(`load ${type}, ptr ${pv}`); emit(`store ${type} ${y}, ptr ${pu}`); emit(`store ${type} ${x}, ptr ${pv}`); bl.v = and(l, sub(l, 1)); br.v = ins(`xor i64 ${r}, ${ins(`shl i64 1, ${h}`)}`); return { u, v }; };
+      const any = () => is('ne', ins(`call i64 @llvm.umin.i64(i64 ${bl.v}, i64 ${br.v})`), 0); laneFns.add('declare i64 @llvm.umin.i64(i64, i64)');
+      const [big, one, takeL, haveL, two, takeR, haveR, pair, small, few, many, more, tail, look, swapT, met, sure, none, out] = ['big', 'one', 'takeL', 'haveL', 'two', 'takeR', 'haveR', 'pair', 'small', 'few', 'many', 'more', 'tail', 'look', 'swap', 'met', 'sure', 'none', 'out'].map((x) => L('s.' + x));
+      const left_ = () => add(sub(j.v, i.v), 1);                              // how many haven't been looked at
+      jump(is('sgt', sub('%j', '%i'), 63), big, small);
+      // Blocks of 64 from both ends, or what's left of the middle for the side that has run out. (Those reads reach
+      // back into places the other side has looked at already, and leave them out.)
+      label(big); jump(is('eq', bl.v, 0), one, haveL);
+      label(one); { const m = left_(), c = ins(`or i1 ${is('sgt', m, 63)}, ${ins(`and i1 ${is('ne', br.v, 0)}, ${is('ne', m, 0)}`)}`); jump(c, takeL, small); }
+      label(takeL); { const m = left_(), n = pick(is('sgt', m, 63), '64', m), x = i.v; l0.v = x; bl.v = and(stops(x, left), ins(`lshr i64 -1, ${sub(64, n)}`)); i.v = add(x, n); to(haveL); }
+      label(haveL); jump(is('eq', br.v, 0), two, pair);
+      label(two); { const m = left_(), c = ins(`or i1 ${is('sgt', m, 63)}, ${ins(`and i1 ${is('ne', bl.v, 0)}, ${is('ne', m, 0)}`)}`); jump(c, takeR, small); }
+      label(takeR); { const m = left_(), n = pick(is('sgt', m, 63), '64', m), x = sub(j.v, 63); r0.v = x; br.v = and(stops(x, right), ins(`shl i64 -1, ${sub(64, n)}`)); j.v = sub(j.v, n); to(haveR); }
+      label(haveR); jump(any(), pair, big);
+      label(pair); { const c = any(), y = L('s.swap2'); jump(c, y, big); label(y); swap(); to(pair); }
+      // At most 64 are left that could still stop a search: look at them from both sides.
+      label(small); { const l = bl.v, r = br.v, lo = pick(is('eq', l, 0), i.v, add(l0.v, first(ins(`or i64 ${l}, ${ins('shl i64 1, 63')}`)))), hi = pick(is('eq', r, 0), j.v, add(r0.v, last(ins(`or i64 ${r}, 1`)))); i.v = lo; j.v = hi; }
+      const m = left_(), k = cell('0'); jump(is('sgt', m, 8), many, few);
+      label(few); { const x = pick(is('sgt', add(i.v, 7), '%j'), sub('%j', 7), i.v), v = load(x), off = sub(i.v, x), mask = ins(`shl i64 ${ins(`lshr i64 255, ${pick(is('sgt', m, 0), sub(8, m), '8')}`)}, ${off}`); l0.v = x; bl.v = and(ins(`xor i64 ${eight(v, left)}, 255`), mask); br.v = and(ins(`xor i64 ${eight(v, right)}, 255`), mask); to(tail); }
+      label(many); l0.v = i.v; bl.v = 0; br.v = 0; const end = sub(m, 8); to(more);
+      label(more); { const x = k.v, v = load(add(l0.v, x)); bl.v = ins(`or i64 ${bl.v}, ${ins(`shl i64 ${ins(`xor i64 ${eight(v, left)}, 255`)}, ${x}`)}`); br.v = ins(`or i64 ${br.v}, ${ins(`shl i64 ${ins(`xor i64 ${eight(v, right)}, 255`)}, ${x}`)}`); const y = add(x, 8); k.v = pick(is('sgt', y, end), end, y); jump(is('eq', x, end), tail, more); }
+      label(tail); r0.v = l0.v; to(look);
+      label(look); { const y = L('s.near'); jump(any(), y, met); label(y); jump(is('slt', first(bl.v), last(br.v)), swapT, met); }
+      label(swapT); { const { u, v } = swap(); i.v = add(u, 1); j.v = sub(v, 1); to(look); }
+      // Where both searches would stop now. A place one of them has passed stops the other, and so does one that was swapped.
+      label(met); { const l = bl.v, r = br.v, c = ins(`or i1 ${is('ne', l, 0)}, ${is('slt', j.v, '%j')}`), d = ins(`or i1 ${is('ne', r, 0)}, ${is('sgt', i.v, '%i')}`); jump(ins(`and i1 ${c}, ${d}`), sure, none); }
+      label(sure); {
+        const l = bl.v, r = br.v, u = add(j.v, 1), v = sub(i.v, 1), a = pick(is('eq', l, 0), u, add(l0.v, first(ins(`or i64 ${l}, ${ins('shl i64 1, 63')}`)))), b = pick(is('eq', r, 0), v, add(l0.v, last(ins(`or i64 ${r}, 1`))));
+        const x = pick(is('slt', a, u), a, u), y = pick(is('sgt', b, v), b, v); emit(`ret { i64, i64 } ${ins(`insertvalue { i64, i64 } ${ins(`insertvalue { i64, i64 } poison, i64 ${x}, 0`)}, i64 ${y}, 1`)}`);
+      }
+      label(none); emit(`ret { i64, i64 } ${ins(`insertvalue { i64, i64 } ${ins('insertvalue { i64, i64 } poison, i64 %i, 0')}, i64 %j, 1`)}`);
+      fns.push([`define internal { i64, i64 } ${name}(ptr nonnull %data, i64 %i, i64 %j, ${type} %p) noinline {`, 'entry:', ...F.entry, ...F.body, '}'].join('\n'));
+      F = saved; return name;
+    }
+
     // Emit a loop nest as a fast and a slow copy, if planFast finds a test for it.
+    let ahead = null;                 // the loop whose first part is done already (see splitAhead)
     function checkedOnce(s) {
       if (fast || planned || F.arenas.length) return false;
       const plan = planFast(s); if (!plan) return false;
@@ -8413,6 +8925,12 @@ ${safe(js)}
           return;
         }
         case 'Let': {
+          if (s.rec.packed) {
+            const [n, v] = s.value.args.map((a) => expr(a)), ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; };
+            const len = ins(`select i1 ${ins(`icmp sgt i64 ${n.v}, 0`)}, i64 ${n.v}, i64 0`), words = ins(`lshr i64 ${ins(`add i64 ${len}, 63`)}, 6`);
+            s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: call('ptr', '@sprout_arr_fill_w', `i64 ${words}, i64 ${ins(`sext i1 ${v.v} to i64`)}, i64 8`), own: true }, s.rec.type, false);
+            emit(`store i64 ${len}, ptr ${bitLenAt(s.rec)}`); return;
+          }
           const type = ty(s.rec.type, s); const x = storable(s.value); s.rec.arenaLevel = F.arenas.length;
           if (cnt(s.rec.type)) { setSlot(slot(s.rec, type), x, s.rec.type, false); return; }
           emit(`store ${type} ${conv(x.v, x.t, type, s)}, ptr ${slot(s.rec, type)}`); return;
@@ -8436,11 +8954,14 @@ ${safe(js)}
           emit(`br label %${s.kind === 'Break' ? lp.end : lp.next}`); return;
         }
         case 'While': {
+          const split = ahead !== s && V.planSplit(s);
+          if (split) { splitAhead(split); const had = ahead; ahead = s; try { stmt(s); } finally { ahead = had; } return; }
           if (checkedOnce(s)) return;
+          const fill = V.planFill(s); if (fill && packed(fill.obj)) fillAhead(fill);
           const head = L('while.head'), body = L('while.body'), end = L('while.end');
           const dec = (s.decreases || []).find(x => !x.proven), prev = dec && alloca('i64'), has = dec && alloca('i1');
           if (dec) emit(`store i1 0, ptr ${has}`);   // each time the loop is entered, not once per call
-          const stuck = stuckCheck(s), scan = V.planScan(s);
+          const stuck = stuckCheck(s), scan = !ahead && V.planScan(s);      // (few places are left after splitAhead)
           const after = scan && scanAhead(scan);
           emit(`br label %${head}`); label(head);
           for (const iv of s.invariants || []) checkClause(iv, 'invariant');
@@ -8463,7 +8984,7 @@ ${safe(js)}
           if (!range && ik !== 'bytes' && ik !== 'arr') no(`looping over ${V.showType(s.iter.ty)} isn't native yet`, s);
           const iv = alloca('i64'), hi = alloca('i64');
           if (range) { const lo = expr(s.iter.lo), h = expr(s.iter.hi); emit(`store i64 ${lo.v}, ptr ${iv}`); emit(`store i64 ${h.v}, ptr ${hi}`); }
-          else { emit(`store i64 0, ptr ${iv}`); emit(`store i64 ${ik === 'bytes' ? blen(iter.v) : alen(iter.v)}, ptr ${hi}`); }
+          else { emit(`store i64 0, ptr ${iv}`); emit(`store i64 ${ik === 'bytes' ? blen(iter.v) : lenOf(s.iter, iter.v)}, ptr ${hi}`); }
           if (range && smallNest(s)) {   // few rounds: a copy that LLVM leaves as it is
             const few = L('for.few'), many = L('for.many'), out = L('for.out'), a = t(), b = t(), n = t(), c = t();
             emit(`${a} = load i64, ptr ${iv}`); emit(`${b} = load i64, ptr ${hi}`); emit(`${n} = sub i64 ${b}, ${a}`); emit(`${c} = icmp ult i64 ${n}, ${FEW_ROUNDS}`);
@@ -8511,11 +9032,13 @@ ${safe(js)}
       emit(`br i1 ${c}, label %${body}, label %${wide ? more : end}`);
       if (wide) { const x = t(), y = t(); label(more); emit(`${x} = load i64, ptr ${hi}`); emit(`${y} = icmp slt i64 ${a}, ${x}`); emit(`br i1 ${y}, label %${again}, label %${end}`); }
       label(body);
-      const skip = range && !wide && V.planSkip(s); if (skip) { skipAhead(skip, iv, () => b, head); a = t(); emit(`${a} = load i64, ptr ${iv}`); }
+      const skip = range && !wide && V.planSkip(s), over = !range && packed(s.iter) && V.planOver(s);
+      if (skip) skipAhead(skip, iv, () => b, head); if (over) { const go = L('skip.go'); skipBits(s.iter, over.not, iv, [], go, head, go); label(go); }
+      if (skip || over) { a = t(); emit(`${a} = load i64, ptr ${iv}`); }
       const et = ty(s.rec.type, s); const vs = slot(s.rec, et); s.rec.arenaLevel = F.arenas.length;
       if (range) emit(`store i64 ${a}, ptr ${vs}`);
       else if (ik === 'bytes') { const p = elt(t()), x = t(), z = t(); emit(`${p} = getelementptr i8, ptr ${bdata(iter.v)}, i64 ${a}`); emit(`${x} = load i8, ptr ${p}`); emit(`${z} = zext i8 ${x} to i64`); emit(`store i64 ${z}, ptr ${vs}`); }
-      else if (boolArr(s.iter.ty)) { const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${adata(iter.v)}, i64 ${a}`); emit(`store i1 ${loadBool(p)}, ptr ${vs}`); }
+      else if (boolArr(s.iter.ty)) emit(`store i1 ${loadFlag(s.iter, flagPtr(s.iter, iter.v, a), a)}, ptr ${vs}`);
       else {
         const p = elt(t()), x = t(); emit(`${p} = getelementptr i64, ptr ${adata(iter.v)}, i64 ${a}`); emit(`${x} = load i64, ptr ${p}`);
         let ev = fromBits(x, et);
@@ -8701,6 +9224,11 @@ ${safe(js)}
           const v = value(cur, 'i64'); const tr = t(); emit(`${tr} = trunc i64 ${v} to i8`);
           txLog(1, ep.p, 0, 0, ep.vb); emit(`store i8 ${tr}, ptr ${ep.p}`); return;
         }
+        if (ep.bits) {                 // (an `=`: planPacked allows nothing else)
+          const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, m = ins(`shl i8 1, ${bitAt(ep.i)}`), x = ins(`load i8, ptr ${ep.p}`), v = value(null, 'i1');
+          const on = v !== 'false' && ins(`or i8 ${x}, ${m}`), off = v !== 'true' && ins(`and i8 ${x}, ${ins(`xor i8 ${m}, -1`)}`);
+          emit(`store i8 ${!on ? off : !off ? on : ins(`select i1 ${v}, i8 ${on}, i8 ${off}`)}, ptr ${ep.p}`); return;
+        }
         if (ep.kind === 'bools') {
           const cur = s.op !== '=' ? loadBool(ep.p) : null;
           const v = value(cur, 'i1'), z = t(); emit(`${z} = zext i1 ${v} to i8`);
@@ -8749,6 +9277,7 @@ ${safe(js)}
       freeing.set(f, ok); return ok;
     }
     function fnDef(f) {
+      V.planPacked(f);
       if (f.effects.includes('suspends')) no(`<suspends> functions aren't native yet`, f);
       const ret = ty(f.sig.ret, f);
       F = newF(ret, f.effects.includes('fails'));
@@ -8841,8 +9370,8 @@ ${safe(js)}
       'declare i64 @sprout_arena_enter()', 'declare void @sprout_arena_exit(i64)', 'declare ptr @sprout_arena_keep(ptr, i8, i1)', 'declare void @sprout_field_init(ptr, i64, ptr, i8, i1)', 'declare void @sprout_set_out(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged_keep(ptr, ptr, i8, i1)',
       'declare void @sprout_retain(ptr, i8)', 'declare void @sprout_release(ptr, i8)', 'declare void @sprout_set(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged(ptr, ptr, i8, i1)',
       'declare void @sprout_set_elem(ptr, i64, ptr, i8, i1)', 'declare void @sprout_arr_set_desc(ptr, ptr)', 'declare ptr @sprout_arr_fill_c(i64, ptr, ptr)', 'declare i64 @sprout_arr_pop_c(ptr, i8)', 'declare ptr @sprout_arr_new(i64)', 'declare ptr @sprout_arr_fill(i64, i64)', 'declare void @sprout_arr_push(ptr, i64)',
-      'declare ptr @sprout_arr_new_w(i64, i64)', 'declare ptr @sprout_arr_fill_w(i64, i64, i64)', 'declare void @sprout_arr_push_b(ptr, i64)', 'declare ptr @sprout_arr_as_bools(ptr)',
-      '@sprout_tx_depth = external global i64', '@sprout_tx_inner = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_tx_log(i32, ptr, i64, i8) memory(read, inaccessiblemem: readwrite) nounwind',
+      'declare ptr @sprout_arr_new_w(i64, i64)', 'declare ptr @sprout_arr_fill_w(i64, i64, i64)', 'declare void @sprout_arr_push_b(ptr, i64)', 'declare i64 @sprout_bits_fill(ptr, i64, i64, i64, i1 zeroext)', 'declare ptr @sprout_bits_open(ptr, i64)', 'declare ptr @sprout_arr_as_bools(ptr)',
+      '@sprout_tx_depth = external global i64', '@sprout_tx_inner = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_arr_whole(ptr)', 'declare void @sprout_tx_log(i32, ptr, i64, i8) memory(read, inaccessiblemem: readwrite) nounwind',
       'declare i64 @sprout_to_int(ptr, ptr)', 'declare double @sprout_to_float(ptr, ptr)',
       // strings, maps, text of values (the text runtime)
       'declare i1 @sprout_val_eq(i64, i64, ptr)', 'declare i1 @sprout_str_eq(ptr, ptr)', 'declare ptr @sprout_str_append(ptr, ptr, ptr)', 'declare ptr @sprout_str_at(ptr, i64)', 'declare ptr @sprout_str_next(ptr, ptr)', 'declare i64 @sprout_str_bytes(ptr)',
@@ -9344,6 +9873,43 @@ VA *sprout_arr_fill_w(int64_t n, int64_t v, int64_t w){
   return a;
 }
 VA *sprout_arr_fill(int64_t n, int64_t v){ return sprout_arr_fill_w(n, v, 8); }
+/* A packed list (64 flags to a word): switch flags j, j + s, j + 2s, ... below top, and return the last of them.
+   Small steps go a word at a time: which flags of a word are switched comes round again after s words. Bigger ones
+   go eight at a time: together those move on by s bytes, so they keep their places in the bytes. */
+#define BIT_SWITCH(p, m) (*(p) = on ? *(p) | (m) : *(p) & ~(m))
+static inline __attribute__((always_inline)) int64_t bits_fill(uint64_t *f, int64_t j, int64_t top, int64_t s, const int on){
+  if (s <= 32) {
+    int64_t w = j >> 6, e = top >> 6, o = j & 63, r = 64 % s, k; uint64_t p = 0, m[32];
+    for (k = 0; k < 64; k += s) p |= 1ull << k;
+    if (w < e) {
+      BIT_SWITCH(f + w, p << o); w++; o += ((63 - o) / s + 1) * s - 64;
+      if (e - w >= 2 * s) {
+        for (k = 0; k < s; k++) { m[k] = p << o; o -= r; if (o < 0) o += s; }     /* after s words, o is what it was */
+        for (; w + s <= e; w += s) for (k = 0; k < s; k++) BIT_SWITCH(f + w + k, m[k]);
+      }
+      for (; w < e; w++) { BIT_SWITCH(f + w, p << o); o -= r; if (o < 0) o += s; }
+      j = w * 64 + o; if (j >= top) return j - s;
+    }
+  } else if (j + 8 * s < top) {
+    int64_t o[8]; uint8_t m[8]; for (int k = 0; k < 8; k++) { int64_t q = (j & 7) + k * s; o[k] = q >> 3; m[k] = (uint8_t)(1 << (q & 7)); }
+    uint8_t *b = (uint8_t *)f + (j >> 3); int64_t n = (top - 1 - j) / (8 * s);                    /* leaves at least one for below */
+    j += n * 8 * s;
+    #pragma clang loop unroll(disable) vectorize(disable)
+    for (; n > 0; n--, b += s) {
+      BIT_SWITCH(b, m[0]); BIT_SWITCH(b + o[1], m[1]); BIT_SWITCH(b + o[2], m[2]); BIT_SWITCH(b + o[3], m[3]);
+      BIT_SWITCH(b + o[4], m[4]); BIT_SWITCH(b + o[5], m[5]); BIT_SWITCH(b + o[6], m[6]); BIT_SWITCH(b + o[7], m[7]);
+    }
+  }
+  for (;; j += s) { uint8_t *b = (uint8_t *)f + (j >> 3); BIT_SWITCH(b, (uint8_t)(1 << (j & 7))); if (top - j <= s) return j; }
+}
+/* the ordinary list, a byte for each flag */
+VA *sprout_bits_open(const uint8_t *f, int64_t n){
+  VA *a = sprout_arr_new_w(n, 1); uint8_t *to = (uint8_t *)a->data; int64_t i = 0;
+  for (; i + 8 <= n; i += 8) { uint64_t x = ((f[i >> 3] * 0x0101010101010101ull & 0x8040201008040201ull) + 0x7f7f7f7f7f7f7f7full) >> 7 & 0x0101010101010101ull; memcpy(to + i, &x, 8); }
+  for (; i < n; i++) to[i] = f[i >> 3] >> (i & 7) & 1;
+  return a;
+}
+int64_t sprout_bits_fill(uint64_t *f, int64_t j, int64_t top, int64_t s, _Bool on){ return on ? bits_fill(f, j, top, s, 1) : bits_fill(f, j, top, s, 0); }
 void sprout_arr_push(VA *a, int64_t v){ if (a->len == a->cap) { a->cap *= 2; a->data = sprout_huge(realloc(a->data, a->cap * a->w), (size_t)(a->cap * a->w)); } va_put(a, a->len++, v); }
 void sprout_arr_push_b(VA *a, int64_t v);
 /* A [bool] made by the runtime (a map's values, say) arrives 8 bytes per element; compiled code reads
@@ -9369,14 +9935,15 @@ int64_t sprout_tx_enter(void){
   return ulen;
 }
 static void sprout_commit_all(void){
-  for (int64_t k = 0; k < ulen; k++) { UE *e = &ulog[k]; if (e->kind == 6) free(e->p); else if (e->c && e->kind != 4) sprout_release((void *)(intptr_t)e->old, e->c); }
+  for (int64_t k = 0; k < ulen; k++) { UE *e = &ulog[k]; if (e->kind == 6) free(e->p); else if (e->kind == 9) free((void *)(intptr_t)e->old); else if (e->c && e->kind != 4) sprout_release((void *)(intptr_t)e->old, e->c); }
   ulen = 0;
 }
 void sprout_tx_ok(void){
   if (--sprout_tx_depth == 0) { TXD = 0; sprout_tx_inner = 0; sprout_commit_all(); sprout_flush_deferred(); } else { TXD = sprout_tx_depth; sprout_tx_inner = sprout_tx_at_[sprout_tx_depth]; }
 }
 /* Memory swapped out inside a failure context: 6 = the old block, freed on success (a failure puts it
-   back); 7 = the new block, freed on failure; 8 = a counted value dropped for good, released on success. */
+   back); 7 = the new block, freed on failure; 8 = a counted value dropped for good, released on success.
+   9 = a whole list of plain values (p) as it was: old = a block of its birth, length, width, slots and what they held. */
 static void sprout_tx_note(int kind, void *p, int64_t old, char c){
   if (ulen == ucap) { ucap = ucap ? ucap * 2 : 64; ulog = realloc(ulog, ucap * sizeof *ulog); }
   ulog[ulen++] = (UE){ kind, c, p, 0, old };
@@ -9391,6 +9958,15 @@ void sprout_tx_log(int kind, void *p, int64_t i, char c){
   if (ulen == ucap) { ucap = ucap ? ucap * 2 : 64; ulog = realloc(ulog, ucap * sizeof *ulog); }
   ulog[ulen++] = (UE){ kind, c, p, i, old };
 }
+/* About to change much of a list of plain values: remember all of it at once. It then counts as made in here, so
+   nothing else that happens to it needs remembering, until a context inside this one opens. */
+void sprout_arr_whole(VA *a){
+  if (!sprout_tx_depth || VA_FRESH(a)) return;
+  int64_t n = ulen ? a->cap : a->len;   /* an earlier pop may count on what's in the slots past the end */
+  int64_t *b = malloc((size_t)n * (size_t)a->w + 32); if (!b) { fputs("out of memory\n", stderr); exit(1); }
+  b[0] = a->born; b[1] = a->len; b[2] = a->w; b[3] = n; memcpy(b + 4, a->data, (size_t)n * (size_t)a->w);
+  sprout_tx_note(9, a, (int64_t)(intptr_t)b, 0); a->born = sprout_tx_inner;
+}
 void sprout_tx_undo(int64_t mark){
   while (ulen > mark) {
     UE e = ulog[--ulen];
@@ -9400,6 +9976,11 @@ void sprout_tx_undo(int64_t mark){
     else if (e.kind == 4) { VA *a = e.p; if (e.c) sprout_release((void *)(intptr_t)a->data[e.i], e.c); if (e.i < a->cap) va_put(a, e.i, e.old); a->len = e.i; }
     else if (e.kind == 7) free(e.p);
     else if (e.kind == 6 || e.kind == 8) {}
+    else if (e.kind == 9) {
+      VA *a = e.p, was = *a; int64_t *b = (int64_t *)(intptr_t)e.old; was.w = b[2]; was.data = b + 4; a->born = b[0]; a->len = b[1];
+      if (a->w == was.w) memcpy(a->data, was.data, (size_t)b[3] * (size_t)a->w); else for (int64_t i = 0; i < b[3]; i++) va_put(a, i, va_at(&was, i));
+      free(b);
+    }
     else if (e.kind == 5) { VA *a = e.p; a->len = e.i; }   /* the element is back in the array, which still owns it */
     else ((VA *)e.p)->len = e.old;
   }
@@ -10023,9 +10604,8 @@ static void sort_strs(int64_t *a, int64_t *tmp, int64_t n){
 void sprout_arr_sort(VA *a, char k){
   int64_t n = a->len; if (n < 2) return;
   if (sprout_tx_depth && !VA_FRESH(a)) {
-    char c = k == 's' ? 's' : 0;                    /* the log takes over each slot's reference */
-    for (int64_t i = 0; i < n; i++) sprout_tx_log(2, a, i, c);
-    if (c) for (int64_t i = 0; i < n; i++) sprout_retain((void *)(intptr_t)a->data[i], c);
+    if (k != 's') sprout_arr_whole(a);
+    else for (int64_t i = 0; i < n; i++) { sprout_tx_log(2, a, i, 's'); sprout_retain((void *)(intptr_t)a->data[i], 's'); }   /* the log takes over each slot's reference */
   }
   if (a->w == 1) { uint8_t *b = (uint8_t *)a->data; int64_t t = 0; for (int64_t i = 0; i < n; i++) t += b[i] != 0; memset(b, 0, (size_t)(n - t)); memset(b + n - t, 1, (size_t)t); return; }
   if (k == 's') { int64_t *tmp = malloc((size_t)n * 8); if (!tmp) { fputs("out of memory\n", stderr); exit(1); } sort_strs(a->data, tmp, n); free(tmp); }

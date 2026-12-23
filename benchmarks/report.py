@@ -42,6 +42,8 @@ w('## Speed\n')
 w('Each program is the same algorithm in every language and prints a checksum; a time only counts')
 w('if the checksum matches the others (it did, for all ' + str(len(PROGS) * len(IMPLS)) + ' runs). Best of 25 runs, the languages taking turns (Python: 1 run), in')
 w(f"milliseconds, on {M['cpus']} cores of an {M['machine']} cloud machine. Lower is better.\n")
+w('Every time is that of a whole command. Sprout JS and mixed are the program compiled to one JavaScript file, run as')
+w(f"`node program.js`, so they include the {M['node_startup_ms']:.0f} ms Node takes to start; so does JavaScript's column.\n")
 w('| program | ' + ' | '.join(IMPLS) + ' |')
 w('|---|' + '---:|' * len(IMPLS))
 for p in PROGS:
@@ -61,13 +63,19 @@ w('')
 nat_c = {p: ratio(p, 'Sprout native', 'C') for p in PROGS}
 js_js = {p: ratio(p, 'Sprout JS', 'JavaScript (Node)') for p in PROGS}
 js_py = {p: ratio(p, 'Python', 'Sprout JS') for p in PROGS}
-close = [p for p in PROGS if nat_c[p] <= 1.5]
+web_c = {p: ratio(p, 'Sprout mixed (Wasm)', 'C') for p in PROGS}
+def against(r):   # shares of C's time, sorted into words
+    a, b, c = [p for p in PROGS if r[p] < .95], [p for p in PROGS if .95 <= r[p] <= 1.05], [p for p in PROGS if r[p] > 1.05]
+    say = lambda ps: ', '.join(f'{p} {r[p]:.2f}×' for p in ps)
+    return len(a), '; '.join(x for x in (a and f'faster on {len(a)} of {len(PROGS)} ({say(a)} of its time)', b and f'level on {say(b)}', c and f'slower on {say(c)}') if x)
 w('### What it shows\n')
-w(f"**Native Sprout is in C's range on {len(close)} of {len(PROGS)} programs** "
-  f"({', '.join(f'{p} {rx(nat_c[p])}' for p in close)} of C's time), while checking every array")
-far = [p for p in PROGS if nat_c[p] > 1.5]
-w('index the way Rust, Go and Java do and C does not.' + (f" The rest: {', '.join(f'{p} {rx(nat_c[p])}' for p in far)}." if far else ''))
-w('')
+w(f"**Native Sprout against C: {against(nat_c)[1]}**, while checking every array index the way Rust, Go and Java do and C does not.\n")
+w(f"**Sprout as WebAssembly against C, with Node's start counted: {against(web_c)[1]}.** `fib` can't be won this way: Node takes longer "
+  "to start than C takes to finish.\n")
+ahead = {l: [p for p in PROGS if ms(p, l) < 0.95 * ms(p, 'Sprout mixed (Wasm)')] for l in ('Rust', 'Go', 'Java', 'JavaScript (Node)', 'Python')}
+w('Of the others in the table, these are more than 5% faster than the WebAssembly version: ' + ('; '.join(f"{l} on {', '.join(ps)}" for l, ps in ahead.items() if ps) or 'none') + '.\n')
+w('Until 23 December 2026 the two web columns here were 10 to 35 ms too low. They were timed inside Node as a run with its compiling, less a')
+w('second compile, and a second compile is much quicker than a first. Now the whole command is timed, as for every other language.\n')
 w(f"**The JavaScript backend, which needs no install and runs in any browser, is within "
   f"{rx(min(js_js.values()))}–{rx(max(js_js.values()))} of hand-written JavaScript** "
   f"({', '.join(f'{p} {rx(js_js[p])}' for p in PROGS)}), "
@@ -89,9 +97,10 @@ w("V8 runs new WebAssembly in its baseline compiler and moves a function to the 
   "works around it: a loop still going after 16,384 rounds moves to a copy of itself in its own function, "
   "called once per 65,536 rounds, so V8 optimizes it within a few calls. A long loop inside another does the same. The forced column "
   "(`node --no-liftoff`, which a browser can't be given) is about the same now, so little is left to gain this way.\n")
-w('**Startup and builds.** Sprout compiles a program in ' +
-  f"5–15 ms (excluded above, and shown by `benchmarks/sprout_run.js`). Node starts in {M['node_startup_ms']:.0f} ms "
-  "(included above for Sprout JS/mixed and for Node). A native Sprout build (Sprout to LLVM IR, then clang) took "
+comp = lambda m: [M['build_ms'][f'Sprout {m} {p}'] for p in PROGS]
+w('**Startup and builds.** Compiling isn\'t in the times above, for any language that does it beforehand. Sprout took ' +
+  f"{min(comp('js')):.0f}–{max(comp('js')):.0f} ms to turn one of these into JavaScript, and {min(comp('mixed')):.0f}–{max(comp('mixed')):.0f} with WebAssembly, on first use. "
+  f"Node starts in {M['node_startup_ms']:.0f} ms (included above for Sprout JS/mixed and for Node). A native Sprout build (Sprout to LLVM IR, then clang) took "
   f"{M['build_ms']['Sprout native fib']:,.0f} ms for fib, against {M['build_ms']['C fib']:,.0f} ms for C, "
   f"{M['build_ms']['Go fib']:,.0f} ms for Go and {M['build_ms']['Rust fib']:,.0f} ms for Rust. The first build on a machine also "
   "compiles Sprout's C runtime, about 0.7 s, which is then cached.\n")
@@ -185,9 +194,15 @@ w('  transaction every time. A condition that can\'t write anything has nothing 
 w('  jumps to its handler, and on a typed array `xs[i] or d` is a plain bounds test.')
 w('- **Typed array access (JS).** Every index went through one generic helper shared with maps, which V8')
 w('  can\'t specialize. Typed arrays with int indexes now use their own path, with the write inlined.')
-w('- **One byte per flag (native).** A `[bool]` took 8 bytes per element, so sieve\'s 20 million flags were')
-w('  160 MB and the run was limited by memory. They now take 20 MB, as in C.')
-w('- **One byte per flag (WebAssembly).** The same change there took mixed-mode sieve from 784 ms.')
+w('- **Flags kept as bits (native and WebAssembly).** A `[bool]` first took 8 bytes per element, then one. Where a')
+w('  function makes a long list of flags for itself and crosses out every so-manieth one, as a sieve does, they are')
+w('  now kept 64 to a word: 2.5 MB for sieve\'s 20 million, not 20. Crossing out and looking for the next one still on')
+w('  then take a word at a time. sieve went from 81 to 22 ms natively, and from 114 to 46 as WebAssembly. The other')
+w('  languages\' sieves use a byte per flag; written with bits by hand they would be faster too.')
+w('- **Sharing out around a value, 64 places at a time (native and WebAssembly).** The inner loop of quicksort swaps')
+w('  small numbers to the front one by one, and the processor guesses wrong half the time. Sprout recognizes the loop')
+w('  and notes 64 answers at once, without guessing: 202 to 107 ms natively, 294 to 182 as WebAssembly. The list ends up in')
+w('  exactly the order the loop as written gives.')
 w('- **Mandelbrot runs eight pixels at once (native).** Sprout works out by itself that the pixels don\'t affect each other. C compilers don\'t do this for a loop whose inner loop stops at different times; C written by hand with vector instructions could. It took 119 ms before.')
 w('- **Long WebAssembly loops (mixed).** See above; nbody took 1,018 ms before and mandelbrot 308.')
 w('- **`array(n, v)` (JS)** filled 20 million slots through a per-element callback; plain values now use `fill`.\n')

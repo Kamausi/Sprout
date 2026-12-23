@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Run the same six programs in Sprout (3 backends) and in C, Rust, Go, Java, JavaScript and Python.
+"""Run the same seven programs in Sprout (3 backends) and in C, Rust, Go, Java, JavaScript and Python.
 
 Every program prints a checksum; a run only counts if its output matches the expected one.
-Times are the fastest of 25 interleaved runs (Python: 1 run, capped at 180 s) and include process startup,
-except Sprout's JS and mixed modes, which are timed inside Node (excluding the Sprout compiler)
-plus Node's own startup, so they compare like-for-like with `node file.js`.
-Writes benchmarks/results.json and docs/benchmarks.md."""
+Times are the fastest of 25 interleaved runs (Python: 1 run, capped at 180 s) of a whole command, starting up
+included. Sprout's JS and mixed modes are compiled to one JavaScript file first (sprout_run.js), like the native
+builds: what's timed is `node that-file.js`, next to `node file.js` for the JavaScript written by hand.
+Writes benchmarks/results.json; report.py makes docs/benchmarks.md from it."""
 import json, os, re, subprocess, sys, time, platform
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 B = os.path.join(ROOT, 'benchmarks'); O = os.path.join(B, 'other'); BIN = '/tmp/sprout-bench-bin'
@@ -21,17 +21,13 @@ def timed(cmd, timeout):
     try: r = sh(cmd, timeout=timeout)
     except subprocess.TimeoutExpired: return None, 'timeout', ''
     return (time.perf_counter() - t0) * 1000, r.stdout.strip(), r.stderr
-def best(cmd, runs, timeout, inproc=None):
+def best(cmd, runs, timeout):
     times, out = [], None
     for _ in range(runs):
         ms, out, err = timed(cmd, timeout)
         if ms is None: return None, 'timeout'
-        if inproc:
-            m = re.search(r'run: ([\d.]+) ms', err)
-            if not m: return None, 'error: ' + err.strip()[:200]
-            ms = float(m.group(1)) + inproc
         times.append(ms)
-    return min(times), out
+    return min(times), out or 'error: ' + err.strip()[:200]
 def build():
     log = {}
     sh(['node', f'{B}/sprout_run.js', f'{B}/programs/fib.sp', 'native'])   # fill the runtime cache: every build after the first ever
@@ -44,23 +40,25 @@ def build():
         t0 = time.perf_counter(); r = sh(['node', f'{B}/sprout_run.js', f'{B}/programs/{p}.sp', 'native']); log[('Sprout native', p)] = (time.perf_counter() - t0) * 1000
         if r.returncode == 0: os.replace(r.stdout.strip(), f'{BIN}/sp_{p}')
         else: print('sprout native build failed', p, r.stderr[:300])
+        for mode in ('mixed', 'js'):
+            r = sh(['node', f'{B}/sprout_run.js', f'{B}/programs/{p}.sp', mode, f'{BIN}/sp_{p}.{mode}.js']); log[(f'Sprout {mode}', p)] = float(re.search(r'compile: ([\d.]+)', r.stderr)[1])
     t0 = time.perf_counter(); sh(['javac', '-d', f'{BIN}/java'] + [f'{O}/java/{c}.java' for c in JAVA.values()]); log['javac'] = (time.perf_counter() - t0) * 1000
     return log
 def main():
     print('building...'); blog = build()
     node0 = min(timed(['node', '-e', ''], 30)[0] for _ in range(5))
-    impls = [
-        ('Sprout native', lambda p: ([f'{BIN}/sp_{p}'], 3, 120, None)),
-        ('Sprout mixed (Wasm)', lambda p: (['node', f'{B}/sprout_run.js', f'{B}/programs/{p}.sp', 'mixed'], 3, 300, node0)),
-        ('Sprout JS', lambda p: (['node', '--max-old-space-size=3000', f'{B}/sprout_run.js', f'{B}/programs/{p}.sp', 'js'], 3, 300, node0)),
+    impls = [      # command, seconds it may take
+        ('Sprout native', lambda p: ([f'{BIN}/sp_{p}'], 120)),
+        ('Sprout mixed (Wasm)', lambda p: (['node', f'{BIN}/sp_{p}.mixed.js'], 300)),
+        ('Sprout JS', lambda p: (['node', '--max-old-space-size=3000', f'{BIN}/sp_{p}.js.js'], 300)),
         # not a fair column (browsers can't pass V8 flags): shows what mixed mode does once V8 optimizes the Wasm
-        ('Sprout mixed, V8 optimizer forced', lambda p: (['node', '--no-liftoff', f'{B}/sprout_run.js', f'{B}/programs/{p}.sp', 'mixed'], 3, 300, node0)),
-        ('C', lambda p: ([f'{BIN}/c_{p}'], 3, 120, None)),
-        ('Rust', lambda p: ([f'{BIN}/rs_{p}'], 3, 120, None)),
-        ('Go', lambda p: ([f'{BIN}/go_{p}'], 3, 120, None)),
-        ('Java', lambda p: (['java', '-cp', f'{BIN}/java', JAVA[p]], 3, 120, None)),
-        ('JavaScript (Node)', lambda p: (['node', f'{O}/js/{p}.js'], 3, 120, None)),
-        ('Python', lambda p: (['python3', f'{O}/py/{p}.py'], 1, 180, None)),
+        ('Sprout mixed, V8 optimizer forced', lambda p: (['node', '--no-liftoff', f'{BIN}/sp_{p}.mixed.js'], 300)),
+        ('C', lambda p: ([f'{BIN}/c_{p}'], 120)),
+        ('Rust', lambda p: ([f'{BIN}/rs_{p}'], 120)),
+        ('Go', lambda p: ([f'{BIN}/go_{p}'], 120)),
+        ('Java', lambda p: (['java', '-cp', f'{BIN}/java', JAVA[p]], 120)),
+        ('JavaScript (Node)', lambda p: (['node', f'{O}/js/{p}.js'], 120)),
+        ('Python', lambda p: (['python3', f'{O}/py/{p}.py'], 180)),
     ]
     res = {}
     # Shared machines have slow spells that last longer than a few runs. So the implementations take
@@ -69,9 +67,9 @@ def main():
         best_of = {}
         for k in range(ROUNDS):
             for name, mk in impls:
-                cmd, _, to, inproc = mk(p)
+                cmd, to = mk(p)
                 if name == 'Python' and k: continue   # slow enough that one run is representative
-                ms, out = best(cmd, 1, to, inproc)
+                ms, out = best(cmd, 1, to)
                 b = best_of.setdefault(name, {'ms': None, 'ok': True, 'out': None})
                 if out != EXPECT[p]: b.update(ok=False, out=out)
                 if ms is not None and (b['ms'] is None or ms < b['ms']): b['ms'] = ms

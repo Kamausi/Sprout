@@ -7,117 +7,117 @@
  "rounds": 9,
  "native": {
   "fib": {
-   "sprout": 5.104818000290834,
-   "blood": 8.888547999958973,
-   "tuned": 8.94778200017754,
-   "c": 6.244315000003553
+   "sprout": 5.167936000361806,
+   "blood": 8.770921998802805,
+   "tuned": 8.678123998834053,
+   "c": 5.957234001471079
   },
   "sieve": {
-   "sprout": 81.96289000034085,
-   "blood": 95.10323199992854,
-   "tuned": 93.20928999977696,
-   "c": 94.03987999985475
+   "sprout": 22.564135000720853,
+   "blood": 93.13529400060361,
+   "tuned": 91.86847599994508,
+   "c": 94.70391299873882
   },
   "mandelbrot": {
-   "sprout": 42.079249000380514,
-   "blood": 125.56218100007754,
-   "tuned": 126.20995899987975,
-   "c": 124.63187599996672
+   "sprout": 41.37997500038182,
+   "blood": 122.46513100035372,
+   "tuned": 123.76649200086831,
+   "c": 121.8038320002961
   },
   "nbody": {
-   "sprout": 92.37252200000512,
-   "blood": 113.06566399980511,
-   "tuned": 112.32228900007613,
-   "c": 111.77088700014792
+   "sprout": 91.57994500128552,
+   "blood": 109.80695400030527,
+   "tuned": 112.07098399972892,
+   "c": 109.3993069989665
   },
   "quicksort": {
-   "sprout": 216.25534399981916,
-   "blood": 275.41281000003437,
-   "tuned": 278.8088620000053,
-   "c": 243.2893159998457
+   "sprout": 108.55265300051542,
+   "blood": 272.5543619999371,
+   "tuned": 268.0248830001801,
+   "c": 241.22670799988555
   },
   "sort": {
-   "sprout": 45.63143900031719,
-   "blood": 59.07993600021655,
-   "tuned": 57.30887099980464,
-   "c": 382.98884100004216
+   "sprout": 47.82149200036656,
+   "blood": 62.67523200040159,
+   "tuned": 60.37964699862641,
+   "c": 386.7478279989882
   },
   "words": {
-   "sprout": 73.50528899996789,
-   "blood": 87.7543820001847,
-   "tuned": 86.03298399975756,
-   "c": 104.46425899999667
+   "sprout": 71.1813229991094,
+   "blood": 85.05236800010607,
+   "tuned": 84.92877699973178,
+   "c": 104.41421399991668
   }
  },
  "web": {
   "fib": {
    "sprout": {
-    "first": 8.711355999999999,
-    "best": 7.910676000000002
+    "first": 8.531623,
+    "best": 7.702463999999999
    },
    "blood": {
-    "first": 13.087484,
-    "best": 12.338955000000002
+    "first": 12.987185999999998,
+    "best": 12.267429
    }
   },
   "sieve": {
    "sprout": {
-    "first": 91.315629,
-    "best": 83.6954
+    "first": 25.667434,
+    "best": 22.048857999999996
    },
    "blood": {
-    "first": 157.113334,
-    "best": 89.97861499999999
+    "first": 166.20209499999999,
+    "best": 90.516269
    }
   },
   "mandelbrot": {
    "sprout": {
-    "first": 103.691735,
-    "best": 102.320083
+    "first": 100.821799,
+    "best": 99.800151
    },
    "blood": {
-    "first": 173.277448,
-    "best": 129.207005
+    "first": 170.258638,
+    "best": 126.57900800000004
    }
   },
   "nbody": {
    "sprout": {
-    "first": 95.801686,
-    "best": 91.658658
+    "first": 93.459272,
+    "best": 87.842108
    },
    "blood": {
-    "first": 163.04595,
-    "best": 103.00017299999999
+    "first": 158.822237,
+    "best": 103.048565
    }
   },
   "quicksort": {
    "sprout": {
-    "first": 280.260458,
-    "best": 265.861927
+    "first": 168.82101,
+    "best": 155.88645699999995
    },
    "blood": {
-    "first": 333.80174100000005,
-    "best": 291.081955
+    "first": 333.69345200000004,
+    "best": 295.63933800000007
    }
   },
   "sort": {
    "sprout": {
-    "first": 55.752615000000006,
-    "best": 37.90156099999999
+    "first": 63.549345,
+    "best": 48.141343000000006
    },
    "blood": {
-    "first": 82.53746899999999,
-    "best": 59.511956999999995
+    "first": 91.268838,
+    "best": 61.076618999999994
    }
   },
   "words": {
    "sprout": {
-    "first": 113.245958,
-    "best": 111.78777099999996
+    "first": 111.268311,
+    "best": 107.96235400000003
    },
    "blood": {
-    "first": 155.399356,
-    "best": 144.93017700000001
+    "first": 155.780912,
+    "best": 142.520981
    }
   }
  },
@@ -125,17 +125,17 @@
   "overflow": {
    "exit": 101,
    "out": "",
-   "err": "blood trap: integer_overflow in bugs:bugs.overflow.average at overflow.blood:3\nbacktrace:\n  #0 0x55accb59265b\n  #1 0x55accb592a05\n  #2 0x7f975662a1c9\n  #3 0x7f975662a28a\n  #4 0x55accb58ec24"
+   "err": "blood trap: integer_overflow in bugs:bugs.overflow.average at overflow.blood:3\nbacktrace:\n  #0 0x55e5a23d065b\n  #1 0x55e5a23d0a05\n  #2 0x7f019242a1c9\n  #3 0x7f019242a28a\n  #4 0x55e5a23ccc24"
   },
   "bounds": {
    "exit": 101,
    "out": "",
-   "err": "blood trap: bounds_check in bugs:bugs.bounds.last at bounds.blood:3: index 3 out of bounds for len 3\nbacktrace:\n  #0 0x55c70814e0f9\n  #1 0x55c70814e375\n  #2 0x7faef122a1c9\n  #3 0x7faef122a28a\n  #4 0x5"
+   "err": "blood trap: bounds_check in bugs:bugs.bounds.last at bounds.blood:3: index 3 out of bounds for len 3\nbacktrace:\n  #0 0x555cdd0bd0f9\n  #1 0x555cdd0bd375\n  #2 0x7f38eea2a1c9\n  #3 0x7f38eea2a28a\n  #4 0x5"
   },
   "divzero": {
    "exit": 101,
    "out": "",
-   "err": "blood trap: division_by_zero in bugs:bugs.divzero.mean at divzero.blood:3\nbacktrace:\n  #0 0x55be93f1d615\n  #1 0x55be93f1d9c5\n  #2 0x7f5cb022a1c9\n  #3 0x7f5cb022a28a\n  #4 0x55be93f19be4"
+   "err": "blood trap: division_by_zero in bugs:bugs.divzero.mean at divzero.blood:3\nbacktrace:\n  #0 0x555b20558615\n  #1 0x555b205589c5\n  #2 0x7f3e6522a1c9\n  #3 0x7f3e6522a28a\n  #4 0x555b20554be4"
   },
   "loop": {
    "exit": null
@@ -146,7 +146,7 @@
   "blood": 1316
  },
  "exe_bytes": {
-  "sprout": 102704,
+  "sprout": 111016,
   "blood": 139104,
   "tuned": 127336,
   "c": 16368

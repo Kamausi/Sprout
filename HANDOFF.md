@@ -2,26 +2,29 @@
 
 Written 23 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 270 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 278 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
 ## Speed today
 
-Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare across a row, not with old tables:
+Milliseconds for the whole command, best of 25 (`docs/benchmarks.md`), Node's start of 15 ms included in the last two columns. Machines differ, so compare across a row, not with old tables:
 
 | Program | Native | C | WebAssembly | Hand-written JavaScript |
 |---|---:|---:|---:|---:|
-| fib | 5 | 6 | 20 | 36 |
-| sieve | 82 | 95 | 101 | 152 |
-| mandelbrot | 41 | 125 | 100 | 153 |
-| nbody | 91 | 106 | 84 | 170 |
-| quicksort | 208 | 241 | 269 | 532 |
-| sort | 46 | 384 | 72 | 1,495 |
-| words | 73 | 104 | 123 | 182 |
+| fib | 5 | 6 | 27 | 35 |
+| sieve | 22 | 94 | 47 | 148 |
+| mandelbrot | 39 | 119 | 120 | 148 |
+| nbody | 87 | 106 | 114 | 168 |
+| quicksort | 108 | 236 | 183 | 533 |
+| sort | 44 | 371 | 81 | 1,424 |
+| words | 70 | 103 | 135 | 179 |
 
 ## Done most recently
 
+- **The browser columns used to be 10 to 35 ms too good.** They were timed inside Node as (compile and run) minus (compile), but the first compile is slow and the second quick, so part of the run was taken off with it. `benchmarks/run.py` now writes each program out as one JavaScript file and times `node file.js`, like every other language. Statements from before 23 December 2026 that the web version beats C or Rust on `nbody` and `mandelbrot` came from that mistake.
+- **Flags kept as bits** (`planPacked`, `planFill`, `planOver` in `src/lanes.js`, `examples/flags.sp`, `tests/bits_fuzz.js`): a list of bools that one function makes for itself, with a loop that crosses out every so-manieth one, is kept 64 to a word. `sieve` went from 81 to 22 ms natively and from 114 to 46 on the web. The list is written out as an ordinary one when the function gives it back. About 66 of its conditions were broken on purpose: every one that can give a wrong answer is noticed. Not done: such lists handed to another function, kept in a struct, or made at the top of a program.
+- **Quicksort's inner loop, 64 places at a time** (`planSplit`, `tests/split_fuzz.js`): the answers of 64 comparisons are noted without guessing, and the list ends up exactly as the loop as written leaves it. 202 to 107 ms natively, 294 to 182 on the web.
 - **In the browser, Sprout now beats Blood on all seven programs** (`docs/benchmarks.md`). Two pieces of work, each checked by breaking its conditions on purpose:
   - *Strings and maps live in WebAssembly's own memory* (`src/text.js`, `examples/text_memory.sp`, `tests/text_fuzz.js`). Memory made in one round of a loop is given back at its end (`givesBack` in `src/wasm.js`) when nothing older could still point to it. Long joins are only put together when someone reads them. Lists and structs with strings can now stay in memory in a `--web` build. Maps can only be a function's own variables there; maps handed over or kept in lists stay on JavaScript, as does a function that passes strings to one that isn't compiled.
   - *Float loops over lists do two rounds at a time* (`planPairs` in `src/lanes.js`, `examples/two_rounds.sp`, `tests/pairs_fuzz.js`), and what stays the same is read once. A 200 by 200 matrix multiply is about 2.5 times as fast as before, a blur 3.6 times, `nbody` a fifth faster. An odd round goes first, so that the pairs fall on the same places for every `i`: without that, one processor (Xeon at 2.3 GHz) kept `nbody` behind Blood. Check speed claims on more than one machine. Not done: `if` inside such a loop, lists of ints, and `while` loops.
@@ -99,7 +102,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Next, in order
 
-0. **What still beats Sprout** (`docs/benchmarks.md`, all timed on one machine, 23 December 2026): natively only Fortran on `fib`, 4 ms against 5. As WebAssembly, C++ (native) on `fib`, `quicksort` and `words`, and others on `fib`; about 17 ms of each time there is Node starting. `quicksort` is the largest gap that isn't Node's start: 269 ms against C++'s 248, C's 241 and Rust's 259. On first runs Sprout is ahead of Blood on all seven (`sieve` 91 ms against 157).
+0. **What still beats Sprout** (`docs/benchmarks.md`, all on one machine, 23 December 2026). Natively: Fortran on `fib`, 4 ms against 5. As WebAssembly, with Node's 15 ms start counted: compiled languages on `fib` (it can't win: Node alone takes longer than they do), `nbody` (114 ms against Fortran's 92 and C's 106), `sort` (81 against Rust's 69) and `words` (135 against Go's 95), and `mandelbrot` is level with C. Blake wants all of them closed: `words` is next (joining and hashing short text without loops), then `nbody`, `sort` and `mandelbrot`, then more levels of `fib` inside itself, natively too.
 0. **More of the page library:** storage, then WebGPU. After that: a debugger, and the package commands.
 0. **Where Blood is ahead:** its smallest web program is smaller (1.3 KB against 1.9), and its property tests with shrinking are worth having.
 1. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
@@ -109,7 +112,8 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Already settled: don't redo
 
-- **Taking checks out of quicksort.** Removing *every* check by hand gains only 7%. What closed the gap with C was testing several places at once (`planScan`).
+- **Taking checks out of quicksort.** Removing *every* check by hand gains only 7%. What closed the gap with C was testing several places at once (`planScan`), then sharing out 64 at a time (`planSplit`).
+- **Remembering the results of repeated calls** to make `fib` look fast. It would change what's measured, not how fast calls are.
 - **Running only two rounds at a time** with WebAssembly-sized vectors gained nothing in a native trial. Eight at a time does.
 
 - **Storing ints in 4 bytes instead of 8** in lists. In a C trial of the map's hottest loops it gained 0 to 20% on the ones that walk big lists, so a few percent of the whole, for a check on every write.
@@ -119,6 +123,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 - Two modules can't both be used when they have the same *module* name, and importing under another name (`import x as y`) doesn't exist.
 - Passing an object from JavaScript to `Sprout.load` functions (not `Sprout.open`): where two files share a type name, a library type's `$s` is `Point$shapes` there.
 - **Map building is still slower than Recast's C++**: native 66 ms and WebAssembly 71 ms against about 40 (Recast's number is from an earlier session; its package crashed on the last try). navcat takes about 150. Left to try: returning small structs without making them in memory. Counting references to lists that are swapped between variables is about 5% of native time.
+- When `requires`, `ensures` or `decreases` doesn't hold, native says which and where, but leaves out the values JavaScript adds (`with measure = 49, before = 1`).
 - Structs are passed to WebAssembly functions field by field, so programs with big structs compile large: the town module is about 780 KB (162 KB zipped).
 - With `Sprout.open`, a contract that breaks or an int past 2^53 stops the call without saying which line; `Sprout.load` does say.
 - Native can't build: untyped code, `<suspends>` functions (`sync`, `race`, `spawn`), closures, `open`. It says why, and `sprout run` still works.
