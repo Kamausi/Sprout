@@ -804,7 +804,8 @@
         return `${want} ${conv(x.v, x.t, want, a)}`;
       });
       const rt = ty(sig.ret, e);
-      const r = call(rt, `@${nameOf(rec, 'sprout.')}`, args.join(', '));
+      const down = F.self && F.self.rec === rec && F.self.by && F.self.by.get(e);   // the function's own call: how far it goes down (see fnDef)
+      const r = call(rt, `@${nameOf(rec, 'sprout.')}${down ? `.d${down}` : ''}`, args.join(', '));
       if ((sig.effects || []).includes('fails')) {
         const f = t(), bad = L('call.fail'), ok = L('call.ok');
         emit(`${f} = load i1, ptr @sprout.failed`); emit(`br i1 ${f}, label %${bad}, label %${ok}`);
@@ -1866,19 +1867,42 @@
       freeing.set(f, ok); return ok;
     }
     function fnDef(f) {
+      const self = V.selfCalls(f);
+      if (!self) { fns.push(fnText(f, null).join('\n')); return; }
+      // A small function that calls itself: copies of it, inlined into it, stand in for its calls, so there are fewer calls for the
+      // same work. (LLVM doesn't inline a function into itself.) Where there's no room for another copy, `first` goes before the call.
+      const me = `@${nameOf(f.rec, 'sprout.')}`, before = new Set(names.keys()), first = self.first && fnText({ ...f, body: self.first }, { rec: f.rec, quick: true });
+      for (const [rec, name] of names) if (name[0] === '%' && !before.has(rec)) names.delete(rec);   // the function itself has its own slots
+      const text = fnText(f, { rec: f.rec, by: self.steps }), lines = text.length, end = first ? `${me}.first` : me;
+      const head = (x, own) => x.replace(`define `, own === me ? 'define ' : 'define internal ').replace(`${me}(`, `${own}(`).replace(/ \{$/, own === me ? ' {' : ' alwaysinline {');
+      const copy = (own, to) => { fns.push(text.map((x, i) => (i === 0 ? head(x, own) : x.includes(me) ? x.split(`${me}(`).join(`${to(0)}(`).replace(/(@\S+)\.d(\d+)\(/g, (w, n, d) => (n === me ? `${to(+d)}(` : w)) : x)).join('\n')); };
+      if (first) fns.push(first.map((x, i) => (i === 0 ? head(x, end) : x)).join('\n'));
+      if (self.steps && lines < 110) {   // fewer copies where each does more than a few sums
+        const busy = text.some((x) => / call /.test(x) && !/@llvm\.|@sprout_overflow\(|@sprout_no_int\(/.test(x) && !x.includes(`${me}(`) && !x.includes(`${me}.d`));
+        const most = V.countDown([...self.steps.values()], (busy ? 2000 : 6000) / (lines + (first ? first.length : 0))), todo = [most], seen = new Set(todo);
+        if (most > 0) {
+          for (const k of todo) copy(k === most ? me : `${me}.r${k}`, (d) => { if (d > k) return end; if (!seen.has(k - d)) { seen.add(k - d); todo.push(k - d); } return `${me}.r${k - d}`; });
+          return;
+        }
+      }
+      const levels = self.calls.length > 3 ? 0 : lines < 70 ? 3 : lines < 160 ? 2 : lines < 320 ? 1 : 0;
+      for (let k = 0; k <= levels; k++) copy(k ? `${me}.r${k}` : me, () => (k < levels ? `${me}.r${k + 1}` : end));
+    }
+    // self: for a function that calls itself. { rec, by: how far each call goes down, quick: this is only `first` }
+    function fnText(f, self) {
       V.planPacked(f);
       if (f.effects.includes('suspends')) no(`<suspends> functions aren't native yet`, f);
       const ret = ty(f.sig.ret, f);
-      F = newF(ret, f.effects.includes('fails'));
+      F = newF(ret, f.effects.includes('fails')); F.self = self;
       F.exitL = 'fn.exit'; F.retType = f.sig.ret;
       if (ret !== 'void') { F.retSlot = '%ret.slot'; F.entry.push(`  %ret.slot = alloca ${ret}`, `  store ${ret} ${zero(ret)}, ptr %ret.slot`); }
       const ps = f.params.map(p => ({ p, pt: ty(p.type, p) }));
       // Parameters hold their own reference for the call (inout ones too: the box stays alive), unless
       // nothing the call can do would free them: then the caller's reference is enough.
-      const keeps = freesNothing(f), reassigned = new Set();
+      const quick = !!self && !!self.quick, keeps = quick || freesNothing(f), reassigned = new Set();   // (`first` is over once it makes the call)
       if (keeps) walkNodes(f.body, (n) => { if (n.kind === 'Assign' && n.target.kind === 'Ident') reassigned.add(n.target.rec); });
       ps.forEach(({ p, pt }) => {
-        if (keeps && !p.inout && !reassigned.has(p.rec) && (['arr', 'bytes', 'str', 'map'].includes(p.type.k) || (p.type.k === 'struct' && !V.mayChange(f.body, p.type, structDefs)))) (F.borrowed = F.borrowed || new Set()).add(p.rec);
+        if (keeps && !p.inout && !reassigned.has(p.rec) && (['arr', 'bytes', 'str', 'map'].includes(p.type.k) || (p.type.k === 'struct' && (quick || !V.mayChange(f.body, p.type, structDefs))))) (F.borrowed = F.borrowed || new Set()).add(p.rec);
         const sl = slot(p.rec, pt);
         if (cnt(p.type) && !(F.borrowed && F.borrowed.has(p.rec))) F.body.push(`  call void @sprout_retain(ptr %arg.${p.name}, i8 ${cc(p.type)})`, `  store ptr %arg.${p.name}, ptr ${sl}`);   // the slot is still null
         else F.body.push(`  store ${pt} %arg.${p.name}, ptr ${sl}`);
@@ -1886,7 +1910,7 @@
       for (const c of f.requires || []) checkClause(c, 'requires', f.name);
       // A parameter aliases the caller's struct; copy it if this body could change that struct.
       ps.forEach(({ p }) => {
-        if (p.inout || p.type.k !== 'struct' || !V.mayChange(f.body, p.type, structDefs)) return;
+        if (p.inout || p.type.k !== 'struct' || quick || !V.mayChange(f.body, p.type, structDefs)) return;
         const sl = slot(p.rec, 'ptr'); const v = t(); emit(`${v} = load ptr, ptr ${sl}`); setSlot(sl, { v: clone(v, p.type), own: true }, p.type, false);
       });
       const stmts = f.body.stmts;
@@ -1913,14 +1937,7 @@
       for (const { s: sl, c } of F.counted) { const v = t(); emit(`${v} = load ptr, ptr ${sl}`); call('void', '@sprout_release', `ptr ${v}, i8 ${c}`); }
       if (ret === 'void') emit('ret void'); else { const r = t(); emit(`${r} = load ${ret}, ptr %ret.slot`); emit(`ret ${ret} ${r}`); }
       const head = `define ${ret} @${nameOf(f.rec, 'sprout.')}(${ps.map(({ p, pt }) => `${pt}${headAttr(p.type)} %arg.${p.name}`).join(', ')}) {`;
-      const text = [head, 'entry:', ...F.entry, ...F.body, '}'];
-      // A small function that calls itself: unroll the recursion a few levels. Copies of it, inlined into
-      // it, stand in for the first calls and the last copy calls the real one, so there are fewer calls
-      // and the same work. (LLVM doesn't inline a function into itself.)
-      const me = `@${nameOf(f.rec, 'sprout.')}`, lines = text.length, calls = text.filter((x) => x.includes(`${me}(`)).length - 1;
-      const levels = !calls || calls > 3 ? 0 : lines < 70 ? 3 : lines < 160 ? 2 : lines < 320 ? 1 : 0;
-      const as = (own, next) => text.map((x, i) => (i === 0 ? x.replace('define ', own === me ? 'define ' : 'define internal ').replace(`${me}(`, `${own}(`).replace(/ \{$/, own === me ? ' {' : ' alwaysinline {') : x.split(`${me}(`).join(`${next}(`))).join('\n');
-      for (let k = 0; k <= levels; k++) fns.push(as(k ? `${me}.r${k}` : me, k < levels ? `${me}.r${k + 1}` : me));
+      return [head, 'entry:', ...F.entry, ...F.body, '}'];
     }
 
     // Functions: everything the user wrote, plus only the module functions that are reachable.

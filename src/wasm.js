@@ -693,7 +693,7 @@
       return true;
     };
     const fits = !live(g.requires).length && !live(g.ensures).length && !g.params.some(p => p.inout || p.byRef) && ok(g.body);
-    Object.defineProperty(g, 'wasmSmall', { value: fits, enumerable: false });
+    Object.defineProperty(g, 'wasmSmall', { value: fits && n, enumerable: false });   // how small: the number of nodes
     return g.wasmSmall;
   }
 
@@ -1325,10 +1325,20 @@
     }
     // ---- small functions in place of their calls: V8 doesn't do this for WebAssembly by itself ----
     // The arguments go into locals, `return` jumps to the end, and a failure is the caller's own failure.
-    // A function that calls itself gets one copy of itself in place of each call, which has variables of its own.
     let placed = [];   // the functions being emitted in place, outermost first: { fn, end }
     const canPlace = (g) => !bopts.noInline && placed.length < 4 && !placed.some(p => p.fn === g) && smallFn(g);
-    function inPlace(g, args) {
+    // The function itself in place of its own calls: copies with variables of their own. If its calls count a number down (calls.js),
+    // copies go into copies as far as there's room, otherwise one deep. Where no copy goes, `first` goes before the call.
+    const self = bopts.noInline ? null : V.selfCalls(f), weight = self && smallFn(f) && self.others.reduce((n, g) => n + (+smallFn(g) || 0), smallFn(f));
+    const room = weight && self.steps ? V.countDown([...self.steps.values()], 500 / weight) : 0;
+    function placeSelf(e) {
+      const at = placed.length ? placed[placed.length - 1] : { fn: f, left: room }, by = self.steps && self.steps.get(e);
+      if (at.called) return false;
+      if (at.fn === f && room > 0 ? at.left >= by : canPlace(f)) { inPlace(f, e.args, { left: at.left - by }); return true; }
+      if (at.fn !== f || !self.first || (placed.length && self.calls.length > 4)) return false;
+      inPlace(f, e.args, { body: self.first, called: true }); return true;
+    }
+    function inPlace(g, args, how = {}) {
       const still = (a) => a.kind === 'Num' || a.kind === 'Bool' || a.kind === 'Ident' || (a.kind === 'Bin' && still(a.l) && still(a.r)) || (a.kind === 'Unary' && still(a.e)) || (a.kind === 'Field' && still(a.obj));
       const own = new Map(), quiet = args.every(still);
       args.forEach((a, i) => {
@@ -1337,11 +1347,11 @@
         if (quiet && at && at.locals && !oldAt.has(a) && T.tys(a.rec.type).join() === ts.join()) { own.set(pr.rec, { locals: at.locals }); return; }
         const ls = temps(ts); as(a, ts); popTo(ls); own.set(pr.rec, { locals: ls });
       });
-      const had = new Set(slot.keys()), mine = g === f && [...slot], outerNest = nest, ts = T.tys(g.sig.ret), here = { fn: g, end: {} };
+      const had = new Set(slot.keys()), mine = g === f && [...slot], outerNest = nest, ts = T.tys(g.sig.ret), here = { ...how, fn: g, end: {} }, body = how.body || g.body;
       if (mine) slot.clear();
       for (const [rec, sl] of own) slot.set(rec, sl);
       nest = null; placed.push(here); block(ts, here.end);
-      try { if (ts.length) valueBlockBody(g.body, ts); else stmts(g.body); } finally { placed.pop(); nest = outerNest; }
+      try { if (ts.length) valueBlockBody(body, ts); else stmts(body); } finally { placed.pop(); nest = outerNest; }
       end();
       if (mine) { slot.clear(); mine.forEach(([rec, sl]) => slot.set(rec, sl)); return; }
       for (const rec of [...slot.keys()]) if (!had.has(rec)) slot.delete(rec);
@@ -1419,7 +1429,7 @@
         return;
       }
       const g = crec(c).fn, refs = [];
-      if (canPlace(g)) { inPlace(g, e.args); const rt = T.tys(g.sig.ret); if (rt.length === 1 && rt[0] === I64 && t === F64) op(0xb9); return; }
+      if (g === f && self ? placeSelf(e) : canPlace(g) && (inPlace(g, e.args), true)) { const rt = T.tys(g.sig.ret); if (rt.length === 1 && rt[0] === I64 && t === F64) op(0xb9); return; }
       e.args.forEach((a, i) => {
         const pts = T.tys(g.params[i].type);
         if (a.kind === 'Ref') { const p = place(a.e); refs.push(p); readPlace(p); }

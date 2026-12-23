@@ -330,9 +330,10 @@
           error(f, `'${f.name || 'fn'}' should return ${show(declared)} but its last expression is ${show(tail)}`);
       } else {
         const all = [...ctx.retTypes, tail].filter(t => t.k !== 'void' || ctx.retTypes.length === 0);
-        // a function whose returns are all bare `return` (and whose end has no value) returns nothing
-        const inferred = ctx.retTypes.length && [...ctx.retTypes, tail].every(t => t.k === 'void') ? VOID
-          : all.length && all.every(t => t.k === all[0].k && t.k !== 'arr') ? all[0] : ANY;
+        // a function whose returns are all bare `return` returns nothing, also if it ends with a value
+        const bare = ctx.retTypes.filter(t => t.k === 'void').length;
+        const inferred = bare && bare === ctx.retTypes.length ? VOID
+          : !bare && all.length && all.every(t => t.k === all[0].k && t.k !== 'arr') ? all[0] : ANY;
         f.sig.ret = f.params.every(p => p.type.k !== 'any') ? inferred : ANY;
         if (!isLambda && f.name) (prog.retInferred = prog.retInferred || new Map()).set(retKey(f), f.sig.ret);
       }
