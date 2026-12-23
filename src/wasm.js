@@ -934,14 +934,14 @@
       const r = risks(owner, node), js = r.maps;      // js: it changes a map that JavaScript keeps, so JavaScript's undo log must cover it
       const saved = [...r.locals].filter(rec => rec && slot.has(rec) && slot.get(rec).locals).flatMap(rec => slot.get(rec).locals);
       const copies = saved.map(l => { const c = newLocal(localType(l)); get(l); set(c); return c; });
-      let mark = null, jmark = null;
+      let mark = null, jmark = null, marks = null;
       if (r.mem) {
-        mark = newLocal(I32); const om = newLocal(I32), on = newLocal(I32);
+        mark = newLocal(I32); const om = newLocal(I32), on = newLocal(I32); marks = [om, on];
         gget(G_NEW); set(on); gget(G_HEAP); gset(G_NEW);
         op(0x41, 0, 0x28, 2, LOG_MARK); set(om);
         op(0x41, 0); gget(G_LOG); op(0x41, 0, 0x28, 2, LOG_AT, 0x6b); tee(mark); op(0x36, 2, LOG_MARK);
         op(0x41, 0, 0x41, 0, 0x36, 2, HELD_LEN);
-        gget(G_D); op(0x41, 1, 0x6a); gset(G_D); outerMarks[memDepth++] = [om, on];
+        gget(G_D); op(0x41, 1, 0x6a); gset(G_D); outerMarks[memDepth++] = marks;
       }
       if (js) { jmark = newLocal(F64); call(IMP.tx_enter); set(jmark); jsDepth++; }
       const g = whose(); open.push({ fn: g, mem: r.mem, lost: V.lostLists(g).get(owner) });
@@ -950,7 +950,7 @@
       if (r.mem) { memOk(memDepth - 1); memDepth--; }
       ok();
       end();   // closes failLabel's block: the failure path continues here
-      if (r.mem) { get(mark); call(H.unwind); gget(G_D); op(0x41, 1, 0x6b); gset(G_D); markBack(memDepth); }
+      if (r.mem) { outerMarks[memDepth] = marks; get(mark); call(H.unwind); gget(G_D); op(0x41, 1, 0x6b); gset(G_D); markBack(memDepth); }   // (`ok` can have put its own contexts' marks there)
       if (js) { get(jmark); call(IMP.tx_undo); }
       saved.forEach((l, i) => { get(copies[i]); set(l); });
     }
