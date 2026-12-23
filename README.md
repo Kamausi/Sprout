@@ -95,11 +95,11 @@ Seven programs in Sprout, C, Rust, Go, Java, JavaScript and Python, plus the sam
 each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/`):
 
 - **Native Sprout against C**, as a share of C's time, with bounds and overflow checks on: faster on
-  fib (0.81×), sieve (0.85×), mandelbrot (0.34×), nbody (0.82×), quicksort (0.88×), sort (0.11×), words (0.70×).
+  fib (0.78×), sieve (0.86×), mandelbrot (0.33×), nbody (0.86×), quicksort (0.86×), sort (0.12×), words (0.70×).
   Mandelbrot's lead comes from running eight pixels at once, which the compiler does by itself;
   C written by hand with vector instructions could do the same.
 - **In the browser or Node**, with nothing to install, typed code runs as WebAssembly:
-  0.04–0.82× the time of hand-written JavaScript, and 6–98× faster than Python.
+  0.05–0.67× the time of hand-written JavaScript, and 7–103× faster than Python.
 - **Against 17 more languages** (Julia, C++, C#, Swift, Kotlin, Dart, Fortran, PHP, Ruby, R, SQL and others), native Sprout is
   beaten by more than 5% only by Fortran on fib (4 ms against 5). As WebAssembly it's behind compiled
   languages on several programs; [the page](docs/benchmarks.md) lists each one.

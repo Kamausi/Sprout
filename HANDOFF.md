@@ -12,13 +12,13 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 | Program | Native | C | WebAssembly | Hand-written JavaScript |
 |---|---:|---:|---:|---:|
-| fib | 5 | 6 | 17 | 36 |
-| sieve | 82 | 96 | 125 | 152 |
-| mandelbrot | 42 | 125 | 97 | 154 |
-| nbody | 88 | 107 | 94 | 176 |
-| quicksort | 211 | 241 | 280 | 542 |
-| sort | 44 | 385 | 59 | 1,394 |
-| words | 72 | 103 | 117 | 181 |
+| fib | 5 | 6 | 20 | 36 |
+| sieve | 82 | 95 | 101 | 152 |
+| mandelbrot | 41 | 125 | 100 | 153 |
+| nbody | 91 | 106 | 84 | 170 |
+| quicksort | 208 | 241 | 269 | 532 |
+| sort | 46 | 384 | 72 | 1,495 |
+| words | 73 | 104 | 123 | 182 |
 
 ## Done most recently
 
@@ -99,7 +99,7 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Next, in order
 
-0. **What still beats Sprout** (`docs/benchmarks.md`, all timed on one machine, 23 December 2026): natively only Fortran on `fib`, 4 ms against 5. As WebAssembly, C++, Swift, Dart, Fortran and Pascal on some of `fib` and `sieve`, and C++ on `quicksort` and `words`; about 17 ms of each time there is Node starting. `sieve`'s first call is the largest gap (120 ms against 83 for later ones): V8 hasn't optimized it yet.
+0. **What still beats Sprout** (`docs/benchmarks.md`, all timed on one machine, 23 December 2026): natively only Fortran on `fib`, 4 ms against 5. As WebAssembly, C++ (native) on `fib`, `quicksort` and `words`, and others on `fib`; about 17 ms of each time there is Node starting. `quicksort` is the largest gap that isn't Node's start: 269 ms against C++'s 248, C's 241 and Rust's 259. On first runs Sprout is ahead of Blood on all seven (`sieve` 91 ms against 157).
 0. **More of the page library:** storage, then WebGPU. After that: a debugger, and the package commands.
 0. **Where Blood is ahead:** its smallest web program is smaller (1.3 KB against 1.9), and its property tests with shrinking are worth having.
 1. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
