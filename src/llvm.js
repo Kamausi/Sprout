@@ -1235,6 +1235,77 @@
       return head;
     }
 
+    // At the start of a round: pass over rounds that would do nothing (see planSkip). If the next eight all would,
+    // back to `head`; otherwise on with the first that does something. `p` holds the counter.
+    function skipAhead({ read, not, limit }, p, value, head) {
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, go = L('skip.go'), look = L('skip.look'), all = L('skip.all'), some = L('skip.some');
+      const arr = expr(read.obj).v, i = ins(`load i64, ptr ${p}`), l = ins(`sub i64 ${alen(arr)}, 7`), room = ins(`select i1 ${ins(`icmp sgt i64 ${l}, 0`)}, i64 ${l}, i64 0`);
+      laneFns.add('declare i64 @llvm.ssub.sat.i64(i64, i64)'); laneFns.add('declare i64 @llvm.cttz.i64(i64, i1)');
+      const top = ins(`call i64 @llvm.ssub.sat.i64(i64 ${value(limit.e)}, i64 ${limit.last ? 6 : 7})`);
+      emit(`br i1 ${ins(`and i1 ${ins(`icmp ult i64 ${i}, ${room}`)}, ${ins(`icmp slt i64 ${i}, ${top}`)}`)}, label %${look}, label %${go}`); label(look);
+      const q = scoped(elt(t()), read.obj); emit(`${q} = getelementptr i8, ptr ${adata(arr)}, i64 ${i}`);
+      let x = ins(`load i64, ptr ${q}, align 1`); if (not) x = ins(`xor i64 ${x}, 72340172838076673`);      // 0x0101010101010101: a bool is a byte, 0 or 1
+      emit(`br i1 ${ins(`icmp eq i64 ${x}, 0`)}, label %${all}, label %${some}`);
+      label(all); emit(`store i64 ${ins(`add i64 ${i}, 8`)}, ptr ${p}`); emit(`br label %${head}`);
+      label(some); emit(`store i64 ${ins(`add i64 ${i}, ${ins(`lshr i64 ${ins(`call i64 @llvm.cttz.i64(i64 ${x}, i1 true)`)}, 3`)}`)}, ptr ${p}`); emit(`br label %${go}`);
+      label(go);
+    }
+
+    // A loop that looks for a place in a list, several places at a time (see planScan). Goes to the end
+    // with the answer, or falls through to the loop as written when there are too few places left, or when the searches
+    // here keep stopping at the same place. Returns what to emit after
+    // that loop: it remembers where this search stopped.
+    let scans = 0;
+    function scanAhead({ rec, up, read, at, op, by, flip, not, limits }) {
+      const N = V.SCAN, p = slot(rec, 'i64'), elt0 = ty(read.ty, read), bools = boolArr(read.obj.ty), cell = bools ? 'i8' : 'i64', id = scans++;
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, add = (a, b) => (b ? ins(`add i64 ${a}, ${b}`) : a);
+      const past = `@sprout.scan${id}`, seen = alloca('i16');       // where the last eight stopped (see SCAN_MIXED)
+      globals.push(`${past} = internal global i16 ${V.SCAN_MIXED}`); laneFns.add('declare i16 @llvm.fshl.i16(i16, i16, i16)');
+      const from = ins(`load i64, ptr ${p}`), was = ins(`load i16, ptr ${past}`); emit(`store i16 ${was}, ptr ${seen}`);
+      const go = L('scan.go'), head = L('scan.head'), look = L('scan.look'), on = L('scan.on'), wide = L('scan.wide'), all = L('scan.all'), none = L('scan.none'), found = L('scan.found'), rest = L('scan.rest'), done = L('scan.end');
+      emit(`br i1 ${ins(`icmp eq i16 ${ins(`call i16 @llvm.fshl.i16(i16 ${was}, i16 ${was}, i16 2)`)}, ${was}`)}, label %${rest}, label %${go}`); label(go);
+      const arr = expr(read.obj).v, data = adata(arr), l0 = ins(`sub i64 ${alen(arr)}, ${N - 1}`), room = ins(`select i1 ${ins(`icmp sgt i64 ${l0}, 0`)}, i64 ${l0}, i64 0`), same = by && expr(by).v;
+      const sat = up ? 'ssub' : 'sadd'; if (limits.length) laneFns.add(`declare i64 @llvm.${sat}.sat.i64(i64, i64)`);
+      const tops = limits.map(({ e, last: may }) => ins(`call i64 @llvm.${sat}.sat.i64(i64 ${expr(e).v}, i64 ${N - 1 - (may ? 1 : 0)})`));
+      const low = (i) => add(i, up ? at : at - (N - 1));                              // the lowest of the N places
+      const fits = (i) => { let ok = ins(`icmp ult i64 ${low(i)}, ${room}`); for (const x of tops) ok = ins(`and i1 ${ok}, ${ins(`icmp ${up ? 'slt' : 'sgt'} i64 ${i}, ${x}`)}`); return ok; };
+      const holds = (q, n) => {        // the test on the element at q, or on n of them
+        const vt = (x) => (n ? `<${n} x ${x}>` : x), f = elt0 === 'double', ld = ins(`load ${vt(bools ? 'i8' : elt0)}, ptr ${q}, align ${bools ? 1 : 8}`);
+        let v = bools ? ins(`icmp ne ${vt('i8')} ${ld}, ${n ? 'zeroinitializer' : 0}`) : ld;
+        if (op) {
+          let w = same; if (n) { const one = ins(`insertelement ${vt(elt0)} poison, ${elt0} ${same}, i32 0`); w = ins(`shufflevector ${vt(elt0)} ${one}, ${vt(elt0)} poison, <${n} x i32> zeroinitializer`); }
+          const o = { '<': 'lt', '<=': 'le', '>': 'gt', '>=': 'ge', '==': 'eq', '!=': 'ne' }[op], c = f ? `fcmp ${o === 'ne' ? 'u' : 'o'}${o}` : `icmp ${o === 'eq' || o === 'ne' ? '' : 's'}${o}`;
+          v = ins(`${c} ${vt(elt0)} ${flip ? w : v}, ${flip ? v : w}`);
+        }
+        return not ? ins(`xor ${vt('i1')} ${v}, ${n ? `<${Array(n).fill('i1 true').join(', ')}>` : 'true'}`) : v;
+      };
+      const place = (i) => { const q = scoped(elt(t()), read.obj); emit(`${q} = getelementptr ${cell}, ptr ${data}, i64 ${i}`); return q; };
+      emit(`br label %${head}`); label(head);
+      const i = ins(`load i64, ptr ${p}`); emit(`br i1 ${fits(i)}, label %${look}, label %${rest}`); label(look);
+      const lo = low(i); let stops = null;
+      for (let k = 0; k < N; k++) {
+        const z = ins(`zext i1 ${ins(`xor i1 ${holds(place(add(lo, up ? k : N - 1 - k)))}, true`)} to i32`);
+        stops = k ? ins(`or i32 ${stops}, ${ins(`shl i32 ${z}, ${k}`)}`) : z;
+      }
+      emit(`br i1 ${ins(`icmp eq i32 ${stops}, 0`)}, label %${on}, label %${found}`);
+      // a long search: 2 N places at a time, asking only whether it stops among them
+      label(on); emit(`store i16 ${V.SCAN_MIXED}, ptr ${seen}`); emit(`store i64 ${add(i, up ? N : -N)}, ptr ${p}`); emit(`br label %${wide}`); label(wide);
+      const j = ins(`load i64, ptr ${p}`), far = add(j, up ? N : -N); emit(`br i1 ${fits(far)}, label %${all}, label %${head}`); label(all);
+      const bits = ins(`bitcast <${2 * N} x i1> ${holds(place(up ? low(j) : low(far)), 2 * N)} to i${2 * N}`);
+      emit(`br i1 ${ins(`icmp eq i${2 * N} ${bits}, -1`)}, label %${none}, label %${head}`);
+      label(none); emit(`store i64 ${add(j, up ? 2 * N : -2 * N)}, ptr ${p}`); emit(`br label %${wide}`);
+      label(found); laneFns.add('declare i32 @llvm.cttz.i32(i32, i1)');
+      const n = ins(`zext i32 ${ins(`call i32 @llvm.cttz.i32(i32 ${stops}, i1 true)`)} to i64`);
+      emit(`store i64 ${ins(`${up ? 'add' : 'sub'} i64 ${i}, ${n}`)}, ptr ${p}`);
+      const note = (w, k) => emit(`store i16 ${ins(`or i16 ${ins(`shl i16 ${w}, 2`)}, ${ins(`trunc i64 ${k} to i16`)}`)}, ptr ${past}`);
+      note(ins(`load i16, ptr ${seen}`), n); emit(`br label %${done}`);
+      label(rest);
+      return () => {
+        const to = ins(`load i64, ptr ${p}`), steps = ins(up ? `sub i64 ${to}, ${from}` : `sub i64 ${from}, ${to}`), near = ins(`icmp ult i64 ${steps}, ${N}`);
+        note(ins(`select i1 ${near}, i16 ${was}, i16 ${V.SCAN_MIXED}`), ins(`and i64 ${steps}, ${N - 1}`)); emit(`br label %${done}`); label(done);
+      };
+    }
+
     // Emit a loop nest as a fast and a slow copy, if planFast finds a test for it.
     function checkedOnce(s) {
       if (fast || planned || F.arenas.length) return false;
@@ -1283,15 +1354,17 @@
           const head = L('while.head'), body = L('while.body'), end = L('while.end');
           const dec = (s.decreases || []).find(x => !x.proven), prev = dec && alloca('i64'), has = dec && alloca('i1');
           if (dec) emit(`store i1 0, ptr ${has}`);   // each time the loop is entered, not once per call
-          const stuck = stuckCheck(s);
+          const stuck = stuckCheck(s), scan = V.planScan(s);
+          const after = scan && scanAhead(scan);
           emit(`br label %${head}`); label(head);
           for (const iv of s.invariants || []) checkClause(iv, 'invariant');
           const c = expr(s.cond); emit(`br i1 ${c.v}, label %${body}, label %${end}`);
           label(body);
           if (dec) decreasesCheck(dec, prev, has);
           if (stuck) stuck();
+          const skip = V.planSkip(s); if (skip) skipAhead(skip, slot(skip.rec, 'i64'), (x) => expr(x).v, head);
           F.loops.push({ end, next: head, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
-          if (!F.term) emit(`br label %${head}`); label(end); return;
+          if (!F.term) emit(`br label %${head}`); label(end); if (after) after(); return;
         }
         case 'For': {
           const range = s.iter.kind === 'Range';
@@ -1305,30 +1378,14 @@
           const iv = alloca('i64'), hi = alloca('i64');
           if (range) { const lo = expr(s.iter.lo), h = expr(s.iter.hi); emit(`store i64 ${lo.v}, ptr ${iv}`); emit(`store i64 ${h.v}, ptr ${hi}`); }
           else { emit(`store i64 0, ptr ${iv}`); emit(`store i64 ${ik === 'bytes' ? blen(iter.v) : alen(iter.v)}, ptr ${hi}`); }
-          const head = L('for.head'), body = L('for.body'), next = L('for.next'), end = L('for.end');
-          const wide = range && planLanes(s), lim = wide ? alloca('i64') : hi, more = wide && L('for.more'), again = wide && wideLoop(s, wide, iv, hi, lim, end);   // lim: how far the ordinary loop goes
-          emit(`br label %${head}`); label(head);
-          const a = t(), b = t(), c = t();
-          emit(`${a} = load i64, ptr ${iv}`); emit(`${b} = load i64, ptr ${lim}`); emit(`${c} = icmp slt i64 ${a}, ${b}`);
-          emit(`br i1 ${c}, label %${body}, label %${wide ? more : end}`);
-          if (wide) { const x = t(), y = t(); label(more); emit(`${x} = load i64, ptr ${hi}`); emit(`${y} = icmp slt i64 ${a}, ${x}`); emit(`br i1 ${y}, label %${again}, label %${end}`); }
-          label(body);
-          const et = ty(s.rec.type, s); const vs = slot(s.rec, et); s.rec.arenaLevel = F.arenas.length;
-          if (range) emit(`store i64 ${a}, ptr ${vs}`);
-          else if (ik === 'bytes') { const p = elt(t()), x = t(), z = t(); emit(`${p} = getelementptr i8, ptr ${bdata(iter.v)}, i64 ${a}`); emit(`${x} = load i8, ptr ${p}`); emit(`${z} = zext i8 ${x} to i64`); emit(`store i64 ${z}, ptr ${vs}`); }
-          else if (boolArr(s.iter.ty)) { const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${adata(iter.v)}, i64 ${a}`); emit(`store i1 ${loadBool(p)}, ptr ${vs}`); }
-          else {
-            const p = elt(t()), x = t(); emit(`${p} = getelementptr i64, ptr ${adata(iter.v)}, i64 ${a}`); emit(`${x} = load i64, ptr ${p}`);
-            let ev = fromBits(x, et);
-            let own = false;
-            if (!s.byRef && s.rec.type.k === 'struct' && V.mayChange(s.body, s.rec.type, structDefs)) { ev = clone(ev, s.rec.type); own = true; }   // the loop variable is a snapshot
-            if (cnt(s.rec.type)) setSlot(vs, { v: ev, own }, s.rec.type, false); else emit(`store ${et} ${ev}, ptr ${vs}`);
+          if (range && smallNest(s)) {   // few rounds: a copy that LLVM leaves as it is
+            const few = L('for.few'), many = L('for.many'), out = L('for.out'), a = t(), b = t(), n = t(), c = t();
+            emit(`${a} = load i64, ptr ${iv}`); emit(`${b} = load i64, ptr ${hi}`); emit(`${n} = sub i64 ${b}, ${a}`); emit(`${c} = icmp ult i64 ${n}, ${FEW_ROUNDS}`);
+            emit(`br i1 ${c}, label %${few}, label %${many}`); label(few); const id = scopeId; scopeId += 3;
+            scopeMeta.push(`!${id} = distinct !{!${id}, !${id + 1}, !${id + 2}}`, `!${id + 1} = !{!"llvm.loop.vectorize.width", i32 1}`, `!${id + 2} = !{!"llvm.loop.interleave.count", i32 1}`);
+            forRounds(s, null, iv, hi, `, !llvm.loop !${id}`); emit(`br label %${out}`); label(many); forRounds(s, null, iv, hi, ''); emit(`br label %${out}`); label(out); return;
           }
-          for (const iv of s.invariants || []) checkClause(iv, 'invariant');
-          F.loops.push({ end, next, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
-          if (!F.term) emit(`br label %${next}`);
-          label(next); const d = t(), e2 = t(); emit(`${d} = load i64, ptr ${iv}`); emit(`${e2} = add i64 ${d}, 1`); emit(`store i64 ${e2}, ptr ${iv}`); emit(`br label %${head}`);
-          label(end); return;
+          forRounds(s, iter, iv, hi, ''); return;
         }
         case 'ExprStmt': {
           const k = s.expr.kind;
@@ -1342,6 +1399,49 @@
         }
       }
       no(`'${s.kind}' isn't native yet`, s);
+    }
+
+    // An inner loop that LLVM would do several rounds at a time, reading and writing lists. For a handful of
+    // rounds that costs more than it saves: what it reads was often written a moment ago one number at a time,
+    // and a processor can't hand several such writes to one wide read without waiting for them to reach the cache.
+    const FEW_ROUNDS = 16;
+    function smallNest(s) {
+      if (!fast || !F.loops.length || (s.invariants || []).length) return false;
+      let size = 0, reads = 0, writes = 0, plain = true;
+      V.laneWalk(s.body, (n) => {
+        size++; if (['For', 'While', 'If', 'Break', 'Continue', 'Return'].includes(n.kind) || (n.kind === 'Call' && !n.callee.builtin)) plain = false;
+        if (n.kind === 'Index') reads++; if (n.kind === 'Assign') { if (n.target.kind === 'Index') { writes++; if (n.op === '=') reads--; } }
+      });
+      return plain && writes > 0 && reads > 0 && size < 150 && !planLanes(s);
+    }
+    // the rounds of a `for`, from iv up to hi; `meta` goes on the jump back
+    function forRounds(s, iter, iv, hi, meta) {
+      const range = s.iter.kind === 'Range', ik = range ? 'range' : s.iter.ty.k;
+      const head = L('for.head'), body = L('for.body'), next = L('for.next'), end = L('for.end');
+      const wide = range && planLanes(s), lim = wide ? alloca('i64') : hi, more = wide && L('for.more'), again = wide && wideLoop(s, wide, iv, hi, lim, end);   // lim: how far the ordinary loop goes
+      emit(`br label %${head}`); label(head);
+      let a = t(); const b = t(), c = t();
+      emit(`${a} = load i64, ptr ${iv}`); emit(`${b} = load i64, ptr ${lim}`); emit(`${c} = icmp slt i64 ${a}, ${b}`);
+      emit(`br i1 ${c}, label %${body}, label %${wide ? more : end}`);
+      if (wide) { const x = t(), y = t(); label(more); emit(`${x} = load i64, ptr ${hi}`); emit(`${y} = icmp slt i64 ${a}, ${x}`); emit(`br i1 ${y}, label %${again}, label %${end}`); }
+      label(body);
+      const skip = range && !wide && V.planSkip(s); if (skip) { skipAhead(skip, iv, () => b, head); a = t(); emit(`${a} = load i64, ptr ${iv}`); }
+      const et = ty(s.rec.type, s); const vs = slot(s.rec, et); s.rec.arenaLevel = F.arenas.length;
+      if (range) emit(`store i64 ${a}, ptr ${vs}`);
+      else if (ik === 'bytes') { const p = elt(t()), x = t(), z = t(); emit(`${p} = getelementptr i8, ptr ${bdata(iter.v)}, i64 ${a}`); emit(`${x} = load i8, ptr ${p}`); emit(`${z} = zext i8 ${x} to i64`); emit(`store i64 ${z}, ptr ${vs}`); }
+      else if (boolArr(s.iter.ty)) { const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${adata(iter.v)}, i64 ${a}`); emit(`store i1 ${loadBool(p)}, ptr ${vs}`); }
+      else {
+        const p = elt(t()), x = t(); emit(`${p} = getelementptr i64, ptr ${adata(iter.v)}, i64 ${a}`); emit(`${x} = load i64, ptr ${p}`);
+        let ev = fromBits(x, et);
+        let own = false;
+        if (!s.byRef && s.rec.type.k === 'struct' && V.mayChange(s.body, s.rec.type, structDefs)) { ev = clone(ev, s.rec.type); own = true; }   // the loop variable is a snapshot
+        if (cnt(s.rec.type)) setSlot(vs, { v: ev, own }, s.rec.type, false); else emit(`store ${et} ${ev}, ptr ${vs}`);
+      }
+      for (const iv of s.invariants || []) checkClause(iv, 'invariant');
+      F.loops.push({ end, next, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
+      if (!F.term) emit(`br label %${next}`);
+      label(next); const d = t(), e2 = t(); emit(`${d} = load i64, ptr ${iv}`); emit(`${e2} = add i64 ${d}, 1`); emit(`store i64 ${e2}, ptr ${iv}`); emit(`br label %${head}${meta}`);
+      label(end);
     }
 
     // for c in s: code points, as JavaScript's string iterator does.
@@ -2111,7 +2211,15 @@ int64_t sprout_arr_pop_c(VA *a, char c){
   return v;
 }
 double sprout_now(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
-VB *sprout_bytes_new(int64_t n){ if (n < 0) n = 0; VB *b = malloc(sizeof *b); b->len = n; b->data = calloc(n ? n : 1, 1); b->rc = 1; b->base = 0; b->born = sprout_tx_clk_; return b; }
+/* Memory for a long list: ask for 2 MB pages, which take a fraction of the time to hand out and to look up.
+   Only a hint, and only for whole pages inside the block. */
+static void *sprout_huge(void *p, size_t n){
+#ifdef MADV_HUGEPAGE
+  if (n >= 1u << 22 && p) { uintptr_t a = ((uintptr_t)p + 4095) & ~(uintptr_t)4095, e = ((uintptr_t)p + n) & ~(uintptr_t)4095; madvise((void *)a, e - a, MADV_HUGEPAGE); }
+#endif
+  return p;
+}
+VB *sprout_bytes_new(int64_t n){ if (n < 0) n = 0; VB *b = malloc(sizeof *b); b->len = n; b->data = sprout_huge(calloc(n ? n : 1, 1), (size_t)n); b->rc = 1; b->base = 0; b->born = sprout_tx_clk_; return b; }
 VB *sprout_bytes_from_arr(VA *a){ VB *b = sprout_bytes_new(a->len); for (int64_t i = 0; i < a->len; i++) b->data[i] = (uint8_t)va_at(a, i); return b; }   /* like Uint8Array.from: each number wraps to 0..255 */
 VB *sprout_bytes_from_ptr(const void *p, int64_t n){ VB *b = sprout_bytes_new(p ? n : 0); if (p && n > 0) memcpy(b->data, p, n); return b; }
 #include <ctype.h>
@@ -2145,7 +2253,7 @@ VB *sprout_map_file(const char *path){
 }
 void sprout_write_file(const char *path, VB *b){ FILE *f = fopen(path, "wb"); if (!f) { fprintf(stderr, "runtime error: can't write %s\n", path); exit(1); } fwrite(b->data, 1, b->len, f); fclose(f); }
 _Bool sprout_exists(const char *path){ FILE *f = fopen(path, "rb"); if (f) fclose(f); return f != 0; }
-VA *sprout_arr_new_w(int64_t n, int64_t w){ VA *a = malloc(sizeof *a); a->len = n; a->cap = n > 4 ? n : 4; a->w = w; a->data = calloc(a->cap, w); a->rc = 1; a->ed = 0; a->born = sprout_tx_clk_; return a; }
+VA *sprout_arr_new_w(int64_t n, int64_t w){ VA *a = malloc(sizeof *a); a->len = n; a->cap = n > 4 ? n : 4; a->w = w; a->data = sprout_huge(calloc(a->cap, w), (size_t)a->cap * (size_t)w); a->rc = 1; a->ed = 0; a->born = sprout_tx_clk_; return a; }
 VA *sprout_arr_new(int64_t n){ return sprout_arr_new_w(n, 8); }
 VA *sprout_arr_fill_w(int64_t n, int64_t v, int64_t w){
   if (n < 0) n = 0; VA *a = sprout_arr_new_w(n, w);
@@ -2153,7 +2261,7 @@ VA *sprout_arr_fill_w(int64_t n, int64_t v, int64_t w){
   return a;
 }
 VA *sprout_arr_fill(int64_t n, int64_t v){ return sprout_arr_fill_w(n, v, 8); }
-void sprout_arr_push(VA *a, int64_t v){ if (a->len == a->cap) { a->cap *= 2; a->data = realloc(a->data, a->cap * a->w); } va_put(a, a->len++, v); }
+void sprout_arr_push(VA *a, int64_t v){ if (a->len == a->cap) { a->cap *= 2; a->data = sprout_huge(realloc(a->data, a->cap * a->w), (size_t)(a->cap * a->w)); } va_put(a, a->len++, v); }
 void sprout_arr_push_b(VA *a, int64_t v);
 /* A [bool] made by the runtime (a map's values, say) arrives 8 bytes per element; compiled code reads
    [bool] one byte per element, so it repacks first. Already packed: nothing to do. */
@@ -2234,7 +2342,31 @@ void sprout_tx_undo(int64_t mark){
 typedef struct { int64_t rc, len, u16; uint64_t h; int64_t cap; void *owner; char d[]; } sprout_str;
 #define VS(p) ((sprout_str *)((char *)(p) - offsetof(sprout_str, d)))
 int64_t *sprout_str_rc(void *p){ return &VS(p)->rc; }
-void sprout_str_free(void *p){ free(VS(p)); }
+/* Short strings come from a list of free blocks, as small structs do. The room a string was made with (cap)
+   says which it is, and never changes. */
+#define SPROUT_SHORT 15
+static void *sprout_str_pool;
+static sprout_str *sprout_str_room(int64_t cap){
+  sprout_str *s;
+#ifndef SPROUT_NO_POOL
+  if (cap <= SPROUT_SHORT) {
+    if (!(s = sprout_str_pool)) {
+      size_t w = (sizeof *s + SPROUT_SHORT + 1 + 15) & ~(size_t)15; char *m = malloc(w * 64); if (!m) { fputs("out of memory\n", stderr); exit(1); }
+      for (int k = 63; k >= 0; k--) { *(void **)(m + k * w) = s; s = (sprout_str *)(m + k * w); }
+    }
+    sprout_str_pool = *(void **)s;
+  } else
+#endif
+  { s = malloc(sizeof *s + (size_t)cap + 1); if (!s) { fputs("out of memory\n", stderr); exit(1); } }
+  s->cap = cap; return s;
+}
+void sprout_str_free(void *p){
+  sprout_str *s = VS(p);
+#ifndef SPROUT_NO_POOL
+  if (s->cap <= SPROUT_SHORT) { *(void **)s = sprout_str_pool; sprout_str_pool = s; return; }
+#endif
+  free(s);
+}
 static char *sprout_keep(const char *p){ sprout_str *s = VS(p); if (s->rc >= 0) s->rc++; return (char *)p; }   /* hand out another reference */
 static void sprout_die(const char *m){ fflush(stdout); fprintf(stderr, "runtime error: %s\n", m); exit(1); }
 void sprout_fail_die(const char *what){ sprout_die(what); }
@@ -2274,8 +2406,8 @@ static int64_t sprout_fix_pairs(unsigned char *p, int64_t n){
   p[o] = 0; return o;
 }
 static sprout_str *sprout_raw_heap(int64_t n){
-  sprout_str *s = malloc(sizeof *s + (size_t)n + 1); if (!s) sprout_die("out of memory");
-  s->rc = 1; s->len = n; s->h = 0; s->cap = n; s->owner = 0; s->d[n] = 0; return s;
+  sprout_str *s = sprout_str_room(n);
+  s->rc = 1; s->len = n; s->h = 0; s->owner = 0; s->d[n] = 0; return s;
 }
 /* New strings come from the arena while one is on (rc -2: never counted, freed with the arena). */
 static sprout_str *sprout_raw(int64_t n){
@@ -2353,8 +2485,8 @@ char *sprout_str_append(const char *ap, const char *bp, void *slot){
     return sprout_keep(a->d);
   }
   int64_t n = a->len + b->len, cap = n < 16 ? 32 : n * 2;
-  sprout_str *s = malloc(sizeof *s + (size_t)cap + 1); if (!s) sprout_die("out of memory");
-  s->rc = 1; s->len = n; s->h = 0; s->cap = cap; s->owner = slot;
+  sprout_str *s = sprout_str_room(cap);
+  s->rc = 1; s->len = n; s->h = 0; s->owner = slot;
   memcpy(s->d, a->d, (size_t)a->len); memcpy(s->d + a->len, b->d, (size_t)b->len); s->d[n] = 0;
   if (pair) sprout_done(s); else s->u16 = a->u16 + b->u16;
   return s->d;
@@ -2372,7 +2504,17 @@ int sprout_str_cmp(const char *ap, const char *bp){          /* UTF-16 code-unit
   if (!r) r = a->u16 < b->u16 ? -1 : a->u16 > b->u16;
   free(x); free(y); return r;
 }
-_Bool sprout_str_eq(const char *ap, const char *bp){ sprout_str *a = VS(ap), *b = VS(bp); return a == b || (a->len == b->len && !memcmp(a->d, b->d, (size_t)a->len)); }
+static inline uint64_t sprout_eight(const void *p){ uint64_t x; memcpy(&x, p, 8); return x; }
+static inline uint64_t sprout_few(const unsigned char *d, int64_t n){          /* n < 8 bytes as one number, different for different bytes */
+  if (n >= 4) { uint32_t x, y; memcpy(&x, d, 4); memcpy(&y, d + n - 4, 4); return (uint64_t)x << 32 | y; }
+  return n ? (uint64_t)d[0] << 16 | (uint64_t)d[n >> 1] << 8 | d[n - 1] : 0;
+}
+static inline _Bool sprout_same(const char *a, const char *b, int64_t n){      /* memcmp, without the call when it's short */
+  if (n < 8) return sprout_few((const unsigned char *)a, n) == sprout_few((const unsigned char *)b, n);
+  if (n <= 16) return ((sprout_eight(a) ^ sprout_eight(b)) | (sprout_eight(a + n - 8) ^ sprout_eight(b + n - 8))) == 0;
+  return !memcmp(a, b, (size_t)n);
+}
+_Bool sprout_str_eq(const char *ap, const char *bp){ sprout_str *a = VS(ap), *b = VS(bp); return a == b || (a->len == b->len && sprout_same(a->d, b->d, a->len)); }
 char *sprout_str_at(const char *p, int64_t i){              /* s[i]: one UTF-16 unit; null = out of range */
   sprout_str *s = VS(p);
   if (i < 0 || i >= s->u16) return 0;
@@ -2548,12 +2690,16 @@ double sprout_str_number(const char *sp){
 }
 
 /* ---- numbers and values as text ---- */
+static sprout_str *sprout_small_ints[256];                                      /* 0 to 255, made once */
 char *sprout_str_of_int(int64_t x){
+  if ((uint64_t)x < 256 && sprout_small_ints[x]) return sprout_small_ints[x]->d;
   char b[24], *p = b + 24; uint64_t u = x < 0 ? -(uint64_t)x : (uint64_t)x;
   do { *--p = (char)('0' + u % 10); u /= 10; } while (u);
   if (x < 0) *--p = '-';
   if (b + 24 - p == 1) return sprout_byte_str((unsigned char)*p);
-  sprout_str *s = sprout_raw(b + 24 - p); memcpy(s->d, p, (size_t)s->len); s->u16 = s->len; return s->d;
+  _Bool keep = (uint64_t)x < 256; sprout_str *s = keep ? sprout_raw_heap(b + 24 - p) : sprout_raw(b + 24 - p); memcpy(s->d, p, (size_t)s->len); s->u16 = s->len;
+  if (keep) { s->rc = -1; sprout_small_ints[x] = s; }
+  return s->d;
 }
 char *sprout_str_of_float(double x){ char b[64]; fmt_f(b, sizeof b, x); return sprout_str_new(b, (int64_t)strlen(b)); }     /* str(x): 2.0 */
 char *sprout_str_of_float_js(double x){ char b[64]; fmt_js(b, sizeof b, x); return sprout_str_new(b, (int64_t)strlen(b)); }  /* "" + x: 2 */
@@ -2621,10 +2767,14 @@ static void print_quoted(const char *sp){                   /* JSON.stringify(s)
 typedef struct { char *k; uint64_t h; int64_t v; int64_t live; } sprout_ent;
 typedef struct sprout_map { int64_t count, n, cap; sprout_ent *e; int64_t *ix; int64_t icap; int64_t rc; const char *ed; } sprout_map;
 int64_t *sprout_map_rc(void *m){ return &((sprout_map *)m)->rc; }
+static inline uint64_t sprout_mix(uint64_t x){ unsigned __int128 m = (unsigned __int128)(x ^ 0xA0761D6478BD642FULL) * 0xE7037ED1A0B428DBULL; return (uint64_t)m ^ (uint64_t)(m >> 64); }
 static uint64_t sprout_hash(const char *p){
   sprout_str *s = VS(p);
   if (s->h) return s->h;
-  uint64_t h = 1469598103934665603ULL; for (int64_t i = 0; i < s->len; i++) { h ^= (unsigned char)s->d[i]; h *= 1099511628211ULL; }
+  /* eight bytes at a time; the last eight may repeat some, and fewer than eight are put together from both ends */
+  const unsigned char *d = (const unsigned char *)s->d; int64_t n = s->len; uint64_t h = (uint64_t)n * 0x9E3779B97F4A7C15ULL ^ 0x2545F4914F6CDD1DULL;
+  if (n < 8) h = sprout_mix(h ^ sprout_few(d, n));
+  else { for (int64_t i = 0; i + 8 < n; i += 8) h = sprout_mix(h ^ sprout_eight(d + i)); h = sprout_mix(h ^ sprout_eight(d + n - 8)); }
   return s->h = h | 1;
 }
 sprout_map *sprout_map_new(void){ sprout_map *m = calloc(1, sizeof *m); if (!m) sprout_die("out of memory"); m->rc = 1; return m; }
@@ -2695,8 +2845,8 @@ VA *sprout_map_keys(sprout_map *m){
   return a;
 }
 /* ---- sort: in place, smallest first, stable ----
-   Numbers go through a radix sort, 8 bits at a time, skipping bytes that are the same in every
-   element; strings through a merge sort. Inside a failure context the old order is logged. */
+   Numbers go through a radix sort (see RADIX; the ones it can't take, 8 bits at a time, skipping bytes
+   that are the same in every element); strings through a merge sort. Inside a failure context the old order is logged. */
 static inline uint64_t sort_key(int64_t v, char k){
   if (k == 'i') return (uint64_t)v ^ (1ull << 63);
   double d; memcpy(&d, &v, 8);
@@ -2704,6 +2854,43 @@ static inline uint64_t sort_key(int64_t v, char k){
   if (d == 0) return 1ull << 63;                    /* -0 and 0 are equal */
   uint64_t u = (uint64_t)v; return u >> 63 ? ~u : u | (1ull << 63);
 }
+/* Keys that say everything about their number (all ints; floats with no -0 and no NaN) are sorted as keys:
+   counted when there are few different ones, and otherwise a radix sort, on 32 bits when the largest and the
+   smallest are that close. A long list is first split by its highest bits, so that each part then fits the
+   processor's cache; the parts take no more memory accesses that miss it. */
+#define RADIX(T, NAME, W, SPLIT) \
+static void NAME(T *from, T *to, int64_t n, int bits, uint64_t lo, uint64_t *out){ \
+  if (n < 40) { \
+    for (int64_t i = 1; i < n; i++) { T v = from[i]; int64_t j = i; while (j > 0 && from[j - 1] > v) { from[j] = from[j - 1]; j--; } from[j] = v; } \
+    for (int64_t i = 0; i < n; i++) out[i] = from[i] + lo; \
+    return; \
+  } \
+  int w = n < 3000 ? 8 : W, ps = (bits + w - 1) / w; if (ps < 1) ps = 1; w = (bits + ps - 1) / ps; if (w < 1) w = 1; \
+  static _Thread_local uint32_t c[8][4096]; T m = ((T)1 << w) - 1; \
+  for (int p = 0; p < ps; p++) memset(c[p], 0, sizeof(uint32_t) << w); \
+  for (int64_t i = 0; i < n; i++) { T u = from[i]; for (int p = 0; p < ps; p++) c[p][u >> (p * w) & m]++; } \
+  for (int p = 0; p < ps; p++) { \
+    int s = p * w; uint32_t *h = c[p]; \
+    if (h[from[0] >> s & m] == (uint64_t)n) { if (p == ps - 1) for (int64_t i = 0; i < n; i++) out[i] = from[i] + lo; continue; } \
+    uint32_t at = 0; for (T x = 0; x <= m; x++) { uint32_t k = h[x]; h[x] = at; at += k; } \
+    if (p == ps - 1) for (int64_t i = 0; i < n; i++) out[h[from[i] >> s & m]++] = from[i] + lo; \
+    else { for (int64_t i = 0; i < n; i++) to[h[from[i] >> s & m]++] = from[i]; T *t = from; from = to; to = t; } \
+  } \
+} \
+static void NAME##_split(uint64_t *a, int64_t n, int bits, uint64_t lo){ \
+  T *tmp = sort_room((size_t)n * sizeof(T)); \
+  if (n < SPLIT || bits <= 12) { T *u = sort_room((size_t)n * sizeof(T)); for (int64_t i = 0; i < n; i++) tmp[i] = (T)(a[i] - lo); NAME(tmp, u, n, bits, lo, a); free(u); free(tmp); return; } \
+  int s = bits - 8; uint32_t c[257] = { 0 }, e[256], big = 0; \
+  for (int64_t i = 0; i < n; i++) c[((a[i] - lo) >> s) + 1]++; \
+  for (int x = 0; x < 256; x++) { if (c[x + 1] > big) big = c[x + 1]; c[x + 1] += c[x]; e[x] = c[x]; } \
+  for (int64_t i = 0; i < n; i++) { T k = (T)(a[i] - lo); tmp[e[k >> s]++] = k; } \
+  T *u = sort_room((size_t)big * sizeof(T)); \
+  for (int x = 0; x < 256; x++) NAME(tmp + c[x], u, c[x + 1] - c[x], s, lo, a + c[x]); \
+  free(u); free(tmp); \
+}
+static void *sort_room(size_t n){ void *p = malloc(n ? n : 1); if (!p) { fputs("out of memory\n", stderr); exit(1); } return sprout_huge(p, n); }
+RADIX(uint32_t, radix32, 12, 100000)
+RADIX(uint64_t, radix64, 11, 50000)
 static void sort_nums(int64_t *a, int64_t n, char k){
   if (n < 48) {
     for (int64_t i = 1; i < n; i++) { int64_t v = a[i], j = i; uint64_t kv = sort_key(v, k); while (j > 0 && sort_key(a[j - 1], k) > kv) { a[j] = a[j - 1]; j--; } a[j] = v; }
@@ -2711,6 +2898,16 @@ static void sort_nums(int64_t *a, int64_t n, char k){
   }
   int64_t i = 1; while (i < n && sort_key(a[i - 1], k) <= sort_key(a[i], k)) i++;
   if (i == n) return;                               /* already sorted */
+  uint64_t lo = ~0ull, hi = 0; _Bool odd = n >> 32 != 0;
+  for (i = 0; i < n; i++) { uint64_t x = sort_key(a[i], k); lo = x < lo ? x : lo; hi = x > hi ? x : hi; if (k == 'f') odd |= a[i] == INT64_MIN || x == ~0ull; }
+  int bits = 64 - __builtin_clzll(hi - lo);
+  if (!odd && (k == 'f' || bits < 60 || n >= 50000)) {
+    uint64_t *u = (uint64_t *)a;                    /* an int less the smallest one is its key less the smallest key */
+    if (k == 'i') lo ^= 1ull << 63; else for (i = 0; i < n; i++) u[i] = sort_key(a[i], k);
+    if (bits <= 32) radix32_split(u, n, bits, lo); else radix64_split(u, n, bits, lo);
+    if (k != 'i') for (i = 0; i < n; i++) { uint64_t x = u[i]; u[i] = x >> 63 ? x ^ 1ull << 63 : ~x; }
+    return;
+  }
   int64_t (*c)[256] = calloc(8, sizeof *c), *tmp = malloc((size_t)n * 8), *from = a, *to = tmp; if (!c || !tmp) { fputs("out of memory\n", stderr); exit(1); }
   for (i = 0; i < n; i++) { uint64_t u = sort_key(a[i], k); for (int b = 0; b < 8; b++) c[b][u >> (b * 8) & 255]++; }
   uint64_t u0 = sort_key(a[0], k);

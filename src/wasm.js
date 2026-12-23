@@ -69,7 +69,7 @@
   const LOG_NEED = 36, BLOCK = 3;
   // G_NEW: where the heap ended when the innermost failure context that writes memory began (0 outside one).
   // A call only ever adds memory, so whatever lies past it is new: undoing needn't put it back.
-  const G_HEAP = 0, G_D = 1, G_LOG = 2, G_FAIL = 3, G_NEW = 4;
+  const G_HEAP = 0, G_D = 1, G_LOG = 2, G_FAIL = 3, G_NEW = 4, FIXED_GLOBALS = 5;   // then one for each loop that looks for a place in a list
 
   // A call in emitted code, before functions have their final numbers: `pack` leaves out those nobody calls.
   const callTo = (fi) => -1 - fi;
@@ -272,7 +272,7 @@
     const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'top', 'guard'];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
-    const env = { T, index, H, typeOf, sigOf, strs, outlined: [], outlinedBase: base + 2 * n + HELPERS.length };
+    const env = { T, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, outlinedBase: base + 2 * n + HELPERS.length };
     const helperTypes = {
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
       unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], top: [[], [I32]], guard: [[], []],
@@ -285,7 +285,7 @@
       ...env.outlined.map(o => o.type),
     ];
     const bodies = [...fbodies, ...env.outlined.map(o => o.bytes)];
-    const globals = [[I32, 1, 0x41, ...sleb(HEAP0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, ...sleb(LOG0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 0, 0x0b]];
+    const globals = [[I32, 1, 0x41, ...sleb(HEAP0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, ...sleb(LOG0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 0, 0x0b], ...Array(env.scans).fill([I32, 1, 0x41, ...sleb(V.SCAN_MIXED), 0x0b])];
     const pages = Math.ceil((HEAP0 + 65536) / 65536);
     // The module with these functions exported ([name, number]), and with them only what they call.
     const pack = (names) => {
@@ -1433,11 +1433,76 @@
       });
       bailIf(); op(0x41, 1); set(ctx.st);
     }
+    // At the start of a round: pass over rounds that would do nothing (see planSkip). If the next eight all would,
+    // back to `head`; otherwise on with the first that does something. `i` holds the counter.
+    function skipAhead({ read, not, limit }, i, value, head) {
+      const hd = nest && nest.arrays.get(read.obj.rec), data = newLocal(I32), room = newLocal(I64), x = newLocal(I64), go = {};
+      block([], go);
+      if (hd) { get(hd.data); set(data); get(hd.len); } else { const a = newLocal(I32); expr(read.obj); tee(a); op(0x28, 2, 8); set(data); get(a); op(0x28, 2, 0, 0xad); }
+      set(room);
+      get(i); op(0x42, 0, 0x53, 0x0d, 0); get(i); op(0x42, 7, 0x7c); get(room); op(0x59, 0x0d, 0);            // i < 0 or i + 7 >= len
+      get(i); op(0x42, limit.last ? 6 : 7, 0x7c); value(limit.e); op(0x59, 0x0d, 0);
+      get(data); get(i); op(0xa7, 0x6a, 0x29, 0, 0); if (not) op(0x42, ...sleb64('72340172838076673'), 0x85); tee(x); op(0x50, 0x04, EMPTY); labels.push(null);
+      get(i); op(0x42, 8, 0x7c); set(i); op(0x0c, ...uleb(depthTo(head))); end();
+      get(i); get(x); op(0x7a, 0x42, 3, 0x88, 0x7c); set(i);
+      end();
+    }
+    // A loop that looks for a place in a list, several places at a time (see planScan). Leaves the block `scanned`
+    // with the answer, or falls through to the loop as written when there are too few places left, or when the
+    // searches here keep stopping at the same place. Returns what to emit after that loop.
+    function scanAhead({ rec, up, read, at, op: cmp, by, flip, not, limits }) {
+      const N = V.SCAN, i = recSlot(rec).locals[0], type = T.tys(read.ty)[0], stride = arrStride(read.obj.ty), leaf = elemLeaves(read.obj.ty)[0].k, simd = !bopts.noSimd && hasSimd() && leaf !== 'bit';
+      const from = newLocal(I64), was = newLocal(I32), seen = newLocal(I32), data = newLocal(I32), room = newLocal(I64), addr = newLocal(I32), stops = newLocal(I32), rest = {}, again = {};
+      const past = FIXED_GLOBALS + env.scans++, note = (k) => { op(0x41, 2, 0x74); k(); op(0x72); gset(past); };   // where the last eight stopped (see SCAN_MIXED)
+      get(i); set(from); gget(past); op(0x41, ...sleb(0xffff), 0x71); tee(was); set(seen);
+      block([], rest);
+      get(was); op(0x41, 14, 0x76); get(was); op(0x41, 2, 0x74, 0x72, 0x41, ...sleb(0xffff), 0x71); get(was); op(0x46, 0x0d, ...uleb(depthTo(rest)));
+      const hd = nest && nest.arrays.get(read.obj.rec);
+      if (hd) { get(hd.data); set(data); get(hd.len); } else { const a = newLocal(I32); expr(read.obj); tee(a); op(0x28, 2, 8); set(data); get(a); op(0x28, 2, 0, 0xad); }
+      op(0x42, ...sleb64(N - 1), 0x7d); tee(room); op(0x42, 0); get(room); op(0x42, 0, 0x55, 0x1b); set(room);   // below 0: 0
+      const same = by && newLocal(type); if (by) { expr(by); set(same); }
+      const tops = limits.map(({ e, last }) => { const l = newLocal(I64); expr(e); op(0x42, ...sleb64(N - 1 - (last ? 1 : 0)), up ? 0x7d : 0x7c); set(l); return l; });   // ints stay within 2^53 here
+      const plus = (n) => { get(i); if (n) op(0x42, ...sleb64(n), 0x7c); }, base = up ? at : at - (N - 1);   // the lowest of the N places is i + base
+      const fits = (n) => { plus(base + n); get(room); op(0x54); for (const l of tops) { plus(n); get(l); op(up ? 0x53 : 0x55, 0x71); } };
+      const point = (n) => { get(data); plus(base + n); op(0xa7); if (stride > 1) op(0x41, ...sleb(stride), 0x6c); op(0x6a); set(addr); };
+      const CMP = { [I64]: { '<': 0x53, '<=': 0x57, '>': 0x55, '>=': 0x59, '==': 0x51, '!=': 0x52 }, [F64]: { '<': 0x63, '<=': 0x65, '>': 0x64, '>=': 0x66, '==': 0x61, '!=': 0x62 }, [I32]: { '==': 0x46, '!=': 0x47 } }[type];
+      const fails = (k) => {           // 1 if it stops at the k-th place
+        const el = () => loadLeaf(addr, stride * (up ? k : N - 1 - k), leaf);
+        if (cmp) { if (flip) { get(same); el(); } else { el(); get(same); } op(CMP[cmp]); } else el();
+        if (!not) op(0x45);
+      };
+      op(0x03, EMPTY); labels.push(again);
+      fits(0); op(0x45, 0x0d, ...uleb(depthTo(rest))); point(0);
+      for (let k = 0; k < N; k++) { fails(k); if (k) op(0x41, k, 0x74, 0x72); }
+      tee(stops); op(0x04, EMPTY); labels.push(null);
+      get(i); get(stops); op(0x68); tee(stops); op(0xad, up ? 0x7c : 0x7d); set(i); get(seen); note(() => get(stops)); op(0x0c, ...uleb(depthTo('scanned'))); end();
+      op(0x41, ...sleb(V.SCAN_MIXED)); set(seen); plus(up ? N : -N); set(i);
+      if (simd) {                      // a long search: 2 N places at a time, asking only whether it stops among them
+        const sd = (n, ...imm) => op(0xfd, ...uleb(n), ...imm), W = {}, far = up ? 0 : -N, wide = {};
+        const VC = type === F64 ? { '==': 71, '!=': 72, '<': 73, '>': 74, '<=': 75, '>=': 76 } : { '==': 214, '!=': 215, '<': 216, '>': 217, '<=': 218, '>=': 219 };
+        block([], W); op(0x03, EMPTY); labels.push(wide);
+        fits(up ? N : -N); op(0x45, 0x0d, ...uleb(depthTo(W))); point(far);
+        for (let k = 0; k < N; k++) {
+          const el = () => { get(addr); sd(0, 3, ...uleb(16 * k)); }, one = () => { get(same); sd(type === F64 ? 20 : 18); };
+          if (flip) { one(); el(); } else { el(); one(); }
+          sd(VC[cmp]); if (k) sd(not ? 80 : 78);
+        }
+        if (not) { sd(83); } else { sd(195); op(0x45); }     // any that holds (it mustn't), or one that doesn't
+        op(0x0d, ...uleb(depthTo(W))); plus(up ? 2 * N : -2 * N); set(i); op(0x0c, ...uleb(depthTo(wide))); end(); end();
+      }
+      op(0x0c, ...uleb(depthTo(again))); end(); end();
+      return () => {
+        const n = newLocal(I64); if (up) { get(i); get(from); } else { get(from); get(i); } op(0x7d); set(n);
+        get(was); op(0x41, ...sleb(V.SCAN_MIXED)); get(n); op(0x42, N, 0x54, 0x1b); note(() => { get(n); op(0xa7, 0x41, N - 1, 0x71); });
+      };
+    }
     function loopPart(s, ctx) {
       const outer = budget && loopNest === 0;
       loopNest++;
       try {
         if (s.kind === 'While') {
+          const scan = V.planScan(s); if (scan) block([], 'scanned');
+          const after = scan && scanAhead(scan);
           block([], 'brk'); op(0x03, EMPTY); labels.push('cont');
           live(s.invariants).forEach(guard);
           condFalse(s.cond, 'brk');
@@ -1447,7 +1512,8 @@
             tee(m); get(ctx.dec); op(0x5a); bailIf(); get(m); set(ctx.dec);
           }
           if (ctx.st !== undefined) stuckCheck(s, ctx);
-          loopCtx.push([jsDepth, memDepth]); stmts(s.body); loopCtx.pop(); backEdge(outer); op(0x0c, 0); end(); end(); return;
+          const skip = V.planSkip(s); if (skip) skipAhead(skip, recSlot(skip.rec).locals[0], (x) => expr(x), 'cont');
+          loopCtx.push([jsDepth, memDepth]); stmts(s.body); loopCtx.pop(); backEdge(outer); op(0x0c, 0); end(); end(); if (scan) { after(); end(); } return;
         }
         if (s.iter.kind === 'Range') {
           const { v, h } = ctx;
@@ -1455,6 +1521,7 @@
           block([], 'brk'); op(0x03, EMPTY); labels.push(again);
           get(v); get(h); op(0x59, 0x0d, 1);
           if (ctx.wide) wideRounds(s, ctx, outer, again);
+          const skip = !ctx.wide && V.planSkip(s); if (skip) skipAhead(skip, v, () => get(h), again);
           live(s.invariants).forEach(guard);
           block([], 'cont'); loopCtx.push([jsDepth, memDepth]); stmts(s.body); loopCtx.pop(); end();
           get(v); op(0x42, 1, 0x7c); set(v); backEdge(outer); op(0x0c, 0);

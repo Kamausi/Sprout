@@ -1,5 +1,6 @@
 // Sorting long lists of numbers: WebAssembly (which counts digits from 3000 numbers up) against
 // JavaScript's comparing sort, on numbers chosen to be awkward.
+// Then native code, which picks between several ways to sort (needs clang; NATIVE=0 leaves it out).
 //   node tests/sort.js [count] [seed]
 'use strict';
 const S = require('../src/load.js'); let seed = Number(process.argv[3] || 1), wrong = 0, big = 0; const count = Number(process.argv[2] || 120);
@@ -12,6 +13,50 @@ fn floats(xs: [float]) { sort(xs) }
 fn bad(xs: [int]) -> int <fails> { sort(xs); fail }
 fn part(xs: [int]) -> int { let n = bad(xs) or 5; n }
 fn nans(xs: [float], huge: float) <fails> { for i in 0..len(xs) { if i % 7 == 0 { xs[i] = huge - huge } }; sort(xs) }`;   // on Intel, that NaN is a negative one
+// Every kind of number in every size at which native code changes its way: a summary of the sorted list, where a wrong place shows.
+const SIZES = [2, 39, 40, 47, 48, 49, 300, 2999, 3000, 49999, 50000, 99999, 100000, 260000];
+const NATIVE = `fn next(s: int) -> int { (s * 48271) % 2147483647 }
+fn whole(kind: int, a: int, b: int) -> int {
+  if kind == 0 { a } else if kind == 1 { a % 5 - 2 } else if kind == 2 { a % 1000 - 500 } else if kind == 3 { a % 65536 } else if kind == 4 { wrap_add(wrap_mul(a, 4294967296 * 2 + 1), b * 8193) }
+  else if kind == 5 { if a % 1000 == 0 { a * b } else { a % 7 } } else if kind == 6 { a % 9 * 1099511627776 } else if kind == 7 { if a % 2 == 0 { 9223372036854775807 } else { -9223372036854775807 - 1 + a % 3 } } else { a % 4096 * 1048576 - 7 }
+}
+fn part(kind: int, a: int, b: int, huge: float) -> float {
+  let x = float(a) / 2147483647.0
+  if kind == 0 { x } else if kind == 1 { x - 0.5 } else if kind == 2 { float(a % 100000) - 50000.0 } else if kind == 3 { float(a % 3 - 1) * (0.0 - 1.0) } else if kind == 4 { if a % 50 == 0 { huge - huge } else { x * float(b) } }
+  else if kind == 5 { x * 1.0e-310 } else if kind == 6 { if a % 9 == 0 { huge } else if a % 9 == 1 { 0.0 - huge } else { x * float(b) - 9.0 } } else { float(a % 200) * 0.25 }
+}
+fn main() -> int <fails> {
+  let huge = 1.0e308 * 10.0
+  var s = SEED
+  for n in [${SIZES.join(', ')}] {
+    for kind in 0..9 {
+      var xs = array(n, 0)
+      for i in 0..n { let a = next(s); s = next(a); xs[i] = whole(kind, a, s) }
+      let first = xs[n / 2]; let u = xs[0]; sort(xs)
+      var h = 0
+      for i in 0..n { h = wrap_add(wrap_mul(h, 1000003), xs[i]) }
+      print(n, kind, h, xs[0], xs[n / 2], xs[n - 1])
+    }
+    for kind in 0..8 {
+      var xs = array(n, 0.0)
+      for i in 0..n { let a = next(s); s = next(a); xs[i] = part(kind, a, s, huge) }
+      sort(xs)
+      var h = 0; var down = 0
+      for i in 0..n { h = wrap_add(wrap_mul(h, 1000003), if xs[i] < 1.0e12 && xs[i] > -1.0e12 { int(xs[i] * 1000.0) } else { 77 }); if i > 0 && xs[i] < xs[i - 1] { down += 1 }; if 1.0 / xs[i] < 0.0 { h = wrap_add(h, i) } }
+      print(n, kind, h, down, xs[0], xs[n / 2], xs[n - 1])
+    }
+  }
+  0
+}
+print(main() or -1)`;
+async function native() {
+  const fs = require('fs'), os = require('os'), path = require('path'), src = NATIVE.replace('SEED', String(seed)), c = S.compile(src, {}), rep = c.errors.length ? { reason: c.errors[0].message } : S.nativeReport(c.ast);
+  if (!rep.ok) { console.log('no native program: ' + rep.reason); return 1; }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sort-')), exe = path.join(dir, 'p'); require('../src/native.js').buildNative(S, rep, exe);
+  const got = require('child_process').spawnSync(exe, { encoding: 'utf8' }), js = []; fs.rmSync(dir, { recursive: true }); await S.run(src, { wasm: false, out: (x) => js.push(x) });
+  const a = js.join('\n').trim().split('\n'), b = (got.stdout + got.stderr).trim().split('\n'), k = a.findIndex((x, i) => x !== b[i]);
+  if (k >= 0 || a.length < 200) console.log(`WRONG natively: ${a[k]}\n            but: ${b[k]}`); console.log(`sort, native: ${a.length - 1} lists, ${k >= 0 ? 'wrong' : '0 wrong'}`); return k >= 0 || a.length < 200 ? 1 : 0;
+}
 (async () => {
   const m = await S.load(SRC, { wasm: 'always' }), a = m.fns, b = (await S.load(SRC, { wasm: false })).fns;
   const say = (w, x) => { if (!wrong++) console.log('WRONG', w, x); };
@@ -23,5 +68,5 @@ fn nans(xs: [float], huge: float) <fails> { for i in 0..len(xs) { if i % 7 == 0 
     if (!fl) { const ys = xs.slice(); if (a.part(ys) !== 5 || ys.some((v, j) => v !== xs[j])) say('undone after a failure', [i, n]); }
   }
   for (const n of [70, 7000]) { const ys = Array.from({ length: n }, () => rnd(1000) / 4 - 9); a.nans(ys, Infinity); const k = ys.findIndex((v) => v !== v); if (k !== n - n / 7 || ys.slice(k).some((v) => v === v)) say('NaN goes last', [n, k]); }
-  console.log(`sort: ${count} lists, ${big} of them long, ${wrong} wrong`); process.exit(wrong ? 1 : 0);
+  console.log(`sort: ${count} lists, ${big} of them long, ${wrong} wrong`); const n = process.env.NATIVE === '0' ? 0 : await native(); process.exit(wrong || n ? 1 : 0);
 })();

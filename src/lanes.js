@@ -93,5 +93,82 @@
     const sets = []; walk(w.body, (x) => { if (x.kind === 'Assign' && x.target.kind === 'Ident' && x.target.rec === rec) sets.push(x); });
     const x = sets[0]; return sets.length === 1 && x.op === '+=' && x.value.kind === 'Num' && Number(x.value.value) === 1 && w.body.stmts.includes(x) ? x : null;
   }
-  Object.assign(V, { planLanes, laneBreaks, laneFreeStep, laneWalk: walk });
+  // ---- looking for a place in a list ----
+  // `while a[i] < p { i += 1 }`: where such a loop stops is often a coin toss, and a processor that guesses
+  // wrong loses about 20 cycles, more than the loop's own work. So test SCAN places at once, without a branch
+  // for each, and count how many hold before the first that doesn't. That reads places the loop as written
+  // may never reach, so it's only done while all of them are inside the list; the loop as written does the rest.
+  // The condition is one comparison of an element with something that stays the same, and any limits on the
+  // counter (`i < n &&`). None of it can fail for those places, change anything or overflow.
+  // When the searches keep stopping at the same place, close by, the processor guesses right and the loop as
+  // written is quicker: see SCAN_MIXED.
+  // Returns null, or { rec: what counts, up, read: the Index node, at: c in a[i + c], op, by: what the element is
+  // compared with (null: it's a bool itself), flip: the test is the other way round, not: it must not hold,
+  // limits: [{ e, last }]: the counter stays below e (above, when counting down), or may reach it (last) }.
+  const SCAN = 4;
+  function planScan(s) {
+    if ((s.invariants || []).some((c) => !c.proven) || (s.decreases || []).some((c) => !c.proven) || s.body.stmts.length !== 1) return null;
+    const a = s.body.stmts[0], k = (e) => e.ty && e.ty.k, one = (e) => e.kind === 'Num' && k(e) === 'int' && Number(e.value) === 1;
+    if (a.kind !== 'Assign' || !['+=', '-='].includes(a.op) || !one(a.value) || a.target.kind !== 'Ident') return null;
+    const rec = a.target.rec; if (!rec || !rec.type || rec.type.k !== 'int' || rec.global || rec.inout || rec.byRef) return null;
+    const NO = {}, up = a.op === '+=', KINDS = ['int', 'float', 'bool'], limits = [], me = (y) => y.kind === 'Ident' && y.rec === rec; let found = null;
+    const steady = (e) => KINDS.includes(k(e)) && (e.kind === 'Num' || e.kind === 'Bool' || (e.kind === 'Ident' && !!e.rec && e.rec !== rec && !!e.rec.type && e.rec.type.k === k(e)));
+    const list = (e) => e.kind === 'Ident' && !!e.rec && k(e) === 'arr';
+    const isLen = (e) => e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args.length === 1 && list(e.args[0]);
+    // the element, whatever it falls back to: that's only for places outside the list
+    const read = (e) => {
+      if (e.kind === 'Or') { if (e.l.kind !== 'Index' || !steady(e.r) || k(e.r) !== k(e) || k(e.l) !== k(e)) return null; e = e.l; }
+      if (e.kind !== 'Index' || !list(e.obj) || !KINDS.includes(e.obj.ty.of && e.obj.ty.of.k) || e.obj.ty.of.k !== k(e)) return null;
+      const x = e.idx, near = (y) => y.kind === 'Num' && k(y) === 'int' && Number(y.value) <= 1000;
+      if (me(x)) return { read: e, at: 0 };
+      if (x.kind !== 'Bin') return null;
+      if (x.op === '+' && me(x.l) && near(x.r)) return { read: e, at: Number(x.r.value) };
+      if (x.op === '+' && me(x.r) && near(x.l)) return { read: e, at: Number(x.l.value) };
+      return x.op === '-' && me(x.l) && near(x.r) ? { read: e, at: -Number(x.r.value) } : null;
+    };
+    const TURN = { '<': '>', '>': '<', '<=': '>=', '>=': '<=' };
+    const test = (e) => {
+      if (k(e) !== 'bool') throw NO;
+      if (e.kind === 'Bin' && e.op === '&&') { test(e.l); test(e.r); return; }
+      if (e.kind === 'Bin' && TURN[e.op] && k(e.l) === 'int' && k(e.r) === 'int' && (me(e.l) || me(e.r))) {
+        const x = me(e.l) ? e.r : e.l, o = me(e.l) ? e.op : TURN[e.op]; if (me(x) || !(steady(x) || isLen(x)) || o[0] !== (up ? '<' : '>')) throw NO;
+        limits.push({ e: x, last: o.length === 2 }); return;
+      }
+      if (found) throw NO;
+      let not = false; while (e.kind === 'Unary' && e.op === '!') { not = !not; e = e.e; }
+      const alone = k(e) === 'bool' && read(e); if (alone) { found = { ...alone, op: null, by: null, flip: false, not }; return; }
+      if (e.kind !== 'Bin' || !['<', '<=', '>', '>=', '==', '!='].includes(e.op) || k(e.l) !== k(e.r) || (k(e.l) === 'bool' && TURN[e.op])) throw NO;
+      const l = read(e.l), r = read(e.r); if (!l === !r) throw NO;
+      const by = l ? e.r : e.l; if (!steady(by)) throw NO;
+      found = { ...(l || r), op: e.op, by, flip: !l, not };
+    };
+    try { test(s.cond); } catch (e) { if (e !== NO) throw e; return null; }
+    return found && limits.length <= 3 ? { rec, up, ...found, limits } : null;
+  }
+  // A backend keeps where the last eight searches stopped, two bits each, in 16 bits. All the same (turning the
+  // bits round by two changes nothing): the loop as written runs. A search that goes further than SCAN places
+  // leaves this in their place, in which no two that follow each other are the same.
+  const SCAN_MIXED = 0x1b1b;
+  // ---- passing over what's switched off ----
+  // `for i in a..b { if on[i] { ...something big... } }`, or the same with a while that counts up by 1: where
+  // `on` is a list of bools, eight of them are one 8-byte number, so one test passes over eight rounds that would
+  // do nothing. Only when what's inside has a loop or a call in it: LLVM does the simple ones better its own way.
+  // Returns null, or { rec: what counts, read: the Index node, not, limit: { e, last } } (see planScan).
+  function planSkip(s) {
+    if ((s.invariants || []).some((c) => !c.proven) || (s.decreases || []).some((c) => !c.proven) || s.byRef) return null;
+    const k = (e) => e.ty && e.ty.k, st = s.body.stmts; let rec, limit;
+    if (s.kind === 'For') { if (s.iter.kind !== 'Range' || st.length !== 1) return null; rec = s.rec; limit = { e: s.iter.hi, last: false }; }
+    else {
+      const a = st[1], c = s.cond; if (st.length !== 2 || a.kind !== 'Assign' || a.op !== '+=' || a.target.kind !== 'Ident' || a.value.kind !== 'Num' || k(a.value) !== 'int' || Number(a.value.value) !== 1) return null;
+      rec = a.target.rec; if (!rec || !rec.type || rec.type.k !== 'int' || rec.global || rec.inout || rec.byRef) return null;
+      if (c.kind !== 'Bin' || !['<', '<='].includes(c.op) || c.l.kind !== 'Ident' || c.l.rec !== rec || k(c.r) !== 'int' || !(c.r.kind === 'Num' || (c.r.kind === 'Ident' && c.r.rec && c.r.rec !== rec))) return null;
+      limit = { e: c.r, last: c.op === '<=' };
+    }
+    const f = st[0].kind === 'ExprStmt' ? st[0].expr : st[0]; if (f.kind !== 'If' || f.bind || f.else) return null;
+    let e = f.cond, not = false; while (e.kind === 'Unary' && e.op === '!') { not = !not; e = e.e; }
+    if (e.kind !== 'Index' || e.obj.kind !== 'Ident' || !e.obj.rec || k(e.obj) !== 'arr' || k(e) !== 'bool' || e.idx.kind !== 'Ident' || e.idx.rec !== rec) return null;
+    let big = false; walk(f.then, (n) => { if (n.kind === 'For' || n.kind === 'While' || n.kind === 'Call') big = true; });
+    return big ? { rec, read: e, not, limit } : null;
+  }
+  Object.assign(V, { planSkip, planLanes, laneBreaks, laneFreeStep, laneWalk: walk, planScan, SCAN, SCAN_MIXED });
 })(globalThis.Sprout = globalThis.Sprout || {});
