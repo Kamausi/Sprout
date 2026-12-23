@@ -3,12 +3,14 @@
 // output must match tests/expected; every file in examples/verify must prove (or fail to prove)
 // exactly as tests/expected says; with clang installed, native builds must match too.
 //   node tests/run.js            check everything
+//   node tests/run.js 0 4        check the first of four parts (so four of them at once are quicker)
 //   node tests/run.js --update   rewrite tests/expected from the current build
 // The standard library (std/*.sp) must prove completely: its proven checks are dropped.
 const fs = require('fs'), path = require('path'), cp = require('child_process');
 const S = require('../src/load.js');
 const root = path.join(__dirname, '..'), exp = path.join(__dirname, 'expected');
-const update = process.argv.includes('--update');
+const update = process.argv.includes('--update'), nums = process.argv.slice(2).filter((x) => /^\d+$/.test(x)).map(Number), [part, parts] = nums.length === 2 ? nums : [0, 1];
+let turn = 0; const mine = () => turn++ % parts === part;      // is this check in the part asked for?
 const norm = (s) => s.replace(/\d+(\.\d+)? ms/g, 'N ms');   // timings differ run to run
 const sample = () => Object.fromEntries(Object.entries(S.SAMPLE_FILES || {}).map(([k, v]) => [k, Uint8Array.from(Buffer.from(v, 'base64'))]));
 const hasClang = cp.spawnSync('clang', ['--version']).status === 0;
@@ -33,6 +35,7 @@ function native(code) {
 (async () => {
   const dir = path.join(root, 'examples');
   for (const f of fs.readdirSync(dir).filter((f) => f.endsWith('.sp')).sort()) {
+    if (!mine()) continue;
     const code = fs.readFileSync(path.join(dir, f), 'utf8');
     const runWith = async (o) => {
       const lines = [];
@@ -55,6 +58,7 @@ function native(code) {
   }
   const vdir = path.join(dir, 'verify');
   for (const f of fs.readdirSync(vdir).filter((f) => f.endsWith('.sp')).sort()) {
+    if (!mine()) continue;
     const code = fs.readFileSync(path.join(vdir, f), 'utf8');
     const c = S.compile(code, { official: true });
     const v = S.verifyAll(c.ast, code, f);
@@ -63,6 +67,7 @@ function native(code) {
   // the standard library skips its own runtime checks, so every std module must prove completely
   const sdir = path.join(root, 'std');
   for (const f of fs.readdirSync(sdir).filter((f) => f.endsWith('.sp')).sort()) {
+    if (!mine()) continue;
     const code = fs.readFileSync(path.join(sdir, f), 'utf8');
     const c = S.compile(code, { official: true });
     const v = S.verifyAll(c.ast, code, f);
@@ -72,13 +77,13 @@ function native(code) {
     else { fail++; console.log(`FAIL std/${f}: ${unproven} unproven, ${skipped} not verifiable, ${v.gen.fns.length - v.ending} not proven to terminate\n` + v.lines.map((l) => l.text).join('\n')); }
   }
   // the web example must compile to WebAssembly whole: a function left out would only show in a browser
-  {
+  if (mine()) {
     const w = S.webModule(fs.readFileSync(path.join(root, 'examples/web/town.sp'), 'utf8'), { name: 'town.sp' });
     if (!w.errors.length && !w.skipped.length) pass++;
     else { fail++; console.log('FAIL web/town.sp: ' + (w.errors[0] || w.skipped[0].name + ': ' + w.skipped[0].reason)); }
   }
   // ---- which type a name means (src/names.js)
-  {
+  if (mine()) {
     const modules = {
       plane: 'struct Point { x: int, y: int }\nstruct Only { n: int }\nenum Side { Left, Right(by: int) }\nfn at(x: int) -> Point { Point { x: x, y: 0 } }\nfn Only(n: int) -> int { n * 2 }\nfn size(s: Side) -> int { match s { Left => 1, Right(n) => n } }\nfn twice(T: type, v: T) -> [T] { [v, v] }',
       globe: 'struct Point { lat: float }\nstruct Side { deg: int }\nfn here() -> Point { Point { lat: 1.5 } }', mid: 'import plane\nfn at() -> plane.Point { plane.at(1) }',
@@ -118,7 +123,7 @@ function native(code) {
     if (!S.lint(uses.ast).some((w) => /imported/.test(w.message))) pass++; else { fail++; console.log('FAIL names: naming a type is using its module'); }
   }
   // ---- the command line: the same program run and built must print the same; bad input exits non-zero
-  {
+  if (mine()) {
     const cp = require('child_process'), os = require('os'), d = fs.mkdtempSync(path.join(os.tmpdir(), 'sprout-cli-'));
     const bin = path.join(__dirname, '..', 'bin', 'sprout');
     const cli = (...a) => { const r = cp.spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8', cwd: d, env: { ...process.env, SPROUT_CACHE: path.join(d, 'cache') } }); return { code: r.status, out: r.stdout, err: r.stderr }; };

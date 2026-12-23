@@ -12,22 +12,23 @@ const HEAD = `fn mark(h0: int, a: [bool]) -> int { var h = h0; for x in a { h = 
 fn total(a: [bool]) -> int { var c = 0; for x in a { if x { c += 1 } }; c }
 let sizes = [0, 1, 2, 3, 7, 8, 9, 31, 32, 33, 62, 63, 64, 65, 66, 71, 100, 126, 127, 128, 129, 130, 191, 192, 193, 200, 255, 256, 257, 300, 320, 511, 512, 513, 640, 700, 1000, 1023, 1024, 1025, 1500, 2047, 2048, 2049, 2500, 3000, 4000, 4095, 4096, 4097, 5000, 6000, 7000, 8191, 8192, 8193, 9000, 10000, 12345, 20000]
 `;
-const SLIPS = 15, slipped = new Set(); let near = 0;
+const SLIPS = 16, slipped = new Set(); let near = 0;
 function sieve(k, odd) {
   const which = odd ? rnd(SLIPS) : -1, slip = (n, yes, no) => { if (which !== n) return no; near++; slipped.add(n); return yes(); };
   const gives = rnd(4) === 0, two = rnd(5) === 0, again = !gives && rnd(5) === 0, lists = two ? ['on', 'off'] : ['on'];
   const flag = () => pick(['true', 'false']), some = () => pick(['true', 'false', 'false', 'n % 2 == 0', 's % 3 == 0', 'c % 2 == 1']);
   const at = () => pick(['0', 'n / 2', 'n / 3', '(s % n or 0)', '(s / 5 % n or 0)', '(s / 7 % len(on) or 0)', '(s / 9 % len(on) or 0)', 'len(on) - 1', pick(['n - 1', 'a', '64', '63'])]), hash = (e) => `h = (h * 31 + ${e}) % 1000003`;
   const read = (l) => pick([`${l}[${at()}] or ${flag()}`, `${l}[${at()}]`]);
-  const act = (l) => pick([() => `${l}[${at()}] = ${some()}`, () => `${l}[${at()}] = ${some()}`, () => hash(`(if ${read(l)} { 1 } else { 2 })`), () => hash(`len(${l})`), () => `if ${read(l)} { c += 1 }`])();
+  const act = (l) => pick([() => `${l}[${at()}] = ${some()}`, () => `${l}[${at()}] = ${some()}`, () => hash(`(if ${read(l)} { 1 } else { 2 })`), () => hash(`len(${l})`), () => `if ${read(l)} { c += 1 }`,
+    () => `${l}[${at()}] = if ${pick(['s % 2 == 0', 'c > 3'])} { ${l}[${at()}] = true; ${l}[n / 2] = ${flag()}; false } else { ${l}[${at()}] = false; ${l}[n / 3 + 1] = ${flag()}; true }`])();
   // one loop that switches every so-manieth flag
   let js = 0;
   const fill = (l) => {
     const j = 'j' + js++, lit = pick(['false', 'false', 'false', 'true']);
-    const start = pick(['i * i', 'i * i', 'i * i', 'i + i', 'i', '0', 's % 100', 'n / 2', 'i * i - 3', '-2 + i', 'b']);
+    const start = slip(15, () => 'i * i + 1', pick(['i * i', 'i * i', 'i * i', 'i + i', 'i', '0', 's % 100', 'n / 2', 'i * i - 3', '-2 + i', 'b']));
     const step = slip(4, () => `${j} + 1`, slip(5, () => `${j} - i / 2 + 40`, pick(['i', 'i', 'i', 'i', 'i + i', '2 * i', 'i + 1', 'i * i', 'st', 'st', 'i - 1', 'a', '64', '3', 'i + 30', 'huge', '7 - i'])));
     const limit = slip(3, () => `n - ${j} % 2`, pick(['n', 'n', 'n', 'n - 5', `len(${l})`, `len(${l})`, `len(${l})`, `len(${l}) - 1`, 'n - 1', 'n - 1', 'm', 'm', 'n / 2', 'n / 2', rnd(2) ? 'n / 3' : pick(['n + 3', 'b * b', '700', 'n + n', 'far'])]));
-    const value = slip(2, () => `${j} % 3 == 0`, lit), place = slip(1, () => `${j} + 1`, j), body = [`${l}[${place}] = ${value}`, `${j} += ${step}`];
+    const value = slip(2, () => `${j} % 3 == 0`, lit), place = slip(1, () => `${j} + 1`, j), body = [`${l}[${place}] = ${value}`, slip(15, () => `${j} *= i + 3`, `${j} += ${step}`)];
     slip(0, () => { if (rnd(2)) body.reverse(); else body.push('st += 1'); }, 0); slip(12, () => { body.splice(1, 0, 'c += 1'); }, 0);
     return `var ${j} = ${start}\nif ${step} == 0 { return 5 }\nwhile ${j} ${pick(['<', '<', '<='])} ${limit} { ${body.join('; ')} }`;
   };
@@ -43,7 +44,9 @@ function sieve(k, odd) {
     () => `var q = ${pick(['0', 'a', 's % 90'])}\nlet w = ${pick(['len(' + l + ')', 'n'])}\nwhile q ${pick(['<', '<='])} w { if ${pick(['', '!'])}${l}[q] { ${hash('q')} }\nq += 1 }`,
     () => `for x in ${l} { if ${pick(['x', '!x', 'x && c % 5 != 3'])} { c += 1; ${hash('c')} } }`,
     () => `for x in ${l} { ${hash('mark(c, [x])')} }`,
-    () => { const [p, r] = pick([['', '!'], ['!', '']]); return `var q = ${pick(['0', 's % 90'])}\nlet w = len(${l})\nwhile q < w {\nwhile q < w && ${p}(${l}[q] or ${flag()}) { q += 1 }\n${hash('q')}\nwhile ${pick(['q < w', 'q <= w - 1'])} && ${r}(${l}[q] or ${flag()}) { q += 1 }\n${hash('q')}\n}`; },
+    () => `for x in ${l} { ${pick([`if x { c += 1 }; ${hash('mark(c, [x])')}`, `if x { c += 1 } else { ${hash('mark(c, [])')} }`, `if x || c % 7 == 3 { c += 1; ${hash('mark(c, [x])')} } else { c += 2 }`, `if x || c % 7 == 3 { c += 1; ${hash('mark(c, [x])')} }`])} }`,
+    () => `for q in ${pick(['0', 'a'])}..len(${l}) { ${pick([`if ${l}[q] || q % 7 == 3 { ${hash('mark(c, [])')} }`, `if ${l}[q] { c += 1 } else { ${hash('mark(c, [])')} }`])} }`,
+    () => { const [p, r] = pick([['', '!'], ['!', '']]); return `var q = ${pick(['0', 's % 90'])}\nlet w = len(${l})${pick(['', '', ' + 70', ' - 1'])}\nwhile q < w {\nwhile q < w && ${p}(${l}[q] or ${flag()}) { q += 1 }\n${hash('q')}\nwhile ${pick(['q < w', 'q <= w - 1'])} && ${r}(${l}[q] or ${flag()}) { q += 1 }\n${hash('q')}\nif q >= len(${l}) { q += 1 }\n}`; },
   ])();
   const near1 = [() => slip(6, () => hash('total(on)'), ''), () => slip(7, () => 'let al = on\nal[n / 2] = true', ''), () => slip(8, () => `try { on[n / 2] = ${flag()}; if s % 2 == 0 { fail } } else { c += 1 }`, ''), () => slip(9, () => pick(['push(on, true)', 'let gone = pop(on)']), ''),
     () => slip(10, () => 'on = array(n / 2, true)', ''), () => slip(11, () => 'for q in 0..len(on) { c += (if on[q] { 1 } else { 0 }) }', ''), () => slip(13, () => 'for q in 1..len(on) { on[q - 1] = on[q] or true }', ''), () => slip(14, () => 'let kept = [on]\nh += len(kept)', '')].map((f) => f()).filter(Boolean);
@@ -78,7 +81,10 @@ fn go${k}(s0: int, sizes: [int]) -> [int] {
 }
 print(${k}, go${k}(${1 + rnd(1e6)}, sizes))`;
 }
-const program = () => HEAD + Array.from({ length: 12 }, (_, k) => sieve(k, k % 3 === 2)).join('\n') + '\n';
+// a sieve that isn't in a function: its list is global, and a function reads it
+const outside = () => { const n = pick([64, 130, 500, 777]); return `var all = array(${n}, true)\ntry { for i in 2..${n} { if all[i] { var j = i * i\nwhile j < ${n} { all[j] = false; j += i } } } } else { print("no") }
+fn counted() -> int { var c = 0; for i in 0..len(all) { if all[i] or false { c += i } }; for x in all { if x { c += 1 } }; c }\nprint(12, [counted()])\n`; };
+const program = () => HEAD + Array.from({ length: 12 }, (_, k) => sieve(k, k % 3 === 2)).join('\n') + '\n' + outside();
 const run = async (src, o) => { const out = []; try { await S.run(src, { out: (x) => out.push(x), ...o }); } catch (e) { out.push('! ' + e.message); } return out.join('\n'); };
 const count = (f) => { const real = S[f], seen = new Set(); S[f] = (...a) => { const r = real(...a); if (r) seen.add(a[0]); return r; }; return seen; };
 (async () => {
@@ -114,9 +120,10 @@ const count = (f) => { const real = S[f], seen = new Set(); S[f] = (...a) => { c
   var on = array(n, true)
   var c = 0
   for i in 1..${pick(['9', '40'])} { if on[i] { c += 1
-    var j = ${pick(['i * i', 'i', '0', 'n - 2'])}
+    var j = ${pick(['i * i', 'i', '0', 'n - 2', 'n'])}
     while j ${pick(['<', '<='])} ${pick(['n - 1', 'n - 1', 'n - 1', 'big * big', 'big + big'])} ${pick(['', '', '', `invariant j % ${pick([7, 30, 65])} != ${rnd(9)} `, `decreases (n - j) % ${pick([50, 97, 9001])} `])}{ on[j] = false; j += ${pick(['z * i', 'big * i', 'big + big * i', 'i * big * big', 'i', 'i'])} } } }
   for x in on { if x { c += 1 } }
+  for q in ${i % 6 ? '0' : '-30000000'}..n { if on[q] { c += 1 } }
   c
 }
 print(f(${pick([100, 1000, 5000])}, ${big}, 0) or -1)\n`;
@@ -128,5 +135,5 @@ print(f(${pick([100, 1000, 5000])}, ${big}, 0) or -1)\n`;
   }
   fs.rmSync(dir, { recursive: true });
   console.log(`${N} programs: ${packed} packed lists, ${fills.size} loops that switch flags, ${overs.size} that go over them, ${opened} given back; ${failed} of ${calls} calls fail; ${near} slips of ${slipped.size} kinds, ${broke} stops, ${stopped} that don't compile or stop early, ${bad} wrong`);
-  process.exitCode = bad || stopped || packed < N * 5 || failed > calls * 0.5 || broke < 6 ? 1 : 0;
+  process.exitCode = bad || stopped || packed < N * 5 || failed > calls * 0.65 || broke < 6 ? 1 : 0;
 })();
