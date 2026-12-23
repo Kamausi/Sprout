@@ -127,6 +127,7 @@ node -e "require('./src/load.js').run(require('fs').readFileSync('examples/06.sp
 bin/sprout run examples/00.sp
 bin/sprout build examples/00.sp -o hello                   # a native executable (needs clang)
 bin/sprout build examples/00.sp -o hello --portable        # one that runs on other computers too
+bin/sprout build examples/00.sp --js -o hello.js           # one JavaScript file for Node or a page, no compiler inside
 bin/sprout verify examples/verify/arrays.sp
 bin/sprout verify benchmarks/bugs/overflow.sp --all   # check every function, contracts or not
 ```

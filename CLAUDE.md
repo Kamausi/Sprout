@@ -29,6 +29,7 @@ One source file goes lexer → parser → names → checker, then to a backend. 
 | `src/small.js` | Loops over small lists, kept in registers (`planSmall`): guesses how long the lists are, plays one round of the loop through while compiling, and pairs the arithmetic up two by two. Shared by `llvm.js` and `wasm.js`, which check the guess before they use it |
 | `src/ranges.js` | How small and how large each whole number can get, from everything the program ever puts in it. `wasm.js` and `llvm.js` leave out overflow checks that can't fire and pick the cheapest way to divide (`divide` in both). A range has to hold at every moment: a new way to give a variable a value needs a line in `visit` |
 | `src/fastloops.js` | Which array indexes can be checked once before a loop, so a copy of it runs unchecked; shared by `llvm.js` and `wasm.js` |
+| `src/script.js` | `sprout build --js`: a program as one JavaScript file for Node or a page. `outside` (printing and files in Node, also for `sprout run`) is copied as text into it, so it can use nothing from outside itself. Node only, like `native.js` |
 | `src/native.js` | Runs clang; caches the compiled runtime in `~/.cache/sprout` |
 | `src/verify.js`, `src/smt.js` | The prover and its solver |
 | `src/floatfacts.js` | What the prover knows about floats. Every fact must be true of every float: a false one lets it prove anything |

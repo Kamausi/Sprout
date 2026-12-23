@@ -148,6 +148,14 @@ function native(code) {
     r = cli('check', 'endless.sp'); expect('endless comptime stops', r.code === 1 && /more than 50 million steps/.test(r.err), r);
     r = cli('run', 'gone.sp'); expect('missing file', r.code === 1 && /can't read/.test(r.err), r);
     r = cli('nonsense'); expect('unknown command', r.code === 1, r);
+    // one JavaScript file, in Node and as a page would run it; what's printed arrives whole and before the message of what stopped it
+    fs.writeFileSync(path.join(d, 'many.sp'), 'fn at(i: int) -> int requires i < 50000 { i * 3 }\nfor i in 0..60000 { print("line", at(i)) }\n');
+    const node = (f) => { const x = cp.spawnSync(process.execPath, [f], { encoding: 'utf8', cwd: d }); return { code: x.status, out: x.stdout, err: x.stderr }; }, lines = Array.from({ length: 50000 }, (_, i) => `line ${i * 3}\n`).join('');
+    r = cli('build', 'main.sp', '--js'); expect('build --js', r.code === 0 && node('main.js').out === '42\nhi false\n', [r, node('main.js')]);
+    { const said = []; await new Promise((ok) => { require('vm').runInNewContext(fs.readFileSync(path.join(d, 'main.js'), 'utf8'), { console: { log: (s) => { said.push(s); if (said.length === 2) ok(); } }, atob, TextEncoder, TextDecoder }); setTimeout(ok, 5000).unref(); }); expect('build --js in a page', said.join() === '42,hi false', said); }
+    r = cli('build', 'many.sp', '--js', '-o', 'lines.js'); for (const x of [cli('run', 'many.sp'), cli('run', 'many.sp', '--js'), node('lines.js')]) expect('many lines, then a stop', x.code === 3 && x.out === lines && /^contract broken: requires i < 50000/.test(x.err), { code: x.code, length: x.out.length, err: x.err });
+    fs.writeFileSync(path.join(d, 'paged.sp'), 'import page\nwhile page.next() { page.put("p", "hi") }\n');
+    r = cli('build', 'paged.sp', '--js'); expect('build --js of a page', r.code === 1 && /--page/.test(r.err), r);
     if (cp.spawnSync('clang', ['--version']).status === 0) for (const k of ['first build', 'cached build', 'portable build']) {
       r = cli('build', 'main.sp', '-o', 'prog', ...(k === 'portable build' ? ['--portable'] : [])); const x = cp.spawnSync(path.join(d, 'prog'), { encoding: 'utf8', cwd: d });
       expect(k, r.code === 0 && x.stdout === '42\nhi false\n', { r, out: x.stdout });

@@ -1,6 +1,7 @@
 // A Sprout program on one backend: js (no WebAssembly), mixed (typed code as WebAssembly), or native (LLVM + clang).
 //   node benchmarks/sprout_run.js file.sp js            runs it (or mixed)
-//   node benchmarks/sprout_run.js file.sp js out.js     writes it as one JavaScript file with no compiler in it: run.py times `node out.js`
+//   node benchmarks/sprout_run.js file.sp js out.js     writes it as one JavaScript file with no compiler in it, as `sprout build --js` does (that's
+//                                                       mixed): run.py times `node out.js`
 //   node benchmarks/sprout_run.js file.sp native        builds it, and prints where the executable is
 const fs = require('fs');
 const S = require('../src/load.js');
@@ -19,9 +20,9 @@ const code = fs.readFileSync(file, 'utf8');
   }
   const o = { official: true, wasm: mode !== 'js' };
   if (to) {
-    const t0 = process.hrtime.bigint(), c = wrong(S.compile(code, o)), js = S.shrink(c.js, (c.wasm && c.wasm.imports) || []);
+    const t0 = process.hrtime.bigint(), c = wrong(require('../src/script.js').script(S, code, { ...o, name: require('path').basename(file) }));
     console.error(`compile: ${(Number(process.hrtime.bigint() - t0) / 1e6).toFixed(1)} ms`);
-    fs.writeFileSync(to, `const h = Object.create(null); for (const k of Object.getOwnPropertyNames(Math)) if (typeof Math[k] === 'function') h[k] = Math[k];\n(function ($out, $host, $fs) {${js}\n})((s) => console.log(s), h, null);\n`);
+    fs.writeFileSync(to, c.text);
     return;
   }
   try { wrong(await S.run(code, o)); }
