@@ -1,8 +1,8 @@
 # Handoff
 
-Written 22 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
+Written 23 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 250 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 254 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -12,13 +12,13 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 | Program | Native | C | WebAssembly | Hand-written JavaScript |
 |---|---:|---:|---:|---:|
-| fib | 7 | 8 | 31 | 46 |
-| sieve | 124 | 123 | 191 | 198 |
-| mandelbrot | 51 | 151 | 123 | 191 |
-| nbody | 137 | 135 | 138 | 214 |
-| quicksort | 346 | 290 | 441 | 674 |
-| sort | 95 | 490 | 380 | 2298 |
-| words | 129 | 146 | 251 | 242 |
+| fib | 6 | 6 | 30 | 43 |
+| sieve | 100 | 113 | 152 | 180 |
+| mandelbrot | 46 | 124 | 115 | 167 |
+| nbody | 100 | 123 | 113 | 190 |
+| quicksort | 238 | 260 | 319 | 613 |
+| sort | 52 | 423 | 130 | 1691 |
+| words | 72 | 117 | 205 | 194 |
 
 ## Done most recently
 
