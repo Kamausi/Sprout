@@ -4,7 +4,7 @@
 // Then LONG: for each of those places, a text of 200,000 letters made one letter at a time. Native code must do that in about the time
 // and memory it takes to write them down once, not copy the whole text for every letter.
 //   node tests/grow_fuzz.js [programs] [seed]        NATIVE=0 leaves native code out (and so LONG); VALGRIND=1 also checks its memory;
-//   SPROUT=folder tests the compiler in another folder; ONLY=long only does LONG
+//   SPROUT=folder tests the compiler in another folder; ONLY=long only does LONG, and no programs only CASES and LONG
 const path = require('path'), fs = require('fs'), os = require('os'), { spawnSync } = require('child_process');
 const dir = process.env.SPROUT ? path.resolve(process.env.SPROUT) : path.join(__dirname, '..'), S = require(path.join(dir, 'src/load.js')), { buildNative } = require(path.join(dir, 'src/native.js'));
 const N = process.env.ONLY === 'long' ? 0 : +(process.argv[2] || 60); let seed = +(process.argv[3] || 1);
@@ -89,6 +89,49 @@ function program() {
   return src.join('\n');
 }
 
+// What went wrong once, or would if one of the rules were left out: name -> [outside the function, what's in it]. Each gives a text.
+const LONGISH = '"a text that is long enough to grow, "';
+const CASES = {
+  'two halves that meet are one character': ['', `var s = ${LONGISH}; s += str(n); s += "\\u{D83D}"; s += "\\u{DE00}"; let h = "\\u{DE00}" + str(n); s += "\\u{D83D}"; s += h; let t = ${LONGISH} + str(n) + "😀😀" + str(n); str(len(s)) + " " + str(s == t) + s`],
+  'a few pieces at once, the first and last of them halves': ['', `var s = ${LONGISH}; s += "\\u{D83D}"; let h = "\\u{DE00}"; let k = "\\u{D83D}"; for i in 0..n { s = s + h + str(i) + "," + k }; s += h; str(len(s)) + " " + str(s == ${LONGISH} + "😀0,😀1,😀2,😀") + s`],
+  'shorter again, and then longer with other letters': ['', `let xs = [repeat("é", 1500)]; var r = ""
+    try { xs[0] += repeat("é", 20) } else { }
+    try { xs[0] += repeat("ab", 450); if (slice(xs[0], 2290, 2293) or "-") == "aba" { fail } } else { r += "!" }
+    try { xs[0] += repeat("é123456789", 90) } else { }
+    r + (slice(xs[0] or "", 2290, 2293) or "-") + str(len(xs[0] or ""))`],
+  'the inner try fails first, then the outer one': ['', `let xs = [${LONGISH}]; try { xs[0] += str(n) } else { }; try { try { xs[0] += "in"; fail } else { }; xs[0] += "out"; fail } else { }; xs[0] or ""`],
+  'a failure after growing in a function that is called': ['fn into(xs: [str], n: int) <fails> { xs[0] += str(n); if n > 2 { fail }; xs[0] += "." }', `let xs = [${LONGISH}]; try { xs[0] += str(n) } else { }; try { into(xs, 1); into(xs, 2); into(xs, n) } else { }; try { into(xs, 1) } else { }; xs[0] or ""`],
+  'in a struct in an arena, which counts nothing': ['', `var a = ${LONGISH}; a += str(n); a += "!"; var out = ""; arena { var p = P { s: a, n: 1, t: "" }; p.s += "x"; p.s += str(n); p.s = p.s + a + "y"; out = p.s + "|" + a }; a + "|" + out`],
+  'in two structs in an arena that count it once': ['', `var a = ${LONGISH}; a += str(n); var out = ""; arena { var p = P { s: a, n: 1, t: "" }; a = ""; var q = p; p.s += "x"; p.s += str(n); q.s = q.s + "y" + n; let r = q; q.s += "z"; out = p.s + "|" + q.s + "|" + r.s }; a + "|" + out`],
+  'a key looked for before it grows': ['', `let m: map[int] = dict(); m[${LONGISH} + "3!?"] = 1; m[${LONGISH} + "3!?3"] = 1; var s = ${LONGISH}; s += str(n); s += "!"; let x = has(m, s); s += "?"; let y = has(m, s); s += str(n); str(x) + str(y) + str(has(m, s))`],
+  // (a list written out keeps a reference of its own until the function ends, a try one to each variable that's changed in it, and a map one to its keys)
+  'a list from split goes away meanwhile': ['fn swap(n: int) -> str <fails> { var xs = split("a text that is long enough to grow; b", ";"); var i = 0; xs[i] += { i += 1; xs = split("x;y", ";"); str(n) }; xs[i] }', 'swap(n) or "failed"'],
+  'a map in a list goes away meanwhile': ['fn none30() -> map[str] { let m: map[str] = dict(); m }', `let ms = [none30()]; var r = ""; try { ms[0]["k"] = ${LONGISH} } else { }; try { ms[0]["k"] += { ms[0] = none30(); str(n) } } else { r = "failed " }; r + str(len(ms[0] or none30()))`],
+  'a global map goes away meanwhile': ['var gm: map[str] = dict()', `gm = dict(); gm["k"] = ${LONGISH}; try { gm["k"] += { gm = dict(); str(n) } } else { }; str(len(gm))`],
+  'a global key goes away meanwhile': ['var gk = ""\nlet gn: map[str] = dict()', `gn["a key that is long enough 3"] = ${LONGISH}; gk = "a key that is long enough " + str(n); try { gn[gk] += { gk = "another key, just as long " + str(n); str(n) } } else { }; var r = str(len(gn)); for q in gn { r += q + ":" + (gn[q] or "") }; r`],
+  'the list goes away meanwhile': ['', `var xs = [${LONGISH} + str(n)]; try { xs[0] += { xs = ["another text, just as long as it was"]; str(n) } } else { }; xs[0] or "gone"`],
+  'the list moves meanwhile': ['', `let xs = [${LONGISH}]; try { xs[0] += str(n); xs[0] += { for i in 0..200 { push(xs, str(i)) }; str(n) } } else { }; (xs[0] or "gone") + str(len(xs))`],
+  'the element goes away meanwhile': ['', `let xs = ["", ${LONGISH}]; var r = ""; try { xs[1] += str(n); xs[1] += { pop(xs) or "none"; str(n) } } else { r = "failed" }; r + str(len(xs))`],
+  'the map moves meanwhile': ['', `let m: map[str] = dict(); m["k"] = ${LONGISH}; try { m["k"] += str(n); m["k"] += { for i in 0..200 { m["n" + str(i)] = "x" }; str(n) } } else { }; (m["k"] or "gone") + str(len(m))`],
+  'the map or its key goes away meanwhile': ['', `var m: map[str] = dict(); var k = "a key that is long enough " + str(n); m[k] = ${LONGISH}; try { m[k] += { k = "another key, just as long " + str(n); "y" }; m[${LONGISH}] = "z" } else { }; var r = ""; for q in m { r += q + ":" + (m[q] or "") + " " }; try { m[k] = "t"; m[k] += { m = dict(); str(n) } } else { r += "failed" }; r + str(len(m))`],
+  'the map goes away meanwhile, and nothing can fail': ['', `var m: map[str] = dict(); m["k"] = ${LONGISH}; m["k"] = (m["k"] or "") + n; let old = m; m["k"] = (m["k"] or "") + { m = dict(); str(n) }; m["k"] = (m["k"] or "none") + { m = dict(); m["k"] = "new"; str(n) }; (old["k"] or "?") + (m["k"] or "?") + str(len(m))`],
+  'the key goes away meanwhile, and nothing can fail': ['', `let m: map[str] = dict(); var k = "a key that is long enough " + str(n); m[k] = ${LONGISH}; m[k] = (m[k] or "") + { k = "another key, just as long " + str(n); str(n) }; m[k] = (m[k] or "none") + { k = "a third key, just as long as the others " + str(n); str(n) }; var r = ""; for q in m { r += q + ":" + (m[q] or "") + " " }; r`],
+  'the struct is another one meanwhile': ['', `let ps = [P { s: ${LONGISH}, n: 1, t: "" }]; try { ps[0].s += str(n); ps[0].s += { ps[0] = P { s: "another one, and just as long", n: 2, t: "t" }; str(n) } } else { }; both(ps[0] or P { s: "gone", n: 0, t: "" })`],
+  'from another place': ['', `var p = P { s: ${LONGISH}, n: n, t: "tee, and that is long enough too" }; var q = P { s: "queue, which is long enough as well", n: n, t: "x" }; let xs = [p.s, q.s, "a third one that is long enough"]; let ys = [q.t, p.t]
+    let m: map[str] = dict(); m["a"] = p.s; m["b"] = q.s
+    p.s = q.s + "1"; q.t = p.t + "2"; p.t = p.s + "3"; q.s = q.t + str(n)
+    try { xs[0] = xs[1] + "4"; xs[2] = ys[1] + "5"; xs[1] = xs[1] + "6"; ys[0] = xs[2] + "7"; m["a"] = m["b"] + "8"; m["b"] = m["a"] + "9" } else { }
+    p.s + p.t + q.s + q.t + join(xs, ";") + join(ys, ";") + (m["a"] or "") + (m["b"] or "")`],
+  'a key that is not there yet': ['', `let m: map[str] = dict(); for i in 0..n { m["k"] = (m["k"] or ${LONGISH}) + str(i); m["e" + str(i % 2)] = (m["e" + str(i % 2)] or "") + "x" }; (m["k"] or "") + str(len(m)) + (m["e0"] or "")`],
+  // (these two crashed: the first look-up left out a check that only the second could, and a try in the second copy of a loop put back a text that wasn't there yet)
+  'in a loop that has two copies': ['', `let xs = array(n + 1, 1); let ys = ["a", "b", "c", "d"]; var r = ""; for i in 0..n + 2 { try { xs[i] = xs[i] + i; ys[i] = ys[i] + str(xs[i]); var s = "start of a longer text"; s += str(xs[i]); if xs[i] % 2 == 0 { fail }; r += s } else { r += "!" } }; r + join(ys, ",")`],
+  'made in a try, in a loop that has two copies': ['', `let xs = [1, 2, 3, 4]; let ys = [5, 6, 7, 9]; var r = ""
+    try { for i in 0..n + 1 { xs[i] = xs[i] + ys[i]; for j in 0..3 { try { var s = "start of a longer text"; s += str(xs[i] + j); s += "."; if xs[i] % 2 == 0 { fail }; r += s } else { r += "!" } } } } else { r += "?" }
+    r + str(xs[3] or 0)`],
+};
+const cases = Object.entries(CASES).map(([what, [head, body]], i) => ({ what, src: `${head}\nfn case${i}(n: int) -> str { ${body} }` }));
+const CASED = [HEAD, ...cases.map((x) => x.src), ...cases.map((x, i) => `print("${i}: " + case${i}(3))`)].join('\n');
+
 // Texts that get long, one letter at a time: name -> [outside the function, what's in it]. Its last line gives a number.
 const LONG = {
   'a variable that is looked at': ['', 'var s = ""; for i in 0..n { s += "a"; t += len(s) % 7; if s == "b" { t += 1 } }; t + len(s)'],
@@ -101,6 +144,8 @@ const LONG = {
   'a value in a map, with +=': ['', 'let m: map[str] = dict(); m["k"] = ""; try { for i in 0..n { m["k"] += "a" } } else { }; len(m["k"] or "")'],
   'a struct that is handed over': ['struct A3 { s: str }\nfn add3(a: inout A3, i: int) { a.s += str(i % 10) }', 'var a = A3 { s: "" }; for i in 0..n { add3(&a, i) }; len(a.s)'],
   'each of a list': ['struct A4 { s: str }', 'let xs = [A4 { s: "" }, A4 { s: "b" }]; for i in 0..n { for &x in xs { x.s += "a" } }; for x in xs { t += len(x.s) }; t'],
+  'a field in an arena': ['struct A7 { s: str, n: int }', 'arena { var o = A7 { s: "", n: 0 }; for i in 0..n { o.s += "a"; o.n += len(o.s) % 7 }; t = o.n + len(o.s) }; t'],
+  'a variable in an arena': ['', 'arena { var s = ""; for i in 0..n { s += "a"; let u = s; t += len(u) % 7 }; t += len(s) }; t'],
   'a copy that is no longer used': ['', 'var s = ""; for i in 0..n { s += "a"; let u = s; if ends_with(u, "a") { t += 1 } }; t + len(s)'],
   'a copy, in a round that is left early': ['', 'var s = ""; for i in 0..n { s += "a"; let u = s; if i % 2 == 0 { continue }; if ends_with(u, "a") { t += 1 } }; t + len(s)'],
   'a copy in an inner loop that is left early': ['', 'var s = ""; for i in 0..n { s += "a"; for j in 0..3 { let u = s; if ends_with(u, "a") { break } } }; len(s)'],
@@ -131,20 +176,21 @@ const longs = (n) => long.map((x) => x.src).join('\n') + '\n' + long.map((x, i) 
 (async () => {
   const at = fs.mkdtempSync(path.join(os.tmpdir(), 'grow-')), exe = path.join(at, 'x'), stats = { calls: 0, bails: 0 }; let ran = 0, wrong = 0, invalid = 0, inWeb = 0, onJs = 0, stopped = 0, left = 0, slow = 0;
   const run = async (src, o) => { const L = []; try { const r = await S.run(src, { steps: 3000000, out: (s) => L.push(s), ...o, host: { wasmStats: o.wasm === false ? {} : stats } }); if (r.errors && r.errors.length) L.push('ERRORS ' + r.errors.map((e) => `${e.line}: ${e.message}`).join(' | ')); } catch (e) { L.push(e.message); } return Buffer.from(L.join('\n').trim()).toString(); };
-  const tell = (what, src, want, got) => { const x = want.split('\n'), y = got.split('\n'), i = x.findIndex((l, j) => l !== y[j]), file = `/tmp/grow_bad${wrong}.sp`; fs.writeFileSync(file, src); if (wrong++ < 4) console.log(`WRONG ${what} (in ${file}), line ${i + 1}:\n  want ${String(x[i]).slice(0, 400)}\n  got  ${String(y[i]).slice(0, 400)}`); };
+  const tell = (what, src, want, got) => { const x = want.split('\n'), y = got.split('\n'), i = x.findIndex((l, j) => l !== y[j]); if (src === CASED && cases[i]) what = `${cases[i].what} (${what})`; const file = `/tmp/grow_bad${wrong}.sp`; fs.writeFileSync(file, src); if (wrong++ < 4) console.log(`WRONG ${what} (in ${file}), line ${i + 1}:\n  want ${String(x[i]).slice(0, 400)}\n  got  ${String(y[i]).slice(0, 400)}`); };
   const build = (src, o) => { const c = S.compile(src, {}); if (c.errors.length) return `${c.errors[0].line}: ${c.errors[0].message}`; const r = S.nativeReport(c.ast); if (!r.ok) return r.reason; buildNative(S, r, exe, o || {}); return null; };
   const start = (o) => (mem ? spawnSync('valgrind', ['-q', '--error-exitcode=9', '--leak-check=full', '--errors-for-leak-kinds=definite', exe], { encoding: 'utf8', timeout: 100000, maxBuffer: 1e9 }) : spawnSync(exe, { encoding: 'utf8', timeout: 30000, maxBuffer: 1e9, ...o }));
   const both = (x) => (x.stdout.trim() + '\n' + x.stderr.trim()).trim();
-  for (const src of [...(N ? [longs(300)] : []), ...Array(N)]) {
+  for (const src of [...(process.env.ONLY === 'long' ? [] : [CASED]), ...(N ? [longs(300)] : []), ...Array(N)]) {
     let p = src, js = '';
     for (let k = 0; k < (src ? 1 : 40) && (!k || js === 'ERRORS'); k++) { p = src || program(); js = await run(p, { wasm: false }); if (/^ERRORS|too many steps/i.test(js)) { invalid++; if (process.env.SHOW) { console.log(js.slice(0, 300)); fs.writeFileSync('/tmp/grow_invalid.sp', p); } js = 'ERRORS'; } }
+    if (js === 'ERRORS' && src) { wrong++; console.log(`WRONG: ${src === CASED ? 'the cases' : 'the long ones'} don't compile: ${(await run(src, { wasm: false })).slice(0, 300)}`); }
     if (js === 'ERRORS') continue; if (!src) ran++;
     if (/overflow|contract|never ends/.test(js.split('\n').pop())) stopped++;
     const c = S.compile(p, { wasm: 'always' }); if (c.wasm.error) { wrong++; console.log(`WRONG: ${c.wasm.error}`); } inWeb += c.wasm.fns.length; onJs += c.wasm.skipped.length;
     for (const o of [{ wasm: 'always' }, {}]) { const got = await run(p, o); if (got !== js) { tell(JSON.stringify(o), p, js, got); break; } }
     if (!native) continue;
     let why; try { why = build(p, mem ? { portable: true, check: true } : {}); } catch (e) { tell('native doesn\'t build: ' + e.message.split('\n').slice(0, 3).join(' '), p, '-', ''); continue; }
-    if (why) { left++; if (process.env.SHOW) console.log(why); continue; }
+    if (why) { left++; if (src) { wrong++; console.log(`WRONG: ${src === CASED ? 'the cases' : 'the long ones'} aren't native: ${why}`); } else if (process.env.SHOW) console.log(why); continue; }
     const x = start(), got = both(x); if (got !== js) tell(`native${x.signal ? ` (${x.signal})` : ''}`, p, js, got);
   }
   if (native && !mem) {      // how long each of them takes: about 5 ms. Copying all of the text for every letter takes a second, or more memory than this
@@ -154,6 +200,6 @@ const longs = (n) => long.map((x) => x.src).join('\n') + '\n' + long.map((x, i) 
     if (process.env.SHOW) console.log(L.map((l, i) => `${l.split(' ')[1]} ms ${long[i].what}`).join('\n'));
   }
   fs.rmSync(at, { recursive: true, force: true });
-  console.log(`growing texts: ${ran} programs and ${long.length} long ones, ${wrong} wrong${slow ? ` (${slow} of them slow)` : ''}; ${inWeb} functions in WebAssembly and ${onJs} not, ${stopped} stopped early, ${left} not native (${invalid} generated programs weren't valid)`);
+  console.log(`growing texts: ${process.env.ONLY === 'long' ? 0 : cases.length} cases, ${ran} programs and ${long.length} long ones, ${wrong} wrong${slow ? ` (${slow} of them slow)` : ''}; ${inWeb} functions in WebAssembly and ${onJs} not, ${stopped} stopped early, ${left} not native (${invalid} generated programs weren't valid)`);
   process.exit(wrong ? 1 : 0);
 })();

@@ -2008,9 +2008,9 @@
     // was: the text that's there, as it's written in the program. Its look-up is the first one, which has to check what the other needn't.
     function growing(s, { parts, none, was }, hold) {
       const tg = s.target, name = tg.kind === 'Ident', later = name ? parts.some((x) => mayReassign(x, tg.rec)) : !parts.every(onlyComputes), log = !name || tg.rec.global ? 1 : 0;
-      let at, again, box = null, put = (p, x) => call('void', '@sprout_set_logged', `ptr ${p}, ptr ${x.v}, i8 115, i1 ${x.own ? 1 : 0}`), first = null;
+      let at, again, put = (p, x) => call('void', '@sprout_set_logged', `ptr ${p}, ptr ${x.v}, i8 115, i1 ${x.own ? 1 : 0}`), first = null;
       if (name) { const sl = slot(tg.rec, 'ptr'); at = () => sl; put = (p, x) => setVar(tg.rec, sl, x); }
-      else if (tg.kind === 'Field') { const f = fieldAt(tg.obj.ty, tg.name, s), o = placeAt(tg.obj, later, hold); at = (r) => { box = o.at(r && r.obj); return step(box, f.at); }; }
+      else if (tg.kind === 'Field') { const f = fieldAt(tg.obj.ty, tg.name, s), o = placeAt(tg.obj, later, hold); at = (r) => step(o.at(r && r.obj), f.at); }
       else {
         const list = tg.obj.ty.k === 'arr'; ty(tg.obj.ty, s); const o = expr(tg.obj); if (later || !onlyComputes(tg.idx)) hold(o.v, tg.obj.ty);
         const i = expr(tg.idx);
@@ -2020,30 +2020,28 @@
           if (none === null) at = () => mapAt(o, i, s);
           else {
             const p = call('ptr', '@sprout_map_get', `ptr ${o.v}, ptr ${i.v}`), c = t(), have = L('mk.have'), miss = L('mk.make'), end = L('mk.end'), ps = pieces(parts); emit(`${c} = icmp eq ptr ${p}, null`); emit(`br i1 ${c}, label %${miss}, label %${have}`);
-            label(have); const cur = t(); emit(`${cur} = load ptr, ptr ${p}`); grow(cur, ps, 3, (x) => put(p, x), null); emit(`br label %${end}`);
+            label(have); const cur = t(); emit(`${cur} = load ptr, ptr ${p}`); grow(cur, ps, 3, (x) => put(p, x)); emit(`br label %${end}`);
             label(miss); const x = joined(none ? [{ text: none }, ...ps] : ps, true); put(make(), x); emit(`br label %${end}`); label(end); return;
           }
         }
       }
       const load = (p) => { const r = t(); emit(`${r} = load ptr, ptr ${p}`); return r; }, p = at(was);
-      if (!later) { const ps = pieces(parts); grow(load(p), ps, 2 + log, (x) => put(p, x), box); return; }
+      if (!later) { const ps = pieces(parts); grow(load(p), ps, 2 + log, (x) => put(p, x)); return; }
       const cur = load(p); hold(cur, STR);
-      const ps = pieces(parts), q = (again || at)(), c = t(), how = t(); emit(`${c} = icmp eq ptr ${load(q)}, ${cur}`); emit(`${how} = select i1 ${c}, i64 ${4 + log}, i64 0`); grow(cur, ps, how, (x) => put(q, x), box);
+      const ps = pieces(parts), q = (again || at)(), c = t(), how = t(); emit(`${c} = icmp eq ptr ${load(q)}, ${cur}`); emit(`${how} = select i1 ${c}, i64 ${4 + log}, i64 0`); grow(cur, ps, how, (x) => put(q, x));
     }
     // The pieces go behind text `cur`, right where it is if nobody else has it and there's room. Otherwise put(x) stores the new text. how: as for
-    // sprout_str_append. box: the struct it's in. (One in an arena doesn't count what it has.)
-    function grow(cur, ps, how, put, box) {
-      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, inArena = () => ins(`icmp eq i64 ${textField(box, -16)}, -2`);
+    // sprout_str_append. (A struct in an arena has a reference of its own too, until the block ends.)
+    function grow(cur, ps, how, put) {
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; };
       const slow = () => {
-        const v = laidOut(ps.length > 16 ? [{ v: fresh(joined(ps).v, STR) }] : ps), h = box && usesArena ? ins(`select i1 ${inArena()}, i64 0, i64 ${how}`) : how;
-        const r = call('ptr', '@sprout_str_grow', `ptr ${cur}, ${v}, i64 ${h}`), more = L('grow.new'), end = L('grow.end'); emit(`br i1 ${ins(`icmp eq ptr ${r}, null`)}, label %${end}, label %${more}`);
+        const v = laidOut(ps.length > 16 ? [{ v: fresh(joined(ps).v, STR) }] : ps), r = call('ptr', '@sprout_str_grow', `ptr ${cur}, ${v}, i64 ${how}`), more = L('grow.new'), end = L('grow.end'); emit(`br i1 ${ins(`icmp eq ptr ${r}, null`)}, label %${end}, label %${more}`);
         label(more); put({ v: r, own: true }); emit(`br label %${end}`); label(end);
       };
       if (typeof how !== 'number' || !quickCat(ps, (room, tests) => {
         const at = (k) => ins(`getelementptr inbounds i8, ptr ${cur}, i64 ${k}`), len = textBytes(cur), blocks = ins(`zext i32 ${ins(`load i32, ptr ${at(-16)}`)} to i64`);
         tests.push(ins(`icmp eq i64 ${textField(cur, -48)}, 1`), ins(`icmp uge i64 ${len}, 16`), ins(`icmp sge i64 ${ins(`sub i64 ${ins(`shl i64 ${blocks}, 4`)}, ${len}`)}, ${room}`));
         if (how & 1) tests.push(ins(`icmp sge i64 ${textField(cur, -8)}, ${ins('load i64, ptr @sprout_tx_inner')}`));
-        if (box && usesArena) tests.push(ins(`xor i1 ${inArena()}, 1`));
         return { to: at(len), slow, done: (n, u) => { const all = ins(`add i64 ${len}, ${n}`); emit(`store i64 ${all}, ptr ${at(-40)}`); emit(`store i64 ${ins(`add i64 ${textUnits(cur)}, ${u}`)}, ptr ${at(-32)}`); emit(`store i64 0, ptr ${at(-24)}`); emit(`store i8 0, ptr ${at(all)}`); } };
       })) slow();
     }

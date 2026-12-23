@@ -146,6 +146,9 @@ function native(code) {
     fs.writeFileSync(path.join(d, 'bad.sp'), 'print(1 +)\n');
     fs.writeFileSync(path.join(d, 'over.sp'), 'fn avg(a: int, b: int) -> int <pure> { (a + b) / 2 }\nprint(avg(1, 3))\n');
     let r = cli('run', 'main.sp'); expect('run', r.code === 0 && r.out === '42\nhi false\n', r);
+    // a file's name that grew where it is, after it had been longer: the system reads a name up to the first zero
+    fs.writeFileSync(path.join(d, 'names.sp'), 'fn piece(n: int) -> str { if n > 0 { "and-seventeen-now" } else { "" } }\nvar s = repeat("a-name-that-grows-", 9)\ns += "0123456789-0123456789"\ntry { s += "a-long-piece-that-comes-and-goes-again-" + piece(1); fail } else { }\ns += piece(2)\nwrite_file(s, "there")\nprint(text(read_file(repeat("a-name-that-grows-", 9) + "0123456789-0123456789and-seventeen-now")) or "none")\n');
+    r = cli('run', 'names.sp'); expect('a file name that grew', r.code === 0 && r.out === 'there\n', r);
     r = cli('check', 'bad.sp'); expect('check reports errors', r.code === 1 && /unexpected/.test(r.err), r);
     r = cli('verify', 'over.sp', '--all'); expect('verify finds overflow', r.code === 1 && /overflow/.test(r.out), r);
     // modules beside the program, with a type of the same name in each
@@ -171,6 +174,7 @@ function native(code) {
     if (cp.spawnSync('clang', ['--version']).status === 0) for (const k of ['first build', 'cached build', 'portable build']) {
       r = cli('build', 'main.sp', '-o', 'prog', ...(k === 'portable build' ? ['--portable'] : [])); const x = cp.spawnSync(path.join(d, 'prog'), { encoding: 'utf8', cwd: d });
       expect(k, r.code === 0 && x.stdout === '42\nhi false\n', { r, out: x.stdout });
+      if (k === 'cached build') { fs.rmSync(path.join(d, 'a-name-that-grows-'.repeat(9) + '0123456789-0123456789and-seventeen-now')); r = cli('build', 'names.sp', '-o', 'names'); const y = cp.spawnSync(path.join(d, 'names'), { encoding: 'utf8', cwd: d }); expect('a file name that grew, natively', r.code === 0 && y.stdout === 'there\n', { r, out: y.stdout }); }
     }
     fs.rmSync(d, { recursive: true, force: true });
   }
