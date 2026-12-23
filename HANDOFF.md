@@ -2,7 +2,7 @@
 
 Written 23 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 326 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 352 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -12,42 +12,87 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 
 | Program | Native | WebAssembly | C | Best other |
 |---|---:|---:|---:|---|
-| fib | 3 | 22 | 6 | 4 (Fortran) |
-| sieve | 23 | 45 | 95 | 94 (Rust) |
-| mandelbrot | 32 | 64 | 124 | 124 (C) |
-| nbody | 58 | 84 | 111 | 92 (Fortran) |
-| quicksort | 106 | 175 | 243 | 239 (C++) |
-| sort | 38 | 58 | 384 | 72 (Rust) |
-| words | 72 | 62 | 103 | 96 (Go) |
+| fib | 3 | 23 | 6 | 4 (Fortran) |
+| sieve | 23 | 46 | 96 | 93 (Rust) |
+| mandelbrot | 30 | 66 | 124 | 124 (C) |
+| nbody | 59 | 85 | 107 | 92 (Fortran) |
+| quicksort | 109 | 180 | 244 | 239 (C++) |
+| sort | 40 | 58 | 384 | 72 (Rust) |
+| words | 26 | 64 | 106 | 96 (C++) |
 
-## Newest: everything that was still faster than Sprout
+## Newest: other kinds of programs
 
-Blake asked for every place where another language was ahead to be closed ("Fix them all"). All are, except `fib` in the browser version: Node alone takes longer to start than those programs take altogether. What it took, each part checked by breaking its conditions on purpose:
+Seven programs say little about the eighth, so Blake asked for two things ("Do both"): faster native `words` and `sort`, and finding the
+kinds of programs where other languages are still ahead. Sixteen more were written in Sprout, C, Rust and JavaScript (`benchmarks/kinds/`, run
+by `python3 benchmarks/kinds/run.py`). At first native Sprout was behind the faster of C and Rust on all sixteen. Now, in milliseconds, best of
+11 runs taking turns:
 
-- **Functions that call themselves** (`src/calls.js`, `examples/self_calls.sp`, `tests/calls_fuzz.js`): copies of a short one stand in for its calls, as many levels as its arguments count down, and each call first looks whether it would return at once. `fib` 4.7 to 2.5 ms natively. A function without `-> T` that calls itself now gets its result's type too (`LATER` in `src/checker.js`).
-- **Short text without loops** in WebAssembly (`src/text.js`, `tests/texts.js`): `words` 138 to 69 ms, then 63 with the parts below.
-- **Small lists kept in registers** (`src/small.js`, `tests/small_fuzz.js`): one round of the loop is played through while compiling, with a guess at how long the lists are that's checked before it's used. `nbody` 87 to 58 ms natively, 120 to 86 on the web.
-- **Side-by-side loops keep only what matters** (`src/lanes.js`): `mandelbrot` 121 to 64 ms on the web, 38 to 30 natively.
-- **How big numbers can get** (`src/ranges.js`, `tests/ranges_fuzz.js`): the smallest and largest value of every whole number, so that overflow checks that can't fire are left out and division picks its cheapest form.
-- **Lists of ints are sorted inside the list itself** in WebAssembly, whatever their length. With the ranges and the loops below, `sort` went from 81 to 58 ms.
-- **Loops that only look for something** (`planFind`, `examples/looking.sp`, `tests/find_fuzz.js`): after eight rounds as written, eight or sixteen places are asked about at once. And a loop in which only every so-manieth round does something goes from one such round to the next (`planEvery`).
-- **`sprout build --js`** writes a program as one JavaScript file with no compiler in it, and printing no longer starts Node's console, which took 3 ms.
+| Program | Native | C | Rust | Web | Plain JavaScript |
+|---|---:|---:|---:|---:|---:|
+| ssort | 24 | 82 | 51 | 363 | 176 |
+| edit | 49 | 128 | 82 | 150 | 285 |
+| search | 98 | 141 | 155 | 137 | 264 |
+| rays | 19 | 25 | 23 | 53 | 68 |
+| table | 36 | 49 | 39 | 620 | 233 |
+| matmul | 32 | 31 | 31 | 65 | 184 |
+| records | 35 | 33 | 56 | 108 | 276 |
+| flips | 167 | 156 | 186 | 228 | 285 |
+| queens | 11 | 9 | 9 | 32 | 35 |
+| fsort | 66 | 264 | 56 | 177 | 201 |
+| hash | 39 | 32 | 32 | 92 | 90 |
+| life | 145 | 115 | 132 | 208 | 304 |
+| collatz | 494 | 295 | 294 | 650 | 2699 |
+| heap | 108 | 41 | 41 | 136 | 111 |
+| machine | 120 | 45 | 45 | 144 | 190 |
+| trees | 381 | 130 | 130 | 322 | 150 |
+
+What that took. Every rule below was broken on purpose, one at a time, to see that a tester notices:
+
+- **Small structs are plain numbers side by side** natively (`src/flat.js`, `examples/side_by_side.sp`, `tests/structs_fuzz.js`): in
+  registers, or in a list one after the other, with no memory of their own. `rays` 503 to 19 ms, `search` 924 to 98.
+- **A `try` costs next to nothing when there's nothing to put back**, natively and on the web (`src/undo.js`, `src/places.js`,
+  `tests/places_fuzz.js`): what a failure must undo, and which places in lists are always there, is worked out while compiling. `matmul`
+  950 to 32 ms, `flips` 2,678 to 167.
+- **Native text is built 16 bytes at a time**, in memory from our own lists of free blocks, and put together, counted in maps and split right
+  where it's needed, without steps in between (`tests/texts_native.js` calls these functions from C). `words` 72 to 26 ms, `table` 173 to 37,
+  sorting texts 121 to 24.
+- **Text that grows is no longer copied at every step** (`examples/growing_text.sp`, `tests/grow_fuzz.js`): behind a variable it already
+  wasn't; now also in a list, struct, map, global or `arena`, inside a `try`, and after somebody looked at it. Growing one to 200,000 letters
+  takes a few thousandths of a second where it took half a second and up to gigabytes. On the web too: a long text there points into a
+  block with room behind it, and the shorter ones it grew from keep theirs.
+- **Things are let go as soon as nobody uses them any more**, in every round of a loop, and texts inside a `try` too. `trees` 464 to 381 ms.
+- **One rule for structs that change while they're being used**, the same everywhere ("A struct is a value, `&place` is a place" in CLAUDE.md).
+- **`tools/reduce.js`** makes a failing program smaller by itself.
 
 Bugs found on the way, all fixed. All had been in `main` until now:
 
-- On the web, a product of two numbers below 2^31 that came out above 2^53 lost its last digits.
-- On the web, `f(&p, g(&p))` gave `f` the struct as it was before `g` changed it.
-- Natively, a function without `-> T` that gives back two different structs was taken to give the first.
-- A function without `-> T` that had a bare `return` and ended with a value made the whole web version fall back to JavaScript, without a word.
-- In JavaScript, a long enough program could stop with "Cannot access '$i32' before initialization".
-- `x <= y == z`, a yes or no compared with a number, didn't build natively, and gave different answers elsewhere. Comparing things of types that can never be equal is a compile error now.
-- A function called at the top of a program before a variable that it uses has its value: JavaScript stopped with a raw error, native went on with 0. Now it's a compile error too.
-- `comptime f()` was refused when some other function of the file used a changing variable.
+- On the web, after `if let v = f(x) { g(x) or 0 } else { xs[0] = 7 }`, a later failure didn't undo what the `else` wrote.
+- Natively, a list made in a `try`, changed in a `try` inside it and again after that, was freed twice when the outer one failed.
+- Natively, index code that replaces the list or map it indexes used freed memory, a loop over a list that gets shorter read past its end, and
+  one over a list that gets longer stopped early.
+- Natively, the `invariant` of a loop over a text or a map was never checked.
+- Natively, half of a character outside the first 65,536 (half an emoji) was written as bytes that aren't valid text, and was wrong in literals.
+- Natively, a program with a function called `failed` couldn't be built. In JavaScript, a struct field called `new` broke when it was written out
+  of order, and an enum case called `toString` or `constructor` stopped the compiler (`tests/names.js` now tries 191 names in 14 places). Two
+  fields of a struct with the same name weren't refused.
+- Natively, reading a long text with accents by position took time that grew with the square of its length.
+- Enum values with a NaN in them were equal in one place and not in another.
 
-**The browser columns used to be 10 to 35 ms too good.** They were timed inside Node as (compile and run) minus (compile), but the first compile is slow and the second quick. `benchmarks/run.py` now writes each program out as one JavaScript file and times `node file.js`. Statements from before 23 December 2026 that the web version beats C or Rust on `nbody` and `mandelbrot` came from that mistake; now it's true.
+What's still slow with text, on purpose or for lack of a better idea: two texts that go on from the same one, or growing one while the version from
+before is still used, need a real copy; putting text in *front* in a loop copies the whole each time; in an `arena`, copying a struct in each
+round keeps every version until the block ends.
 
 ## Before that
 
+- **Everything that was still faster than Sprout on the seven programs** ("Fix them all"), except `fib` in the browser version: Node alone takes
+  longer to start than those programs take altogether. Functions that call themselves get copies of themselves in place of calls (`src/calls.js`);
+  small lists are kept in registers (`src/small.js`); the smallest and largest value of every whole number is known, so checks that can't fire are left
+  out (`src/ranges.js`); short text needs no loops in WebAssembly (`src/text.js`); ints are sorted inside the list itself there; loops that only look
+  for something ask about eight or sixteen places at once (`planFind`), and loops in which only every so-manieth round does something go from one such
+  round to the next (`planEvery`).
+- **`sprout build --js`** writes a program as one JavaScript file with no compiler in it.
+- **The browser columns used to be 10 to 35 ms too good.** They were timed inside Node as (compile and run) minus (compile), but the first compile is
+  slow and the second quick. `benchmarks/run.py` now writes each program out as one JavaScript file and times `node file.js`.
 - **Flags kept as bits** (`planPacked`, `planFill`, `planOver` in `src/lanes.js`, `examples/flags.sp`): a list of bools that one function makes for itself, with a loop that crosses out every so-manieth one, is kept 64 to a word. `sieve` 81 to 22 ms natively, 114 to 46 on the web. Not done: such lists handed to another function, kept in a struct, or made at the top of a program.
 - **Quicksort's inner loop, 64 places at a time** (`planSplit`): the answers of 64 comparisons are noted without guessing, and the list ends up exactly as the loop as written leaves it.
 - **Strings and maps live in WebAssembly's own memory** (`src/text.js`, `examples/text_memory.sp`). Memory made in one round of a loop is given back at its end (`givesBack` in `src/wasm.js`) when nothing older could still point to it. Long joins are only put together when someone reads them. Maps can only be a function's own variables there; maps handed over or kept in lists stay on JavaScript, as does a function that passes strings to one that isn't compiled.
@@ -72,19 +117,30 @@ Bugs found on the way, all fixed. All had been in `main` until now:
 - Blood's installer needs `--version 0.0.19` where GitHub's API is blocked, and its WebAssembly output needs clang 20, though its README says 16.
 - In headless Chromium a WebGPU canvas is lost at once unless it's started with `--enable-unsafe-webgpu --use-webgpu-adapter=swiftshader --enable-features=Vulkan --use-vulkan=swiftshader --use-angle=vulkan`. Even then screenshots can come out white; read the texture back.
 - To try the extension without a desktop: `code-server` from npm; `kerberos` won't build in the cloud container, so install with `--ignore-scripts` and rebuild only `argon2`, `node-pty`, `@vscode/spdlog` and `@parcel/watcher`.
-- Builds for valgrind pass `check: true` to `buildNative`, which turns off the lists of free blocks: with them on, valgrind can't see a struct used after it's freed.
+- Builds for valgrind pass `check: true` to `buildNative`, which turns off the lists of free blocks: with them on, valgrind can't see something used after it's freed. So the quick ways that use those lists are tested by the plain build only.
+- The C runtime stands in a JavaScript template in `src/llvm.js`: no backticks and no `${` in its comments.
 - `tools/check_playground.py` needs Python's Playwright. Node's is enough for `tests/page.js` and `tests/preview.js`.
 
 ## Next, in order
 
-1. **Native `words` and `sort` are slower than our own web version at the work itself**: 72 against 40 ms, and 40 against 24 (the Blood table in `docs/benchmarks.md`, whose web columns leave out Node's start). What the web version does and native doesn't yet: short text without loops, a joined text's hash that goes on from that of its start (`src/text.js`), and sorting inside the list itself. Part of it is that a native program gets its memory fresh from the system each time; measure that first.
-2. **Look for programs where others are still ahead.** Seven benchmark programs are all led now, `fib` on the web aside; that says little about the eighth. Trees and other linked structures, many small structs, big text, lists of floats sorted, matrices of ints. Known already: native lists of structs take 3 to 4 times as long to build as the web version's, and sorting floats in WebAssembly still goes through JavaScript.
-3. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs: probably the answer to the slow lists of structs.
-4. **More of the page library:** storage, then WebGPU. After that: a debugger, and the package commands.
-5. **Where Blood is ahead:** its smallest web program is smaller (1.3 KB against 2.3), and its property tests with shrinking are worth having.
-6. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
-7. **Maps everywhere in WebAssembly's memory:** as parameters, results, and inside lists and structs.
-8. **More library:** FFT, primes.
+1. **Where C or Rust is still ahead natively** (the table above). `trees` and `machine`: an enum value is a block of memory of its own, freed by reading a
+   description of it; freeing written out per type, and small enums side by side like small structs, would help. `heap`: 62% of its instructions write
+   the undo log, because its tries change what's there before something can still fail; planning a whole `try` at once, as `fastloops.js` does for loops,
+   would do away with it. `collatz`: overflow checks, and dividing by two. `life`,
+   `fsort`, `hash`, `queens`, `flips` and `records`: not looked into since the last round.
+2. **Long-running tries natively.** Lists and structs made in a `try` stay until it ends, and each logged write takes 32 bytes: 3 million writes to one
+   counter is 94 MB. Ideas: don't log the same place twice, and let go of what nothing in the log points into.
+3. **On the web:** `split`, `join`, `to_int`, `to_float`, `lower`, `upper` and `replace` go through JavaScript, so `table` is slower than plain JavaScript;
+   sorting floats and texts does too; `slice` and `concat` of lists keep a function on JavaScript.
+4. **Native `sort`** still takes longer than our own web version at the work itself (the Blood table in `docs/benchmarks.md`). Part of it is that a native
+   program gets its memory fresh from the system each time; measure that first, then try sorting inside the list itself.
+5. **Reference counting with reuse** (Perceus) for native code that builds many boxes.
+6. **More of the page library:** storage, then WebGPU. After that: a debugger, and the package commands.
+7. **Where Blood is ahead:** its smallest web program is smaller (1.3 KB against 2.3), its native `words` too (139 KB against 150: leaving out the parts of
+   the C runtime that a program doesn't use, when linking, should win that back), and its property tests with shrinking are worth having.
+8. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
+9. **Maps everywhere in WebAssembly's memory:** as parameters, results, and inside lists and structs.
+10. **More library:** FFT, primes.
 
 Smaller ideas for speed, not tried: lists of ints kept in 4 bytes where the ranges show that every value fits (about 5 ms of `sort` on the web); small lists inside structs; a rare hit that doesn't leave the loop (`if xs[i] > limit { count += 1 }`) searched for the same way; result types for functions that give back lists without `-> T`.
 

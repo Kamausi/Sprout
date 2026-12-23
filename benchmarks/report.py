@@ -31,6 +31,7 @@ w('Two questions: is Sprout fast, and does it stop bugs the others let through? 
 w('is measured by scripts in [`benchmarks/`](../benchmarks) and can be rerun:\n')
 w('```')
 w('python3 benchmarks/run.py         # speed: 7 programs x 9 implementations')
+w('python3 benchmarks/kinds/run.py   # speed: 16 more kinds of programs, against C, Rust and JavaScript')
 w('python3 benchmarks/bugs/run.py    # the same 4 bugs in 7 languages')
 w('python3 benchmarks/more/run.py    # both again, in the other popular languages')
 w('python3 benchmarks/bugs/more/run.py')
@@ -156,6 +157,47 @@ w('division with a message and a line number, and the endless loop hangs. Its co
 w('It has things Sprout doesn\'t: ownership checks with no reference counting, property tests and model checking in the')
 w('language, and libraries for desktop windows. `python3 benchmarks/blood.py` runs this comparison.\n')
 
+# ---- other kinds of programs
+kd = json.load(open(os.path.join(B, 'kinds', 'results.json'))); KR = kd['results']
+KDESC = {
+    'collatz': 'the longest chain of "halve it, or triple it and add one" below two million',
+    'edit': 'how many changes turn one word of 6,000 letters into another',
+    'flips': 'turning round the front of every order of ten numbers (fannkuch)',
+    'fsort': 'two million floats, sorted by the language\'s own sort',
+    'hash': 'SHA-256 of eight million bytes, written out',
+    'heap': 'the shortest ways through a grid, with a heap kept in two lists',
+    'life': 'the game of life, 512 by 512, 100 rounds',
+    'machine': 'a small machine that runs a program of its own, 30 million steps',
+    'matmul': 'two matrices of 500 by 500 floats multiplied',
+    'queens': 'eleven queens on a board, tried and undone',
+    'rays': 'rays against spheres, with small structs handed around',
+    'records': 'a list of 100,000 small records that move, 200 rounds',
+    'search': 'a search tree of 200,000 numbers kept in a list, a million look-ups',
+    'ssort': '300,000 short texts, sorted by the language\'s own sort',
+    'table': 'a text of 300,000 lines taken apart and added up in a map',
+    'trees': 'binary trees, made and thrown away',
+}
+def places(k):   # where that column is ahead of C and Rust, about even, or behind
+    f, e, b = [], [], []
+    for p, v in KR.items(): x = v[k] / min(v['C'], v['Rust']); (f if x < 0.95 else e if x <= 1.05 else b).append(f"{p} ({x:.1f}×)" if x > 1.05 else p)
+    return f, e, b
+w('### Sixteen other kinds of programs\n')
+w('Seven programs say little about the eighth, so these were written to look for places where Sprout is behind: trees, grids, tables')
+w(f"of text, small records. Best of {kd['rounds']} runs taking turns, in milliseconds, Node's start included in the last two columns. C is built with")
+w('`clang -O3`, Rust with `opt-level=3`, both for this processor.\n')
+w('| program | what it does | Sprout, native | C | Rust | Sprout, web | JavaScript |'); w('|---|---|---:|---:|---:|---:|---:|')
+for p, v in KR.items():
+    lo = min(v['Sprout native'], v['C'], v['Rust']); c = lambda k: f"**{v[k]:.0f}**" if v[k] <= lo * 1.05 else f'{v[k]:.0f}'
+    j = min(v['Sprout web'], v['JavaScript']); d = lambda k: f"**{v[k]:.0f}**" if v[k] <= j * 1.05 else f'{v[k]:.0f}'
+    w(f"| {p} | {KDESC[p]} | {c('Sprout native')} | {c('C')} | {c('Rust')} | {d('Sprout web')} | {d('JavaScript')} |")
+f, e, b = places('Sprout native'); behind = [x.split()[0] for x in b]; jf = [p for p, v in KR.items() if v['Sprout web'] < 0.95 * v['JavaScript']]; jb = [p for p, v in KR.items() if v['Sprout web'] > 1.05 * v['JavaScript']]
+w('\nBold: the fastest of the native ones, and of the two that run in Node, or within 5% of it.\n')
+w(f"Native Sprout is ahead of both C and Rust on {len(f)} of the {len(KR)} ({', '.join(f)})" + (f", even with the faster of the two on {', '.join(e)}" if e else '') +
+  (f", and **behind on {len(b)}**: {', '.join(b)}, as a share of the faster one's time." if b else '.') +
+  f" On the web it's ahead of plain JavaScript on {len(jf)}" + (f" and behind on {', '.join(jb)}." if jb else '.') + '\n')
+w('The C programs do what C programs usually do: `qsort` with a function that compares, `malloc` for each piece of a tree. Written with more')
+w('care some would be faster, and so would the others.\n')
+
 w('### Found and fixed while running these\n')
 w('The first run of this comparison found Sprout far slower than it should be. Each cause was fixed in the')
 w('compiler, with tests, not by changing the benchmark programs:\n')
@@ -216,6 +258,16 @@ w('  from 81 to 62 ms as WebAssembly.')
 w('- **Looking for something, many places at a time (native and WebAssembly).** A loop such as `if a[i - 1] > a[i] { return i }`')
 w('  asks about eight or sixteen places at once after its first eight rounds: two to three times faster on long lists.')
 w('- **Mandelbrot runs eight pixels at once (native).** Sprout works out by itself that the pixels don\'t affect each other. C compilers don\'t do this for a loop whose inner loop stops at different times; C written by hand with vector instructions could. It took 119 ms before. As WebAssembly it does the same with vectors of two: 121 to 64 ms, since it keeps only what the pixels still running need.')
+w('- **Small structs are plain numbers (native).** A struct with only numbers in it has no block of memory of its own: it lives in')
+w('  registers, or in a list one after the other. rays went from 503 to 19 ms, search from 924 to 98, records from 75 to 35.')
+w('- **A `try` with nothing to put back (native and WebAssembly).** What a failure would have to undo is worked out while compiling, and')
+w('  so is which places in lists are certainly there. Most tries cost next to nothing now: matmul went from 950 to 32 ms natively and')
+w('  from 327 to 65 as WebAssembly, flips from 2,678 to 167 and from 617 to 228.')
+w('- **Text, 16 bytes at a time (native).** Short text is joined, compared and hashed without loops, in memory from our own lists of')
+w('  free blocks; joining several pieces, counting in a map and going over `split(...)` make nothing in between. words went')
+w('  from 72 to 26 ms, table from 173 to 37, ssort from 121 to 24.')
+w('- **Text that grows (native and WebAssembly).** `s += x` puts the new letters behind the old ones instead of copying the whole text,')
+w('  also in a list, a struct or a map, inside a `try`, and after something looked at it.')
 w('- **Long WebAssembly loops (mixed).** See above; nbody took 1,018 ms before and mandelbrot 308.')
 w('- **`array(n, v)` (JS)** filled 20 million slots through a per-element callback; plain values now use `fill`.\n')
 
@@ -298,6 +350,7 @@ w('can\'t, so the guarantees cover the functions it verifies, not every program 
 w('Verse is compared separately, from its documentation: [verse.md](verse.md).\n')
 w('## Next\n')
 w('- `fib` in the browser: the compiled languages take less time natively than Node takes to start.')
+if behind: w(f"- The kinds of programs where C or Rust is still ahead: {', '.join(behind)}.")
 w('- `[bool]` in the plain JS backend is an ordinary array, the largest gap to hand-written JavaScript.')
 w('- The JS backend\'s remaining gap: exact-int helpers in hot loops could be dropped where the prover')
 w('  shows an int stays within 2^53.\n')

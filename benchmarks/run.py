@@ -6,7 +6,7 @@ Times are the fastest of 25 interleaved runs of a whole command, starting up inc
 3 seconds, as some do in Python). Sprout's JS and mixed modes are compiled to one JavaScript file first (sprout_run.js), like the native
 builds: what's timed is `node that-file.js`, next to `node file.js` for the JavaScript written by hand.
 Writes benchmarks/results.json; report.py makes docs/benchmarks.md from it."""
-import json, os, re, subprocess, sys, time, platform
+import json, os, re, shutil, subprocess, sys, time, platform
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 B = os.path.join(ROOT, 'benchmarks'); O = os.path.join(B, 'other'); BIN = '/tmp/sprout-bench-bin'
 os.makedirs(BIN, exist_ok=True)
@@ -30,13 +30,15 @@ def best(cmd, runs, timeout):
     return min(times), out or 'error: ' + err.strip()[:200]
 def build():
     log = {}
-    sh(['node', f'{B}/sprout_run.js', f'{B}/programs/fib.sp', 'native'])   # fill the runtime cache: every build after the first ever
+    def go(p):   # a copy with a line of its own: what Go has built before, it only hands back
+        d = f'{BIN}/go/{p}'; shutil.copytree(f'{O}/go/{p}', d, dirs_exist_ok=True)
+        with open(f'{d}/main.go', 'a') as f: f.write(f'\n// {time.time()}\n')
+        t0 = time.perf_counter(); sh(['go', 'build', '-o', f'{BIN}/go_{p}', '.'], cwd=d); return (time.perf_counter() - t0) * 1000
+    sh(['node', f'{B}/sprout_run.js', f'{B}/programs/fib.sp', 'native']); go('fib')   # fill the runtime cache, and Go's: every build after the first ever
     for p in PROGRAMS:
         t0 = time.perf_counter(); r = sh(['clang', '-O2', '-march=native', '-ffp-contract=off', '-o', f'{BIN}/c_{p}', f'{O}/{p}.c', '-lm']); log[('C', p)] = (time.perf_counter() - t0) * 1000
         t0 = time.perf_counter(); sh(['rustc', '-C', 'opt-level=3', '-C', 'target-cpu=native', '-o', f'{BIN}/rs_{p}', f'{O}/{p}.rs']); log[('Rust', p)] = (time.perf_counter() - t0) * 1000
-        d = f'{O}/go/{p}'
-        if not os.path.exists(f'{d}/go.mod'): sh(['go', 'mod', 'init', 'b' + p], cwd=d)
-        t0 = time.perf_counter(); sh(['go', 'build', '-o', f'{BIN}/go_{p}', '.'], cwd=d); log[('Go', p)] = (time.perf_counter() - t0) * 1000
+        log[('Go', p)] = go(p)
         t0 = time.perf_counter(); r = sh(['node', f'{B}/sprout_run.js', f'{B}/programs/{p}.sp', 'native']); log[('Sprout native', p)] = (time.perf_counter() - t0) * 1000
         if r.returncode == 0: os.replace(r.stdout.strip(), f'{BIN}/sp_{p}')
         else: print('sprout native build failed', p, r.stderr[:300])

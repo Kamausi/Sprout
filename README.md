@@ -95,19 +95,22 @@ Seven programs in Sprout, C, Rust, Go, Java, JavaScript and Python, plus the sam
 each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/`):
 
 - **Native Sprout against C**, as a share of C's time, with bounds and overflow checks on: faster on fib
-  (0.43×), sieve (0.24×), mandelbrot (0.26×), nbody (0.53×), quicksort (0.44×), sort (0.10×), words
-  (0.70×). Mandelbrot's lead comes from running eight pixels at once, which the compiler does by itself;
+  (0.46×), sieve (0.24×), mandelbrot (0.24×), nbody (0.55×), quicksort (0.45×), sort (0.10×), words
+  (0.25×). Mandelbrot's lead comes from running eight pixels at once, which the compiler does by itself;
   C written by hand with vector instructions could do the same.
 - **In the browser or Node**, with nothing to install, typed code runs as WebAssembly: 0.04–0.60× the
-  time of hand-written JavaScript, and 9–143× faster than Python. Against C compiled for the machine,
-  with the 17 ms Node takes to start counted against Sprout: faster on sieve (0.48×), mandelbrot (0.51×),
-  nbody (0.76×), quicksort (0.72×), sort (0.15×), words (0.61×); slower on fib (3.53×).
+  time of hand-written JavaScript, and 9–195× faster than Python. Against C compiled for the machine,
+  with the 17 ms Node takes to start counted against Sprout: faster on sieve (0.48×), mandelbrot (0.53×),
+  nbody (0.79×), quicksort (0.74×), sort (0.15×), words (0.61×); slower on fib (3.56×).
 - **Against 17 more languages** (Julia, C++, C#, Swift, Kotlin, Dart, Fortran, PHP, Ruby, R, SQL and others): native
   Sprout is the fastest on all seven programs. So is its WebAssembly version, with Node's start counted, except on fib,
   where Node alone takes longer to start than some of them take altogether; [the page](docs/benchmarks.md) has every time.
 - **Against Blood**, a new language with the same aims: Sprout is ahead on all seven, natively and on the web.
   The fib program as a web file is 2.3 KB zipped in Sprout, loader included, and 1.3 KB in Blood without one.
-- These are seven small programs, so they can't speak for every other.
+- **On 16 other kinds of programs**, written to look for places where Sprout is behind, native Sprout is
+  ahead of both C and Rust on 5 (edit, rays, search, ssort, table), even with the faster one on matmul,
+  and takes longer on collatz (1.7×), flips (1.1×), fsort (1.2×), hash (1.2×), heap (2.6×), life (1.3×),
+  machine (2.7×), queens (1.2×), records (1.1×), trees (2.9×). That list is what gets worked on next.
 - **Bugs:** out-of-bounds indexing and division by zero don't compile until the code says what
   happens. Overflow and a never-ending loop get a counterexample from the prover, and without
   it they stop the program with a line number. The others crash, hang, print a wrong answer or
@@ -175,9 +178,9 @@ gpu.queue.writeBuffer(buffer, 0, Float32Array.from(world.positions.view()))
 | `editors/vscode/` | The VS Code extension; `tools/vscode.py` packs it, with the compiler inside |
 | `playground/` | `build.py` makes `index.html` from `template.html` and the sources |
 | [`docs/algorithms.md`](docs/algorithms.md) | The published methods Sprout uses, and the ones worth adding next |
-| `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript, Python, Blood and 17 more languages; `report.py` writes `docs/benchmarks.md` |
-| `tools/` | Helpers for working on Sprout: compare a program across backends, time builds, check the playground |
-| `tests/` | `run.js` checks every example, every proof and the standard library. Files ending in `_fuzz.js` write random programs and compare every backend: the order things happen in, loops that run without checks or several rounds at once, loops that look for something, small lists kept in registers, functions that call themselves, how big numbers can get, flags kept as bits, failures and undoing, arrays inside other things, text, maps, numbers and contracts. `prover_fuzz.js` looks for anything the prover claims that isn't true, and `loops_fuzz.js` for a loop that was stopped but would have ended. `live.js`, `shrink.js`, `page.js` and `preview.js` check web builds, `lsp.js` and `vscode.js` the editor support, and `library.js` compares `rand`, `stats` and `matrix` with independent answers. [CLAUDE.md](CLAUDE.md) says which to run after changing what |
+| `benchmarks/` | Speed and bug comparisons with C, Rust, Go, Java, JavaScript, Python, Blood and 17 more languages; `kinds/` holds 16 more kinds of programs, against C, Rust and JavaScript; `report.py` writes `docs/benchmarks.md` |
+| `tools/` | Helpers for working on Sprout: compare a program across backends, make a failing one smaller, time builds, check the playground |
+| `tests/` | `run.js` checks every example, every proof and the standard library. Files ending in `_fuzz.js` write random programs and compare every backend: the order things happen in, loops that run without checks or several rounds at once, loops that look for something, small lists kept in registers, functions that call themselves, how big numbers can get, flags kept as bits, failures and undoing, places in lists that need no check, structs, arrays inside other things, text and text that grows, maps, numbers and contracts. `prover_fuzz.js` looks for anything the prover claims that isn't true, and `loops_fuzz.js` for a loop that was stopped but would have ended. `live.js`, `shrink.js`, `page.js` and `preview.js` check web builds, `lsp.js` and `vscode.js` the editor support, `names.js` that programs may use any name, and `library.js` compares `rand`, `stats` and `matrix` with independent answers. [CLAUDE.md](CLAUDE.md) says which to run after changing what |
 
 ## Tests
 

@@ -1,0 +1,2 @@
+function place(row, n, cols, up, down) { if (row === n) return 1; let ways = 0; for (let c = 0; c < n; c++) if (!cols[c] && !up[row + c] && !down[row - c + n]) { cols[c] = up[row + c] = down[row - c + n] = true; ways += place(row + 1, n, cols, up, down); cols[c] = up[row + c] = down[row - c + n] = false; } return ways; }
+const n = 11; console.log(place(0, n, new Array(n).fill(false), new Array(2 * n).fill(false), new Array(2 * n + 1).fill(false)));

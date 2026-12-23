@@ -15,4 +15,9 @@ new = '\n'.join([
   lines(f"- **In the browser or Node**, with nothing to install, typed code runs as WebAssembly: {min(wj):.2f}–{max(wj):.2f}× the time of hand-written JavaScript, "
         f"and {min(wp):.0f}–{max(wp):.0f}× faster than Python. Against C compiled for the machine, with the {meta['node_startup_ms']:.0f} ms Node takes to start counted against Sprout: {against('Sprout mixed (Wasm)')}."),
 ]) + '\n'
-open('README.md', 'w').write(t[:a] + new + t[b:]); print(new)
+kinds = json.load(open('benchmarks/kinds/results.json'))['results']; ahead, even, behind = [], [], []
+for p, v in kinds.items(): x = v['Sprout native'] / min(v['C'], v['Rust']); (ahead if x < 0.95 else even if x <= 1.05 else behind).append(p if x <= 1.05 else f'{p} ({x:.1f}×)')
+more = lines(f"- **On {len(kinds)} other kinds of programs**, written to look for places where Sprout is behind, native Sprout is ahead of both C and Rust on {len(ahead)} "
+  f"({', '.join(ahead)})" + (f", even with the faster one on {', '.join(even)}" if even else '') + (f", and takes longer on {', '.join(behind)}" if behind else '') + '. That list is what gets worked on next.') + '\n'
+c = t.index('- **Bugs:**'); d = min(i for i in (t.find('- These are seven small programs'), t.find('- **On %d other kinds' % len(kinds))) if i >= 0)
+open('README.md', 'w').write(t[:a] + new + t[b:d] + more + t[c:]); print(new + more)
