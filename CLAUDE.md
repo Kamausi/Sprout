@@ -26,6 +26,7 @@ One source file goes lexer → parser → names → checker, then to a backend. 
 | `src/page.js`, `std/checked/page.sp` | Web pages written in Sprout (`sprout build --page`): the outside half and the library. `pageHost` is copied as text into every page, so it can use nothing from outside itself |
 | `src/llvm.js` | Native backend: LLVM IR, plus the C runtime in `C_RUNTIME`. Unsupported code gives a reason (`no(...)`) |
 | `src/lanes.js` | Which loops can do several rounds at once: float loops (`planLanes`), float loops over lists, two rounds at a time (`planPairs`, WebAssembly only), loops that look for a place in a list (`planScan`), loops that do something big for each flag that's on (`planSkip`), and quicksort's inner loop, which shares a list out around a value (`planSplit`). Also which lists of flags are kept as bits, 64 to a word (`planPacked`: sieves; `planFill` switches every so-manieth flag). Shared by `llvm.js` and `wasm.js` |
+| `src/small.js` | Loops over small lists, kept in registers (`planSmall`): guesses how long the lists are, plays one round of the loop through while compiling, and pairs the arithmetic up two by two. Shared by `llvm.js` and `wasm.js`, which check the guess before they use it |
 | `src/fastloops.js` | Which array indexes can be checked once before a loop, so a copy of it runs unchecked; shared by `llvm.js` and `wasm.js` |
 | `src/native.js` | Runs clang; caches the compiled runtime in `~/.cache/sprout` |
 | `src/verify.js`, `src/smt.js` | The prover and its solver |
@@ -63,6 +64,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 |---|---|
 | `tests/order_fuzz.js` | assignment, calls, reference counting (`VALGRIND=1` also checks memory) |
 | `tests/lanes_fuzz.js` | `lanes.js`, or float loops in either backend |
+| `tests/small_fuzz.js` | `small.js`, `smallAhead` or `smaller` in `wasm.js`, `smallLoop` in `llvm.js`. `NATIVE=0` and `VALGRIND=1` as below; `SPROUT=folder` tests the compiler in another folder |
 | `tests/pairs_fuzz.js` | `planPairs` in `lanes.js`, `pairRounds` in `wasm.js` |
 | `tests/texts.js` | `text.js`, or `join` in `wasm.js`: calls its functions directly, at every length and right up against the end of memory (5 seconds) |
 | `tests/text_fuzz.js` | `text.js`, or strings, maps or giving memory back in `wasm.js` (`NATIVE=0` leaves native out; `STRESS=1` puts joining off nearly every time) |

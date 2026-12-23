@@ -1425,6 +1425,64 @@
       F = saved; return name;
     }
 
+    // ---- loops over small lists, in registers (see small.js) ----
+    // If the lists are as long as they look, and different ones, this does all of the rounds; if not, the loop as written.
+    let asWritten = false;
+    function smallLoop(s) {
+      if (asWritten || F.arenas.length) return false;
+      const plain = (e) => e.kind === 'Num' || (e.kind === 'Ident' && !!e.rec) || (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && plain(e.l) && plain(e.r)) || (e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args[0].kind === 'Ident');
+      if (!plain(s.iter.lo) || !plain(s.iter.hi)) return false;
+      const plan = V.planSmall(prog, s); if (!plan || plan.needs.some((rec) => rec.packed)) return false;
+      const { nodes, cells, inputs, lists, ints, steady, used, before, state, steps, ends, roots, pairs } = plan;
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, type = pairs ? '<2 x double>' : 'double', slow = L('small.not'), pre = L('small.pre'), rounds = L('small.rounds'), out = L('small.out'), done = L('small.done');
+      const at = new Map(lists.map((l) => [l.rec, ins(`load ptr, ptr ${slot(l.rec, 'ptr')}`)])), wrote = new Map(); roots.forEach((c) => { if (c.index !== undefined) wrote.set(c.rec, (wrote.get(c.rec) || 0) + 1); });
+      let ok = 'true'; const and = (c) => { ok = ins(`and i1 ${ok}, ${c}`); };
+      for (const [rec, x] of ints) and(ins(`icmp eq i64 ${ins(`load i64, ptr ${slot(rec, 'i64')}`)}, ${x}`));
+      for (const l of lists) and(ins(`icmp ${l.exact === null ? 'sge' : 'eq'} i64 ${alen(at.get(l.rec))}, ${l.exact === null ? l.least : l.exact}`));
+      lists.forEach((a, i) => lists.slice(i + 1).forEach((b) => { if (wrote.has(a.rec) || wrote.has(b.rec)) and(ins(`icmp ne ptr ${at.get(a.rec)}, ${at.get(b.rec)}`)); }));
+      const go = L('small.go'), some = L('small.some'); emit(`br i1 ${ok}, label %${go}, label %${slow}`); label(go);
+      const lo = expr(s.iter.lo).v, hi = expr(s.iter.hi).v; emit(`br i1 ${ins(`icmp slt i64 ${lo}, ${hi}`)}, label %${some}, label %${done}`); label(some);
+      // writes that may have to be undone: remember the whole list first, if this is a good part of it
+      if (wrote.size) {
+        const inside = ins(`icmp ne i64 ${ins('load i64, ptr @sprout_tx_depth')}, 0`), inner = ins('load i64, ptr @sprout_tx_inner');
+        for (const [rec, n] of wrote) {
+          const undo = L('small.undo'), keep = L('small.keep'), next = L('small.next'), a = at.get(rec), older = ins(`icmp slt i64 ${field(a, '%VAF', 5, 'i64')}, ${inner}`);
+          emit(`br i1 ${ins(`and i1 ${inside}, ${older}`)}, label %${undo}, label %${next}, !prof !910`); label(undo);
+          emit(`br i1 ${ins(`icmp sge i64 ${4 * n}, ${alen(a)}`)}, label %${keep}, label %${slow}`); label(keep); call('void', '@sprout_arr_whole', `ptr ${a}`); emit(`br label %${next}`); label(next);
+        }
+      }
+      emit(`br label %${pre}`); label(pre);
+      // before the loop: the numbers that stay the same, and what the cells start with
+      const lit = (x) => (Object.is(x, -0) ? '-0.0' : Number.isFinite(x) ? fmtF(x) : '0x' + new BigUint64Array(new Float64Array([x]).buffer)[0].toString(16).padStart(16, '0').toUpperCase());
+      const val = new Map(), data = new Map(lists.map((l) => [l.rec, adata(at.get(l.rec))])), place = (c) => (c.index === undefined ? slot(c.rec, 'double') : (() => { const q = elt(t()); emit(`${q} = getelementptr double, ptr ${data.get(c.rec)}, i64 ${c.index}`); return q; })());
+      const start = new Set(state.flatMap((x) => x.cells).filter((i) => i >= 0).map((i) => cells[i].node)), OP = { '+': 'fadd', '-': 'fsub', '*': 'fmul', '/': 'fdiv' };
+      const calc = (o, ty0, a, b) => {
+        if (OP[o]) return ins(`${OP[o]} ${ty0} ${a}, ${b}`); if (o === 'neg') return ins(`fneg ${ty0} ${a}`);
+        const f = ty0 === 'double' ? `@llvm.${o === 'sqrt' ? 'sqrt' : 'fabs'}.f64` : `@llvm.${o === 'sqrt' ? 'sqrt' : 'fabs'}.v2f64`; if (ty0 !== 'double') laneFns.add(`declare ${ty0} ${f}(${ty0})`); return ins(`call ${ty0} ${f}(${ty0} ${a})`);
+      };
+      nodes.forEach((x, n) => {
+        if (!((used[n] && steady[n]) || start.has(n))) return;
+        val.set(n, x.op === 'const' ? lit(x.v) : x.op === 'cell' ? ins(`load double, ptr ${place(cells[x.v])}`)
+          : x.op === 'input' ? (inputs[x.v].type.k === 'int' ? ins(`sitofp i64 ${ins(`load i64, ptr ${slot(inputs[x.v], 'i64')}`)} to double`) : ins(`load double, ptr ${slot(inputs[x.v], 'double')}`)) : calc(x.op, 'double', val.get(x.a), val.get(x.b)));
+      });
+      const reg = new Map(), mix = (a, b, i, j) => ins(`shufflevector ${type} ${a}, ${type} ${b}, <2 x i32> <i32 ${i}, i32 ${j + 2}>`), one = (v) => ins(`insertelement ${type} poison, double ${v}, i64 0`), twice = (v) => { const a = one(v); return mix(a, a, 0, 0); };
+      const fill = (a, b) => (!pairs ? val.get(a) : a === b ? twice(val.get(a)) : ins(`insertelement ${type} ${one(val.get(a))}, double ${val.get(b)}, i64 1`));
+      before.forEach((x) => reg.set(x.r, fill(x.a, x.b))); const first = state.map((x) => { const [a, b] = x.cells; return fill(cells[a].node, cells[b < 0 ? a : b].node); });
+      emit(`br label %${rounds}`); label(rounds);
+      const iv = t(), next = t(), phis = F.body.length; state.forEach((x) => { reg.set(x.r, t()); }); emit(`${iv} = phi i64 [ ${lo}, %${pre} ], [ ${next}, %${rounds} ]`);
+      for (const x of steps) {
+        const a = reg.get(x.a), b = reg.get(x.b), half = (v) => ins(`extractelement ${type} ${v}, i64 0`);
+        reg.set(x.r, x.op === 'mix' ? mix(a, b, x.i, x.j) : x.op === 'count' ? (pairs ? twice(ins(`sitofp i64 ${iv} to double`)) : ins(`sitofp i64 ${iv} to double`))
+          : pairs && x.one && (x.op === 'sqrt' || x.op === '/') ? twice(calc(x.op, 'double', half(a), x.b === undefined ? null : half(b))) : calc(x.op, type, a, b));
+      }
+      F.body.splice(phis, 0, ...state.map((x, i) => `  ${reg.get(x.r)} = phi ${type} [ ${first[i]}, %${pre} ], [ ${reg.get(x.next)}, %${rounds} ]`));
+      emit(`${next} = add nsw i64 ${iv}, 1`); emit(`br i1 ${ins(`icmp slt i64 ${next}, ${hi}`)}, label %${rounds}, label %${out}`); label(out);
+      const kept = new Map(state.map((x) => [x.r, x.next]));      // (what a state register would hold in the next round)
+      for (const { c, r, half } of ends) { const v = reg.get(kept.has(r) ? kept.get(r) : r); emit(`store double ${pairs ? ins(`extractelement ${type} ${v}, i64 ${half}`) : v}, ptr ${place(c)}`); }
+      emit(`br label %${done}`); label(slow);
+      asWritten = true; try { stmt(s); } finally { asWritten = false; }
+      if (!F.term) emit(`br label %${done}`); label(done); return true;
+    }
     // Emit a loop nest as a fast and a slow copy, if planFast finds a test for it.
     let ahead = null;                 // the loop whose first part is done already (see splitAhead)
     function checkedOnce(s) {
@@ -1497,7 +1555,7 @@
         }
         case 'For': {
           const range = s.iter.kind === 'Range';
-          if (range && checkedOnce(s)) return;
+          if (range && (smallLoop(s) || checkedOnce(s))) return;
           const iter = range ? null : expr(s.iter);
           if (iter && cnt(s.iter.ty) && s.iter.ty.k !== 'str') { const hold = countedSlot(s.iter.ty); call('void', '@sprout_set', `ptr ${hold}, ptr ${iter.v}, i8 ${cc(s.iter.ty)}, i1 0`); }   // the loop keeps it alive
           const ik = range ? 'range' : s.iter.ty.k;

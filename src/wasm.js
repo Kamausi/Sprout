@@ -308,7 +308,7 @@
     const strs = new Map();
     const texts = new Map(); let textEnd = HEAP0;   // the text in the program -> where it lies
     const textAt = (s) => { if (!texts.has(s)) { texts.set(s, { at: textEnd, bytes: V.wasmText.constant(s) }); textEnd += texts.get(s).bytes.length; } return texts.get(s).at; };
-    const env = { TOf, anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, outlinedBase: base + 2 * n + HELPERS.length };
+    const env = { TOf, anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
     const helperTypes = {
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
       unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], hold: [[I32, I32], [I32]], top: [[], [I32]], guard: [[], []],
@@ -350,7 +350,7 @@
     }
     return { bytes, imports, skipped, fns: list.map(f => f.name),
       only: (names) => pack([...shims, ...glue].filter(([nm]) => names.has(nm))),   // a smaller one: these exports and no others
-      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: inMemory.size, pairs: env.pairs || 0, wide: env.wide || 0, fast: env.fast || 0, nests: env.nests || 0 };
+      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: inMemory.size, pairs: env.pairs || 0, wide: env.wide || 0, fast: env.fast || 0, nests: env.nests || 0, small: env.small ? env.small.size : 0 };
   }
 
   // Is this top-level name ever assigned? (A `let` can't be, but check anyway: a constant must stay one.)
@@ -1514,7 +1514,7 @@
         case 'While': case 'For': {
           const split = s.kind === 'While' && ahead !== s && !bopts.noSimd && hasSimd() && V.planSplit(s);
           if (split) { splitAhead(split); const had = ahead; ahead = s; try { stmt(s); } finally { ahead = had; } return; }
-          if (checkedOnce(s)) return;
+          if (smallAhead(s) || checkedOnce(s)) return;
           const fill = V.planFill(s), filled = fill && packed(fill.obj); if (filled) fillAhead(fill);
           const ctx = loopInit(s);
           const how = bopts.noChunk || outl || filled ? null : budget ? mayBeLong(s) : 'any';
@@ -1539,6 +1539,35 @@
       get(nl); op(0x42, ...sleb64(2 ** 31), 0x55); bailIf();           // more than memory can hold: see `array`
       get(nl); op(0x42, 63, 0x7c, 0x42, 6, 0x88, 0xa7); tee(words); op(0x41, 8); call(H.newarr); set(a); get(nl); set(len);
       get(a); op(0x28, 2, 8, 0x41, 0); get(on); op(0x6b); get(words); op(0x41, 3, 0x74, 0xfc, 11, 0);      // memory.fill
+    }
+    // ---- loops over small lists, in registers (see small.js) ----
+    // If the lists are as long as they look, and different ones, a function of their own does all of the rounds. Otherwise the loop as written.
+    let asWritten = false;
+    function smallAhead(s) {
+      if (asWritten || s.kind !== 'For' || bopts.noFast || !hasSimd()) return false;
+      const here = (rec) => !rec.global && slot.has(rec) && !!slot.get(rec).locals;
+      const plain = (e) => e.kind === 'Num' || (e.kind === 'Ident' && !!e.rec) || (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && plain(e.l) && plain(e.r)) || (e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args[0].kind === 'Ident');
+      if (s.iter.kind !== 'Range' || !plain(s.iter.lo) || !plain(s.iter.hi)) return false;
+      const plan = V.planSmall(env.prog, s); if (!plan || !plan.needs.every(here)) return false;
+      const head = (l) => slot.get(l.rec).locals[0], skip = {}, out = () => op(0x0d, ...uleb(depthTo(skip))), v = newLocal(I64), h = newLocal(I64), n = newLocal(I32), wrote = new Map();
+      plan.roots.forEach((c) => { if (c.index !== undefined) wrote.set(c.rec, (wrote.get(c.rec) || 0) + 1); });
+      block([], 'small.done'); block([], skip);
+      for (const [rec, x] of plan.ints) { get(slot.get(rec).locals[0]); op(0x42, ...sleb64(x), 0x52); out(); }
+      for (const l of plan.lists) { get(head(l)); op(0x28, 2, 0, 0x41, ...sleb(l.exact === null ? l.least : l.exact), l.exact === null ? 0x49 : 0x47); out(); }
+      plan.lists.forEach((a, i) => plan.lists.slice(i + 1).forEach((b) => { if (wrote.has(a.rec) || wrote.has(b.rec)) { get(head(a)); get(head(b)); op(0x46); out(); } }));
+      as(s.iter.lo, I64); set(v); as(s.iter.hi, I64); set(h); get(v); get(h); op(0x59, 0x0d, ...uleb(depthTo('small.done')));
+      for (const [rec, k] of wrote) { get(slot.get(rec).locals[0]); op(0x41, ...sleb(k)); call(H.hold); op(0x45); out(); }       // writes that may have to be undone
+      const vars = plan.cells.filter((c) => c.index === undefined), { index, counts } = smaller(s, plan, env, typeOf);
+      op(0x03, EMPTY); labels.push(null);         // a stretch at a time, so that V8 can go over to its quick version of the function
+      get(h); get(v); op(0x7d, 0x42, ...sleb64(SMALL_ROUNDS)); get(h); get(v); op(0x7d, 0x42, ...sleb64(SMALL_ROUNDS), 0x54, 0x1b, 0xa7); set(n);
+      plan.lists.forEach((l) => { get(head(l)); op(0x28, 2, 8); });
+      plan.inputs.forEach((rec) => { get(slot.get(rec).locals[0]); if (T.tys(rec.type)[0] === I64) op(0xb9); });
+      vars.forEach((c) => get(slot.get(c.rec).locals[0])); get(n); if (counts) get(v);
+      op(callTo(index)); vars.slice().reverse().forEach((c) => set(slot.get(c.rec).locals[0]));
+      get(v); get(n); op(0xad, 0x7c); tee(v); get(h); op(0x53, 0x0d, 0); end();
+      op(0x0c, ...uleb(depthTo('small.done'))); end();
+      asWritten = true; try { stmt(s); } finally { asWritten = false; }
+      end(); return true;
     }
     // ---- loops over arrays that stay put: read where they are once, check their indexes once ----
     // An outermost loop nest that can't resize an array (see planFast) keeps each array's address and
@@ -2395,6 +2424,50 @@
     op(0x00);
     const o2 = { index: env.outlinedBase + env.outlined.length, type: typeOf([I32, I64, I64, I64], [I64]), bytes: [...vec(locals.map((x) => [1, x])), ...c, 0x0b] };
     env.outlined.push(o2); made.set(key, o2); return o2.index;
+  }
+
+  // (where each list's elements are, the variables that stay the same, the ones that change, rounds, the counter if a round uses it) -> the
+  // variables that change: `rounds` rounds of a loop over small lists (see small.js), everything in registers.
+  const SMALL_ROUNDS = 1024;
+  function smaller(s, plan, env, typeOf) {
+    const { nodes, cells, inputs, lists, steady, used, before, state, steps, ends, pairs } = plan, vars = cells.filter((c) => c.index === undefined), counts = steps.some((x) => x.op === 'count');
+    const made = env.small || (env.small = new Map()), had = made.get(s);
+    if (had && env.outlined[had.index - env.outlinedBase] === had) return had;
+    const c = [], locals = [], op = (...b) => { for (const x of b) c.push(x); }, sd = (n, ...imm) => op(0xfd, ...uleb(n), ...imm), get = (l) => op(0x20, ...uleb(l)), set = (l) => op(0x21, ...uleb(l));
+    const params = [...lists.map(() => I32), ...inputs.map(() => F64), ...vars.map(() => F64), I32, ...(counts ? [I64] : [])], rounds = lists.length + inputs.length + vars.length, count = rounds + 1;
+    const local = (t) => { locals.push(t); return params.length + locals.length - 1; }, wide = pairs > 0, type = wide ? V128 : F64;
+    // before the loop: the numbers that stay the same, and what the cells start with
+    const val = new Map(), place = (x) => get(lists.findIndex((l) => l.rec === x.rec));
+    const start = new Set(state.flatMap((x) => x.cells).filter((i) => i >= 0).map((i) => cells[i].node));
+    const num = (n) => { const x = nodes[n]; if (x.op === 'const') op(0x44, ...f64(x.v)); else if (x.op === 'input') get(lists.length + x.v); else get(val.get(n)); };
+    const ONE = { '+': 0xa0, '-': 0xa1, '*': 0xa2, '/': 0xa3, sqrt: 0x9f, abs: 0x99, neg: 0x9a }, TWO = { '+': 240, '-': 241, '*': 242, '/': 243, sqrt: 239, abs: 236, neg: 237 };
+    nodes.forEach((x, n) => {
+      if (!((used[n] && steady[n]) || start.has(n)) || x.op === 'const' || x.op === 'input') return;
+      if (x.op === 'cell') { const y = cells[x.v]; if (y.index === undefined) get(lists.length + inputs.length + vars.indexOf(y)); else { place(y); op(0x2b, 3, ...uleb(8 * y.index)); } }
+      else { num(x.a); if (x.b >= 0) num(x.b); op(ONE[x.op]); }
+      val.set(n, local(F64)); set(val.get(n));
+    });
+    const reg = new Map(), at = (r) => { if (!reg.has(r)) reg.set(r, local(type)); return reg.get(r); };
+    const fill = (r, a, b) => { num(a); if (wide) { sd(20); if (b !== a) { num(b); sd(34, 1); } } set(at(r)); };
+    before.forEach((x) => fill(x.r, x.a, x.b)); state.forEach((x) => fill(x.r, cells[x.cells[0]].node, cells[x.cells[x.cells[1] < 0 ? 0 : 1]].node));
+    op(0x03, EMPTY);
+    for (const x of steps) {
+      if (x.op === 'mix') { get(at(x.a)); get(at(x.b)); sd(13, ...[x.i, x.j + 2].flatMap((h) => [0, 1, 2, 3, 4, 5, 6, 7].map((b) => 8 * h + b))); }
+      else if (x.op === 'count') { get(count); op(0xb9); if (wide) sd(20); }
+      else {
+        const alone = wide && x.one && (x.op === 'sqrt' || x.op === '/'), arg = (r) => { get(at(r)); if (alone) sd(33, 0); };
+        arg(x.a); if (x.b !== undefined) arg(x.b); if (wide && !alone) sd(TWO[x.op]); else op(ONE[x.op]); if (alone) sd(20);
+      }
+      set(at(x.r));
+    }
+    state.forEach((x) => get(at(x.next))); state.slice().reverse().forEach((x) => set(at(x.r)));
+    if (counts) { get(count); op(0x42, 1, 0x7c); set(count); }
+    get(rounds); op(0x41, 1, 0x6b); op(0x22, ...uleb(rounds)); op(0x0d, 0, 0x0b);
+    const half = (e) => { get(at(e.r)); if (wide) sd(33, e.half); };
+    for (const e of ends) if (e.c.index !== undefined) { place(e.c); half(e); op(0x39, 3, ...uleb(8 * e.c.index)); }
+    vars.forEach((x) => { const e = ends.find((y) => y.c === x); if (e) half(e); else get(lists.length + inputs.length + vars.indexOf(x)); });
+    const o = { index: env.outlinedBase + env.outlined.length, type: typeOf(params, vars.map(() => F64)), bytes: [...vec(locals.map((x) => [1, x])), ...c, 0x0b], counts };
+    env.outlined.push(o); made.set(s, o); return o;
   }
 
   // (words, n) -> an ordinary list of the n flags in them, a byte each. Eight at a time; what's past the end is in the room `alloc` rounds up to.
