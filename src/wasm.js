@@ -350,7 +350,7 @@
     }
     return { bytes, imports, skipped, fns: list.map(f => f.name),
       only: (names) => pack([...shims, ...glue].filter(([nm]) => names.has(nm))),   // a smaller one: these exports and no others
-      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: inMemory.size, wide: env.wide || 0, fast: env.fast || 0, nests: env.nests || 0 };
+      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: inMemory.size, pairs: env.pairs || 0, wide: env.wide || 0, fast: env.fast || 0, nests: env.nests || 0 };
   }
 
   // Is this top-level name ever assigned? (A `let` can't be, but check anyway: a constant must stay one.)
@@ -1579,12 +1579,20 @@
         }
         and();
       }
+      const pairs = new Map(), sure = new Set(plan.known.map((k) => k.n));   // loops that can do two rounds at once, if the lists they use are different ones
+      if (!bopts.noSimd && hasSimd()) V.laneWalk(s, (n) => {
+        const p = n.kind === 'For' && V.planPairs(n, (rec) => !rec.byRef && !rec.inout && !rec.global && (T.isArr(rec.type) ? arrays.has(rec) && elemLeaves(rec.type).length === 1 : true));
+        if (!p || !p.places.every((x) => x.nodes.every((y) => sure.has(y)))) return;
+        let apart = null;
+        if (p.apart.length) { apart = newLocal(I32); p.apart.forEach(([a, b], i) => { get(arrays.get(a).data); get(arrays.get(b).data); op(0x47); if (i) op(0x71); }); set(apart); }
+        pairs.set(n, { plan: p, apart });
+      });
       env.fast = (env.fast || 0) + 1;
       get(ok); op(0x04, EMPTY); labels.push(null);
       if (whole) {
         plan.writes.forEach(rec => { get(at(rec).data); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(slot.get(rec).locals[0]); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); end(); });
       }
-      emitWith({ arrays, ok: new Set(plan.known.map((k) => k.n)), nsw: plan.nsw, moving, noLog: true });
+      emitWith({ arrays, ok: sure, nsw: plan.nsw, moving, noLog: true, pairs });
       op(0x05); emitWith(slow); end();
       return true;
     }
@@ -1736,8 +1744,9 @@
         }
         if (s.iter.kind === 'Range') {
           const { v, h } = ctx;
-          const again = {};
-          block([], 'brk'); op(0x03, EMPTY); labels.push(again);
+          const again = {}, two = !ctx.wide && nest && nest.pairs && nest.pairs.get(s);
+          block([], 'brk'); if (two) pairRounds(s, two, ctx, outer);
+          op(0x03, EMPTY); labels.push(again);
           get(v); get(h); op(0x59, 0x0d, 1);
           if (ctx.wide) wideRounds(s, ctx, outer, again);
           const skip = !ctx.wide && V.planSkip(s); if (skip) skipAhead(skip, v, () => get(h), again);
@@ -1774,6 +1783,61 @@
         get(i); op(0x41, 1, 0x6a); set(i); backEdge(outer); op(0x0c, 0);
         end(); end();
       } finally { loopNest--; }
+    }
+    // Two rounds of a float loop over lists at once (see planPairs in lanes.js). The ordinary loop after it
+    // does the last one, short loops, and all of them when two lists or two places turn out to be the same.
+    function pairRounds(s, { plan, apart }, ctx, outer) {
+      const { v, h } = ctx, sd = (n, ...imm) => op(0xfd, ...uleb(n), ...imm), first = [], fixed = new Map(), vars = new Map(), bases = new Map(), at = new Map(), sums = new Map();
+      const before = (f) => { const was = code; code = first; f(); code = was; };      // done once, before the rounds
+      const jb = newLocal(I32), last = newLocal(I64), skip = {}, MATH = { '+': 240, '-': 241, '*': 242, '/': 243 }; let count = null;
+      env.pairs = (env.pairs || 0) + 1;
+      const offset = (p) => p.terms.forEach((t, i) => { if (!i && t.minus) op(0x42, 0); expr(t.e); if (i || t.minus) op(t.minus ? 0x7d : 0x7c); });   // the whole index is known to be in range, so this may wrap
+      const base = (p) => { if (!bases.has(p)) { const data = nest.arrays.get(p.rec).data; if (!p.terms.length) bases.set(p, data); else { const b = newLocal(I32); bases.set(p, b); before(() => { get(data); offset(p); op(0xa7, 0x41, 3, 0x74, 0x6a); set(b); }); } } return bases.get(p); };
+      const address = (p) => { get(base(p)); get(jb); op(0x6a); };
+      const steady = (e) => { const n = plan.key(e) + (tyOf(e).k === 'int' ? 'i' : ''); if (!fixed.has(n)) { const l = newLocal(V128); fixed.set(n, l); before(() => { as(e, F64); sd(20); set(l); }); } get(fixed.get(n)); };
+      const read = (p) => { if (!at.has(p)) { const l = newLocal(V128); address(p); sd(0, 3, 0); set(l); at.set(p, l); } get(at.get(p)); };
+      const value = (e) => {
+        if (plan.still(e)) { steady(e); return; }
+        switch (e.kind) {
+          case 'Ident':
+            if (e.rec !== s.rec) { get(vars.get(e.rec)); return; }
+            if (count === null) { count = newLocal(V128); get(v); op(0xb9); sd(20); sd(12, ...f64(0), ...f64(1)); sd(240); set(count); }
+            get(count); return;
+          case 'Unary': value(e.e); sd(237); return;
+          case 'Call': value(e.args[0]); if (e.callee.name !== 'float') sd(e.callee.name === 'sqrt' ? 239 : 236); return;
+          case 'Index': read(plan.place(e)); return;
+        }
+        value(e.l); value(e.r); sd(MATH[e.op]);
+      };
+      const was = code, body = []; code = body;
+      for (const n of plan.body) {
+        if (n.let) { if (n.op) get(vars.get(n.let)); value(n.value); if (n.op) sd(MATH[n.op]); if (!vars.has(n.let)) vars.set(n.let, newLocal(V128)); set(vars.get(n.let)); continue; }
+        if (n.place) {
+          if (n.op) read(n.place); value(n.value); if (n.op) sd(MATH[n.op]); const l = at.has(n.place) ? at.get(n.place) : newLocal(V128); set(l); at.set(n.place, l);
+          address(n.place); get(l); sd(11, 3, 0); continue;
+        }
+        let l; if (n.sum.rec) { l = newLocal(F64); sums.set(n.sum, l); before(() => { expr(n.sum.node); set(l); }); } else l = slot.get(n.sum).locals[0];
+        const ts = n.terms.map((t) => { value(t.e); const x = newLocal(V128); set(x); return x; });
+        get(l); for (const lane of [0, 1]) n.terms.forEach((t, i) => { get(ts[i]); sd(33, lane); op(t.minus ? 0xa1 : 0xa0); }); set(l);
+      }
+      code = was;
+      block([], skip); const toSkip = () => op(0x0d, ...uleb(depthTo(skip)));
+      get(h); op(0x42, 1, 0x7d); set(last); get(v); if (plan.least > 2) { get(h); op(0x42, plan.least - 1, 0x7d); } else get(last); op(0x59); toSkip();
+      if (apart !== null) { get(apart); op(0x45); toSkip(); }
+      const start = s.iter.lo, after = (e) => start.kind === 'Bin' && start.op === '+' && start.r.kind === 'Num' && Number(start.r.value) >= 1 && plan.key(start.l) === plan.key(e);   // `for j in i + 1..n` never comes to i
+      const tested = new Set();
+      for (const [a, b] of plan.clear) {
+        if (!b.terms.length && after(a.node.idx)) continue;
+        const name = [a.node.idx, ...b.terms.map((t) => t.e)].map(plan.key).join() + b.terms.map((t) => +t.minus); if (tested.has(name)) continue; tested.add(name);
+        expr(a.node.idx); if (b.terms.length) { offset(b); op(0x7d); } get(v); op(0x7d); get(h); get(v); op(0x7d, 0x54); toSkip();      // how far it is from the first round's place: less than there are rounds?
+      }
+      for (const x of first) code.push(x);
+      op(0x03, EMPTY); labels.push(null); get(v); op(0xa7, 0x41, 3, 0x74); set(jb);
+      for (const x of body) code.push(x);
+      if (budget) { get(budget.B); op(0x41, 1, 0x6b); set(budget.B); }
+      get(v); op(0x42, 2, 0x7c); tee(v); get(last); op(0x53); if (budget && outer) { get(budget.B); op(0x41, 0, 0x4e, 0x71); } op(0x0d, 0); end();
+      for (const [p, l] of sums) { get(nest.arrays.get(p.rec).data); expr(p.node.idx); op(0xa7, 0x41, 3, 0x74, 0x6a); get(l); op(0x39, 3, 0); }
+      backEdge(outer); end();
     }
     // Eight rounds of the loop at once, two to a vector (see lanes.js and wideLoop in llvm.js, which this
     // mirrors). Falls through to the ordinary round when there are too few rounds left, when the lanes

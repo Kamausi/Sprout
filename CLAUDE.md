@@ -20,11 +20,12 @@ One source file goes lexer → parser → names → checker, then to a backend. 
 | `src/checker.js` | Types and effects; `BUILTINS`; `stuckVars` (finds loops that can't end) |
 | `src/jsgen.js` | JavaScript backend. Handles every program, and is the reference for the others (but it has had bugs of its own) |
 | `src/wasm.js` | WebAssembly for typed functions. Unsupported functions stay on JavaScript (`Skip`); an int beyond 2^53, or a contract that doesn't hold, reruns the call on JavaScript (`bail`), which reports it |
-| `src/live.js` | `Sprout.open` and `sprout build --web`: lists and structs that stay in WebAssembly memory between calls, and the clean-up of what's no longer used |
+| `src/text.js` | Strings and maps in WebAssembly's own memory: their layout, and the small functions that work on them, written out by hand. `wasm.js` tries each function two ways: with strings in memory, or as JavaScript values |
+| `src/live.js` | `Sprout.open` and `sprout build --web`: lists, structs and strings that stay in WebAssembly memory between calls, and the clean-up of what's no longer used |
 | `src/shrink.js` | Leaves out of a built web file the parts of the runtime the program doesn't use. Reads only JavaScript the compiler wrote. In `live.js`, a line ending in `//@list` (or `any`, `struct`, ...) is kept only for programs with that kind of data |
 | `src/page.js`, `std/checked/page.sp` | Web pages written in Sprout (`sprout build --page`): the outside half and the library. `pageHost` is copied as text into every page, so it can use nothing from outside itself |
 | `src/llvm.js` | Native backend: LLVM IR, plus the C runtime in `C_RUNTIME`. Unsupported code gives a reason (`no(...)`) |
-| `src/lanes.js` | Which loops can do several rounds at once: float loops (`planLanes`), loops that look for a place in a list (`planScan`), and loops that do something big for each flag that's on (`planSkip`); shared by `llvm.js` and `wasm.js` |
+| `src/lanes.js` | Which loops can do several rounds at once: float loops (`planLanes`), float loops over lists, two rounds at a time (`planPairs`, WebAssembly only), loops that look for a place in a list (`planScan`), and loops that do something big for each flag that's on (`planSkip`); shared by `llvm.js` and `wasm.js` |
 | `src/fastloops.js` | Which array indexes can be checked once before a loop, so a copy of it runs unchecked; shared by `llvm.js` and `wasm.js` |
 | `src/native.js` | Runs clang; caches the compiled runtime in `~/.cache/sprout` |
 | `src/verify.js`, `src/smt.js` | The prover and its solver |
@@ -61,6 +62,8 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 |---|---|
 | `tests/order_fuzz.js` | assignment, calls, reference counting (`VALGRIND=1` also checks memory) |
 | `tests/lanes_fuzz.js` | `lanes.js`, or float loops in either backend |
+| `tests/pairs_fuzz.js` | `planPairs` in `lanes.js`, `pairRounds` in `wasm.js` |
+| `tests/text_fuzz.js` | `text.js`, or strings, maps or giving memory back in `wasm.js` (`NATIVE=0` leaves native out; `STRESS=1` puts joining off nearly every time) |
 | `tests/scan_fuzz.js` | `planScan` or `planSkip` in `lanes.js`, `scanAhead` or `skipAhead` in either backend (`NATIVE=0` runs only WebAssembly) |
 | `tests/fastloops_fuzz.js` | `fastloops.js`, or loops over arrays in either backend (`NATIVE=0` runs only WebAssembly, and is quick) |
 | `tests/contracts_fuzz.js` | contracts, `old(...)`, or how `return`, `break` and `continue` leave a `try` |
@@ -89,7 +92,7 @@ What has worked, and what has gone wrong without it:
 
 ## Benchmarks
 
-`python3 benchmarks/run.py` takes about 9 minutes and needs clang, rustc, go, java and python3. Then `python3 benchmarks/report.py` and `python3 tools/readme_numbers.py`. `benchmarks/blood.py` compares with Blood, if it's installed (about a minute). `benchmarks/more/run.py 7` times 16 more languages (about 10 minutes; `--check` only checks their answers). Never edit `docs/benchmarks.md` by hand. Timings here swing by 30% or more, so compare with interleaved runs: `tools/time.py` for executables, `tools/time_wasm.js` for WebAssembly.
+`python3 benchmarks/run.py` takes about 9 minutes and needs clang, rustc, go, java and python3. Then `python3 benchmarks/report.py` and `python3 tools/readme_numbers.py`. `benchmarks/blood.py` compares with Blood, if it's installed (about a minute). `benchmarks/more/run.py 7` times 17 more languages (about 10 minutes; `--check` only checks their answers). Never edit `docs/benchmarks.md` by hand. Timings here swing by 30% or more, so compare with interleaved runs: `tools/time.py` for executables, `tools/time_wasm.js` for WebAssembly.
 
 ## Shipping
 

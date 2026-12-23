@@ -170,5 +170,107 @@
     let big = false; walk(f.then, (n) => { if (n.kind === 'For' || n.kind === 'While' || n.kind === 'Call') big = true; });
     return big ? { rec, read: e, not, limit } : null;
   }
-  Object.assign(V, { planSkip, planLanes, laneBreaks, laneFreeStep, laneWalk: walk, planScan, SCAN, SCAN_MIXED });
+  // ---- two rounds at once in a float loop over lists ----
+  // `for j in a..b { ...; v[j] = v[j] + dx * m[i]; v[i] = v[i] - dx * m[j] }`: an innermost loop that does float
+  // arithmetic on places that move along with the counter. Two of its rounds go into one vector. What stays the
+  // same is read once, and a place or variable that every round adds something to (or takes something from) is
+  // kept at hand and still added to one round after the other, so that the answer is the same to the last bit.
+  //   ok(rec)  this variable's value is at hand and nothing else can change it
+  // Returns null, or:
+  //   body     the statements: { let, value }, { place, value } (a list's place that moves), { sum, terms }
+  //   places   every place read or written, by key: { rec, node, terms: [{ e, minus }], moves, sum }
+  //   apart    pairs of variables whose lists must not be the same one
+  //   clear    pairs of places, [stays, moves], which must never be the same place while the loop runs
+  //   least    getting ready pays off from this many rounds
+  //   still(e), key(e)  a value that's the same in every round, and a name for it; place(e)  the place an index stands for
+  function planPairs(s, ok) {
+    if (s.kind !== 'For' || s.iter.kind !== 'Range' || s.byRef || (s.invariants || []).length || s.body.stmts.length > 40) return null;
+    const NO = {}, k = (e) => e.ty && e.ty.k, own = new Set(), changed = new Set(), ids = new Map(), places = new Map(), seen = new Map(), out = [];
+    let work = 0, heavy = 0, stores = 0;
+    const id = (r) => { if (!ids.has(r)) ids.set(r, ids.size); return ids.get(r); };
+    walk(s.body, (n) => { if (n.kind === 'Assign' && n.target.kind === 'Ident') changed.add(n.target.rec); });
+    const constant = (e) => e.kind === 'Num' || (e.kind === 'Ident' && !!(e.constPI || e.constInt));
+    const fixed = (e) => e.kind === 'Ident' && !!e.rec && e.rec !== s.rec && !own.has(e.rec) && !changed.has(e.rec) && !!e.rec.type && e.rec.type.k === k(e) && ok(e.rec);
+    const stillInt = (e) => k(e) === 'int' && (constant(e) || fixed(e) || (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && stillInt(e.l) && stillInt(e.r)));
+    const key = (e) => {
+      switch (e.kind) {
+        case 'Num': return k(e)[0] + e.value; case 'Ident': return e.rec ? 'v' + id(e.rec) : 'c:' + e.name; case 'Unary': return `(${e.op}${key(e.e)})`; case 'Bin': return `(${key(e.l)}${e.op}${key(e.r)})`;
+        case 'Call': return `${e.callee.name}(${key(e.args[0])})`; case 'Index': return `${key(e.obj)}[${key(e.idx)}]`;
+      }
+      throw NO;
+    };
+    // the counter plus or minus things that stay the same
+    const along = (e) => {
+      if (e.kind === 'Ident' && e.rec === s.rec) return [];
+      if (e.kind !== 'Bin' || (e.op !== '+' && e.op !== '-')) return null;
+      const l = along(e.l); if (l) return stillInt(e.r) ? [...l, { e: e.r, minus: e.op === '-' }] : null;
+      const r = e.op === '+' && along(e.r); return r && stillInt(e.l) ? [...r, { e: e.l, minus: false }] : null;
+    };
+    const place = (e) => {
+      if (seen.has(e)) return seen.get(e);
+      if (e.obj.kind !== 'Ident' || !e.obj.rec || k(e.obj) !== 'arr' || k(e) !== 'float' || !e.obj.ty.of || e.obj.ty.of.k !== 'float' || changed.has(e.obj.rec) || !ok(e.obj.rec)) throw NO;
+      const steps = along(e.idx); if (!steps && !stillInt(e.idx)) throw NO;
+      const name = `${id(e.obj.rec)}${steps ? '~' + steps.map((x) => (x.minus ? '-' : '+') + key(x.e)).join('') : '=' + key(e.idx)}`;
+      if (!places.has(name)) places.set(name, { rec: e.obj.rec, node: e, terms: steps || [], moves: !!steps, reads: 0, written: false, sum: false, nodes: [] });
+      const p = places.get(name); p.nodes.push(e); seen.set(e, p); return p;
+    };
+    const still = (e) => {
+      if (constant(e) || fixed(e) || stillInt(e)) return true;
+      if (k(e) !== 'float') return false;
+      if (e.kind === 'Unary') return e.op === '-' && still(e.e);
+      if (e.kind === 'Bin') return ['+', '-', '*', '/'].includes(e.op) && !e.idiv && !e.dyndiv && still(e.l) && still(e.r);
+      if (e.kind === 'Call') return e.callee.builtin && ['sqrt', 'abs', 'float'].includes(e.callee.name) && still(e.args[0]);
+      return e.kind === 'Index' && !place(e).moves;
+    };
+    const val = (e) => {
+      if (k(e) === 'int') { if (!(e.kind === 'Ident' && e.rec === s.rec) && !stillInt(e)) throw NO; return; }   // the counter itself, as a float
+      if (k(e) !== 'float') throw NO;
+      if (constant(e) || fixed(e)) return;
+      switch (e.kind) {
+        case 'Ident': if (!own.has(e.rec)) throw NO; return;
+        case 'Unary': if (e.op !== '-') throw NO; val(e.e); return;
+        case 'Bin': if (!['+', '-', '*', '/'].includes(e.op) || e.idiv || e.dyndiv) throw NO; val(e.l); val(e.r); if (!still(e)) { work++; if (e.op === '/') heavy++; } return;
+        case 'Call': if (!e.callee.builtin || e.args.length !== 1 || !(e.callee.name === 'float' || (['sqrt', 'abs'].includes(e.callee.name) && k(e.args[0]) === 'float'))) throw NO; val(e.args[0]); if (e.callee.name === 'sqrt' && !still(e)) heavy++; return;
+        case 'Index': place(e).reads++; return;
+      }
+      throw NO;
+    };
+    // `x = x + a - b`: what's added and taken away, in order; null if it isn't that
+    const added = (e, me) => {
+      const terms = []; while (!me(e)) { if (e.kind !== 'Bin' || (e.op !== '+' && e.op !== '-') || k(e) !== 'float') return null; terms.unshift({ e: e.r, minus: e.op === '-' }); e = e.l; }
+      return terms.length ? terms : null;
+    };
+    const sums = new Set(), uses = new Map(); walk(s.body, (n) => { if (n.kind === 'Ident') uses.set(n.rec, (uses.get(n.rec) || 0) + 1); });
+    const st = (n) => {
+      if (n.kind === 'Let') { if (!n.rec || !n.rec.type || n.rec.type.k !== 'float' || n.rec.global) throw NO; val(n.value); own.add(n.rec); out.push({ let: n.rec, value: n.value }); return; }
+      if (n.kind !== 'Assign' || !['=', '+=', '-=', '*=', '/='].includes(n.op)) throw NO;
+      const g = n.target, op = n.op === '=' ? null : n.op[0];
+      if (g.kind === 'Ident') {
+        if (own.has(g.rec)) { val(n.value); if (op) work++; if (op === '/') heavy++; out.push({ let: g.rec, op, value: n.value }); return; }
+        const terms = op === '+' || op === '-' ? [{ e: n.value, minus: op === '-' }] : op ? null : added(n.value, (e) => e.kind === 'Ident' && e.rec === g.rec);
+        if (!terms || !g.rec || !g.rec.type || g.rec.type.k !== 'float' || g.rec.global || !ok(g.rec) || sums.has(g.rec) || uses.get(g.rec) !== (op ? 1 : 2)) throw NO;
+        sums.add(g.rec); terms.forEach((t) => val(t.e)); work += terms.length; out.push({ sum: g.rec, terms }); return;
+      }
+      if (g.kind !== 'Index') throw NO;
+      const p = place(g);
+      if (p.moves) { val(n.value); if (op) { work++; p.reads++; } p.written = true; stores++; out.push({ place: p, op, value: n.value }); return; }
+      const terms = op === '+' || op === '-' ? [{ e: n.value, minus: op === '-' }] : op ? null : added(n.value, (e) => e.kind === 'Index' && e.obj.kind === 'Ident' && !!e.obj.rec && k(e) === 'float' && place(e) === p);
+      if (!terms || p.sum) throw NO;
+      p.sum = p.written = true; terms.forEach((t) => val(t.e)); work += terms.length; out.push({ sum: p, terms });
+    };
+    try { s.body.stmts.forEach(st); } catch (e) { if (e !== NO) throw e; return null; }
+    if (!stores && !heavy && work < 5) return null;           // too little to do for it to be worth it
+    const all = [...places.values()], apart = new Map(), clear = [];
+    for (const p of all) if (p.written) {
+      if (p.sum && p.reads) return null;                      // someone wants to know what it is halfway
+      for (const q of all) {
+        if (q === p) continue;
+        if (q.rec !== p.rec) { const [a, b] = [p.rec, q.rec].sort((x, y) => id(x) - id(y)); apart.set(`${id(a)} ${id(b)}`, [a, b]); }
+        else if (p.moves === q.moves) return null;            // two names for what may be one place
+        else if (!(q.written && q.moves)) clear.push(p.moves ? [q, p] : [p, q]);
+      }
+    }
+    return { body: out, places: all, apart: [...apart.values()], clear, least: heavy ? 2 : 5, still, key, place };
+  }
+  Object.assign(V, { planPairs, planSkip, planLanes, laneBreaks, laneFreeStep, laneWalk: walk, planScan, SCAN, SCAN_MIXED });
 })(globalThis.Sprout = globalThis.Sprout || {});

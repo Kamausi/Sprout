@@ -2,7 +2,7 @@
 
 Written 23 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 258 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 266 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -21,6 +21,11 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 | words | 72 | 117 | 205 | 194 |
 
 ## Done most recently
+
+- **In the browser, Sprout now beats Blood on all seven programs** (`docs/benchmarks.md`). Two pieces of work, each checked by breaking its conditions on purpose:
+  - *Strings and maps live in WebAssembly's own memory* (`src/text.js`, `examples/text_memory.sp`, `tests/text_fuzz.js`). Memory made in one round of a loop is given back at its end (`givesBack` in `src/wasm.js`) when nothing older could still point to it. Long joins are only put together when someone reads them. Lists and structs with strings can now stay in memory in a `--web` build. Maps can only be a function's own variables there; maps handed over or kept in lists stay on JavaScript, as does a function that passes strings to one that isn't compiled.
+  - *Float loops over lists do two rounds at a time* (`planPairs` in `src/lanes.js`, `examples/two_rounds.sp`, `tests/pairs_fuzz.js`), and what stays the same is read once. A 200 by 200 matrix multiply is 2.7 times as fast as before, a blur 3.6 times, `nbody` about 15%. Not done: `if` inside such a loop, lists of ints, and `while` loops.
+- Fixed on the way: undoing a removal from a map moved the key to the end (JavaScript), or never finished if the map was being walked; `for k in m` natively missed keys added during the walk.
 
 - **Speed against Julia, Blood, Rust and C** is what Blake wants first: Sprout should lead on every benchmark. Six changes, each checked by breaking its conditions on purpose (`examples/fast_loops.sp`, `tests/scan_fuzz.js`, `tests/sort.js`):
   - *Looking for a place in a list* (`while a[i] < p { i += 1 }`, `planScan` in `src/lanes.js`): four places are tested at once, eight with vectors when searches are long. Quicksort now beats C.
@@ -93,13 +98,12 @@ Milliseconds, best of 25 (`docs/benchmarks.md`). Machines differ, so compare acr
 
 ## Next, in order
 
-0. **The web column against Blood:** still behind on `words` (221 ms against 166 in the last run) and `nbody` (about 10%). Measured, so don't try again: remembering joined strings, or boxed map values, gains nothing in JavaScript, where one `Map` lookup costs 25 ns at best; hand-written C with text and maps in WebAssembly's memory was only about 10% faster than Blood; `%` by a constant is already fast in V8; keeping `vx[i]` in a register gains about 4% on `nbody`.
 0. **More of the page library:** storage, then WebGPU. After that: a debugger, and the package commands.
-0. **Where Blood is ahead:** lists of strings can't be in a `--web` build at all, and sorting on the web. Its property tests with shrinking are worth having too.
+0. **Where Blood is ahead:** its smallest web program is smaller (1.3 KB against 1.9), and its property tests with shrinking are worth having.
 1. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
 2. **Reference counting with reuse** (Perceus) for native code that builds many strings and structs.
 3. **More library:** FFT, primes.
-4. **Strings and maps in WebAssembly's own memory.** Today they are JavaScript values there, so arrays of strings alone would gain nothing: all the work stays in JavaScript. A hand-written C version of `words` with everything in memory took about 130 ms against 200 for hand-written JavaScript. That's the ceiling, and it's a large project.
+4. **Maps everywhere in WebAssembly's memory:** as parameters, results, and inside lists and structs. Hand-written C for `words` is still about 20% faster than Sprout there.
 
 ## Already settled: don't redo
 

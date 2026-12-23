@@ -137,8 +137,7 @@ for p in PROGS:
     v = BN[p]; lo = min(v['sprout'], v['blood'], v['tuned']); c = lambda k: f"**{v[k]:.0f}**" if v[k] <= lo * 1.05 else f'{v[k]:.0f}'
     x = BW[p]; wl = min(x['sprout']['best'], x['blood']['best']); d = lambda k: (f"**{x[k]['best']:.0f}**" if x[k]['best'] <= wl * 1.05 else f"{x[k]['best']:.0f}") + f" ({x[k]['first']:.0f})"
     w(f"| {p} | {c('sprout')} | {c('blood')} | {c('tuned')} | {v['c']:.0f} | {d('sprout')} | {d('blood')} |")
-w('\nBold: the fastest of the two languages, or within 5% of it. `words` in Sprout\'s web column is partly JavaScript: lists of strings')
-w("don't stay in WebAssembly yet.\n")
+w('\nBold: the fastest of the two languages, or within 5% of it.\n')
 z = bl['fib_gzip']; e = bl['exe_bytes']
 w(f"**Size.** The smallest web program, fib, is {z['sprout'] / 1000:.1f} KB of Sprout after gzip and {z['blood'] / 1000:.1f} KB of Blood. Sprout's file holds the JavaScript that loads it and checks")
 w(f"what it's given; Blood's is WebAssembly alone, and needs some JavaScript to load it. Native `words`: Sprout {e['sprout'] / 1000:.0f} KB, Blood {e['blood'] / 1000:.0f}, C {e['c'] / 1000:.0f}.\n")
