@@ -48,7 +48,7 @@
     ['full', [I32], I32],   // the undo log is full: make room, and say where it now ends
     ['tx_enter', [], F64], ['tx_ok', [], null], ['tx_undo', [F64], null],
     // the same for text in memory (see text.js), where compiled code doesn't do it itself: 0 for a failure
-    ['x_str', [F64], I32], ['x_showf', [F64], I32], ['x_trim', [I32], I32], ['x_lower', [I32], I32], ['x_upper', [I32], I32], ['x_replace', [I32, I32, I32], I32],
+    ['x_str', [F64], I32], ['x_showf', [F64], I32], ['x_lower', [I32], I32], ['x_upper', [I32], I32], ['x_replace', [I32, I32, I32], I32],
     ['x_repeat', [I32, F64], I32], ['x_char', [F64], I32], ['x_toint', [I32], F64], ['x_tofloat', [I32], F64], ['x_split', [I32, I32], I32], ['x_join', [I32, I32], I32], ['x_sort', [I32, I32], null],
   ];
   const IMP = Object.fromEntries(IMPORTS.map((x, i) => [x[0], i]));
@@ -63,7 +63,7 @@
   };
   // The same for text in memory: a name that starts with x_ is an import, the others are in text.js.
   const TCALLS = {
-    trim: ['s', 's', 'x_trim'], lower: ['s', 's', 'x_lower'], upper: ['s', 's', 'x_upper'], replace: ['sss', 's', 'x_replace'], repeat: ['sn', 's', 'x_repeat'],
+    trim: ['s', 's', 'ttrim'], lower: ['s', 's', 'x_lower'], upper: ['s', 's', 'x_upper'], replace: ['sss', 's', 'x_replace'], repeat: ['sn', 's', 'x_repeat'],
     split: ['ss', 'a', 'x_split'], join: ['as', 's', 'x_join'], to_int: ['s', 'n', 'x_toint', true], to_float: ['s', 'f', 'x_tofloat', true],
     starts_with: ['ss', 'b', 'tstarts'], ends_with: ['ss', 'b', 'tends'], char: ['i', 's', 'tchar'], code: ['s', 'n', 'tcode', true], find: ['ss', 'n', 'tfind', true],
     has: ['ms', 'b', 'mfind'], remove: ['ms', '', 'mdel'], dict: ['', 'm', 'mnew'], keys: ['m', 'a', 'mlist'], values: ['m', 'a', 'mlist'],
@@ -1674,7 +1674,7 @@
       if (packed(s.iter)) { const v = newLocal(I64); op(0x42, 0); set(v); return { v, h: flagLen(s.iter.rec), over: V.planOver(s) || {} }; }
       const own = T.text && s.iter.ty.k;
       if (own === 'str') {   // its characters
-        const p = newLocal(I32), i = newLocal(I32); expr(s.iter); call(H.tflat); set(p); op(0x41, 0); set(i); return { text: p, i, sl: recSlot(s.rec) };
+        const p = newLocal(I32), n = newLocal(I32), i = newLocal(I32); expr(s.iter); tee(p); op(0x28, 2, 0); set(n); get(p); call(H.tflat); set(p); op(0x41, 0); set(i); return { text: p, letters: n, i, sl: recSlot(s.rec) };
       }
       if (own === 'map') {   // its keys, as they are when their turn comes
         const m = newLocal(I32), i = newLocal(I32); expr(s.iter); set(m); op(0x41, 0); set(i);
@@ -1917,7 +1917,7 @@
         if (ctx.text !== undefined || ctx.map !== undefined) {
           const back = givesBack(s) && roundBack(), m = ctx.map, over = {}, key = sl.locals[0], out = () => { if (back) back.done(); };
           block([], over); block([], 'cont');
-          if (m === undefined) { get(i); get(ctx.text); op(0x28, 2, 0, 0x4f, 0x0d, ...uleb(depthTo(over))); get(ctx.text); get(i); call(H.tnext); tee(key); op(0x28, 2, 0); get(i); op(0x6a); set(i); }
+          if (m === undefined) { get(i); get(ctx.letters); op(0x4f, 0x0d, ...uleb(depthTo(over))); get(ctx.text); get(i); get(ctx.letters); call(H.tnext); tee(key); op(0x28, 2, 0); get(i); op(0x6a); set(i); }
           else {
             get(i); get(m); op(0x28, 2, 4, 0x4f, 0x0d, ...uleb(depthTo(over)));
             get(m); op(0x28, 2, 20); get(i); op(0x41, 4, 0x74, 0x6a, 0x28, 2, 0); set(key); get(i); op(0x41, 1, 0x6a); set(i);
@@ -2225,7 +2225,7 @@
       if (ahead) {
         if (s.kind === 'While') { const { from, to, step } = climb(s); expr(to); expr(from); op(0x7d); expr(step); op(0x42, ...sleb64(INLINE_ROUNDS), 0x7e, 0x55); }   // 2^53 times 2^14 may wrap: no matter
         else if (ctx.v !== undefined) { get(ctx.h); get(ctx.v); op(0x7d, 0x42, ...sleb64(INLINE_ROUNDS * (ctx.every ? ctx.every.by : 1)), 0x55); }
-        else { get(ctx.text !== undefined ? ctx.text : ctx.map !== undefined ? ctx.map : ctx.a); op(0x28, 2, ctx.map !== undefined ? 4 : 0, 0x41, ...sleb(INLINE_ROUNDS), 0x4b); }
+        else { if (ctx.text !== undefined) get(ctx.letters); else { get(ctx.map !== undefined ? ctx.map : ctx.a); op(0x28, 2, ctx.map !== undefined ? 4 : 0); } op(0x41, ...sleb(INLINE_ROUNDS), 0x4b); }
         op(0x0d, ...uleb(depthTo(more)));
       }
       budget = { B, out: more, over: [...over, out] };
@@ -3023,7 +3023,7 @@ const $imp = { fail: () => { throw $FAIL; }, bail: () => { throw $BAIL; }, fmod:
       else if (z & 1) { const z = f.filter((x) => x === 0); f.sort(); f.set(z, f.indexOf(0)); }   // 0.0 and -0.0 are equal, so they keep their order
       else f.sort(); },
     full: (end) => $wa.full(end),
-    x_str: (x) => $wa.made(String(x)), x_showf: (x) => $wa.made($showf(x)), x_trim: (p) => $wa.made($wa.str(p).trim()), x_lower: (p) => $wa.made($wa.str(p).toLowerCase()), x_upper: (p) => $wa.made($wa.str(p).toUpperCase()),
+    x_str: (x) => $wa.made(String(x)), x_showf: (x) => $wa.made($showf(x)), x_lower: (p) => $wa.made($wa.str(p).toLowerCase()), x_upper: (p) => $wa.made($wa.str(p).toUpperCase()),
     x_replace: (p, a, b) => $wa.made($b.replace($wa.str(p), $wa.str(a), $wa.str(b))), x_repeat: (p, n) => $wa.made($b.repeat($wa.str(p), n)), x_char: (n) => $wa.made($b.char(n)),
     x_toint: $fl((p) => $b.to_int($wa.str(p))), x_tofloat: $fl((p) => $b.to_float($wa.str(p))),
     x_split: (p, sep) => {
@@ -3050,8 +3050,8 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
   text(s) { const p = this.h, end = p + 8 + 2 * s.length; if (end > 2e9) return -1; this.h = end + 15 & ~15; this.room(this.h); this.I[p / 4] = s.length; this.I[p / 4 + 1] = 0; return this.write(p, s); },   // before a call
   made(s) { return this.write(this.x.tnew(s.length), s); },   // during one
   str(p) {
-    let W = this.units(); if (W[p / 2 + 3] > 32767) { p = this.x.tflat(p); W = this.units(); }
-    const o = p / 2 + 4, end = o + W[p / 2] + 65536 * W[p / 2 + 1]; let s = '';
+    let W = this.units(); const n = W[p / 2] + 65536 * W[p / 2 + 1]; if (W[p / 2 + 3] > 32767) { p = this.x.tflat(p); W = this.units(); }
+    const o = p / 2 + 4, end = o + n; let s = '';
     if (end - o < 24) { for (let i = o; i < end; i++) s += String.fromCharCode(W[i]); return s; }
     for (let i = o; i < end; i += 8192) s += String.fromCharCode.apply(null, W.subarray(i, Math.min(end, i + 8192)));
     return s;
@@ -3116,6 +3116,8 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
     lo &= ~7; hi = (hi & ~7) + 8;
     const kept = (q - from) / 16, words = (hi - lo) / 8;
     let more = kept * 2 < (end - from) / 16 && words < 8 * kept ? words : 0;   // (if the log lies in that stretch, it's too small for this and moves out of it below)
+    // (not if there's a block of a text that grows in it: how much of that is in use may not always be put back, see text.js)
+    if (more) for (let a = lo - 8; a < hi; a += 8) if (I[a / 4] === ${V.wasmText.MAGIC[0]} && I[a / 4 + 1] === ${V.wasmText.MAGIC[1]}) { more = 0; break; }
     let room = to - at; while (q - at + more * 16 + need > room / 2) room *= 2;
     if (room > ${LOG_MAX} && more) { more = 0; room = to - at; while (q - at + need > room / 2) room *= 2; }
     if (room > ${LOG_MAX}) throw $BAIL;

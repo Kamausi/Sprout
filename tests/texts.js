@@ -1,12 +1,12 @@
 // The functions of src/text.js by themselves, called from outside: texts of every length up to 40 and some long
 // ones, ints of every size, with what they work on right up against the end of memory (where a copy that runs
 // past the end of its text would stop the program), and maps whose keys were made in different ways.
-//   node tests/texts.js [seed]
+//   node tests/texts.js [seed]        ONLY=long: only the last part, long texts that grow
 // Afterwards nothing that was there before may have changed, and the end of memory must still be some way off.
-const fs = require('fs'), real = fs.readFileSync;
+const fs = require('fs'), real = fs.readFileSync, AT = {};
 fs.readFileSync = (p, ...a) => {   // the same compiler, but its WebAssembly module shows these functions and where memory in use ends
-  let s = real(p, ...a); if (!/src.wasm\.js$/.test(String(p))) return s;
-  for (const [from, to] of [["['tnew', 'tflat']", 'Object.keys(V.wasmText.TYPES)'], ["[[...str('mem'), 0x02, 0],", "[[...str('mem'), 0x02, 0], [...str('heap'), 0x03, 0],"],
+  let s = real(p, ...a); if (!/src.wasm\.js$/.test(String(p))) return s; s.replace(/\b(LOG_\w+|HELD_LEN) = (\d+)/g, (_, k, v) => { AT[k] = +v; });
+  for (const [from, to] of [["['tnew', 'tflat']", 'Object.keys(V.wasmText.TYPES)'], ["[[...str('mem'), 0x02, 0],", "[[...str('mem'), 0x02, 0], ...['heap', 'depth', 'log', 'failed', 'made', 'keep'].map((k, i) => [...str(k), 0x03, i]),"],
     ["shims = list.map((f, i) => [f.wasmName, base + n + i]);", "shims = [...list.map((f, i) => [f.wasmName, base + n + i]), ...list.map((f, i) => ['in_' + f.name, base + i])];"]]) {
     if (s.split(from).length !== 2) throw new Error('texts.js: not found once in wasm.js: ' + from); s = s.replace(from, to);
   }
@@ -33,8 +33,8 @@ const put = (s) => {
   for (let i = p + 8 + 2 * s.length; i < x.heap.value; i += 2) v.setUint16(i, rnd(65536), true);
   return p;
 };
-const read = (p) => { const f = x.tflat(p), v = view(), n = v.getInt32(f, true); let s = ''; for (let i = 0; i < n; i++) s += String.fromCharCode(v.getUint16(f + 8 + 2 * i, true)); return s; };
-const word = (n) => { let s = ''; const kind = rnd(6); while (s.length < n) s += String.fromCharCode(kind === 0 ? 0 : kind === 1 ? 97 : kind === 2 ? rnd(65536) : kind === 3 ? pick([0, 97, 0xffff, 48]) : 97 + rnd(26)); return s; };
+const read = (p) => { const f = x.tflat(p), v = view(), n = v.getInt32(p, true); let s = ''; for (let i = 0; i < n; i++) s += String.fromCharCode(v.getUint16(f + 8 + 2 * i, true)); return s; };
+const word = (n) => { let s = ''; const kind = rnd(7); while (s.length < n) s += String.fromCharCode(kind === 6 ? pick([0xd83d, 0xde00, 97]) : kind === 0 ? 0 : kind === 1 ? 97 : kind === 2 ? rnd(65536) : kind === 3 ? pick([0, 97, 0xffff, 48]) : 97 + rnd(26)); return s; };
 // Call f on these arguments (a string is put in memory first), with memory in use ending `left` bytes before the end
 // of all memory, and look at what it answers and does. Sometimes the arguments themselves lie right up against that end.
 function near(left, args, f, want, what) {
@@ -49,13 +49,17 @@ function near(left, args, f, want, what) {
   if (end % 8 || end < from || end + 16 > size()) wrong(`leaves memory's end at ${end} of ${size()}`);
   if (typeof want === 'string') {
     const got = read(r), h = view().getInt32(r + 4, true); if (got !== want) wrong(`${show(got)}, not ${show(want)}`);
-    if (h !== -1 && h !== -2 && r + 8 + 2 * want.length > end && r >= from) wrong("the text ends after memory's end");
+    if (h >= 0 && r + 8 + 2 * want.length > end && r >= from) wrong("the text ends after memory's end");
     if (h < 0 && want.length < 256) wrong(`its hash is ${h}`);
     if (h > 0 && h !== x.thash(put(want))) wrong("its hash isn't that of the same text made in one go");
   } else if (r !== want) wrong(`${r}, not ${want}`);
   x.heap.value = first;
 }
-start(); const first = x.heap.value, lefts = [16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 160], some = [16, pick(lefts), pick(lefts)];
+start(); const first = x.heap.value;
+const all = [short, maps, long], only = process.env.ONLY; for (const f of all) if (!only || only === f.name) f();
+console.log(`texts: ${tried} calls, ${bad} wrong`); process.exit(bad ? 1 : 0);
+function short() {
+const lefts = [16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 160], some = [16, pick(lefts), pick(lefts)];
 const ints = [0, 1, 5, 9, 10, 11, 42, 99, 100, 101, 999, 1000, 1001, 9999, 10000, 10001, 10010, 99999, 100000, 99999999, 100000000, 123456789012, 9007199254740991, -1, -9, -10, -99, -100, -9999, -10000, -10001, -9007199254740991];
 const int = () => (rnd(2) ? 1 : -1) * Math.floor(rnd(2147483647) * (rnd(3) ? 1 : 4194303) / 10 ** rnd(10));
 // two joined, and a text and an int
@@ -84,12 +88,19 @@ for (let i = 0; i < 6000; i++) {
   near(pick(some), [s, t], (p, q) => x.tfind(p, q), BigInt(s.indexOf(t)), `find(${show(s)}, ${show(t)})`); near(pick(some), [s, t], (p, q) => x.tstarts(p, q), +s.startsWith(t), `starts_with(${show(s)}, ${show(t)})`); near(pick(some), [s, t], (p, q) => x.tends(p, q), +s.endsWith(t), `ends_with(${show(s)}, ${show(t)})`);
   near(pick(some), [s], (p) => x.tslice(p, BigInt(a), BigInt(b)), s.slice(a, b), `slice(${show(s)}, ${a}, ${b})`);
 }
+// white space at both ends
+for (let i = 0; i < 65536; i++) { tried++; if (x.tspace(i) !== +(String.fromCharCode(i).trim() === '')) say(`tspace(${i})`); }
+const blank = () => { let s = ''; for (let n = rnd(5); n > 0; n--) s += pick([' ', ' ', '\n', '\t', '\r', '\v', '\f', '\u00a0', '\u1680', '\u2000', '\u200a', '\u2028', '\u3000', '\ufeff', '\u0085', '\u200b', '!', 'é', '\u007f', '\u0080']); return s; };
+for (let i = 0; i < 6000; i++) { const s = blank() + word(rnd(i % 50 ? 8 : 300)) + blank(); near(pick(lefts), [s], (p) => x.ttrim(p), s.trim(), `trim(${show(s)})`); }
+}
 // maps: a key is found again however it was made: in one go, joined from two, or from a text and an int; and nothing else is
+function maps() {
 for (let round = 0; round < 60; round++) {
   start(); const m = x.mnew(), js = new Map(), kind = round % 6, val = (e) => view().getFloat64(e + 8, true);
   const key = () => { const n = rnd(400); return kind === 0 ? 'w' + n : kind === 1 ? '\0'.repeat(n % 40) : kind === 2 ? n + ',' + n % 7 : kind === 3 ? 'some words in front of ' + n : kind === 4 ? 'long '.repeat(60) + n % 50 : pick([word(rnd(3)), String(n), '']); };
   const text = (s) => {
     const d = /[1-9]\d{0,14}$|0$/.exec(s), cut = rnd(s.length + 1), how = rnd(4), half = (t) => { const p = put(t); if (rnd(2)) x.thash(p); return p; };
+    if (s.length > 255 && rnd(3) === 0) { const p = x.tslice(put('x' + s + 'yz'), 1n, BigInt(s.length + 1)); if (rnd(2)) x.thash(p); return p; }   // (part of a longer text)
     return how === 0 && d ? x.tcati(half(s.slice(0, d.index)), BigInt(d[0])) : how < 3 ? x.tcat(half(s.slice(0, cut)), half(s.slice(cut))) : put(s);
   };
   for (let i = 0; i < 1500; i++) {
@@ -98,4 +109,58 @@ for (let round = 0; round < 60; round++) {
     if (view().getInt32(m, true) !== js.size) { say(`a map says it has ${view().getInt32(m, true)} keys, not ${js.size}`); break; }
   }
 }
-console.log(`texts: ${tried} calls, ${bad} wrong`); process.exit(bad ? 1 : 0);
+}
+// Long texts, each made from others: joined, cut, looked at, or left as they are for now. Whatever happens afterwards, each of them has
+// to keep its letters: when others grow from it, when what was made in a `try` is dropped because it failed (these are opened and closed
+// here as compiled code does it), and when the memory of a round of a loop is used again.
+function long() {
+  const u32 = (a) => view().getInt32(a, true), poke = (a, v) => view().setInt32(a, v, true), counts = { grown: 0, forks: 0, undone: 0, back: 0 };
+  // its letters, without changing anything: x.tflat would write them out
+  const letters = (p) => {
+    const out = [], todo = [p], W = new Uint16Array(x.mem.buffer);
+    while (todo.length) { const q = todo.pop(), n = u32(q), k = u32(q + 4); if (k === -1) { todo.push(u32(q + 12), u32(q + 8)); continue; } const at = (k < 0 ? u32(q + 8) : q) / 2 + 4; for (let i = 0; i < n; i += 4096) out.push(String.fromCharCode.apply(null, W.subarray(at + i, at + Math.min(n, i + 4096)))); }
+    return out.join('');
+  };
+  const sound = (t) => {   // what's wrong with this text?
+    const k = u32(t.p + 4), n = u32(t.p), got = n === t.s.length && letters(t.p); if (got !== t.s) return got === false ? `has ${n} letters, not ${t.s.length}` : `now differs at letter ${[...Array(n).keys()].find((i) => got[i] !== t.s[i])} of ${n}`;
+    if (k === -2) { const b = u32(t.p + 8); if (u32(b - 8) !== S.wasmText.MAGIC[0] || u32(b - 4) !== S.wasmText.MAGIC[1]) return "is in a block that isn't one"; if (u32(b) < n || u32(b + 4) < u32(b)) return `has ${n} letters, in a block with ${u32(b)} in use and room for ${u32(b + 4)}`; }
+    const h = k < -1 ? u32(t.p + 12) : k; if (h > 0 && h !== x.thash(put(t.s))) return 'has a wrong hash';
+  };
+  // the last part of a text, made anew, and joined from two if there's room for that
+  const ending = (t) => { const s = t.s.slice(rnd(t.s.length)), k = rnd(s.length); return { p: k ? x.tcat(put(s.slice(0, k)), put(s.slice(k))) : put(s), s }; };
+  for (let round = 0; round < 400 && bad < 5; round++) {
+    start(); x.heap.value = first; x.enter(first); let texts = [], open = [], ends = [], log = []; const kind = round % 4;
+    const make = (s) => { const t = { p: put(s), s }; texts.push(t); return t; }, big = () => texts.filter((t) => t.s.length >= 256), some = () => { const b = big(); return rnd(8) && b.length ? (rnd(5) ? b[b.length - 1 - (rnd(4) ? 0 : rnd(Math.min(3, b.length)))] : pick(b)) : pick(texts); }, add = (p, s, what) => { log.push(what); texts.push({ p, s }); };
+    make(word(250 + rnd(20))); make(word(1 + rnd(6)) || 'a');
+    for (let k = 0; k < 120 && bad < 5; k++) {
+      tried++; const t = some(); if (!t.s) continue; const op = pick(kind === 0 ? [0, 0, 5, 5, 5, 8, 9, 10] : [0, 0, 0, 0, 5, 5, 5, 5, 8, 9, 10, 11, 11, 13, 13, 15, 16]), id = (t) => '#' + texts.indexOf(t);
+      if (op < 5) { const o = rnd(4) ? make(word(1 + rnd(rnd(5) ? 4 : 40))) : some(); if (t.s.length + o.s.length > 6000) continue; add(x.tcat(t.p, o.p), t.s + o.s, `${id(t)} + ${id(o)}`); }
+      else if (op < 8) {   // look at it
+        const was = u32(t.p + 4), base = was === -1 ? u32(t.p + 8) : 0, room = was === -1 && u32(base + 4) === -2 && u32(u32(base + 8)) === u32(base), what = rnd(5); let got, want; if (was !== -1 && rnd(3)) continue; log.push('look at ' + id(t));
+        if (what === 0) { const o = rnd(2) ? some() : ending(t); got = x.tends(t.p, o.p); want = +t.s.endsWith(o.s); } else if (what === 1) { const i = rnd(t.s.length); got = x.tunit(t.p, BigInt(i)); want = t.s.charCodeAt(i); } else if (what === 2) { got = x.thash(t.p); want = x.thash(put(t.s)); }
+        else if (what === 3) { const o = some(); got = x.teq(t.p, o.p); want = +(t.s === o.s); } else { got = x.tcmp(t.p, put(t.s)); want = 0; }
+        if (got !== want) say(`${log.join('; ')}: gives ${got}, not ${want}`); if (was === -1) counts[room ? 'grown' : 'forks']++;
+      }
+      else if (op === 8) { const a = rnd(t.s.length + 1), b = rnd(2) ? t.s.length : a + rnd(t.s.length - a + 1); add(x.tslice(t.p, BigInt(a), BigInt(b)), t.s.slice(a, b), `slice(${id(t)}, ${a}, ${b})`); }
+      else if (op === 9) { const o = make(pick([' ', '\n\t', '\u3000', '  x '])); add(x.tcat(o.p, t.p), o.s + t.s, `${id(o)} + ${id(t)}`); const w = texts[texts.length - 1]; add(x.ttrim(w.p), w.s.trim(), `trim(${id(w)})`); }
+      else if (op === 10) {   // is something in it, does it start with it, what's its first character, and the one at i? (also when what's looked for is long)
+        const o = rnd(3) ? { p: 0, s: t.s.slice(rnd(t.s.length)).slice(0, 1 + rnd(5)) } : some(), q = o.p || put(o.s), i = rnd(3) ? rnd(t.s.length) : t.s.length - 1, what = rnd(4), char = String.fromCodePoint(t.s.codePointAt(i)); log.push(`${['find', 'starts_with', 'code', 'the character at ' + i + ' of'][what]} ${id(t)}`);
+        const got = what === 0 ? Number(x.tfind(t.p, q)) : what === 1 ? x.tstarts(t.p, q) : what === 2 ? Number(x.tcode(t.p)) : read(x.tnext(x.tflat(t.p), i, t.s.length)), want = what === 0 ? t.s.indexOf(o.s) : what === 1 ? +t.s.startsWith(o.s) : what === 2 ? t.s.codePointAt(0) : char;
+        if (got !== want) say(`${log.join('; ')}: gives ${got}, not ${want}`);
+      }
+      else if (op < 13 && open.length < 3) {   // a `try` begins
+        const c = { made: x.made.value, mark: u32(AT.LOG_MARK), at: x.log.value - u32(AT.LOG_AT), texts: texts.slice(), rounds: ends.length }; open.push(c); log.push('try {'); x.made.value = x.heap.value; poke(AT.LOG_MARK, c.at); poke(AT.HELD_LEN, 0); x.depth.value++;
+      }
+      else if (op < 15 && open.length && open[open.length - 1].rounds === ends.length) {   // it ends, or fails
+        const c = open.pop(), ok = rnd(2); log.push(ok ? '}' : 'fail }'); if (!ok) { x.unwind(c.at); texts = c.texts; counts.undone++; }
+        x.depth.value--; poke(AT.LOG_MARK, c.mark); poke(AT.HELD_LEN, 0); x.made.value = c.made; if (ok && !x.depth.value) x.log.value = u32(AT.LOG_AT);
+      }
+      else if (op === 15 && ends.length < 2) { ends.push({ top: x.heap.value, keep: x.keep.value, texts: texts.slice(), tries: open.length }); x.keep.value = -1; log.push('round {'); }
+      else if (op > 15 && ends.length && ends[ends.length - 1].tries === open.length) {   // a round of a loop ends: what it made isn't used any more
+        const c = ends.pop(); log.push('}'); texts = c.texts; if (x.keep.value >>> 0 >= c.top) { x.heap.value = c.top; counts.back++; } x.keep.value = Math.min(x.keep.value >>> 0, c.keep >>> 0) | 0;
+      }
+      const top = x.heap.value; for (const t of texts) { const m = sound(t); if (m) { say(`${log.join('; ')}: ${id(t)} ${m}`); break; } } x.heap.value = top;
+    }
+  }
+  if (process.env.SHOW) console.log(counts);
+}

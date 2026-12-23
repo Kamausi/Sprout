@@ -155,13 +155,19 @@ const $live = (D, x) => {
   const collect = () => {
     $wa.view(); sweep();
     let I = $wa.I, F = $wa.F; const blocks = new Map(), todo = [], roots = [];
-    const joined = new Map(); //@str
+    const alone = new Map(), inBlock = []; //@str                 // a part of a long text -> the text of its own it becomes; long texts and the blocks they're in (see text.js)
     const block = (a, n) => { if (!(blocks.get(a) >= n)) blocks.set(a, n); }, met = new Set();
     // (an empty list's data takes no room, so it can have the same address as the block after it)
     const reach = (p, t) => {
       if (p === 0 || met.has(p)) return;
       met.add(p);
-      if (t.k === 'str') { if (p >= $wa.base) { const q = x.tflat(p); $wa.view(); I = $wa.I; F = $wa.F; if (q !== p) joined.set(p, q); block(q, 8 + 2 * I[q / 4]); } return; } //@str
+      if (t.k === 'str') { //@str
+        if (p < $wa.base) return; //@str
+        const q = x.tflat(p); $wa.view(); const n = $wa.I[p / 4], part = $wa.I[p / 4 + 1] === -3; //@str
+        if (part) { const c = x.tnew(n); $wa.view(); $wa.U.copyWithin(c + 8, q + 8, q + 8 + 2 * n); alone.set(p, c); block(c, 8 + 2 * n); } //@str
+        else if (q === p) block(p, 8 + 2 * n); else { block(p, 16); block(q - 8, 16 + 2 * n); inBlock.push(p, q - 8); } //@str
+        I = $wa.I; F = $wa.F; return; //@str
+      } //@str
       block(p, 16); block(I[p / 4 + 2], I[p / 4 + 1] * size(t.of)); todo.push(p, t);
     };
     for (const w of kept) { const k = w.deref(); if (k) { roots.push(k); for (const [o, t] of refs(k.$t)) reach(k.$v[o], t); } }
@@ -172,7 +178,8 @@ const $live = (D, x) => {
     }
     const order = [...blocks.keys()].sort((a, b) => a - b), to = new Map(); let h = $wa.base;
     for (const a of order) { to.set(a, h); h = (h + blocks.get(a) + 7) & ~7; }
-    for (const [p, q] of joined) to.set(p, to.get(q)); //@str
+    for (const [p, c] of alone) to.set(p, to.get(c)); //@str
+    for (let i = 0; i < inBlock.length; i += 2) { const p = inBlock[i], a = inBlock[i + 1]; I[p / 4 + 2] = to.get(a) + 8; I[a / 4 + 2] = I[a / 4 + 3] = (blocks.get(a) - 16) / 2; } //@str      // (each block keeps the longest text in it, and no room)
     const now = (p) => p < $wa.base ? p : to.get(p);   // (0 is no list; the program's own strings stay where they are)
     for (let q = 0; q < lists.length; q += 2) {   // new addresses first, while everything is still where it was
       const p = lists[q], e = lists[q + 1].of, r = refs(e), n = I[p / 4], d = I[p / 4 + 2] / 8;

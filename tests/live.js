@@ -94,6 +94,37 @@ fn twice(xs: [str]) -> [str] { let o: [str] = []; for x in xs { push(o, x + x) }
       const one = b.ps.at(0); one.name = 'new'; p.collect(); same('a field set', one.name, 'new');
       fails('view of text', () => b.words.at(0).view(), /needs a list of numbers/); fails('a number for text', () => f.twice([1]), /takes str/);
     } }
+  // long texts that grow: looked at in between, kept in several lengths and as parts, with calls that fail, and moved when memory is cleaned up
+  { const text = `struct L { log: str, old: [str], cuts: [str], tail: str }
+fn make(s: str) -> L { L { log: s, old: [], cuts: [], tail: "" } }
+fn grow(l: inout L, s: str, keep: bool) <fails> {
+  l.log = l.log + s
+  if !ends_with(l.log, s) { l.log = "wrong" }
+  if keep { push(l.old, l.log) }
+  if len(s) % 4 == 3 { l.tail = l.log + "?"; if !ends_with(l.tail, s + "?") { l.tail = "wrong" } }
+  if len(s) % 7 == 5 { fail }
+}
+fn cut(l: inout L, a: int, b: int) <fails> { push(l.cuts, slice(l.log, a, b)); l.log = l.log + "|" }
+fn from(l: inout L, i: int) <fails> { l.log = l.old[i] }
+fn trims(l: inout L) { l.tail = trim("  " + l.log + " ") }
+fn seen(l: L) -> int {
+  var t = 0; let m: map[int] = dict()
+  for s in l.old { m[s] = 1; if starts_with(l.log, s) { t += 1000 }; if ends_with(s, "|") { t += 100000 } }
+  for s in l.cuts { m[s] = 2; t += len(s); if ends_with(l.log, s) { t += 10000000 } }
+  t * 100 + len(m)
+}`, fs2 = [['grow', 's: str, keep: bool', 's, keep'], ['cut', 'a: int, b: int', 'a, b'], ['from', 'i: int', 'i']];
+    const j = (await S.load(text + fs2.map(([n, ps, as]) => `\nfn try_${n}(l: inout L, ${ps}) -> bool { try { ${n}(&l, ${as}); true } else { false } }`).join(''), { wasm: false })).fns;
+    for (let r = 0; r < 8; r++) {
+      const p = await S.open(text, { slack: r % 2 ? 0 : 3000 }), f = p.fns, first = 'ab'.repeat(rnd(200)), b = f.make(first), log = [], a = j.make(first);
+      const both = (n, ...as) => { log.push(`${n}(${as.join()})`); calls++; const ok = j['try_' + n](a, ...as); let v = true; try { f[n](b, ...as); } catch (e) { v = false; } failed += !v; same(`${n} works, after ${log.join(' ')}`, v, ok); };
+      for (let i = 0; i < 90; i++) {
+        const k = rnd(12), n = a.log.length;
+        if (k < 7) both('grow', 'xyz 0123'.repeat(5).slice(rnd(8)).slice(0, 1 + rnd(rnd(3) ? 5 : 32)), rnd(3) === 0); else if (k < 9) both('cut', rnd(4) ? rnd(n) : 0, rnd(4) ? n : rnd(n)); else if (k === 9) both('from', rnd(a.old.length + 1)); else { j.trims(a); f.trims(b); log.push('trims'); }
+        if (rnd(3) === 0) { cleaned += p.collect() > 0; log.push('clean'); }
+        if (rnd(2)) same(`seen, after ${log.join(' ')}`, f.seen(b), j.seen(a)); if (rnd(3) === 0) same(`long texts, after ${log.join(' ')}`, plain(b.read()), plain(a));
+        if (bad > 5) process.exit(1);
+      }
+    } }
   // arrays from JavaScript: typed ones too, and one array passed twice is one list
   { const f = (await S.open(src)).fns; same('typed array', f.total(new Float32Array([1, 2.5]), [true, false]), 4.5);
     const w = f.make(3), o = w.read(); same('a copy goes back in', f.total(o.fs, o.bs), f.total(w.fs, w.bs)); w.fs.view()[0] = 9; same('writing in place', w.fs.at(0), 9);
