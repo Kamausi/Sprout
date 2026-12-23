@@ -139,6 +139,7 @@ const LONG = {
   'a field': ['struct A0 { s: str, n: int }', 'var o = A0 { s: "", n: 0 }; for i in 0..n { o.s += "a"; o.n += len(o.s) % 7 }; o.n + len(o.s)'],
   'a field of a field': ['struct A1 { s: str }\nstruct B1 { a: A1 }\nvar g1 = B1 { a: A1 { s: "" } }', 'for i in 0..n { g1.a.s = g1.a.s + "a" + i % 10 }; len(g1.a.s)'],
   'an element': ['', 'let xs = ["", ""]; try { for i in 0..n { xs[i % 2] += "a" }; t = len(xs[0]) + len(xs[1]) } else { }; t'],
+  'an element, by a number in a struct': ['struct A8 { i: int, k: int }\nstruct B8 { a: A8, s: str }', 'let xs = ["", ""]; let o = B8 { a: A8 { i: 1, k: 0 }, s: "" }; let q = A8 { i: 0, k: 2 }; let is = [1, 0]; try { for i in 0..n { xs[o.a.i] = xs[o.a.i] + "a"; xs[q.i] = xs[q.i] + "b" + i % 10; xs[is[0]] = xs[is[0]] + "c" } } else { }; t = len(xs[0] or "") + len(xs[1] or "") * 2; t'],
   'a field of an element': ['struct A2 { s: str }', 'let xs = [A2 { s: "" }]; try { for i in 0..n { xs[0].s += "a" }; t = len(xs[0].s) } else { }; t'],
   'a value in a map': ['', 'let m: map[str] = dict(); for i in 0..n { m["k"] = (m["k"] or "") + "a" }; len(m["k"] or "")'],
   'a value in a map, with +=': ['', 'let m: map[str] = dict(); m["k"] = ""; try { for i in 0..n { m["k"] += "a" } } else { }; len(m["k"] or "")'],

@@ -1932,7 +1932,7 @@
     // for x in split(s, sep): one piece after the other, and never a list of them.
     const splits = (e) => e.kind === 'Call' && !!e.callee.builtin && e.callee.name === 'split';
     function forSplit(s) {
-      markHolds(s.iter); const pos = alloca('i64'), [sv, pv] = s.iter.args.map((a) => { const x = expr(a), h = countedSlot(STR); call('void', '@sprout_set', `ptr ${h}, ptr ${x.v}, i8 115, i1 0`); return h; });
+      const pos = alloca('i64'), [sv, pv] = s.iter.args.map((a) => { const x = expr(a), h = countedSlot(STR); call('void', '@sprout_set', `ptr ${h}, ptr ${x.v}, i8 115, i1 0`); return h; });
       emit(`store i64 0, ptr ${pos}`);
       const head = L('fp.head'), body = L('fp.body'), end = L('fp.end'), x = t(), p = t(), c = t();
       emit(`br label %${head}`); label(head); emit(`${x} = load ptr, ptr ${sv}`); emit(`${p} = load ptr, ptr ${pv}`);
@@ -1977,16 +1977,17 @@
       });
       return hit;
     }
-    // Do these two mean the same, though code in between may have changed numbers in structs and lists?
-    function still(a, b) {
-      if (a.kind !== b.kind) return false;
+    // Do these two mean the same, though code in between may have changed numbers in structs and lists? soon: there's no code in between
+    function still(a, b, soon) {
+      const stays = soon || a.kind !== 'Field' && a.kind !== 'Index' || cnt(a.ty), both = (x, y) => still(x, y, soon);
+      if (a.kind !== b.kind || !stays) return false;
       switch (a.kind) {
-        case 'Ident': return !!a.rec && a.rec === b.rec && !a.rec.kind && !flat(a.rec.type);
+        case 'Ident': return !!a.rec && a.rec === b.rec && !a.rec.kind && (soon || !flat(a.rec.type));
         case 'Num': case 'Str': case 'Bool': return a.value === b.value && a.raw === b.raw && a.isFloat === b.isFloat;
-        case 'Field': return !a.modRec && !b.modRec && a.name === b.name && cnt(a.ty) && still(a.obj, b.obj);
-        case 'Index': return cnt(a.ty) && still(a.obj, b.obj) && still(a.idx, b.idx);
-        case 'Bin': return a.op === b.op && still(a.l, b.l) && still(a.r, b.r);
-        case 'Call': return a.callee.builtin && b.callee.builtin && a.callee.name === 'str' && b.callee.name === 'str' && ['int', 'float', 'bool', 'str'].includes(a.args[0].ty.k) && still(a.args[0], b.args[0]);
+        case 'Field': return !a.modRec && !b.modRec && a.name === b.name && both(a.obj, b.obj);
+        case 'Index': return both(a.obj, b.obj) && both(a.idx, b.idx);
+        case 'Bin': return a.op === b.op && both(a.l, b.l) && both(a.r, b.r);
+        case 'Call': return a.callee.builtin && b.callee.builtin && a.callee.name === 'str' && b.callee.name === 'str' && ['int', 'float', 'bool', 'str'].includes(a.args[0].ty.k) && both(a.args[0], b.args[0]);
       }
       return false;
     }
@@ -1999,7 +2000,7 @@
       else {
         while (e.kind === 'Bin' && e.op === '+' && e.ty && e.ty.k === 'str') { parts.unshift(e.r); e = e.l; }
         if (e.kind === 'Or' && e.r.kind === 'Str' && tg.kind === 'Index' && tg.obj.ty.k === 'map' && parts.every(onlyComputes)) { none = e.r.value; e = e.l; }
-        if (!parts.length || !(tg.kind === 'Ident' ? e.kind === 'Ident' && e.rec === tg.rec : still(e, tg))) return null;
+        if (!parts.length || !(tg.kind === 'Ident' ? e.kind === 'Ident' && e.rec === tg.rec : still(e, tg, true))) return null;
       }
       return s.op === '+=' || parts.every((n) => n.ty && ['str', 'int', 'float', 'bool'].includes(n.ty.k)) ? { parts: parts.flatMap(textParts), none, was: e } : null;
     }
@@ -2592,7 +2593,8 @@ void sprout_release(void *p, char c){
   sprout_let_go(p, c);
 }
 static void sprout_let_go(void *p, char c){
-  if (TXD) {   /* inside a failure context the undo log may still point into it: free later */
+  if (TXD && c != 's') {   /* inside a failure context the undo log may still point into it: free later. (Not so for a string: the log has a reference of its own to
+                              each one that it may bring back, and holds those that grew where they are.) */
     if (sprout_dfn == sprout_dfcap) { sprout_dfcap = sprout_dfcap ? sprout_dfcap * 2 : 64; sprout_dfr = realloc(sprout_dfr, sprout_dfcap * sizeof *sprout_dfr); sprout_dfc = realloc(sprout_dfc, sprout_dfcap); }
     sprout_dfr[sprout_dfn] = p; sprout_dfc[sprout_dfn++] = c; return;
   }
@@ -3115,11 +3117,11 @@ static inline __attribute__((always_inline)) sprout_str *sprout_at_hand(int64_t 
 }
 static _Bool sprout_str_held(void *p){ return VS(p)->room >= SPROUT_HELD; }
 static void sprout_str_born(char *p, int64_t at){ VS(p)->born = at; }
-SPROUT_APART void sprout_gone_any(void *p){ if (TXD || VS(p)->room >= SPROUT_HELD) sprout_release(p, 's'); else sprout_str_free(p); }
+SPROUT_APART void sprout_gone_any(void *p){ if (VS(p)->room >= SPROUT_HELD) sprout_release(p, 's'); else sprout_str_free(p); }
 void sprout_str_gone(void *p){                               /* nobody has it any more, once whoever calls this lets go */
 #ifndef SPROUT_NO_POOL
   sprout_str *s = VS(p); size_t k = (size_t)s->room + 3;     /* (a very large number if it's held) */
-  if (!TXD && s->u16 == s->len && k <= SPROUT_SMALL / 16) { *(void **)s = sprout_spare[k]; sprout_spare[k] = s; return; }
+  if (s->u16 == s->len && k <= SPROUT_SMALL / 16) { *(void **)s = sprout_spare[k]; sprout_spare[k] = s; return; }
 #endif
   sprout_gone_any(p);
 }
@@ -3772,7 +3774,7 @@ char *sprout_text(VB *b){
 void sprout_write_file_str(const char *path, const char *s){ FILE *f = fopen(path, "wb"); if (!f) { fprintf(stderr, "runtime error: can't write %s\n", path); exit(1); } sprout_write_out(s, f); fclose(f); }
 
 /* ---- printing ---- */
-void sprout_print_s(const char *s){ if (!s) return; if (sprout_ncap) sprout_emit(s, VS(s)->len); else sprout_write_out(s, stdout); }
+void sprout_print_s(const char *s){ if (s) sprout_write_out(s, stdout); }
 static void print_quoted(const char *sp){                   /* JSON.stringify(s) */
   sprout_str *s = VS(sp); sprout_emit("\"", 1);
   const unsigned char *p = (const unsigned char *)s->d; int64_t run = 0;
@@ -4034,8 +4036,8 @@ static void sort_strs(sprout_key *a, sprout_key *tmp, int64_t n, int64_t at){
     sort_strs(a + i, tmp, j - i, at + 8);
   }
 }
-/* Can eight bytes be compared as a number? Not if there may be characters of four bytes, or from U+D000 on: see sprout_cmp_on. */
-static _Bool sprout_simple(sprout_str *s){ if (s->u16 == s->len) return 1; for (int64_t i = 0; i < s->len; i++) if ((unsigned char)s->d[i] >= 0xED) return 0; return 1; }
+/* Can eight bytes be compared as a number? Not if there may be characters of four bytes: see sprout_cmp_on. */
+static _Bool sprout_simple(sprout_str *s){ if (s->u16 == s->len) return 1; for (int64_t i = 0; i < s->len; i++) if ((unsigned char)s->d[i] >= 0xF0) return 0; return 1; }
 static void sort_texts(int64_t *a, int64_t n){
   sprout_key *k = malloc((size_t)n * 2 * sizeof *k); if (!k) sprout_die("out of memory"); sprout_huge(k, (size_t)n * 2 * sizeof *k);
   _Bool simple = 1; for (int64_t i = 0; i < n; i++) { char *p = (char *)(intptr_t)a[i]; k[i].p = p; k[i].k = sprout_front(p); simple &= sprout_simple(VS(p)); }

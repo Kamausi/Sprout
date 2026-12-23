@@ -1,8 +1,9 @@
 // Random programs that read, write, count in and undo maps. The JavaScript must agree with native code,
 // which shares none of its map handling, and with WebAssembly.
-//   node tests/maps_fuzz.js [programs] [seed]        NATIVE=0 leaves native out
+//   node tests/maps_fuzz.js [programs] [seed]        NATIVE=0 leaves native out; SPROUT=folder tests the compiler in another folder
+//   HASH=1 node tests/stress.js maps_fuzz [programs] [seed]: other keys in the way of every look-up
 const fs = require('fs'), os = require('os'), path = require('path'), { spawnSync } = require('child_process');
-const S = require('../src/load.js');
+const from = process.env.SPROUT ? path.resolve(process.env.SPROUT) : path.join(__dirname, '..'), S = require(path.join(from, 'src/load.js')), { buildNative } = require(path.join(from, 'src/native.js'));
 const N = +(process.argv[2] || 40); let seed = +(process.argv[3] || 1);
 const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; }, pick = (a) => a[rnd(a.length)];
 const VAL = { int: ['t', 'i', '7', '0', 'len(s)', 'len(m)'], float: ['0.5', '0.0', 'float(t)'], bool: ['true', 'false', 't % 2 == 0'], str: ['"v"', '""', 's', 'str(t)'], P: ['P { a: t, b: 1.5 }', 'q'] };
@@ -46,9 +47,8 @@ ${Array.from({ length: 5 }, (_, i) => `print(go(xs, m, f, b, w, ${structs ? 'p, 
     ran++; const got = { WebAssembly: await run(src, { wasm: 'always' }) };
     if (S.compile(src, { wasm: 'always' }).wasm.fns.includes('go')) inWasm++;
     if (process.env.NATIVE !== '0' && !js.includes('STOP')) {
-      const f = path.join(dir, 'p.sp'); fs.writeFileSync(f, src);
-      const c = spawnSync('node', [path.join(__dirname, '../bin/sprout'), 'build', f, '-o', path.join(dir, 'p')], { encoding: 'utf8' });
-      got.native = c.status ? 'NO BUILD ' + c.stdout + c.stderr : spawnSync(path.join(dir, 'p'), { encoding: 'utf8' }).stdout.trim();
+      const exe = path.join(dir, 'p'), rep = S.nativeReport(S.compile(src, {}).ast);
+      if (!rep.ok) got.native = 'NOT NATIVE ' + rep.reason; else { buildNative(S, rep, exe); got.native = spawnSync(exe, { encoding: 'utf8' }).stdout.trim(); }
     }
     for (const k in got) if (got[k] !== js) { if (bad++ < 2) { const x = js.split('\n'), y = got[k].split('\n'), i = x.findIndex((l, j) => l !== y[j]); console.log(`WRONG ${k}\n${src}\nline ${i + 1}: JavaScript ${x[i]}\n${k} ${y.slice(i, i + 6).join('\n')}`); } break; }
   }

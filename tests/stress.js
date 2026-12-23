@@ -1,19 +1,23 @@
-// Runs another tester with WebAssembly's loops moving to their outlined copies after a few rounds instead of
-// thousands (INLINE_ROUNDS and friends in src/wasm.js), so that nearly every loop does, at every kind of place:
+// Runs another tester with something that hardly ever happens made to happen nearly every time:
 //   node tests/stress.js fails_fuzz 40 7                       tests/fails_fuzz.js with count 40 and seed 7
 //   node tests/stress.js tools/compare.js examples/long_inner.sp
+// WebAssembly's loops move to their outlined copies after a few rounds instead of thousands (INLINE_ROUNDS and friends in
+// src/wasm.js), so that nearly every loop does, at every kind of place.
 //   ANY=1: inner loops may also leave between any two rounds, rather than being asked before they start
+//   HASH=1, instead of that: there are only four hashes for the keys of maps, in WebAssembly and natively, so that a look-up finds
+//   other keys in its way. For testers of maps: HASH=1 node tests/stress.js maps_fuzz 40 7
 'use strict';
 const fs = require('fs'), path = require('path'), real = fs.readFileSync;
-const swaps = [['INLINE_ROUNDS = 1 << 14, CHUNK_ROUNDS = 1 << 16', process.env.ANY ? 'INLINE_ROUNDS = 1, CHUNK_ROUNDS = 2' : 'INLINE_ROUNDS = 3, CHUNK_ROUNDS = 5'],
+const loops = [['INLINE_ROUNDS = 1 << 14, CHUNK_ROUNDS = 1 << 16', process.env.ANY ? 'INLINE_ROUNDS = 1, CHUNK_ROUNDS = 2' : 'INLINE_ROUNDS = 3, CHUNK_ROUNDS = 5'],
   ['WARM_BYTES = 6e6', 'WARM_BYTES = 3e3'], ['< 4096)) return null', '< 1)) return null'], ["size > 60 ? 'any' : null", "'any'"], ['SPLIT_ROUNDS = 256', 'SPLIT_ROUNDS = 1'],
   ...(process.env.ANY ? [["s.kind === 'For' || climb(s) ? 'ahead' :", '']] : [])];
-let used = false;
+const swaps = process.env.HASH ? { 'text.js': [['i32(0x7fffffff); op(0x71); return [];', 'i32(3); op(0x71); return [];'], ['get(4); i32(0x7fffffff); op(0x71);', 'get(4); i32(3); op(0x71);']], 'llvm.js': [['return s->h = h | 1;', 'return s->h = (h & 0x300000006ULL) | 1;']] } : { 'wasm.js': loops };
+const left = new Set(Object.keys(swaps));
 fs.readFileSync = (p, ...a) => {
-  let s = real(p, ...a); if (!String(p).endsWith(path.join('src', 'wasm.js')) || typeof s !== 'string') return s;
-  for (const [from, to] of swaps) { if (s.split(from).length !== 2) throw new Error('stress.js: not found once in wasm.js: ' + from); s = s.replace(from, to); }
-  used = true; return s;
+  let s = real(p, ...a); const name = path.basename(String(p)); if (!Object.hasOwn(swaps, name) || path.basename(path.dirname(String(p))) !== 'src' || typeof s !== 'string') return s;
+  for (const [from, to] of swaps[name]) { if (s.split(from).length !== 2) throw new Error(`stress.js: not found once in ${name}: ${from}`); s = s.replace(from, to); }
+  left.delete(name); return s;
 };
-process.on('exit', () => { if (!used) { console.log('stress.js: wasm.js was never read, so nothing was stressed'); process.exitCode = 1; } });
+process.on('exit', () => { if (left.size) { console.log(`stress.js: never read, so not stressed: ${[...left].join(', ')}`); process.exitCode = 1; } });
 const [, , name, ...rest] = process.argv, file = name.includes('/') ? path.resolve(name) : path.join(__dirname, name + '.js');
 process.argv = [process.argv[0], file, ...rest]; require(file);

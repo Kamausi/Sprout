@@ -1,12 +1,14 @@
 // Random programs on strings, lists and structs with strings in them, and maps a function keeps to itself:
 // WebAssembly has its own strings and maps for those (src/text.js), and loops there give back the memory a
-// round took. JavaScript must agree, and so must native code.
-//   node tests/text_fuzz.js [programs] [seed]        NATIVE=0 leaves native out
-//   STRESS=1: long strings from 12 letters on, so that joining is put off nearly every time
+// round took. JavaScript must agree, and so must native code. First come CASES: one for each rule that keeps
+// something from going wrong, and that random programs hardly ever need.
+//   node tests/text_fuzz.js [programs] [seed]        NATIVE=0 leaves native out; VALGRIND=1 also checks its memory
+//   SPROUT=folder tests the compiler in another folder; HASH=1 node tests/stress.js text_fuzz: other keys in the way of every look-up
+//   STRESS=1: long strings from 16 letters on, so that joining is put off nearly every time (shorter ones have to be in one piece)
 const fs = require('fs'), os = require('os'), path = require('path'), { spawnSync } = require('child_process');
 const real = fs.readFileSync;
-if (process.env.STRESS) fs.readFileSync = (p, ...a) => { const s = real(p, ...a); return String(p).endsWith('text.js') ? s.replace('JOIN = 256', 'JOIN = 12').replace('i32(JOIN - 24)', 'i32(1)') : s; };
-const S = require(process.env.SPROUT || '../src/load.js'); fs.readFileSync = real;
+if (process.env.STRESS) fs.readFileSync = (p, ...a) => { const s = real(p, ...a); return String(p).endsWith('text.js') ? s.replace('JOIN = 256', 'JOIN = 16').replace('i32(JOIN - 24)', 'i32(1)') : s; };
+const from = process.env.SPROUT ? path.resolve(process.env.SPROUT) : path.join(__dirname, '..'), S = require(path.join(from, 'src/load.js')), { buildNative } = require(path.join(from, 'src/native.js')); fs.readFileSync = real;
 const N = +(process.argv[2] || 60); let seed = +(process.argv[3] || 1);
 const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; }, pick = (a) => a[rnd(a.length)], one = (a) => pick(a)();
 let fresh = 0, inLoop = 0, inTry = false, clean = false, names = [];
@@ -75,23 +77,66 @@ fn go(xs0: [str], n: int) -> str <fails> {
   out
 }
 for i in 0..6 { let xs = ["one", "a", "zz"]; print(go(xs, i) or "failed"); print(xs) }`; };
+// name -> [outside the function, what's in it, for n = 3]. Each gives a text
+const SHOW = (m) => `var r_${m} = ""; for k in ${m} { r_${m} += k + "=" + str(${m}[k] or 0) + " " }`;
+const CASES = {
+  'an empty text between two halves': ['', 'let e = if n > 5 { "x" } else { "" }; let a = "\\u{D83D}" + e + "\\u{DE00}"; let b = "<\\u{D83D}" + e + "\\u{DE00}>"; str(a == "😀") + len(a) + a + b'],
+  'half a character, known or cut': ['', 'let e = "😀" + n; let h = slice(e, 0, 1) or ""; let l = slice(e, 1, 2) or ""; str(h == "\\u{D83D}") + str(l == "\\u{DE00}") + str(h == l) + (h + "\\u{DE00}") + ("\\u{D83D}" + l)'],
+  'known texts that differ late': ['', 'let a = "12345678a" + n; let b = "1234567890123" + n; str(a == "12345678b3") + str(a == "12345678a3") + str("12345678a4" == a) + str(a != "12345678a3x") + str(b == "12345678901233") + str(b == "12345678901234") + str(b == "12345678901243") + str(b == "12345678a3")'],
+  'any two lengths': ['', 'let t = "abcdefghijklmnopqrstuvwxyz"; var h = 0; for i in 0..19 { for j in 0..19 { let a = slice(t, 0, i) or ""; let b = slice(t, 26 - j, 26) or ""; let c = a + b; for x in c { h = (h * 31 + (code(x) or 0)) % 1000003 }; h = (h * 7 + len(c)) % 1000003 } }; str(h)'],
+  'many big numbers': ['', 'let b = -9223372036854775807; let s = "" + b + b + b + b + b + b + b + b + b + b + b + b + b + b + b; str(len(s)) + s'],
+  'a long text and many numbers': ['', 'let a = repeat("0123456789", 25); let b = 123456789012342 + n; let s = a + b + b + b + b + b + b + b + b + b + b + b + b + b; str(len(s)) + s'],
+  'a long known piece where there is little room': ['', `var s = repeat("0123456789", 10); s += repeat("abcdefghij", 10); for i in 0..n { s += "${'a piece of a hundred and fifty letters, '.repeat(4).slice(0, 150)}" + i }; s`],
+  'keys that begin alike': ['', 'let m: map[int] = dict(); for i in 0..40 { m["a key that is longer than sixteen letters, " + str(i)] = i; m["k" + str(i)] = i * 3 }; m["a"] = 1; m["a\\0"] = 2; m["a\\0\\0"] = 3; var t = 0; for i in 0..42 { t = (t * 3 + (m["a key that is longer than sixteen letters, " + str(i)] or 7)) % 1000; t = (t * 3 + (m["k" + str(i)] or 11)) % 1000 }; str(t) + len(m) + str(m["a"] or 0) + str(m["a\\0"] or 0) + str(m["a\\0\\0"] or 0) + str(has(m, "a\\0\\0\\0"))'],
+  'counted under another key': ['struct Bag { m: map[int], k: str, i: int }', `let m: map[int] = dict(); let w: map[int] = dict(); let ks = ["a", "b", "c", "a"]; let j = n - 2
+    m["a"] = 5; m["b"] = 7; m["c"] = 9; m["2"] = 60; m["x3"] = 70; m["ac"] = 80; w["a"] = 100; var k = "a"; let l = "b"; let p = Bag { m: m, k: "a", i: 1 }; let q = Bag { m: w, k: "c", i: 2 }
+    m[k] = (m[l] or 0) + 1; p.m["a"] = (q.m["a"] or 0) + 1; p.m[p.k] = (p.m[q.k] or 0) + 1; try { m[ks[j]] = (m[ks[j + 1]] or 0) + 1 } else { }
+    m[str(j)] = (m[str(j + 1)] or 20) + 1; m[str(p.i)] = (m[str(q.i)] or 30) + 1; m["x" + str(j + 1)] = (m["x" + str(j + 2)] or 40) + 1; m[k + "b"] = (m[k + "c"] or 50) + 1; m["ab"] = (m["a"] or 0) + 1
+    let xs = ["one that is long enough", "two"]; let ys = ["another that is long enough", "2"]; try { xs[0] = ys[0] + "!"; xs[1] = xs[0] + "?"; ys[1] = ys[1] + xs[1] } else { }
+    ${SHOW('m')}; ${SHOW('w')}; r_m + r_w + join(xs, "|") + join(ys, "|")`],
+  'the key is another one when it is looked for again': ['struct Num { i: int, s: str }\nvar one = Num { i: 5, s: "a" }\nfn next() -> int { one.i += 1; 20 }\nfn bump(p: inout Num) -> int { p.i += 1; 5 }\nfn up(xs: [int]) -> int { try { xs[0] += 1 } else { }; 10 }\nfn upper1(ps: [Num]) -> int { try { ps[0].i += 1 } else { }; 40 }', `let m: map[int] = dict(); for i in 0..9 { m[str(i)] = i * 100 }; var p = Num { i: 1, s: "a" }; let xs = [4, 5]
+    m[str(p.i)] = bump(&p) + (m[str(p.i)] or 0); try { m[str(xs[0])] = up(xs) + (m[str(xs[0])] or 0) } else { }; m[str(p.i)] = (m[str(p.i)] or 0) + bump(&p) + (m[str(p.i)] or 0)
+    m[str(one.i)] = next() + (m[str(one.i)] or 0); let ps = [Num { i: 7, s: "b" }]; try { m[str(ps[0].i)] = upper1(ps) + (m[str(ps[0].i)] or 0) } else { }; ${SHOW('m')}; r_m`],
+  'a value that changes the map': ['fn add(m: map[int], n: int) -> int { for i in 0..50 { m["new" + str(i * n)] = i }; 7 }', 'let m: map[int] = dict(); m["a"] = 1; m["a"] = (m["a"] or 0) + add(m, n); m["b"] = add(m, 7) + (m["b"] or 3); m["a"] = (m["a"] or 0) + { remove(m, "a"); 4 }; str(m["a"] or -1) + str(m["b"] or -1) + str(len(m))'],
+  'only looked for the round before': ['', `let m: map[int] = dict(); m["k0"] = 1; m["k1"] = 2; m["k2"] = 3; for i in 0..9 { m["k" + str(i % 3)] = if i % 2 == 0 { (m["k" + str(i % 3)] or 0) + 1 } else { 50 + i } }; ${SHOW('m')}; r_m`],
+  'the text that is cut up goes away': ['', `var s = "a text to cut up, in pieces, that are long enough, " + str(n); var sep = slice("(, )", 1, 3) or ""; var r = ""
+    for w in split(s, sep) { s = "gone, " + w; sep = str(n) + "!"; r += w + "|" }
+    for w in split(s, { s = "changed as well, and long enough " + str(n); " " }) { r += w + "/" }; for w in split(s, sep) { r += w }; r + s`],
+  'a key that a failure brings back': ['', `let m: map[int] = dict(); for i in 0..12 { m["a key number " + str(i)] = i }
+    try { remove(m, "a key number 3"); remove(m, "a key number " + str(n + 1)); var x = ""; for i in 0..20 { x += "another text " + str(i); let y = "a key n" + str(i) + "mber"; if y == x { x = "" } }; if len(x) > 3 { fail } } else { }; ${SHOW('m')}; r_m`],
+  'what a try no longer needs': ['', `let xs = ["a text that is long enough " + str(n)]; var t = 0; try { for i in 0..5 { let a = xs[0] or ""; xs[0] = "another " + str(i) + a; let b = a + "?"; t += len(b) }; if t > 9 { fail } } else { }; (xs[0] or "gone") + str(t)`],
+  'what a failure brings back, though the last who used it has let go': ['struct Held { s: str, k: int }', `let xs = ["a text that is long enough " + str(n), "b"]; let w: map[str] = dict(); w["k"] = "another that is long enough" + str(n); var p = Held { s: "a third that is long enough " + str(n), k: 1 }; var t = 0
+    try { for i in 0..2 { let a = xs[0]; xs[0] = "c"; let b = w["k"]; w["k"] = "d"; let c = p.s; p.s = "e"; t += len(a) + len(b) + len(c) }; let ys: [str] = []; for i in 0..9 { push(ys, "letters in the same place " + str(i)) }; if len(ys) > 3 { fail } } else { }
+    (xs[0] or "gone") + (w["k"] or "gone") + p.s + str(t)`],
+  'by position, where another text was': ['', 'var r = ""; for k in [75, 700] { let a = repeat("é", k); let b = repeat("0123456789", k / 10 + 1); for i in 0..8 { let s = if i % 2 == 0 { a + b } else { b + a }; r += slice(s, k + 60, k + 64) or "-" } }; r'],
+  'pieces from an arena, in a list that stays': ['', `var keep: [str] = []; var more: [str] = []; let s = "a text to cut up,, in pieces,, that are long enough,, " + str(n); arena { keep = split(s, ","); more = split(s, ",,"); push(keep, "one more, and long enough too " + str(n)) }
+    arena { var x = ""; for i in 0..9 { let y = "other letters in its place " + str(i); x = y + x }; if len(x) < 9 { push(keep, x) } }; join(keep, "|") + join(more, "|")`],
+  'letters that begin like half a character': ['', 'var t = ""; for x in bytes_of("힣" + repeat("\\u{D83D}", n) + "x퀀\\u{DE00}ퟻ") { t += str(x) + "," }; t'],
+  'sorted by units': ['', 'let xs = ["\\u{FF61}", "😀", "z", "\\u{D83D}", "\\u{DE00}a", "é", "힣", "\\u{E000}", "😀a", "Z", "\\u{DE00}", ""]; sort(xs); str(xs)'],
+};
+const cases = Object.entries(CASES), CASED = [...cases.map(([, [head, body]], i) => `${head}\nfn case${i}(n: int) -> str { ${body} }`), ...cases.map((x, i) => `print("${i}: " + case${i}(3))`)].join('\n');
 (async () => {
   const run = async (src, o) => { const L = []; try { const r = await S.run(src, { out: (s) => L.push(s), ...o }); if (r.errors.length) return null; } catch (e) { L.push('STOP' + (/internal|undefined|wasm|memory access/i.test(e.message || e) ? e.stack || e : '')); } return L.join('\n').trim(); };
   let ran = 0, bad = 0, invalid = 0, inWasm = 0, why = {}, not = {}; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'text-'));
-  while (ran < N && bad < 6) {
-    const src = program(), js = await run(src, { wasm: false });
+  while (ran < N + 1 && bad < 6) {
+    const src = ran ? program() : CASED, js = await run(src, { wasm: false });
+    if (js === null && !ran) { console.log(`WRONG: the cases don't compile: ${S.compile(src).errors.slice(0, 3).map((e) => `${e.line}: ${e.message}`).join(' | ')}`); process.exit(1); }
     if (js === null) { const e = S.compile(src).errors[0].message; why[e] = (why[e] || 0) + 1; if (++invalid > 40 * N) { console.log(why); process.exit(1); } continue; }
     const c = S.compile(src, { wasm: 'always' }).wasm; if (c.error) { bad++; console.log(c.error); }
     ran++; const got = { WebAssembly: await run(src, { wasm: 'always' }), ...(ran % 3 ? {} : { mixed: await run(src, {}), 'JavaScript strings': await run(src, { wasm: 'always', wasmText: false }) }) };
     if (c.fns.includes('go')) inWasm++; else { const r = (c.skipped.find((s) => s.name === 'go') || {}).reason; not[r] = (not[r] || 0) + 1; }
-    if (process.env.NATIVE !== '0' && ran % 4 === 0 && !js.includes('STOP')) {
-      const f = path.join(dir, 'p.sp'); fs.writeFileSync(f, src);
-      const c = spawnSync('node', [path.join(__dirname, '../bin/sprout'), 'build', f, '-o', path.join(dir, 'p')], { encoding: 'utf8' });
-      got.native = c.status ? 'NO BUILD ' + c.stdout + c.stderr : spawnSync(path.join(dir, 'p'), { encoding: 'utf8' }).stdout.trim();
+    if (process.env.NATIVE !== '0' && ran % 4 === 1 && !js.includes('STOP')) {
+      const exe = path.join(dir, 'p'), rep = S.nativeReport(S.compile(src, {}).ast), mem = process.env.VALGRIND === '1';
+      if (!rep.ok) got.native = 'NOT NATIVE ' + rep.reason;
+      else {
+        buildNative(S, rep, exe, mem ? { portable: true, check: true } : {});
+        const x = mem ? spawnSync('valgrind', ['-q', '--error-exitcode=9', '--leak-check=full', '--errors-for-leak-kinds=definite', exe], { encoding: 'utf8' }) : spawnSync(exe, { encoding: 'utf8' }); got.native = (x.stdout.trim() + (x.status ? `\n(${x.signal || x.status}) ${x.stderr}` : '')).trim();
+      }
     }
+    if (got.native === Buffer.from(js).toString()) delete got.native;   // (half a character is written as U+FFFD)
     for (const k in got) if (got[k] !== js) { if (bad++ < 2) { const x = js.split('\n'), y = got[k].split('\n'), i = Math.max(0, x.findIndex((l, j) => l !== y[j])); if (process.env.SAVE) fs.writeFileSync(process.env.SAVE, src); console.log(`WRONG ${k} (program ${ran})\n${src}\nline ${i + 1}: JavaScript ${x[i]}\n${k} ${y.slice(i, i + 6).join('\n')}`); } }
   }
   fs.rmSync(dir, { recursive: true });
-  console.log(`text: ${ran} programs, ${bad} wrong; ${inWasm} ran in WebAssembly (${invalid} generated programs weren't valid)`); if (process.env.SHOW) console.log(why, not);
+  console.log(`text: ${cases.length} cases and ${ran - 1} programs, ${bad} wrong; ${inWasm} ran in WebAssembly (${invalid} generated programs weren't valid)`); if (process.env.SHOW) console.log(why, not);
   process.exit(bad ? 1 : 0);
 })();
