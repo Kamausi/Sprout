@@ -121,8 +121,18 @@
       return null;
     };
     const errors = [];
+    // Only the functions that it gets to: another one may use what only exists when the program runs.
+    const reached = (n) => {
+      const fns = new Map(body.filter(s => s.kind === 'Fn').map(s => [s.name, s])), names = new Set();
+      (function walk(x) {
+        if (!x || typeof x !== 'object') return;
+        if (x.kind === 'Ident' && fns.has(x.name) && !names.has(x.name)) { names.add(x.name); walk(fns.get(x.name)); }
+        for (const k in x) if (k !== 'module' && k !== 'rec' && k !== 'scope') walk(x[k]);
+      })(n);
+      return names;
+    };
     for (const n of found) {
-      const keep = body.map(piece).filter(x => x != null);
+      const names = reached(n), keep = body.map((s, i) => (s.kind === 'Fn' && !names.has(s.name) ? null : piece(s, i))).filter(x => x != null);
       const prog = keep.join('\n') + `\nextern fn __sprout_ct(x: any)\nunsafe { __sprout_ct(${n.src}) }\n`;
       const ck = opts.ctCache && depth + '\u0000' + prog;
       if (ck && opts.ctCache.has(ck)) { const c = opts.ctCache.get(ck); if (c.error) errors.push(c.error); else { (function names(x) { if (!x || typeof x !== 'object') return; if (x.kind === 'Ident') (ast.comptimeUses = ast.comptimeUses || new Set()).add(x.name); for (const k in x) if (k !== 'module') names(x[k]); })(n.expr); for (const k of Object.keys(n)) delete n[k]; Object.assign(n, JSON.parse(c.lit)); } continue; }

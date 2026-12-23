@@ -269,6 +269,9 @@
     // Effect bookkeeping at a use site
     let failCount = 0, softCount = 0;
     const collectors = [], deferred = [];   // functions called inside an 'or' / 'if' condition, checked at the end   // soft: a checked boundary, which only fails when the program runs
+    // Functions are there from the start of a program, the variables of its top level aren't. `order`: how many of those have their
+    // value by now (each gets its number, `since`). early: the calls made by the top level itself. Compared at the end of check.
+    let order = 0; const early = [];
     function useEffects(n, effects, what, isCall = false) {
       if (ctx.inContract) {
         if (effects.includes('fails')) { error(n, `a contract can't fail, but ${what} can`, `give it a fallback, like \`(xs[0] or 0) > 0\`, or check the length first`); return; }
@@ -305,7 +308,7 @@
     function fnBody(f, scope, isLambda) {
       const saved = ctx;
       ctx = { id: fnId++, effects: new Set(f.effects), failDepth: 0, concDepth: 0, retTypes: [], ret: f.ret ? resolveType(f.ret) : null, refs: new Set(), inst: f.inst || (saved && saved.inst), fnNode: f };
-      f.calls = new Set(); f.checksHere = false;
+      f.calls = new Set(); f.uses = new Set(); f.checksHere = false;
       f.refs = ctx.refs;
       const s = new Scope(scope);
       for (const p of f.params) {
@@ -387,6 +390,7 @@
           const want = resolveType(s.type);
           if (want && !fits(want, s.value)) error(s.value, `'${s.name}' is declared ${show(want)} but this is ${show(vt)}`, convHint(want, vt));
           s.rec = scope.add(s.name, { name: s.name, type: want || vt, mut: s.mut, fnId: ctx.id, global: !!ctx.top });
+          if (ctx.top) s.rec.since = ++order;
           return VOID;
         }
         case 'Assign': {
@@ -593,7 +597,7 @@
             error(e, `nothing named '${e.name}' is in scope`, near ? `did you mean \`${near}\`?` : `declare it first with \`let ${e.name} = ...\``); return ANY;
           }
           if (rec.kind === 'module') { error(e, `'${e.name}' is a module; use ${e.name}.<function>`); return ANY; }
-          if (rec.fn) ctx.refs.add(rec);
+          if (rec.fn) ctx.refs.add(rec); else if (rec.since && ctx.fnNode) ctx.fnNode.uses.add(rec);
           e.rec = rec; return rec.type;
         }
         case 'Array': {
@@ -755,7 +759,7 @@
           const later = callee && callee.fn && callee.fn.kind === 'Fn' && !callee.fn.ret && !callee.fn.bodyChecked && (!ft.ret || ft.ret.k === 'any') && callee.fn.params.every(p => p.type && p.type.k !== 'any');
           if (later) prog.retPending = true;
           // who calls whom, so an 'or' or an 'if' around an untyped function's call knows it can fail there
-          if (callee && callee.fn && callee.fn.kind === 'Fn') { if (ctx.fnNode) ctx.fnNode.calls.add(callee.fn); for (const c of collectors) c.add(callee.fn); }
+          if (callee && callee.fn && callee.fn.kind === 'Fn') { if (ctx.fnNode) ctx.fnNode.calls.add(callee.fn); else if (ctx.top) early.push({ e, fn: callee.fn, at: order, file: curFile }); for (const c of collectors) c.add(callee.fn); }
           useEffects(e, ft.effects || [], name, true);
           e.fails = e.fails || argFails;
           if (e.callee.builtin && e.callee.name === 'push' && ats[0] && ats[0].k === 'arr' && !fits(ats[0].of, e.args[1]))
@@ -863,6 +867,13 @@
       const can = [...d.calls].some(f => isSoft(f));
       if (d.kind === 'or' && !can) { const e = d.e; const err = new SproutError(`left side of 'or' can never fail, so the fallback is dead code`, e.line, e.col); err.file = e.file || null; errors.push(err); }
       if (d.kind === 'if' && can) d.e.condFails = true;
+    }
+    // Does a function that the top level calls use a variable, itself or through what it calls, that gets its value later?
+    const latest = new Map();
+    for (const c of early) {
+      if (!latest.has(c.fn)) { const seen = new Set(), stack = [c.fn]; let r = null; while (stack.length) { const f = stack.pop(); if (seen.has(f)) continue; seen.add(f); for (const u of f.uses || []) if (!r || u.since > r.since) r = u; stack.push(...(f.calls || [])); } latest.set(c.fn, r); }
+      const r = latest.get(c.fn); if (!r || r.since <= c.at) continue;
+      const err = new SproutError(`'${c.fn.name}' uses '${r.name}', which has no value yet at this point`, c.e.line, c.e.col, `call it after \`${r.mut ? 'var' : 'let'} ${r.name} = ...\``); err.file = c.file; errors.push(err);
     }
     // Tree-shaking: walk the call graph from top-level code; unreachable module fns are dropped.
     const seen = new Set(), stack = roots.flatMap(r => [...r.refs]);
