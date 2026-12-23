@@ -16,7 +16,7 @@ const sample = () => Object.fromEntries(Object.entries(S.SAMPLE_FILES || {}).map
 const hasClang = cp.spawnSync('clang', ['--version']).status === 0;
 let pass = 0, fail = 0;
 function check(name, got) {
-  const f = path.join(exp, name);
+  const f = path.join(exp, name); got = Buffer.from(got).toString();      // (as it is once printed: half of a character on its own can't be)
   if (update) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, got); pass++; return; }
   const want = fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : null;
   if (want === got) { pass++; return; }

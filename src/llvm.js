@@ -222,9 +222,9 @@
       if (!strings.has(s)) {
         const text = utf8(s), bytes = [...text, ...Array(((Math.max(text.length, 15) + 16) & ~15) + 16 - text.length).fill(0)];      // zeros up to 16, and 16 more that can be read
         const enc = bytes.map(b => (b >= 32 && b < 127 && b !== 34 && b !== 92) ? String.fromCharCode(b) : '\\' + b.toString(16).padStart(2, '0')).join('');
-        // Same layout as runtime strings: { rc (-1: never freed), bytes, UTF-16 length, hash, room, owner }, then the text.
+        // Same layout as runtime strings: { rc (-1: never freed), bytes, UTF-16 length, hash, room, born }, then the text.
         const g = `@.str.${strings.size}`;
-        globals.push(`${g} = private global { i64, i64, i64, i64, i64, ptr, [${bytes.length} x i8] } { i64 -1, i64 ${text.length}, i64 ${s.length}, i64 0, i64 ${text.length}, ptr null, [${bytes.length} x i8] c"${enc}" }, align 16`);
+        globals.push(`${g} = private global { i64, i64, i64, i64, i64, i64, [${bytes.length} x i8] } { i64 -1, i64 ${text.length}, i64 ${s.length}, i64 0, i64 1, i64 0, [${bytes.length} x i8] c"${enc}" }, align 16`);
         strings.set(s, `getelementptr inbounds (i8, ptr ${g}, i64 48)`);
       }
       return strings.get(s);
@@ -232,7 +232,7 @@
 
     // ---------------- per-function state
     let F;
-    const newF = (ret, fails, main) => ({ entry: [], body: [], ret, fails, loops: [], failTo: [], failArenas: [], arenas: [], region: 0, open: [], fn: null, term: false, counted: main ? null : [] });
+    const newF = (ret, fails, main) => ({ entry: [], body: [], ret, fails, loops: [], live: [], had: [], failTo: [], failArenas: [], arenas: [], region: 0, open: [], fn: null, term: false, counted: main ? null : [] });
     // Programs with an `arena` block anywhere (modules included) store counted values through
     // arena-aware runtime calls; programs without one compile exactly as before.
     const usesArena = (function find(n, seen) {
@@ -335,16 +335,18 @@
     // (whole: nor has any of them anything else to put back)
     const quiet = (rec, whole) => { const at = F.fn && rec && V.ownLists(F.fn).get(rec); return !!at && F.open.every((c) => !c.mem || (!whole && !!c.lost && c.lost.has(at))); };
     function region(owner, failL, nodes, body) {
-      const r = risks(owner, nodes), mem = r.mem || r.maps;
-      const saved = [...r.locals].filter((rec) => rec && !rec.global && names.has(rec)).map(rec => {
+      const r = risks(owner, nodes), mem = r.mem || r.maps, had = F.had.length;
+      const inside = new Set(); if (r.locals.size) walkNodes(nodes, (n) => { if (n.kind === 'Let') inside.add(n.rec); });       // (gone after a failure. In a loop's second copy they have names already)
+      const saved = [...r.locals].filter((rec) => rec && !rec.global && names.has(rec) && !inside.has(rec)).map(rec => {
         const type = ty(rec.type), ref = isRef(rec), v = ref ? getRaw(varAt(rec), rec.type) : t();
         if (!ref) emit(`${v} = load ${type}, ptr ${names.get(rec)}`);
+        if (rec.type.k === 'str') { const sh = countedSlot(null, HELD), n = alloca('i64'); emit(`store i64 ${call('i64', '@sprout_str_hold', `ptr ${sh}, ptr ${v}`)}, ptr ${n}`); return { rec, type, sh, n }; }   // may grow meanwhile
         if (cnt(rec.type)) { const sh = countedSlot(rec.type); call('void', '@sprout_set', `ptr ${sh}, ptr ${v}, i8 ${cc(rec.type)}, i1 0`); return { rec, type, sh, c: cc(rec.type) }; }
         const sh = alloca(type); emit(`store ${type} ${v}, ptr ${sh}`);
         return { rec, type, sh, ref };
       });
       const mark = mem ? call('i64', '@sprout_tx_enter', '') : null;      // nothing in memory to put back: no undo log
-      regions.set(failL, { mark, saved });
+      regions.set(failL, { mark, saved, had });
       F.failTo.push(failL); F.failArenas.push(F.arenas.length); F.open.push({ mem, lost: F.fn && V.lostLists(F.fn).get(owner) }); if (mem) F.region++;
       try { return body(); } finally { if (mem) F.region--; F.open.pop(); F.failTo.pop(); F.failArenas.pop(); }
     }
@@ -352,7 +354,7 @@
     // A region finished without failing: drop its snapshots and commit.
     function regionOk(failL) {
       const r = regions.get(failL);
-      for (const sv of r.saved) if (sv.c) call('void', '@sprout_set', `ptr ${sv.sh}, ptr null, i8 ${sv.c}, i1 1`);
+      for (const sv of r.saved) if (sv.n || sv.c) letGo(sv.sh, sv.n ? HELD : sv.c);
       if (r.mark) txOk();
     }
     // Log a write for rollback. The depth test is inline, so code outside any failure context
@@ -381,14 +383,16 @@
     function handler(l) {
       label(l);
       const r = regions.get(l);
-      for (const { rec, type, sh, c, ref } of r.saved) if (!ref) {
+      for (const { rec, type, sh, c, n, ref } of r.saved) if (!ref) {
         const v = t(); emit(`${v} = load ${type}, ptr ${sh}`);
-        if (c) { call('void', '@sprout_set', `ptr ${names.get(rec)}, ptr ${v}, i8 ${c}, i1 0`); call('void', '@sprout_set', `ptr ${sh}, ptr null, i8 ${c}, i1 1`); }
+        if (n) { const k = t(); emit(`${k} = load i64, ptr ${n}`); call('void', '@sprout_str_back', `ptr ${v}, i64 ${k}`); }
+        if (n || c) { call('void', '@sprout_set', `ptr ${names.get(rec)}, ptr ${v}, i8 ${c || 115}, i1 0`); letGo(sh, n ? HELD : c); }
         else emit(`store ${type} ${v}, ptr ${names.get(rec)}`);
       }
       if (r.mark) call('void', '@sprout_tx_undo', `i64 ${r.mark}`);
       for (const { rec, type, sh, ref } of r.saved) if (ref) { const v = t(); emit(`${v} = load ${type}, ptr ${sh}`); putRaw(varAt(rec), rec.type, v); }      // last: what stands in the log came after this
       emit('store i1 0, ptr @sprout_.failed');
+      if (F.loops.length) letGoOf(F.had.slice(r.had));
     }
     function checkBounds(i, len, n) {
       const ok = L('in'), bad = L('oob'), c = t();
@@ -494,6 +498,7 @@
     // later: code that does more than compute runs in between. hold(v, type) keeps a list or map alive for as long as it's needed.
     // keep: a flat struct's address is used while other code runs, which may let go of what it's in: then that's held as well.
     // log(p, k, n): n numbers from slot k of the struct on are about to change, and p is where the first of them is.
+    // at(r): r is the same place, written elsewhere in the program, and this look-up is that one: it checks what that one has to.
     function placeAt(e, later, hold, keep) {
       if (e.kind === 'Ref') return placeAt(e.e, later, hold, keep);
       const log = (p, k, n) => txLogs(0, p, 0, n), none = () => {}, mine = (x) => x.kind === 'Ident' && !!x.rec && !x.rec.global;       // (mine: nobody else can put another list there)
@@ -504,15 +509,15 @@
       }
       if (e.kind === 'Field' && !e.modRec) {
         const f = fieldAt(e.obj.ty, e.name, e), o = placeAt(e.obj, later, hold, keep), box = !flat(e.obj.ty);
-        if (flat(f.type)) return { at: () => { const p = o.at(); if (box && keep) hold(p, e.obj.ty); return step(p, f.at); }, log: (p, k, n) => o.log(p, f.at + k, n) };
-        return { at: () => elt(getRaw(step(o.at(), f.at), f.type, e)), log };
+        if (flat(f.type)) return { at: (r) => { const p = o.at(r && r.obj); if (box && keep) hold(p, e.obj.ty); return step(p, f.at); }, log: (p, k, n) => o.log(p, f.at + k, n) };
+        return { at: (r) => elt(getRaw(step(o.at(r && r.obj), f.at), f.type, e)), log };
       }
       const k = e.kind === 'Index' && e.obj.ty && e.obj.ty.k;
       if (k === 'arr' || k === 'map') {
         const of = e.obj.ty.of, f = flat(of), et = ty(of, e); ty(e.obj.ty, e); const o = expr(e.obj); if (later || !onlyComputes(e.idx) || (f && keep && !mine(e.obj))) hold(o.v, e.obj.ty);
         const i = expr(e.idx);
-        if (f) return { at: () => elemAt(e.obj, e.idx, o, i).p, log: (p, j, n) => { if (!noLog(e.obj)) txLogs(2, o.v, slotAt(i.v, f.slots, j), n); } };
-        if (k === 'arr') return { at: () => elt(getRaw(elemAt(e.obj, e.idx, o, i).p, of, e)), log };
+        if (f) return { at: (r = e) => elemAt(e.obj, r.idx, o, i).p, log: (p, j, n) => { if (!noLog(e.obj)) txLogs(2, o.v, slotAt(i.v, f.slots, j), n); } };
+        if (k === 'arr') return { at: (r = e) => elt(getRaw(elemAt(e.obj, r.idx, o, i).p, of, e)), log };
         if (later) hold(i.v, STR); return { at: () => { const p = call('ptr', '@sprout_map_get', `ptr ${o.v}, ptr ${i.v}`); nullFails(p, e); const r = t(); emit(`${r} = load i64, ptr ${p}`); return elt(fromBits(r, et)); }, log };
       }
       const x = expr(e); if (flat(e.ty)) { const p = spill(x.v, e.ty); return { at: () => p, log: none }; }
@@ -549,7 +554,9 @@
     // one reference. Expression results are borrowed; a result that comes back owned (a call's
     // return, a copy) is parked in a per-site slot that is released when the site runs again or
     // the function returns.
-    function countedSlot(type) { const s2 = alloca('ptr'); F.entry.push(`  store ptr null, ptr ${s2}`); if (F.counted) F.counted.push({ s: s2, c: cc(type) }); return s2; }
+    // (HELD: a text that a failure may have to bring back, as long as it was then. See sprout_str_hold.)
+    const HELD = 107, letGo = (sl, c) => (c === HELD ? call('void', '@sprout_str_unheld', `ptr ${sl}`) : call('void', '@sprout_set', `ptr ${sl}, ptr null, i8 ${c}, i1 1`));
+    function countedSlot(type, c = cc(type)) { const s2 = alloca('ptr'); F.entry.push(`  store ptr null, ptr ${s2}`); if (F.counted) F.counted.push({ s: s2, c }); if (c === 115) hasText(s2); return s2; }
     function fresh(v, type) { if (!cnt(type) || v == null) return v; const s2 = countedSlot(type); call('void', '@sprout_set', `ptr ${s2}, ptr ${v}, i8 ${cc(type)}, i1 1`); return v; }
     function expr(e) { const x = exprRaw(e); return x.own ? { v: fresh(x.v, e.ty), t: x.t } : x; }
     // The value to store somewhere: copied if it's a struct someone else can see; may be owned.
@@ -567,6 +574,20 @@
     function retVia(x, type) {
       if (x && x.v != null) { if (cnt(type) && !x.own) retainV(x.v, type); emit(`store ${F.ret} ${x.v}, ptr ${F.retSlot}`); }
       emit(`br label %${F.exitL}`);
+    }
+
+    // ---------------- texts that are let go of early
+    // A text only grows where it is while nobody else has it. So in a loop nobody keeps one longer than needed: a temporary lets go of it
+    // when its statement is done (or its condition), a variable after the last statement that uses it, and whatever a failure or a jump
+    // leaves behind, then. F.live: the slots that may have a text here. F.had: every slot that was ever in it, in turn.
+    const hasText = (sl) => { F.live.push(sl); F.had.push(sl); }, declared = (rec, sl) => { if (rec.type.k === 'str') hasText(sl); };
+    const letGoOf = (slots) => { if (!F.term) for (const sl of new Set(slots)) { const x = t(); emit(`${x} = load ptr, ptr ${sl}`); emit(`store ptr null, ptr ${sl}`); rawCall('void', '@sprout_.drop', `ptr ${x}`); } };
+    const doneSince = (n, always) => { const l = F.live.splice(n); if (always || F.loops.length) letGoOf(l); };
+    // statement number -> the text variables of these statements that aren't used after it
+    function lastUses(stmts) {
+      const at = new Map(), out = new Map();
+      stmts.forEach((s, i) => { if (s.kind === 'Let' && s.rec.type.k === 'str') at.set(s.rec, i); if (at.size) walkNodes(s, (n) => { if (n.kind === 'Ident' && at.has(n.rec)) at.set(n.rec, i); }); });
+      for (const [rec, i] of at) { if (!out.has(i)) out.set(i, []); out.get(i).push(rec); } return out;
     }
 
     // ---------------- arenas (see the runtime): `arena { ... }`
@@ -597,7 +618,7 @@
       }
       F.arenas.pop();
       const lines = [];
-      for (const { s: sl, c } of F.counted.slice(a.start)) lines.push(`  call void @sprout_set(ptr ${sl}, ptr null, i8 ${c}, i1 1)`);
+      for (const { s: sl, c } of F.counted.slice(a.start)) lines.push(c === HELD ? `  call void @sprout_str_unheld(ptr ${sl})` : `  call void @sprout_set(ptr ${sl}, ptr null, i8 ${c}, i1 1)`);
       for (const { s: sl, c, rec } of countedGlobals.slice(a.gstart)) if (rec && rec.arenaLevel >= a.level) lines.push(`  call void @sprout_set(ptr ${sl}, ptr null, i8 ${c}, i1 1)`);
       const mark = `  ;@arena-exit ${a.id}`;
       F.body = F.body.flatMap(l => { if (l !== mark) return [l]; const x = t(); return [...lines, `  ${x} = load i64, ptr ${tok}`, `  call void @sprout_arena_exit(i64 ${x})`]; });
@@ -632,9 +653,7 @@
           if (e.constInt) return { v: e.constInt, t: 'i64' };
           if (!e.rec || e.rec.kind) no(`'${e.name}' can't be used as a value natively`, e);
           const type = ty(e.rec.type, e); if (flat(e.rec.type) && (e.rec.global || isRef(e.rec))) return { v: getRaw(varAt(e.rec, e), e.rec.type), t: type };
-          const r = t(); emit(`${r} = load ${type}, ptr ${slot(e.rec, type)}`);
-          if (e.rec.type.k === 'str') { const o = t(); emit(`${o} = getelementptr i8, ptr ${r}, i64 -8`); emit(`store ptr null, ptr ${o}`); }   // read: no longer only the variable's (see sprout_str_append)
-          return { v: r, t: type };
+          const r = t(); emit(`${r} = load ${type}, ptr ${slot(e.rec, type)}`); return { v: r, t: type };
         }
         case 'Unary': {
           const a = expr(e.e);
@@ -1227,7 +1246,7 @@
     function okFails(okSlot, n) { const c = t(), ok = L('ok.ok'), bad = L('ok.bad'); emit(`${c} = load i1, ptr ${okSlot}`); emit(`br i1 ${c}, label %${ok}, label %${bad}`); label(bad); failHere(n); label(ok); }
     // ---------------- statements
     function ifStmt(e, into, rt) {
-      const thenL = L('if.then'), elseL = L('if.else'), endL = L('if.end'), failL = L('if.fail');
+      const thenL = L('if.then'), elseL = L('if.else'), endL = L('if.end'), failL = L('if.fail'), n = F.live.length;
       let c;
       if (e.condFails || e.bind) {
         region(e, failL, e.cond, () => {
@@ -1236,11 +1255,11 @@
             const bt = ty(e.rec.type, e); if (bt === 'void') { regionOk(failL); emit(`br label %${thenL}`); return; }   // it only matters that it didn't fail
             const xc = cp(e.cond, x); e.rec.arenaLevel = F.arenas.length;
             if (cnt(e.rec.type)) setSlot(slot(e.rec, bt), xc, e.rec.type, false); else emit(`store ${bt} ${conv(xc.v, xc.t, bt, e)}, ptr ${slot(e.rec, bt)}`);
-            regionOk(failL); emit(`br label %${thenL}`); }
-          else { regionOk(failL); emit(`br i1 ${x.v}, label %${thenL}, label %${elseL}`); }
+            regionOk(failL); doneSince(n); declared(e.rec, slot(e.rec, bt)); emit(`br label %${thenL}`); }
+          else { regionOk(failL); doneSince(n); emit(`br i1 ${x.v}, label %${thenL}, label %${elseL}`); }
         });
         handler(failL); emit(`br label %${elseL}`);
-      } else { c = expr(e.cond); emit(`br i1 ${c.v}, label %${thenL}, label %${elseL}`); }
+      } else { c = expr(e.cond); doneSince(n); emit(`br i1 ${c.v}, label %${thenL}, label %${elseL}`); }
       label(thenL); if (into) blockInto(e.then, into, rt); else block(e.then); if (!F.term) emit(`br label %${endL}`);
       label(elseL); if (e.else) { if (into) blockInto(e.else, into, rt); else block(e.else); } if (!F.term) emit(`br label %${endL}`);
       label(endL);
@@ -1270,7 +1289,7 @@
           p.recs.forEach((r, k) => {
             if (!r) return;
             const ft = ty(v.fields[k].type, a), val = getRaw(step(elt(x.v), layout(v.fields).at[k] + 1), v.fields[k].type); r.arenaLevel = F.arenas.length;
-            if (cnt(r.type)) setSlot(slot(r, ft), { v: val, own: false }, r.type, false); else emit(`store ${ft} ${val}, ptr ${slot(r, ft)}`);
+            declared(r, slot(r, ft)); if (cnt(r.type)) setSlot(slot(r, ft), { v: val, own: false }, r.type, false); else emit(`store ${ft} ${val}, ptr ${slot(r, ft)}`);
           });
         }
         if (a.body.kind === 'Block') { if (into) blockInto(a.body, into, rt); else block(a.body); }
@@ -1294,7 +1313,11 @@
         } else stmt(s);
       });
     }
-    function block(b) { for (const s of b.stmts) stmt(s); }
+    function block(b) {
+      const n = F.live.length, last = F.loops.length ? lastUses(b.stmts) : null;
+      b.stmts.forEach((s, i) => { stmt(s); const over = last && last.get(i); if (over) { const l = over.map((rec) => slot(rec, 'ptr')); letGoOf(l); F.live = F.live.filter((x, k) => k < n || !l.includes(x)); } });
+      doneSince(n);
+    }
 
     // ---- several rounds side by side (see lanes.js) ----
     const LANES = 8, VMATH = { sqrt: 'llvm.sqrt', abs: 'llvm.fabs' };
@@ -1413,7 +1436,7 @@
         const i = vload('i64', n);
         for (const c of cells) { const g = t(); emit(`${g} = getelementptr ${c.t}, ptr ${c.m}, i64 ${i}`); let v = vload(c.t, g); if (c.t === 'i8') { const z = t(); emit(`${z} = trunc i8 ${v} to i1`); v = z; } const st = c.t === 'i8' ? 'i1' : c.t; emit(`store ${st} ${v}, ptr ${slot(c.rec, st)}`); }
         emit(`store i64 ${op2('add nsw', 'i64', a, i)}, ptr ${slot(s.rec, 'i64')}`);
-        F.loops.push({ end, next, region: F.region, arenas: F.arenas.length }); for (const x of plan.rest) stmt(x); F.loops.pop();
+        F.loops.push({ end, next, region: F.region, arenas: F.arenas.length, live: F.live.length }); for (const x of plan.rest) stmt(x); F.loops.pop();
         if (!F.term) emit(`br label %${next}`);
         label(next); const i2 = vload('i64', n), i3 = op2('add', 'i64', i2, '1'), c = t(); emit(`store i64 ${i3}, ptr ${n}`); emit(`${c} = icmp slt i64 ${i3}, ${W}`); emit(`br i1 ${c}, label %${one}, label %${step}`); label(step);
       }
@@ -1731,6 +1754,10 @@
       label(done); return true;
     }
     function stmt(s) {
+      const n = F.live.length; stmtOf(s);
+      const own = s.kind === 'Let' && s.rec.type.k === 'str' && F.live.length > n ? [F.live.pop()] : []; doneSince(n); F.live.push(...own);      // (what it declares comes last)
+    }
+    function stmtOf(s) {
       switch (s.kind) {
         case 'Fn': case 'Extern': case 'Struct': case 'Enum': return;
         case 'Import': {
@@ -1746,7 +1773,7 @@
             emit(`store i64 ${len}, ptr ${bitLenAt(s.rec)}`); return;
           }
           const type = ty(s.rec.type, s); const x = storable(s.value); s.rec.arenaLevel = F.arenas.length;
-          if (cnt(s.rec.type)) { setSlot(slot(s.rec, type), x, s.rec.type, false); return; }
+          if (cnt(s.rec.type)) { setSlot(slot(s.rec, type), x, s.rec.type, false); declared(s.rec, slot(s.rec, type)); return; }
           emit(`store ${type} ${conv(x.v, x.t, type, s)}, ptr ${slot(s.rec, type)}`); return;
         }
         case 'Assign': return assign(s);
@@ -1764,7 +1791,7 @@
         case 'Break': case 'Continue': {
           const lp = F.loops[F.loops.length - 1];
           for (let i = lp.region; i < F.region; i++) txOk();
-          leaveArenas(lp.arenas);
+          letGoOf(F.live.slice(lp.live)); leaveArenas(lp.arenas);
           emit(`br label %${s.kind === 'Break' ? lp.end : lp.next}`); return;
         }
         case 'While': {
@@ -1780,12 +1807,12 @@
           emit(`br label %${head}`); label(head);
           for (const iv of s.invariants || []) checkClause(iv, 'invariant');
           if (find) { const a = t(), b = t(), c = t(); emit(`${a} = load i64, ptr ${slot(find.rec, 'i64')}`); emit(`${b} = load i64, ptr ${lim}`); emit(`${c} = icmp ${last ? 'sle' : 'slt'} i64 ${a}, ${b}`); emit(`br i1 ${c}, label %${body}, label %${more}`); findMore(find, slot(find.rec, 'i64'), lim, top, last, null, more, head, end); }
-          else { const c = expr(s.cond); emit(`br i1 ${c.v}, label %${body}, label %${end}`); }
+          else { const n = F.live.length, c = expr(s.cond); doneSince(n, true); emit(`br i1 ${c.v}, label %${body}, label %${end}`); }
           label(body);
           if (dec) decreasesCheck(dec, prev, has);
           if (stuck) stuck();
           const skip = !find && V.planSkip(s); if (skip) skipAhead(skip, slot(skip.rec, 'i64'), (x) => expr(x).v, head);
-          F.loops.push({ end, next: head, region: F.region, arenas: F.arenas.length });
+          F.loops.push({ end, next: head, region: F.region, arenas: F.arenas.length, live: F.live.length });
           if (every) { const step = L('every.step'); everyAhead(every, step); block(every.body); if (!F.term) emit(`br label %${step}`); label(step); stmt(every.step); } else block(s.body);
           F.loops.pop(); if (!F.term) emit(`br label %${head}`); label(end); if (after) after(); return;
         }
@@ -1870,10 +1897,10 @@
         let ev = getRaw(cellPtr(s.iter, iter.v, a), s.iter.ty.of);
         let own = false;
         if (!s.byRef && s.rec.type.k === 'struct' && !flat(s.rec.type) && V.mayChange(s.body, s.rec.type, structDefs)) { ev = clone(ev, s.rec.type); own = true; }   // the loop variable is a snapshot
-        if (cnt(s.rec.type)) setSlot(vs, { v: ev, own }, s.rec.type, false); else emit(`store ${et} ${ev}, ptr ${vs}`);
+        if (cnt(s.rec.type)) setSlot(vs, { v: ev, own }, s.rec.type, false); else emit(`store ${et} ${ev}, ptr ${vs}`); declared(s.rec, vs);
       }
       for (const iv of s.invariants || []) checkClause(iv, 'invariant');
-      F.loops.push({ end, next, region: F.region, arenas: F.arenas.length }); block(every ? every.body : s.body); F.loops.pop();
+      F.loops.push({ end, next, region: F.region, arenas: F.arenas.length, live: F.live.length }); block(every ? every.body : s.body); F.loops.pop();
       if (!F.term) emit(`br label %${next}`);
       label(next); const d = ins(`load i64, ptr ${iv}`), on = every && ins(`icmp ugt i64 ${ins(`sub i64 ${ins(`load i64, ptr ${hi}`)}, ${d}`)}, ${every.by}`);       // (is there another? asked without adding, which could go past the largest int)
       emit(`store i64 ${ins(`add i64 ${d}, ${every ? every.by : 1}`)}, ptr ${iv}`); emit(every ? `br i1 ${on}, label %${body}, label %${end}` : `br label %${head}${meta}`);
@@ -1890,9 +1917,9 @@
       const n = call('i64', '@sprout_str_bytes', `ptr ${sp}`);
       emit(`${c} = icmp slt i64 ${p}, ${n}`); emit(`br i1 ${c}, label %${body}, label %${end}`);
       label(body); s.rec.arenaLevel = F.arenas.length;
-      setSlot(slot(s.rec, 'ptr'), { v: call('ptr', '@sprout_str_next', `ptr ${sp}, ptr ${pos}`), own: true }, STR, false);
+      setSlot(slot(s.rec, 'ptr'), { v: call('ptr', '@sprout_str_next', `ptr ${sp}, ptr ${pos}`), own: true }, STR, false); hasText(slot(s.rec, 'ptr'));
       for (const iv of s.invariants || []) checkClause(iv, 'invariant');
-      F.loops.push({ end, next, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
+      F.loops.push({ end, next, region: F.region, arenas: F.arenas.length, live: F.live.length }); block(s.body); F.loops.pop();
       if (!F.term) emit(`br label %${next}`);
       label(next); emit(`br label %${head}`);
       label(end);
@@ -1905,9 +1932,9 @@
       const head = L('fp.head'), body = L('fp.body'), end = L('fp.end'), x = t(), p = t(), c = t();
       emit(`br label %${head}`); label(head); emit(`${x} = load ptr, ptr ${sv}`); emit(`${p} = load ptr, ptr ${pv}`);
       const v = call('ptr', '@sprout_str_part', `ptr ${x}, ptr ${p}, ptr ${pos}`); emit(`${c} = icmp eq ptr ${v}, null`); emit(`br i1 ${c}, label %${end}, label %${body}`);
-      label(body); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v, own: true }, STR, false);
+      label(body); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v, own: true }, STR, false); hasText(slot(s.rec, 'ptr'));
       for (const iv of s.invariants || []) checkClause(iv, 'invariant');
-      F.loops.push({ end, next: head, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
+      F.loops.push({ end, next: head, region: F.region, arenas: F.arenas.length, live: F.live.length }); block(s.body); F.loops.pop();
       if (!F.term) emit(`br label %${head}`);
       label(end);
     }
@@ -1922,9 +1949,9 @@
       const mv = t(), c = t(); emit(`${mv} = load ptr, ptr ${ms}`);
       const k = call('ptr', '@sprout_map_walk', `ptr ${mv}, ptr ${iv}, ptr ${lv}`);
       emit(`${c} = icmp ne ptr ${k}, null`); emit(`br i1 ${c}, label %${body}, label %${end}`);
-      label(body); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: k, own: false }, STR, false);
+      label(body); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: k, own: false }, STR, false); hasText(slot(s.rec, 'ptr'));
       for (const iv of s.invariants || []) checkClause(iv, 'invariant');
-      F.loops.push({ end, next, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
+      F.loops.push({ end, next, region: F.region, arenas: F.arenas.length, live: F.live.length }); block(s.body); F.loops.pop();
       if (!F.term) emit(`br label %${next}`);
       label(end);
     }
@@ -1945,25 +1972,83 @@
       });
       return hit;
     }
-    function appendParts(s) {
-      const tg = s.target;
-      if (tg.kind !== 'Ident' || !tg.rec || !tg.rec.type || tg.rec.type.k !== 'str') return null;
-      const ok = (n) => ['str', 'int', 'float', 'bool'].includes(n.ty && n.ty.k);
-      if (s.op === '+=') return ok(s.value) && !mayReassign(s.value, tg.rec) ? textParts(s.value) : null;
-      if (s.op !== '=') return null;
-      const parts = [];
-      let e = s.value;
-      while (e.kind === 'Bin' && e.op === '+' && e.ty && e.ty.k === 'str') { parts.unshift(e.r); e = e.l; }
-      if (!(e.kind === 'Ident' && e.rec === tg.rec) || !parts.length || !parts.every(ok)) return null;
-      // A part that reads x (or, for a global x, calls anything) would see the in-place change: plain concat then.
-      let bad = false;
-      (function walk(n) {
-        if (bad || !n || typeof n !== 'object') return;
-        if (Array.isArray(n)) { n.forEach(walk); return; }
-        if ((n.kind === 'Ident' && n.rec === tg.rec) || (n.kind === 'Call' && mayReassign(n, tg.rec))) { bad = true; return; }
-        for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn'].includes(k)) walk(n[k]);
-      })(parts);
-      return bad ? null : parts.flatMap(textParts);
+    // Do these two mean the same, though code in between may have changed numbers in structs and lists?
+    function still(a, b) {
+      if (a.kind !== b.kind) return false;
+      switch (a.kind) {
+        case 'Ident': return !!a.rec && a.rec === b.rec && !a.rec.kind && !flat(a.rec.type);
+        case 'Num': case 'Str': case 'Bool': return a.value === b.value && a.raw === b.raw && a.isFloat === b.isFloat;
+        case 'Field': return !a.modRec && !b.modRec && a.name === b.name && cnt(a.ty) && still(a.obj, b.obj);
+        case 'Index': return cnt(a.ty) && still(a.obj, b.obj) && still(a.idx, b.idx);
+        case 'Bin': return a.op === b.op && still(a.l, b.l) && still(a.r, b.r);
+        case 'Call': return a.callee.builtin && b.callee.builtin && a.callee.name === 'str' && b.callee.name === 'str' && ['int', 'float', 'bool', 'str'].includes(a.args[0].ty.k) && still(a.args[0], b.args[0]);
+      }
+      return false;
+    }
+    // ---------------- text that grows
+    // `s += x`, `p.s = p.s + x + y`, `m[k] = (m[k] or "") + x`: what comes behind the text that's there, and what there is if the map has none
+    function added(s) {
+      const tg = s.target, type = tg.kind === 'Ident' ? tg.rec && tg.rec.type : tg.ty, parts = []; let e = s.value, none = null;
+      if (!type || type.k !== 'str' || (s.op !== '=' && s.op !== '+=')) return null;
+      if (s.op === '+=') { parts.push(e); e = tg; }
+      else {
+        while (e.kind === 'Bin' && e.op === '+' && e.ty && e.ty.k === 'str') { parts.unshift(e.r); e = e.l; }
+        if (e.kind === 'Or' && e.r.kind === 'Str' && tg.kind === 'Index' && tg.obj.ty.k === 'map' && parts.every(onlyComputes)) { none = e.r.value; e = e.l; }
+        if (!parts.length || !(tg.kind === 'Ident' ? e.kind === 'Ident' && e.rec === tg.rec : still(e, tg))) return null;
+      }
+      return s.op === '+=' || parts.every((n) => n.ty && ['str', 'int', 'float', 'bool'].includes(n.ty.k)) ? { parts: parts.flatMap(textParts), none, was: e } : null;
+    }
+    // What leads to the place is worked out once, then the text that's there, then the pieces. If working those out can change what's in the
+    // place, that text is held meanwhile, and the place looked up again: it only grows if it's still there.
+    // was: the text that's there, as it's written in the program. Its look-up is the first one, which has to check what the other needn't.
+    function growing(s, { parts, none, was }, hold) {
+      const tg = s.target, name = tg.kind === 'Ident', later = name ? parts.some((x) => mayReassign(x, tg.rec)) : !parts.every(onlyComputes), log = !name || tg.rec.global ? 1 : 0;
+      let at, again, box = null, put = (p, x) => call('void', '@sprout_set_logged', `ptr ${p}, ptr ${x.v}, i8 115, i1 ${x.own ? 1 : 0}`), first = null;
+      if (name) { const sl = slot(tg.rec, 'ptr'); at = () => sl; put = (p, x) => setVar(tg.rec, sl, x); }
+      else if (tg.kind === 'Field') { const f = fieldAt(tg.obj.ty, tg.name, s), o = placeAt(tg.obj, later, hold); at = (r) => { box = o.at(r && r.obj); return step(box, f.at); }; }
+      else {
+        const list = tg.obj.ty.k === 'arr'; ty(tg.obj.ty, s); const o = expr(tg.obj); if (later || !onlyComputes(tg.idx)) hold(o.v, tg.obj.ty);
+        const i = expr(tg.idx);
+        if (list) { at = (r = tg) => elemAt(tg.obj, r.idx, o, i).p; put = (p, x) => call('void', '@sprout_set_elem', `ptr ${o.v}, i64 ${i.v}, ptr ${x.v}, i8 115, i1 ${x.own ? 1 : 0}`); }
+        else {
+          if (later) hold(i.v, STR); const make = () => call('ptr', '@sprout_map_slot', `ptr ${o.v}, ptr ${i.v}, ptr ${strConst(desc(STR, s))}`); again = make;
+          if (none === null) at = () => mapAt(o, i, s);
+          else {
+            const p = call('ptr', '@sprout_map_get', `ptr ${o.v}, ptr ${i.v}`), c = t(), have = L('mk.have'), miss = L('mk.make'), end = L('mk.end'), ps = pieces(parts); emit(`${c} = icmp eq ptr ${p}, null`); emit(`br i1 ${c}, label %${miss}, label %${have}`);
+            label(have); const cur = t(); emit(`${cur} = load ptr, ptr ${p}`); grow(cur, ps, 3, (x) => put(p, x), null); emit(`br label %${end}`);
+            label(miss); const x = joined(none ? [{ text: none }, ...ps] : ps, true); put(make(), x); emit(`br label %${end}`); label(end); return;
+          }
+        }
+      }
+      const load = (p) => { const r = t(); emit(`${r} = load ptr, ptr ${p}`); return r; }, p = at(was);
+      if (!later) { const ps = pieces(parts); grow(load(p), ps, 2 + log, (x) => put(p, x), box); return; }
+      const cur = load(p); hold(cur, STR);
+      const ps = pieces(parts), q = (again || at)(), c = t(), how = t(); emit(`${c} = icmp eq ptr ${load(q)}, ${cur}`); emit(`${how} = select i1 ${c}, i64 ${4 + log}, i64 0`); grow(cur, ps, how, (x) => put(q, x), box);
+    }
+    // The pieces go behind text `cur`, right where it is if nobody else has it and there's room. Otherwise put(x) stores the new text. how: as for
+    // sprout_str_append. box: the struct it's in. (One in an arena doesn't count what it has.)
+    function grow(cur, ps, how, put, box) {
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, inArena = () => ins(`icmp eq i64 ${textField(box, -16)}, -2`);
+      const slow = () => {
+        const v = laidOut(ps.length > 16 ? [{ v: fresh(joined(ps).v, STR) }] : ps), h = box && usesArena ? ins(`select i1 ${inArena()}, i64 0, i64 ${how}`) : how;
+        const r = call('ptr', '@sprout_str_grow', `ptr ${cur}, ${v}, i64 ${h}`), more = L('grow.new'), end = L('grow.end'); emit(`br i1 ${ins(`icmp eq ptr ${r}, null`)}, label %${end}, label %${more}`);
+        label(more); put({ v: r, own: true }); emit(`br label %${end}`); label(end);
+      };
+      if (typeof how !== 'number' || !quickCat(ps, (room, tests) => {
+        const at = (k) => ins(`getelementptr inbounds i8, ptr ${cur}, i64 ${k}`), len = textBytes(cur), blocks = ins(`zext i32 ${ins(`load i32, ptr ${at(-16)}`)} to i64`);
+        tests.push(ins(`icmp eq i64 ${textField(cur, -48)}, 1`), ins(`icmp uge i64 ${len}, 16`), ins(`icmp sge i64 ${ins(`sub i64 ${ins(`shl i64 ${blocks}, 4`)}, ${len}`)}, ${room}`));
+        if (how & 1) tests.push(ins(`icmp sge i64 ${textField(cur, -8)}, ${ins('load i64, ptr @sprout_tx_inner')}`));
+        if (box && usesArena) tests.push(ins(`xor i1 ${inArena()}, 1`));
+        return { to: at(len), slow, done: (n, u) => { const all = ins(`add i64 ${len}, ${n}`); emit(`store i64 ${all}, ptr ${at(-40)}`); emit(`store i64 ${ins(`add i64 ${textUnits(cur)}, ${u}`)}, ptr ${at(-32)}`); emit(`store i64 0, ptr ${at(-24)}`); emit(`store i8 0, ptr ${at(all)}`); } };
+      })) slow();
+    }
+    // where a map's value is. Fails if there's none.
+    function mapAt(m, k, s) {
+      const p = call('ptr', '@sprout_map_get', `ptr ${m.v}, ptr ${k.v}`), c = t(), ok = L('mk.ok'), bad = L('mk.missing'); emit(`${c} = icmp eq ptr ${p}, null`); emit(`br i1 ${c}, label %${bad}, label %${ok}`);
+      label(bad);
+      if (F.failTo.length || F.fails) failHere(s);      // the JS backend throws here; with nothing to catch it, stop
+      else { call('void', '@sprout_fail_die', `ptr ${strConst(`'${s.op}' on a missing map key (line ${s.line})`)}`); emit('unreachable'); }
+      label(ok); return p;
     }
 
     // `m[k] = (m[k] or 0) + 1`: the place that m[k] is found at while the value is worked out is the one to write to. Only where working
@@ -1971,18 +2056,6 @@
     const twins = new Map();
     function twin(tg, value, m, k) {
       if (!onlyComputes(value)) return null;
-      const still = (a, b) => {       // do these two mean the same, though the code in between may have changed numbers in structs and lists?
-        if (a.kind !== b.kind) return false;
-        switch (a.kind) {
-          case 'Ident': return !!a.rec && a.rec === b.rec && !a.rec.kind && !flat(a.rec.type);
-          case 'Num': case 'Str': case 'Bool': return a.value === b.value && a.raw === b.raw && a.isFloat === b.isFloat;
-          case 'Field': return !a.modRec && !b.modRec && a.name === b.name && cnt(a.ty) && still(a.obj, b.obj);
-          case 'Index': return cnt(a.ty) && still(a.obj, b.obj) && still(a.idx, b.idx);
-          case 'Bin': return a.op === b.op && still(a.l, b.l) && still(a.r, b.r);
-          case 'Call': return a.callee.builtin && b.callee.builtin && a.callee.name === 'str' && b.callee.name === 'str' && ['int', 'float', 'bool', 'str'].includes(a.args[0].ty.k) && still(a.args[0], b.args[0]);
-        }
-        return false;
-      };
       let at = null; walkNodes(value, (n) => { if (n.kind === 'Index' && n.obj.ty && n.obj.ty.k === 'map' && still(n.obj, tg.obj) && still(n.idx, tg.idx)) { at = at || alloca('ptr'); twins.set(n, { m, k, at }); } });
       if (at) emit(`store ptr null, ptr ${at}`); return at;
     }
@@ -1998,8 +2071,9 @@
     // elements move), pop it (the index is gone) or drop it: so nothing about it is assumed until the
     // value is there, and the array itself is held meanwhile.
     function assign(s) {
-      const tg = s.target, h = holder();
-      if (tg.kind === 'Field') assignField(s, h.hold);
+      const tg = s.target, h = holder(), more = added(s);
+      if (more) growing(s, more, h.hold);
+      else if (tg.kind === 'Field') assignField(s, h.hold);
       else if (tg.kind !== 'Index' || (onlyComputes(s.value) && onlyComputes(tg.idx))) return assignTo(s, null);
       else assignTo(s, (o) => { h.hold(o.v, tg.obj.ty); return o; });
       h.drop();
@@ -2009,11 +2083,10 @@
     function assignField(s, hold) {
       const tg = s.target, f = fieldAt(tg.obj.ty, tg.name, s), type = f.type, later = !onlyComputes(s.value), o = placeAt(tg.obj, later, hold), at = () => step(o.at(), f.at);
       let p = null, old = null, x;
-      if (s.op !== '=') { p = at(); old = getRaw(p, type, s); }
+      if (s.op !== '=' && !cnt(type)) { p = at(); old = getRaw(p, type, s); }
       if (cnt(type)) {
-        if (s.op !== '=' && !(s.op === '+=' && type.k === 'str')) no('only += works on text', s);
-        x = old !== null ? strPlus(s, old, type) : storable(s.value);
-        if (!p || later) { if (x.own) x = { v: fresh(x.v, type), own: false }; p = at(); }   // parked: the look-up may fail
+        if (s.op !== '=') no('only += works on text', s);
+        x = storable(s.value); if (x.own) x = { v: fresh(x.v, type), own: false }; p = at();   // parked: the look-up may fail
         call('void', '@sprout_set_logged', `ptr ${p}, ptr ${x.v}, i8 ${cc(type)}, i1 ${x.own ? 1 : 0}`); return;
       }
       const v = rhs(s, old, ty(type, s));
@@ -2025,33 +2098,13 @@
       const x = s.op === '=' ? cp(s.value, expr(s.value)) : expr(s.value); let v = conv(x.v, x.t, type, s);
       if (s.op === '=') return v;
       const r = t(); const op = { '+=': ['add', 'fadd'], '-=': ['sub', 'fsub'], '*=': ['mul', 'fmul'] }[s.op];
-      if (type === 'ptr') { if (s.op !== '+=') no('only += works on text', s); return call('ptr', '@sprout_str_concat', `ptr ${cur}, ptr ${v}`); }
+      if (type === 'ptr') no('only += works on text', s);
       if (type === 'i64') return intOp(s.op[0], cur, v, s.line, s, R.bin(s.op[0], s.target, s.value));
       emit(`${r} = ${type === 'double' ? op[1] : op[0]} ${type} ${cur}, ${v}`); return r;
     }
-    // s += x on a string that isn't a plain append: the new string replaces the old reference
-    const strPlus = (s, cur, type) => (onlyComputes(s.value) || held(cur, type), joined([{ v: cur }, ...pieces(textParts(s.value))]));
     const noLog = (o) => o.kind === 'Ident' && ((!!fast && fast.fresh.has(o.rec)) || quiet(o.rec));
     function assignTo(s, keep) {
       const tg = s.target, busy = !!keep; keep = keep || ((o) => o);
-      const parts = appendParts(s);
-      if (parts) {
-        const sl = slot(tg.rec, 'ptr');
-        // the pieces first (they don't read the variable), then all of them at its end
-        const ps = pieces(parts), cur = t(); emit(`${cur} = load ptr, ptr ${sl}`);
-        const slow = () => {
-          const v = (ps.length > 1 || ps[0].n !== undefined) && ps.length <= 16 ? laidOut(ps) : `ptr ${pieceText(joined(ps))}`;
-          setVar(tg.rec, sl, { v: call('ptr', v[0] === 'i' ? '@sprout_str_append_cat' : '@sprout_str_append', `ptr ${cur}, ${v}, ptr ${sl}`), own: true });
-        };
-        // Right behind what's there, if that's the variable's alone (see sprout_str_append) and has room for it
-        if (!quickCat(ps, (room, tests) => {
-          const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, at = (k) => ins(`getelementptr inbounds i8, ptr ${cur}, i64 ${k}`), len = textBytes(cur), owner = ins(`load ptr, ptr ${at(-8)}`);
-          tests.push(ins(`icmp eq ptr ${owner}, ${sl}`), ins(`icmp eq i64 ${textField(cur, -48)}, 1`), ins(`icmp eq i64 ${ins('load i64, ptr @sprout_tx_depth')}, 0`), ins(`icmp uge i64 ${len}, 16`), ins(`icmp sge i64 ${ins(`sub i64 ${textField(cur, -16)}, ${len}`)}, ${room}`));
-          return { to: at(len), slow, done: (n, u) => { const all = ins(`add i64 ${len}, ${n}`); emit(`store i64 ${all}, ptr ${at(-40)}`); emit(`store i64 ${ins(`add i64 ${textUnits(cur)}, ${u}`)}, ptr ${at(-32)}`); emit(`store i64 0, ptr ${at(-24)}`); emit(`store i8 0, ptr ${at(all)}`); } };
-        })) slow();
-        return;
-      }
-      const tgt = tg.kind === 'Ident' ? tg.rec && tg.rec.type : tg.ty, plusStr = s.op === '+=' && tgt && tgt.k === 'str';
       if (tg.kind === 'Ident' && flat(tg.rec.type)) {
         const x = storable(s.value), f = flat(tg.rec.type), p = varAt(tg.rec, s); ty(tg.rec.type, s);
         if (!tg.rec.global && !isRef(tg.rec)) { emit(`store ${ty(tg.rec.type)} ${conv(x.v, x.t, ty(tg.rec.type), s)}, ptr ${p}`); return; }
@@ -2064,14 +2117,12 @@
         call('void', '@sprout_struct_set', `ptr ${dst}, ptr ${x.v}, ptr ${strConst(desc(tg.rec.type))}, i1 ${x.own ? 1 : 0}`); return;
       }
       if (tg.kind === 'Ident' && cnt(tg.rec.type)) {
-        const sl = slot(tg.rec, 'ptr'); let x;
-        if (plusStr) { const cur = t(); emit(`${cur} = load ptr, ptr ${sl}`); x = strPlus(s, cur, tgt); } else x = storable(s.value);
-        setVar(tg.rec, sl, x); return;
+        if (s.op !== '=') no('only += works on text', s);
+        setVar(tg.rec, slot(tg.rec, 'ptr'), storable(s.value)); return;
       }
       if (tg.kind === 'Index' && tg.obj.ty && tg.obj.ty.k === 'arr' && cnt(tg.obj.ty.of)) {
-        const o = keep(expr(tg.obj)), i = expr(tg.idx); let x;
-        if (plusStr) { const ep = elemAt(tg.obj, tg.idx, o, i), cur = t(); emit(`${cur} = load ptr, ptr ${ep.p}`); x = strPlus(s, cur, tgt); } else x = storable(s.value);
-        if (busy || !plusStr) { if (x.own) x = { ...x, v: fresh(x.v, tg.obj.ty.of), own: false }; elemAt(tg.obj, tg.idx, o, i); }   // parked: the check may fail
+        if (s.op !== '=') no('only += works on text', s);
+        const o = keep(expr(tg.obj)), i = expr(tg.idx); let x = storable(s.value); if (x.own) x = { ...x, v: fresh(x.v, tg.obj.ty.of), own: false }; elemAt(tg.obj, tg.idx, o, i);   // parked: the check may fail
         call('void', '@sprout_set_elem', `ptr ${o.v}, i64 ${i.v}, ptr ${x.v}, i8 ${cc(tg.obj.ty.of)}, i1 ${x.own ? 1 : 0}`); return;
       }
       if (tg.kind === 'Ident') {
@@ -2095,15 +2146,9 @@
           }
           const nv = toBits(rhs(s, null, et), et), p = place(); txLog(0, p, 0); emit(`store i64 ${nv}, ptr ${p}`); return;
         }
-        const p = call('ptr', '@sprout_map_get', `ptr ${m.v}, ptr ${k.v}`);
-        const c = t(), ok = L('mk.ok'), bad = L('mk.missing'); emit(`${c} = icmp eq ptr ${p}, null`); emit(`br i1 ${c}, label %${bad}, label %${ok}`);
-        label(bad);
-        if (F.failTo.length || F.fails) failHere(s);      // the JS backend throws here; with nothing to catch it, stop
-        else { call('void', '@sprout_fail_die', `ptr ${strConst(`'${s.op}' on a missing map key (line ${s.line})`)}`); emit('unreachable'); }
-        label(ok);
+        const p = mapAt(m, k, s);
         const x = t(); emit(`${x} = load i64, ptr ${p}`); const cur = fromBits(x, et);
         const again = () => (busy ? call('ptr', '@sprout_map_slot', `ptr ${m.v}, ptr ${k.v}, ptr ${d}`) : p);   // the value's code may have grown the table
-        if (plusStr) { const nv = strPlus(s, cur, tgt).v; call('void', '@sprout_set_logged', `ptr ${again()}, ptr ${nv}, i8 115, i1 1`); return; }
         { const nv = toBits(rhs(s, cur, et), et), p = again(); txLog(0, p, 0); emit(`store i64 ${nv}, ptr ${p}`); return; }
       }
       if (tg.kind === 'Index') {
@@ -2231,7 +2276,7 @@
         for (const c of f.ensures) checkClause(c, 'ensures', f.name);
         emit(`br label %${done}`); label(done);
       }
-      for (const { s: sl, c } of F.counted) { const v = t(); emit(`${v} = load ptr, ptr ${sl}`); call('void', '@sprout_release', `ptr ${v}, i8 ${c}`); }
+      for (const { s: sl, c } of F.counted) { if (c === HELD) { letGo(sl, c); continue; } const v = t(); emit(`${v} = load ptr, ptr ${sl}`); call('void', '@sprout_release', `ptr ${v}, i8 ${c}`); }
       if (ret === 'void') emit('ret void'); else { const r = t(); emit(`${r} = load ${ret}, ptr %ret.slot`); emit(`ret ${ret} ${r}`); }
       const head = `define ${ret} @${nameOf(f.rec, 'sprout.')}(${ps.map(({ p, pt }) => `${pt}${isRef(p.rec) ? ` nonnull align 8 dereferenceable(${8 * slotsOf(p.type)})` : headAttr(p.type)} %arg.${p.name}`).join(', ')}) {`;
       return [head, 'entry:', ...F.entry, ...F.body, '}'];
@@ -2248,7 +2293,7 @@
     F = newF('i32', false);
     prog.body.forEach(s => stmt(s));
     if (!F.term) {   // tidy up main's parked temporaries (and the program's globals)
-      for (const { s: sl, c } of [...F.counted, ...countedGlobals]) { const v = t(); emit(`${v} = load ptr, ptr ${sl}`); call('void', '@sprout_release', `ptr ${v}, i8 ${c}`); }
+      for (const { s: sl, c } of [...F.counted, ...countedGlobals]) { if (c === HELD) { letGo(sl, c); continue; } const v = t(); emit(`${v} = load ptr, ptr ${sl}`); call('void', '@sprout_release', `ptr ${v}, i8 ${c}`); }
       emit('ret i32 0');
     }
     fns.push(['define i32 @main() {', 'entry:', ...F.entry, ...F.body, '}'].join('\n'));
@@ -2314,7 +2359,7 @@ end:
       '@sprout_tx_depth = external global i64', '@sprout_tx_inner = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_arr_whole(ptr)', 'declare void @sprout_tx_log(i32, ptr, i64, i8) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_slots(i32, ptr, i64, i64) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_push(ptr, i64) memory(read, inaccessiblemem: readwrite) nounwind',
       'declare i64 @sprout_to_int(ptr, ptr)', 'declare double @sprout_to_float(ptr, ptr)',
       // strings, maps, text of values (the text runtime)
-      'declare i1 @sprout_val_eq(i64, i64, ptr)', 'declare i1 @sprout_str_eq(ptr, ptr)', 'declare ptr @sprout_str_append(ptr, ptr, ptr)', 'declare ptr @sprout_str_append_cat(ptr, i64, ptr, i64, ptr)', 'declare ptr @sprout_str_at(ptr, i64)', 'declare ptr @sprout_str_next(ptr, ptr)', 'declare i64 @sprout_str_bytes(ptr)',
+      'declare i1 @sprout_val_eq(i64, i64, ptr)', 'declare i1 @sprout_str_eq(ptr, ptr)', 'declare ptr @sprout_str_grow(ptr, i64, ptr, i64, i64)', 'declare i64 @sprout_str_hold(ptr, ptr)', 'declare void @sprout_str_unheld(ptr)', 'declare void @sprout_str_back(ptr, i64)', 'declare ptr @sprout_str_at(ptr, i64)', 'declare ptr @sprout_str_next(ptr, ptr)', 'declare i64 @sprout_str_bytes(ptr)',
       'declare ptr @sprout_str_char(i64)', 'declare i64 @sprout_str_code(ptr)', 'declare i64 @sprout_str_parse_int(ptr)', 'declare double @sprout_str_number(ptr)',
       'declare ptr @sprout_str_of_float_js(double)', 'declare ptr @sprout_str_of_val(i64, ptr)', 'declare ptr @sprout_join_vals(ptr, ptr, ptr)', 'declare void @sprout_fail_die(ptr)',
       'declare ptr @sprout_map_new()', 'declare ptr @sprout_map_get(ptr, ptr)', 'declare i1 @sprout_map_has(ptr, ptr)', 'declare ptr @sprout_map_slot(ptr, ptr, ptr)', 'declare void @sprout_map_put(ptr, i64)', 'declare void @sprout_map_remove(ptr, ptr)',
@@ -2527,10 +2572,15 @@ void sprout_no_int(int op, double x, int64_t line){
   exit(3);
 }
 void sprout_contract_fail(const char *msg){ fflush(stdout); fprintf(stderr, "%s\n", msg); exit(3); }
+static _Bool sprout_str_held(void *p);
+static void sprout_let_go(void *p, char c);
 void sprout_release(void *p, char c){
   if (!p) return;
   int64_t *rc = sprout_rc_of(p, c);
-  if (*rc < 0 || --*rc > 0) return;
+  if (*rc < 0 || --*rc > 0 || (c == 's' && sprout_str_held(p))) return;
+  sprout_let_go(p, c);
+}
+static void sprout_let_go(void *p, char c){
   if (TXD) {   /* inside a failure context the undo log may still point into it: free later */
     if (sprout_dfn == sprout_dfcap) { sprout_dfcap = sprout_dfcap ? sprout_dfcap * 2 : 64; sprout_dfr = realloc(sprout_dfr, sprout_dfcap * sizeof *sprout_dfr); sprout_dfc = realloc(sprout_dfc, sprout_dfcap); }
     sprout_dfr[sprout_dfn] = p; sprout_dfc[sprout_dfn++] = c; return;
@@ -2939,8 +2989,11 @@ int64_t sprout_tx_enter(void){
   sprout_tx_inner = sprout_tx_at_[sprout_tx_depth] = ++sprout_tx_clk_;
   return ulen;
 }
+void sprout_str_unhold(char *p);
+void sprout_str_back(char *p, int64_t len);
+static void sprout_str_born(char *p, int64_t at);
 static void sprout_commit_all(void){
-  for (int64_t k = 0; k < ulen; k++) { UE *e = &ulog[k]; if (e->kind == 6) free(e->p); else if (e->kind == 9) free((void *)(intptr_t)e->old); else if (e->c && e->kind != 4) sprout_release((void *)(intptr_t)e->old, e->c); }
+  for (int64_t k = 0; k < ulen; k++) { UE *e = &ulog[k]; if (e->kind == 6) free(e->p); else if (e->kind == 9) free((void *)(intptr_t)e->old); else if (e->kind == 10) sprout_str_unhold(e->p); else if (e->c && e->kind != 4) sprout_release((void *)(intptr_t)e->old, e->c); }
   ulen = 0;
 }
 void sprout_tx_ok(void){
@@ -2948,11 +3001,13 @@ void sprout_tx_ok(void){
 }
 /* Memory swapped out inside a failure context: 6 = the old block, freed on success (a failure puts it
    back); 7 = the new block, freed on failure; 8 = a counted value dropped for good, released on success.
-   9 = a whole list of plain values (p) as it was: old = a block of its birth, length, width, slots and what they held. */
+   9 = a whole list of plain values (p) as it was: old = a block of its birth, length, width, slots and what they held.
+   10 = a string (p) that grows where it is, as it was: i = its length, old = its birth. */
 static void sprout_tx_note(int kind, void *p, int64_t old, char c){
   if (ulen == ucap) { ucap = ucap ? ucap * 2 : 64; ulog = realloc(ulog, ucap * sizeof *ulog); }
   ulog[ulen++] = (UE){ kind, c, p, 0, old };
 }
+static void sprout_tx_grows(char *p, int64_t len, int64_t born){ sprout_tx_note(10, p, born, 0); ulog[ulen - 1].i = len; }
 void sprout_tx_log(int kind, void *p, int64_t i, char c){
   if (!sprout_tx_depth) return;
   if (kind >= 2 && kind <= 5 && (!c || kind == 4) && VA_FRESH(p)) return;   /* born inside: nothing to undo */
@@ -2992,6 +3047,7 @@ void sprout_tx_undo(int64_t mark){
     else if (e.kind == 4) { VA *a = e.p; if (e.c) sprout_release((void *)(intptr_t)a->data[e.i], e.c); if (e.i < a->cap) va_put(a, e.i, e.old); a->len = e.i; }
     else if (e.kind == 7) free(e.p);
     else if (e.kind == 6 || e.kind == 8) {}
+    else if (e.kind == 10) { sprout_str_back(e.p, e.i); sprout_str_born(e.p, e.old); sprout_str_unhold(e.p); }
     else if (e.kind == 9) {
       VA *a = e.p, was = *a; int64_t *b = (int64_t *)(intptr_t)e.old; was.w = b[2]; was.data = b + 4; a->born = b[0]; a->len = b[1];
       if (a->w == was.w) memcpy(a->data, was.data, (size_t)b[3] * (size_t)a->w); else for (int64_t i = 0; i < b[3]; i++) va_put(a, i, va_at(&was, i));
@@ -3006,44 +3062,51 @@ void sprout_tx_undo(int64_t mark){
 /*<runtime-text>*/
 /* ---- text output, strings and maps ----
    A Sprout string is a char* to NUL-terminated UTF-8, so C functions take it directly. Just before
-   the bytes sits a header: { rc, len (bytes), u16 (length in UTF-16 units: what len() returns), hash, cap, owner }.
+   the bytes sits a header: { rc, len (bytes), u16 (length in UTF-16 units: what len() returns), hash, room, born }.
    Indexes, slices and lengths count UTF-16 units, exactly like the JS backend; when u16 == len the
    text is ASCII and everything takes the byte fast path. A lone surrogate (from char() or cutting a
    pair) is kept in its 3-byte form, so every JS string has exactly one native spelling.
    Two things hold for every string. One of fewer than 16 bytes has zeros after it, up to 16: so all of
    it is one 16-byte number, the same number for equal strings. And from any place in a string, its end
    included, 16 bytes can be read; what's past the end of a longer one can be anything.
-   cap and owner make "s = s + x" in a loop append in place: owner is the variable that holds the
-   string and nobody else has read it since (every other read of a string variable clears owner), and
-   cap is the room behind the bytes. Outside failure contexts only, so rollback never sees it.
    Strings are reference counted like arrays (type code 's'): rc < 0 marks a string that is never
    freed (literals, one-character strings). Every builtin that returns a string returns a reference
-   of its own (+1), even when the result is one of its arguments, so callers can always take it. */
+   of its own (+1), even when the result is one of its arguments, so callers can always take it.
+   To the program a string never changes, but one that's put in the place of itself with more behind it (s += x, for a variable, field,
+   element or value in a map) grows where it is, if that place is the only one that has it: rc is 1. Whoever else still
+   needs it as it was has a reference, just as if it were freed. room says how many blocks of 16 bytes there are for the
+   text (in the low half). What a failure has to bring back isn't kept apart: only how long it was (see sprout_str_hold;
+   the high half of room counts them), and born is the tx clock when it was made or last remembered that way. */
 #include <stddef.h>
 #include <wctype.h>
 #include <locale.h>
-typedef struct { int64_t rc, len, u16; uint64_t h; int64_t cap; void *owner; char d[]; } sprout_str;
+typedef struct { int64_t rc, len, u16; uint64_t h; int64_t room, born; char d[]; } sprout_str;
 #define VS(p) ((sprout_str *)((char *)(p) - offsetof(sprout_str, d)))
 int64_t *sprout_str_rc(void *p){ return &VS(p)->rc; }
 static inline int64_t *sprout_str_count(void *p){ return &VS(p)->rc; }
-/* The block of a string with room for cap bytes: always a multiple of 16, and at least 16 for the bytes. */
-static inline size_t sprout_str_size(int64_t cap){ return (((size_t)cap >> 4) + 4) * 16; }       /* the 48 bytes of the header, and cap + 1 rounded up */
-void sprout_str_free(void *p){ sprout_str *s = VS(p); if (s->u16 != s->len) sprout_marks_drop(p); sprout_give(s, sprout_str_size(s->cap)); }
+/* How many blocks of 16 bytes for a string of n and the zero after it, and with the header (which takes three) */
+#define SPROUT_ROOM(n) (((n) >> 4) + 1)
+#define SPROUT_BLOCKS(s) ((size_t)(uint32_t)(s)->room + 3)
+#define SPROUT_ROOM_END(s) ((char *)(s) + SPROUT_BLOCKS(s) * 16)
+#define SPROUT_HELD ((int64_t)1 << 32)                       /* in room: one more that may have to make it as short as it was */
+void sprout_str_free(void *p){ sprout_str *s = VS(p); if (s->u16 != s->len) sprout_marks_drop(p); sprout_give(s, SPROUT_BLOCKS(s) * 16); }
 /* Making a string and letting go of one have a quick way that calls nothing (and so saves no registers), and leave everything else to a function
    of its own, whose name ends in _any. */
 #define SPROUT_APART static __attribute__((noinline))
 /* a block for a string of n bytes, its header filled in but for the units, if there's one at hand; null: see sprout_blank */
 static inline __attribute__((always_inline)) sprout_str *sprout_at_hand(int64_t n){
 #ifndef SPROUT_NO_POOL
-  size_t k = ((size_t)n >> 4) + 4; sprout_str *s;
-  if (!VAR.on && k <= SPROUT_SMALL / 16 && (s = sprout_spare[k])) { sprout_spare[k] = *(void **)s; s->rc = 1; s->len = n; s->h = 0; s->cap = n; s->owner = 0; return s; }
+  size_t k = SPROUT_ROOM((size_t)n) + 3; sprout_str *s;
+  if (!VAR.on && k <= SPROUT_SMALL / 16 && (s = sprout_spare[k])) { sprout_spare[k] = *(void **)s; s->rc = 1; s->len = n; s->h = 0; s->room = (int64_t)k - 3; s->born = 0; return s; }
 #endif
   return 0;
 }
-SPROUT_APART void sprout_gone_any(void *p){ if (TXD) sprout_release(p, 's'); else sprout_str_free(p); }
+static _Bool sprout_str_held(void *p){ return VS(p)->room >= SPROUT_HELD; }
+static void sprout_str_born(char *p, int64_t at){ VS(p)->born = at; }
+SPROUT_APART void sprout_gone_any(void *p){ if (TXD || VS(p)->room >= SPROUT_HELD) sprout_release(p, 's'); else sprout_str_free(p); }
 void sprout_str_gone(void *p){                               /* nobody has it any more, once whoever calls this lets go */
 #ifndef SPROUT_NO_POOL
-  sprout_str *s = VS(p); size_t k = ((size_t)s->cap >> 4) + 4;
+  sprout_str *s = VS(p); size_t k = (size_t)s->room + 3;     /* (a very large number if it's held) */
   if (!TXD && s->u16 == s->len && k <= SPROUT_SMALL / 16) { *(void **)s = sprout_spare[k]; sprout_spare[k] = s; return; }
 #endif
   sprout_gone_any(p);
@@ -3112,9 +3175,9 @@ static int64_t sprout_fix_pairs(unsigned char *p, int64_t n){
 /* A new string of n bytes, with none of them written yet. New strings come from the arena while one is on (rc -2: never counted, freed
    with the arena), but not those for a place that outlives it (heap). */
 static inline sprout_str *sprout_blank(int64_t n, _Bool heap){
-  size_t z = sprout_str_size(n); sprout_str *s;
+  size_t k = SPROUT_ROOM((size_t)n), z = (k + 3) * 16; sprout_str *s; if (k >> 31) sprout_no_memory();
   if (VAR.on && !heap) { s = sprout_arena_alloc((int64_t)z); s->rc = SPROUT_ARENA_RC; } else { s = sprout_take(z); s->rc = 1; }
-  s->len = n; s->h = 0; s->cap = n; s->owner = 0; return s;
+  s->len = n; s->h = 0; s->room = (int64_t)k; s->born = 0; return s;
 }
 static inline char *sprout_short(sprout_16 x, int64_t n, int64_t u16){ sprout_str *s = sprout_blank(n, 0); s->u16 = u16; sprout_put16(s->d, x); return s->d; }   /* n < 16 bytes, with zeros after them */
 static sprout_str *sprout_raw_heap(int64_t n){ sprout_str *s = sprout_blank(n, 1); sprout_put16(s->d, 0); s->d[n] = 0; return s; }
@@ -3133,7 +3196,7 @@ static char *sprout_done(sprout_str *s){
 char *sprout_str_new(const char *p, int64_t n){ sprout_str *s = sprout_raw(n); sprout_copy(s->d, p, n); return sprout_done(s); }
 static sprout_str *sprout_ascii1[128];
 static inline char *sprout_byte_str(unsigned char c){ if (!sprout_ascii1[c]) { sprout_str *s = sprout_raw_heap(1); s->d[0] = (char)c; s->u16 = 1; s->rc = -1; sprout_ascii1[c] = s; } return sprout_ascii1[c]->d; }
-static struct { int64_t rc, len, u16; uint64_t h; int64_t cap; void *owner; char d[32]; } sprout_empty_s = { -1, 0, 0, 0, 0, 0, "" }, sprout_true_s = { -1, 4, 4, 0, 4, 0, "true" }, sprout_false_s = { -1, 5, 5, 0, 5, 0, "false" };
+static struct { int64_t rc, len, u16; uint64_t h; int64_t room, born; char d[32]; } sprout_empty_s = { -1, 0, 0, 0, 1, 0, "" }, sprout_true_s = { -1, 4, 4, 0, 1, 0, "true" }, sprout_false_s = { -1, 5, 5, 0, 1, 0, "false" };
 #define SPROUT_EMPTY (sprout_empty_s.d)
 /* n bytes from somewhere in a string (ascii: they are for sure) as a string of their own */
 SPROUT_APART char *sprout_piece_any(const char *p, int64_t n, _Bool ascii){
@@ -3212,26 +3275,39 @@ SPROUT_APART char *sprout_concat_any(const char *ap, const char *bp){
   if (odd) return sprout_done(s);
   s->u16 = a->u16 + b->u16; return s->d;
 }
-/* x = x + b, where slot is x's variable (the caller stores the result back into it). In place only
-   when nobody else holds the string: the variable's own reference is the only one. */
-extern int64_t sprout_tx_depth;
 char *sprout_str_concat(const char *ap, const char *bp){
   sprout_str *a = VS(ap), *b = VS(bp); int64_t n = a->len, m = b->len; sprout_str *s;
   if (n < 16 && m && n + m < 16 && (unsigned char)bp[0] != 0xED && (s = sprout_at_hand(n + m))) { s->u16 = a->u16 + b->u16; sprout_put16(s->d, sprout_get16(ap) | sprout_get16(bp) << (8 * n)); return s->d; }
   return sprout_concat_any(ap, bp);
 }
-char *sprout_str_append(const char *ap, const char *bp, void *slot){
-  sprout_str *a = VS(ap), *b = VS(bp);
-  if (!b->len) return sprout_keep(ap);
+/* ---- a string that grows where it is ----
+   What a failure has to put back in a variable: the string is held, which leaves it free to grow. slot is where that's kept. -> how long it is now */
+void sprout_str_unhold(char *p){ sprout_str *s = VS(p); if (s->rc < 0) return; s->room -= SPROUT_HELD; if (!s->rc && s->room < SPROUT_HELD) sprout_let_go(p, 's'); }
+void sprout_str_unheld(char **slot){ char *p = *slot; *slot = 0; if (p) sprout_str_unhold(p); }
+int64_t sprout_str_hold(char **slot, char *p){ sprout_str_unheld(slot); sprout_str *s = VS(p); *slot = p; if (s->rc >= 0) s->room += SPROUT_HELD; return s->len; }
+/* as short as it was */
+void sprout_str_back(char *p, int64_t len){
+  sprout_str *s = VS(p); if (s->len <= len) return;
+  if (s->u16 != s->len) { sprout_marks_drop(p); s->u16 -= sprout_u16_of((unsigned char *)p + len, s->len - len); } else s->u16 = len;
+  s->len = len; s->h = 0; if (len < 16) sprout_put16(p, sprout_first(sprout_get16(p), len)); else p[len] = 0;
+}
+/* About to grow. how: twice the number of references that are the place's and the caller's own (if there are more, somebody else has it; 0: the
+   place has another string by now), and one more if a failure has to put the place back. */
+static inline void sprout_str_note(sprout_str *a, int64_t how){ if (how & 1 && a->born < sprout_tx_inner) { sprout_tx_grows(a->d, a->len, a->born); a->room += SPROUT_HELD; a->born = sprout_tx_inner; } }
+/* a new string of len bytes, the first of them those of a, with room for as many again if it's for a place where it can grow */
+static inline sprout_str *sprout_roomy(sprout_str *a, int64_t len, int64_t how){
+  sprout_str *s = sprout_blank(!how ? len : len < 16 ? 32 : len * 2, how != 0); s->len = len; s->born = sprout_tx_clk_; sprout_put16(s->d, 0); sprout_copy(s->d, a->d, a->len); return s;
+}
+/* a with b behind it, for the place that has a. Null: it has grown, and there's nothing to store. Otherwise a new string for that place. */
+char *sprout_str_append(const char *ap, const char *bp, int64_t how){
+  sprout_str *a = VS(ap), *b = VS(bp); int64_t n = a->len + b->len;
+  if (!b->len) return how ? 0 : sprout_keep(ap);
   _Bool odd = sprout_halves(a, b);
-  if (!odd && a->owner == slot && a->rc == 1 && !sprout_tx_depth && a->len + b->len <= a->cap) {
-    sprout_copy(a->d + a->len, b->d, b->len); a->len += b->len; a->u16 += b->u16; a->h = 0; a->d[a->len] = 0;
-    return sprout_keep(a->d);
+  if (!odd && a->rc == how >> 1 && n < (int64_t)(uint32_t)a->room * 16) {
+    sprout_str_note(a, how); sprout_copy(a->d + a->len, b->d, b->len); a->u16 += b->u16; a->len = n; a->h = 0; a->d[n] = 0; return 0;
   }
-  int64_t n = a->len + b->len; sprout_str *s = sprout_blank(n < 16 ? 32 : n * 2, 1);
-  s->len = n; s->owner = slot; sprout_put16(s->d, 0);
-  sprout_copy(s->d, a->d, a->len); sprout_copy(s->d + a->len, b->d, b->len); s->d[n] = 0;
-  if (odd) sprout_done(s); else s->u16 = a->u16 + b->u16;
+  int64_t u16 = a->u16 + b->u16; sprout_str *s = sprout_roomy(a, n, how); sprout_copy(s->d + a->len, b->d, b->len); s->d[n] = 0;
+  if (odd) sprout_done(s); else s->u16 = u16;
   return s->d;
 }
 /* The order is that of UTF-16 units, like JavaScript's. For ASCII that's the order of the bytes, eight at a time with the first one on
@@ -3580,7 +3656,6 @@ static inline __attribute__((always_inline)) void sprout_lay(sprout_pieces *s, c
     else { char t[16]; sprout_put16(t, s->x[i]); sprout_copy(o, t, s->l[i]); }
   }
 }
-#define SPROUT_ROOM_END(s) ((char *)(s) + sprout_str_size((s)->cap))
 /* The same all in one go into 256 bytes and a bit, if they fit (and hold no half of a pair): how many bytes, or -1. */
 static inline __attribute__((always_inline)) int64_t sprout_set_down(char *b, int64_t n, const int64_t *v, int64_t nums, int64_t *u16){
   char *o = b; int64_t u = 0; unsigned odd = 0;
@@ -3620,22 +3695,21 @@ char *sprout_str_from(const char *b, int64_t len, int64_t u16){
   s->d[len] = 0; s->u16 = u16; return s->d;
 }
 /* the same at the end of a: see sprout_str_append */
-char *sprout_str_append_cat(const char *ap, int64_t n, const int64_t *v, int64_t nums, void *slot){
-  sprout_str *a = VS(ap);
-  if (a->owner == slot && a->rc == 1 && !sprout_tx_depth && a->len >= 16 && a->cap - a->len >= 256) {
+char *sprout_str_grow(const char *ap, int64_t n, const int64_t *v, int64_t nums, int64_t how){
+  sprout_str *a = VS(ap); int64_t room = (int64_t)(uint32_t)a->room * 16; _Bool mine = a->rc == how >> 1;
+  if (mine && a->len >= 16 && room - a->len > 256) {
     int64_t u16, len = sprout_set_down(a->d + a->len, n, v, nums, &u16);
-    if (len >= 0) { a->len += len; a->u16 += u16; a->h = 0; a->d[a->len] = 0; return sprout_keep(ap); }
+    if (len >= 0) { sprout_str_note(a, how); a->len += len; a->u16 += u16; a->h = 0; a->d[a->len] = 0; return 0; }
     a->d[a->len] = 0;
   }
   sprout_pieces p; sprout_look(&p, n, v, nums);
-  if (p.odd) { char *b = sprout_str_cat(n, v, nums), *r = sprout_str_append(ap, b, slot); sprout_str_release(b); return r; }
+  if (!p.len) return how ? 0 : sprout_keep(ap);
+  if (p.odd) { char *b = sprout_str_cat(n, v, nums), *r = sprout_str_append(ap, b, how); sprout_str_release(b); return r; }
   int64_t len = a->len + p.len;
-  if (a->owner == slot && a->rc == 1 && !sprout_tx_depth && len <= a->cap) {
-    sprout_lay(&p, a->d + a->len, SPROUT_ROOM_END(a)); a->len = len; a->u16 += p.u16; a->h = 0; a->d[len] = 0;
-    return sprout_keep(ap);
+  if (mine && len < room) {
+    sprout_str_note(a, how); sprout_lay(&p, a->d + a->len, SPROUT_ROOM_END(a)); a->len = len; a->u16 += p.u16; a->h = 0; a->d[len] = 0; return 0;
   }
-  sprout_str *s = sprout_blank(len < 16 ? 32 : len * 2, 1); s->len = len; s->owner = slot; sprout_put16(s->d, 0);
-  sprout_copy(s->d, a->d, a->len); sprout_lay(&p, s->d + a->len, SPROUT_ROOM_END(s)); s->d[len] = 0; s->u16 = a->u16 + p.u16; return s->d;
+  sprout_str *s = sprout_roomy(a, len, how); sprout_lay(&p, s->d + a->len, SPROUT_ROOM_END(s)); s->d[len] = 0; s->u16 = a->u16 + p.u16; return s->d;
 }
 char *sprout_str_of_float(double x){ char b[64]; fmt_f(b, sizeof b, x); return sprout_str_new(b, (int64_t)strlen(b)); }     /* str(x): 2.0 */
 char *sprout_str_of_float_js(double x){ char b[64]; fmt_js(b, sizeof b, x); return sprout_str_new(b, (int64_t)strlen(b)); }  /* "" + x: 2 */

@@ -25,7 +25,22 @@ const OPS = {
   cati() { const a = text(), n = int(); add('cati', T(a), n, T(a + n)); },
   cat() { const p = []; for (let i = 2 + rnd(often(50) ? 4 : 15); i > 0; i--) p.push(often(40) ? int() : text(often(80) ? rnd(9) : len())); add('cat', p.length, ...p.map((x) => typeof x === 'bigint' ? x : T(x)), T(p.join(''))); },
   append() { const p = []; for (let i = 1 + rnd(9); i > 0; i--) p.push(text(often(80) ? rnd(9) : len())); add('append', p.length, ...p.map(T), T(p.join(''))); },
-  grow() { const p = [[text(often(80) ? rnd(9) : len())]]; for (let i = 1 + rnd(6); i > 0; i--) p.push(Array.from({ length: 1 + rnd(often(80) ? 4 : 16) }, () => often(40) ? int() : text(often(80) ? rnd(9) : len()))); add('grow', T(p[0][0]), p.length - 1, ...p.slice(1).flatMap((q) => [q.length, ...q.map((x) => typeof x === 'bigint' ? x : T(x))]), T(p.flat().join(''))); },
+  grow() { const p = [[text(often(60) ? rnd(9) : len())]]; for (let i = 1 + rnd(6); i > 0; i--) p.push(Array.from({ length: 1 + rnd(often(80) ? 4 : 16) }, () => often(40) ? int() : text(often(80) ? rnd(9) : len()))); add('grow', T(p[0][0]), p.length - 1, ...p.slice(1).flatMap((q) => [q.length, ...q.map((x) => typeof x === 'bigint' ? x : T(x))]), T(p.flat().join(''))); },
+  // Places with texts in them that grow, and try blocks around it: 0 to 2 are like globals, 3 and 4 like variables of a function.
+  tries() {
+    let now = Array.from({ length: 5 }, () => (often(60) ? '' : text(often(80) ? rnd(20) : len()))); const p = now.map(T), open = [], from = p.length; p.unshift(now.length);
+    for (let i = 4 + rnd(often(80) ? 30 : 120); i > 0; i--) {
+      const k = rnd(5), o = rnd(20);
+      if (o < 11) { const q = Array.from({ length: 1 + rnd(3) }, () => (often(30) ? int() : text(often(80) ? rnd(12) : len(), often(80) ? 0 : undefined))); if (often(8)) { p.push('s', k); now[k] += now[k]; } else { p.push('+', k, q.length, ...q.map((x) => (typeof x === 'bigint' ? x : T(x)))); now[k] += q.join(''); } }
+      else if (o < 13) { const j = rnd(5); p.push('=', k, j); now[k] = now[j]; }
+      else if (o < 14) { const x = text(rnd(40)); p.push(':', k, T(x)); now[k] = x; }
+      else if (o < 17) { if (open.length < 6) { p.push('('); open.push([...now]); } }
+      else if (open.length) { const was = open.pop(); if (often(50)) p.push(')'); else { p.push('!'); now = was; } }
+      if (often(25)) p.push('?', ...now.map(T));
+    }
+    while (open.length) { const was = open.pop(); if (often(50)) p.push(')'); else { p.push('!'); now = was; } }
+    add('tries', ...p, '.', ...now.map(T));
+  },
   cmp() { const a = text(), b = often(50) ? text() : often(50) ? a.slice(0, rnd(a.length + 1)) + text(rnd(4)) : a; add('cmp', T(a), T(b), a < b ? -1 : a > b ? 1 : 0); },
   units() { const a = text(); add('units', T(a), a.length, ...a.split('').map(T)); },
   slice() { const a = text(), i = rnd(a.length + 1), j = i + rnd(a.length + 1 - i); add('slice', T(a), i, j, T(a.slice(i, j))); add('slice', T(a), i, a.length + 1, '-'); add('slice', T(a), i + 1, i, '-'); },
@@ -66,7 +81,7 @@ static long long num(void){ char *w = word(); return *w == '-' && !w[1] ? -999 :
 static int hx(char c){ return c <= '9' ? c - '0' : c - 'a' + 10; }
 static char buf[1 << 20]; static int64_t raw(char *w){ int64_t n = 0; for (w++; *w; w += 2) buf[n++] = (char)(hx(w[0]) << 4 | hx(w[1])); return n; }
 /* a string, with something else in the room behind it where that's allowed */
-static char *S(void){ int64_t n = raw(word()); char *p = sprout_str_new(buf, n); sprout_str *s = VS(p); if (n >= 16) for (int64_t i = n + 1; i < (int64_t)(sprout_str_size(s->cap) - sizeof *s); i++) s->d[i] = (char)(i * 37 + n); return p; }
+static char *S(void){ int64_t n = raw(word()); char *p = sprout_str_new(buf, n); sprout_str *s = VS(p); if (n >= 16) for (int64_t i = n + 1; i < SPROUT_ROOM_END(s) - s->d; i++) s->d[i] = (char)(i * 37 + n); return p; }
 static void wrong(const char *what){ if (bad++ < 12) printf("WRONG line %ld%s: %s\n", ln, inside ? " in an arena" : "", what); }
 static void drop(char *p){ sprout_str_release(p); }
 static void is(char *got, char *want){
@@ -86,9 +101,40 @@ static void run(void){
   OP("cati") { char *a = S(); int64_t v = num(); is(sprout_str_cat_int(a, v), word()); drop(a); }
   #define PIECES int64_t n = num(), v[16], nums = 0; for (int i = 0; i < n; i++) { while (*at == ' ') at++; if (*at == 's') v[i] = (int64_t)(intptr_t)S(); else { nums |= 1 << i; v[i] = num(); } }
   #define DROP for (int i = 0; i < n; i++) if (!(nums >> i & 1)) drop((char *)(intptr_t)v[i]);
-  OP("cat") { PIECES is(sprout_str_cat(n, v, nums), word()); DROP }
-  OP("grow") { char *x = S(); for (int64_t k = num(); k > 0; k--) { PIECES char *r = sprout_str_append_cat(x, n, v, nums, &x); drop(x); x = r; DROP } is(x, word()); }
-  OP("append") { int64_t n = num(); char *x = S(); for (int i = 1; i < n; i++) { char *b = S(), *r = sprout_str_append(x, b, &x); drop(x); x = r; drop(b); } is(x, word()); }
+  #define ODD(i) (!(nums >> (i) & 1) && *(unsigned char *)(intptr_t)v[i] == 0xED)
+  OP("cat") {
+    PIECES char *w = word(); is(sprout_str_cat(n, v, nums), w);
+    char b[1 << 13], *o = b; int64_t u = 0; for (int i = 0; i < n; i++) { if (ODD(i)) o = 0; if (!o || o > b + 4000) { o = 0; break; } if (nums >> i & 1) { int64_t k = sprout_put_int(o, v[i]); o += k; u += k; } else { char *p = (char *)(intptr_t)v[i]; int64_t k = VS(p)->len; if (k > 4000) { o = 0; break; } if (k <= 16) memcpy(o, p, 16); else sprout_put_text(o, p, k); o += k; u += VS(p)->u16; } }
+    if (o && o > b) is(sprout_str_from(b, o - b, u), w); DROP      /* the way the compiler writes it out */
+  }
+  /* x = x + pieces: in the place that has it, with somebody else having it too (then that one stays as it was), and as one more of ours */
+  #define PUT(x, r) { char *q_ = r; if (q_) { drop(x); x = q_; } }
+  OP("grow") {
+    char *x = S(); int how = 0;
+    for (int64_t k = num(); k > 0; k--) {
+      PIECES how = (int)((ln + k) % 4); char *also = how == 1 || how == 2 ? sprout_keep(x) : 0, *was = also ? sprout_str_new(also, VS(also)->len) : 0;
+      char *r = sprout_str_grow(x, n, v, nums, how == 2 ? 4 : how == 3 ? 3 : 2); if (how == 1 && VS(x)->rc > 0 && !r) { int64_t e = 0; for (int i = 0; i < n; i++) e += nums >> i & 1 ? 1 : VS((char *)(intptr_t)v[i])->len; if (e) wrong("grew, though somebody else has it"); } PUT(x, r)
+      if (how == 1 && !sprout_str_eq(also, was)) wrong("somebody else's changed"); if (also) { drop(also); drop(was); } DROP
+    }
+    is(x, word());
+  }
+  OP("append") { int64_t n = num(); char *x = S(); for (int i = 1; i < n; i++) { char *b = S(); PUT(x, sprout_str_append(x, b, 2)) drop(b); } is(x, word()); }
+  OP("tries") {
+    static char *at_[5], *kept[8][5]; static int64_t was[8][5], mark[8]; int deep = 0; char *w; for (int64_t k = 0, n = num(); k < n; k++) { char *x = S(); sprout_set_logged((void **)&at_[k], x, 's', 1); }
+    #define STORE(k, x, own) { if ((k) < 3) sprout_set_logged((void **)&at_[k], x, 's', own); else sprout_set_out((void **)&at_[k], x, 's', own); }
+    #define SEE for (int j = 0; j < 5; j++) { if (VS(at_[j])->rc > 0) VS(at_[j])->rc++; is(at_[j], word()); }
+    while (*(w = word()) != '.') {
+      if (*w == '+') { int64_t k = num(); PIECES char *r = sprout_str_grow(at_[k], n, v, nums, k < 3 ? 3 : 2); if (r) STORE(k, r, 1) DROP }
+      else if (*w == 's') { int64_t k = num(); char *r = sprout_str_append(at_[k], at_[k], k < 3 ? 3 : 2); if (r) STORE(k, r, 1) }
+      else if (*w == '=') { int64_t k = num(), j = num(); STORE(k, at_[j], 0) }
+      else if (*w == ':') { int64_t k = num(); char *x = S(); STORE(k, x, 1) }
+      else if (*w == '(') { for (int j = 3; j < 5; j++) was[deep][j] = sprout_str_hold(&kept[deep][j], at_[j]); mark[deep++] = sprout_tx_enter(); }
+      else if (*w == ')') { deep--; for (int j = 3; j < 5; j++) sprout_str_unheld(&kept[deep][j]); sprout_tx_ok(); }
+      else if (*w == '!') { deep--; for (int j = 3; j < 5; j++) { sprout_str_back(kept[deep][j], was[deep][j]); sprout_set((void **)&at_[j], kept[deep][j], 's', 0); sprout_str_unheld(&kept[deep][j]); } sprout_tx_undo(mark[deep]); }
+      else SEE
+    }
+    SEE for (int j = 0; j < 5; j++) sprout_set((void **)&at_[j], 0, 's', 1);
+  }
   OP("cmp") { char *a = S(), *b = S(); int w = (int)num(); if (sprout_str_cmp(a, b) != w || sprout_str_cmp(b, a) != -w || sprout_str_cmp(a, a)) wrong("other order"); if (sprout_str_eq(a, b) != !w) wrong("other equality"); drop(a); drop(b); }
   OP("units") { char *a = S(); int64_t n = num(); if (sprout_str_len(a) != n) wrong("other length"); for (int64_t i = 0; i < n; i++) is(sprout_str_at(a, i), word()); if (sprout_str_at(a, n) || sprout_str_at(a, -1)) wrong("something past the end"); drop(a); }
   OP("slice") { char *a = S(); int64_t i = num(), j = num(); is(sprout_str_slice(a, i, j), word()); drop(a); }
