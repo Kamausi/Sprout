@@ -58,8 +58,9 @@ const kinds = {
     }
     // Without lists going in or out nothing outlives a call, so memory stays as it was.
     { const p = await S.open(kinds.scratch[0]), size = () => p.memory.size; p.fns.f(5000); const was = size(); for (let i = 0; i < 3000; i++) p.fns.f(5000); same('memory after 3000 calls', [size() - was, p.memory.used, p.collect()].join(), '0,0,0'); }
-    const zipped = (src) => zlib.gzipSync(S.webModule(src).text, { level: 9 }).length, small = zipped('fn fib(n: int) -> int { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }');
-    done++; if (small > 2000) { bad++; console.log(`WRONG the smallest module is ${small} bytes zipped: something is kept that isn't used`); }
+    const zipped = (src) => zlib.gzipSync(S.webModule(src).text, { level: 9 }).length, small = zipped('fn twice(n: int) -> int { n * 2 }'), fib = zipped('fn fib(n: int) -> int { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }');
+    done += 2; if (small > 1750) { bad++; console.log(`WRONG the smallest module is ${small} bytes zipped: something is kept that isn't used`); }
+    if (fib > small + 800) { bad++; console.log(`WRONG the copies of a function in itself take ${fib - small} bytes zipped`); }
   }
   // Every example, whole and shrunk, on JavaScript alone and with WebAssembly.
   const toJS = S.toJS; let on = false, before = 0, after = 0;

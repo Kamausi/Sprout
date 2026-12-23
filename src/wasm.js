@@ -82,8 +82,9 @@
   // A call only ever adds memory, so whatever lies past it is new: undoing needn't put it back.
   const G_HEAP = 0, G_D = 1, G_LOG = 2, G_FAIL = 3, G_NEW = 4, G_KEEP = 5, FIXED_GLOBALS = 6;   // then one for each loop that looks for a place in a list
 
-  // A call in emitted code, before functions have their final numbers: `pack` leaves out those nobody calls.
-  const callTo = (fi) => -1 - fi;
+  // A call in emitted code, and a block of type k (TYPE + k), before functions and types have their final numbers: `pack` leaves
+  // out those nobody uses.
+  const callTo = (fi) => -1 - fi, TYPE = 2 ** 20;
 
   // ---- binary encoding helpers ----
   const uleb = (n) => { const o = []; do { let b = n & 0x7f; n = Math.floor(n / 128); if (n) b |= 0x80; o.push(b); } while (n); return o; };
@@ -327,17 +328,18 @@
     const heap0 = textEnd + 15 & ~15, data = [...texts.values()].flatMap(t => t.bytes);
     const globals = [[I32, 1, 0x41, ...sleb(heap0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, ...sleb(LOG0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 0, 0x0b], ...Array(env.scans).fill([I32, 1, 0x41, ...sleb(V.SCAN_MIXED), 0x0b])];
     const pages = Math.ceil((heap0 + 65536) / 65536);
-    // The module with these functions exported ([name, number]), and with them only what they call.
+    // The module with these functions exported ([name, number]), and with them only what they call and the types they have.
     const pack = (names) => {
       const used = new Set(), todo = names.map(([, fi]) => fi);
       while (todo.length) { const fi = todo.pop(); if (used.has(fi)) continue; used.add(fi); if (fi >= base) for (const b of bodies[fi - base]) if (b < 0) todo.push(-1 - b); }
       const order = [...used].sort((a, b) => a - b), at = new Map(order.map((fi, i) => [fi, i]));
       const ins = order.filter(fi => fi < base), own = order.filter(fi => fi >= base);
       const num = (fi) => uleb(at.get(fi)), typeFor = (fi) => typeOf(IMPORTS[fi][1], IMPORTS[fi][2] ? [IMPORTS[fi][2]] : []);
-      const imports = ins.map(fi => [...str('m'), ...str(IMPORTS[fi][0]), 0x00, ...uleb(typeFor(fi))]);
-      const code = own.map(fi => { const o = []; for (const b of bodies[fi - base]) if (b < 0) o.push(0x10, ...num(-1 - b)); else o.push(b); return [...uleb(o.length), ...o]; });
+      const has = new Map(), type = (k) => { if (!has.has(k)) has.set(k, has.size); return has.get(k); };
+      const imports = ins.map(fi => [...str('m'), ...str(IMPORTS[fi][0]), 0x00, ...uleb(type(typeFor(fi)))]), kinds = own.map(fi => uleb(type(sigs[fi - base])));
+      const code = own.map(fi => { const o = []; for (const b of bodies[fi - base]) if (b < 0) o.push(0x10, ...num(-1 - b)); else if (b >= TYPE) o.push(...sleb(type(b - TYPE))); else o.push(b); return [...uleb(o.length), ...o]; });
       const bytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-        ...section(1, vec(types)), ...section(2, vec(imports)), ...section(3, vec(own.map(fi => uleb(sigs[fi - base])))),
+        ...section(1, vec([...has.keys()].map((k) => types[k]))), ...section(2, vec(imports)), ...section(3, vec(kinds)),
         ...section(5, vec([[0x00, ...uleb(pages)]])), ...section(6, vec(globals)),
         ...section(7, vec([[...str('mem'), 0x02, 0], ...names.map(([nm, fi]) => [...str(nm), 0x00, ...num(fi)])])), ...section(10, vec(code)),
         ...(data.length ? section(11, vec([[0x00, 0x41, ...sleb(HEAP0), 0x0b, ...uleb(data.length), ...data]])) : [])]);
@@ -755,7 +757,7 @@
     let labels = [];
     const depthTo = (kind) => { for (let i = labels.length - 1, d = 0; i >= 0; i--, d++) if (labels[i] === kind) return d; throw new Error('wasm: no label'); };
     const end = () => { op(0x0b); labels.pop(); };
-    const bt = (ts) => ts.length === 0 ? [EMPTY] : ts.length === 1 ? [ts[0]] : sleb(typeOf([], ts));
+    const bt = (ts) => ts.length === 0 ? [EMPTY] : ts.length === 1 ? [ts[0]] : [TYPE + typeOf([], ts)];
     const block = (ts, label) => { op(0x02, ...bt(ts)); labels.push(label); };
     const failNow = () => {
       if (loopCtx.slice(fails.length ? failAt.get(fails[fails.length - 1]) || 0 : 0).some(c => c[2] !== undefined)) { op(0x41, 0); gset(G_KEEP); }   // out of a loop that would give memory back: its round's notes are lost
@@ -1346,7 +1348,7 @@
     // The function itself in place of its own calls: copies with variables of their own. If its calls count a number down (calls.js),
     // copies go into copies as far as there's room, otherwise one deep. Where no copy goes, `first` goes before the call.
     const self = bopts.noInline ? null : V.selfCalls(f), weight = self && smallFn(f) && self.others.reduce((n, g) => n + (+smallFn(g) || 0), smallFn(f));
-    const room = weight && self.steps ? V.countDown([...self.steps.values()], 500 / weight) : 0;
+    const room = weight && self.steps ? V.countDown([...self.steps.values()], 350 / weight) : 0;
     function placeSelf(e) {
       const at = placed.length ? placed[placed.length - 1] : { fn: f, left: room }, by = self.steps && self.steps.get(e);
       if (at.called) return false;
