@@ -76,6 +76,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/calls_fuzz.js` | `calls.js`, `placeSelf` or `inPlace` in `wasm.js`, `fnDef` in `llvm.js`, how a struct is handed to a function that a later argument changes (`late` in `wasm.js`), or how a function without `-> T` gets its result type (`LATER` in `checker.js`). `NATIVE=0`, `VALGRIND=1` and `SPROUT=folder` as above |
 | `tests/pairs_fuzz.js` | `planPairs` in `lanes.js`, `pairRounds` in `wasm.js` |
 | `tests/texts.js` | `text.js`, or `join` in `wasm.js`: calls its functions directly, at every length and right up against the end of memory (5 seconds) |
+| `tests/texts_native.js` | the text, map or sorting part of `C_RUNTIME` in `llvm.js`: calls its functions directly from C, against what JavaScript makes of the same texts (`VALGRIND=1` as above, `ONLY=split,map` tests only those) |
 | `tests/text_fuzz.js` | `text.js`, or strings, maps or giving memory back in `wasm.js` (`NATIVE=0` leaves native out; `STRESS=1` puts joining off nearly every time) |
 | `tests/scan_fuzz.js` | `planScan` or `planSkip` in `lanes.js`, `scanAhead` or `skipAhead` in either backend (`NATIVE=0` runs only WebAssembly) |
 | `tests/find_fuzz.js` | `planFind`, `planEvery` or `counting` in `lanes.js`; `findStart`, `findOpen`, `findClose`, `finder`, `asker`, `toCounted` or `everyAhead` in `wasm.js`; `findStart`, `findMore`, `finder`, `toCounted` or `everyAhead` in `llvm.js`. `NATIVE=0`, `VALGRIND=1` and `SPROUT=folder` as above |

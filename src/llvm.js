@@ -218,11 +218,11 @@
     }
     function strConst(s) {
       if (!strings.has(s)) {
-        const bytes = [...new TextEncoder().encode(s), 0];
+        const text = [...new TextEncoder().encode(s)], bytes = [...text, ...Array(((Math.max(text.length, 15) + 16) & ~15) + 16 - text.length).fill(0)];      // zeros up to 16, and 16 more that can be read
         const enc = bytes.map(b => (b >= 32 && b < 127 && b !== 34 && b !== 92) ? String.fromCharCode(b) : '\\' + b.toString(16).padStart(2, '0')).join('');
         // Same layout as runtime strings: { rc (-1: never freed), bytes, UTF-16 length, hash, room, owner }, then the text.
         const g = `@.str.${strings.size}`;
-        globals.push(`${g} = private global { i64, i64, i64, i64, i64, ptr, [${bytes.length} x i8] } { i64 -1, i64 ${bytes.length - 1}, i64 ${s.length}, i64 0, i64 ${bytes.length - 1}, ptr null, [${bytes.length} x i8] c"${enc}" }, align 8`);
+        globals.push(`${g} = private global { i64, i64, i64, i64, i64, ptr, [${bytes.length} x i8] } { i64 -1, i64 ${text.length}, i64 ${s.length}, i64 0, i64 ${text.length}, ptr null, [${bytes.length} x i8] c"${enc}" }, align 16`);
         strings.set(s, `getelementptr inbounds (i8, ptr ${g}, i64 48)`);
       }
       return strings.get(s);
@@ -2386,9 +2386,50 @@ void sprout_release(void *p, char c){
   }
   sprout_free_obj(p, c);
 }
+static inline int64_t *sprout_str_count(void *p);
+void sprout_str_release(void *p){ if (!p) return; int64_t *rc = sprout_str_count(p); if (*rc > 1) --*rc; else if (*rc == 1) { if (TXD) sprout_release(p, 's'); else sprout_str_free(p); } }
 static int counted_desc(const char *d){ return *d == 'S' || *d == 'E' || *d == 'a' || *d == 'm' || *d == 's' || *d == 'y'; }
 static void release_bits(int64_t bits, const char *d){ if (counted_desc(d)) sprout_release((void *)(intptr_t)bits, *d); }
-/* Small structs come from lists of free blocks, one list for each number of fields: much quicker than malloc
+/* ---- small blocks ----
+   Strings and short lists come in blocks of up to 512 bytes from lists of free ones, one list for every multiple of 16: much quicker than
+   malloc and free. The first word of a free block points to the next, and whoever gives a block back says how big it was.
+   16 bytes past the end of every block can be read. Build with -DSPROUT_NO_POOL for valgrind. */
+#define SPROUT_SMALL 512
+static void sprout_no_memory(void){ fputs("out of memory\n", stderr); exit(1); }
+static void *sprout_huge(void *p, size_t n);
+static void *sprout_spare[SPROUT_SMALL / 16 + 1];
+static __attribute__((noinline)) void *sprout_carve(size_t k){       /* 64 new blocks of k times 16 bytes. Those of 64 bytes get a cache line each */
+  static char *at, *end; static size_t grew = 1u << 14; size_t w = k * 16;
+  if ((size_t)(end - at) < w * 64) {
+    if (grew < 1u << 22) grew *= 2;
+    char *m = malloc(grew + 80); if (!m) sprout_no_memory();
+    sprout_huge(m, grew + 80); at = (char *)(((uintptr_t)m + 63) & ~(uintptr_t)63); end = at + grew;
+  }
+  char *m = at, *b = 0; at += w * 64;
+  for (int i = 63; i >= 0; i--) { *(void **)(m + i * w) = b; b = m + i * w; }
+  return b;
+}
+static inline void *sprout_take(size_t n){
+#ifndef SPROUT_NO_POOL
+  if (n <= SPROUT_SMALL) { size_t k = (n + 15) >> 4; void *p = sprout_spare[k]; if (!p) p = sprout_carve(k); sprout_spare[k] = *(void **)p; return p; }
+#endif
+  void *p = malloc(n + 16); if (!p) sprout_no_memory(); return sprout_huge(p, n);
+}
+static inline void sprout_give(void *p, size_t n){
+#ifndef SPROUT_NO_POOL
+  if (n <= SPROUT_SMALL) { size_t k = (n + 15) >> 4; *(void **)p = sprout_spare[k]; sprout_spare[k] = p; return; }
+#endif
+  free(p);
+}
+/* the elements of a list: n bytes, all zeros */
+static int64_t *sprout_zeros(size_t n){
+#ifndef SPROUT_NO_POOL
+  if (n <= SPROUT_SMALL) return memset(sprout_take(n), 0, n);
+#endif
+  void *p = calloc(n, 1); if (!p) sprout_no_memory(); return sprout_huge(p, n);
+}
+static void sprout_data_give(VA *a){ if (a->data) sprout_give(a->data, (size_t)a->cap * (size_t)a->w); }
+/* Small structs come from lists of free blocks of their own, one list for each number of fields: much quicker than malloc
    and free. The first word of a free block points to the next. Build with -DSPROUT_NO_POOL for valgrind. */
 #define SPROUT_POOLED 14
 static int64_t *sprout_pool[SPROUT_POOLED + 1];
@@ -2416,8 +2457,9 @@ static void sprout_free_obj(void *p, char c){
   else if (c == 'y') { VB *b = p; if (b->base == SPROUT_MAPPED) munmap(b->data, b->len); else if (b->base) sprout_release(b->base, 'y'); else free(b->data); free(b); }
   else {
     VA *a = p;
-    if (a->ed && counted_desc(a->ed)) for (int64_t i = 0; i < a->len; i++) release_bits(a->data[i], a->ed);
-    free(a->data); free(a);
+    if (a->ed && *a->ed == 's') for (int64_t i = 0; i < a->len; i++) sprout_str_release((void *)(intptr_t)a->data[i]);
+    else if (a->ed && counted_desc(a->ed)) for (int64_t i = 0; i < a->len; i++) release_bits(a->data[i], a->ed);
+    sprout_data_give(a); sprout_give(a, sizeof *a);
   }
 }
 static void sprout_flush_deferred(void){ while (sprout_dfn && !TXD) { void *p = sprout_dfr[--sprout_dfn]; sprout_free_obj(p, sprout_dfc[sprout_dfn]); } }
@@ -2436,7 +2478,7 @@ static void sprout_flush_deferred(void){ while (sprout_dfn && !TXD) { void *p = 
 typedef struct sprout_chunk { struct sprout_chunk *next; int64_t size, used; char *base; } sprout_chunk;
 static struct { int on; sprout_chunk *first, *cur; void **pin; char *pinc; int64_t npin, pincap, peak; } VAR;
 static sprout_chunk *sprout_chunk_new(int64_t size){
-  sprout_chunk *c = malloc(sizeof *c); if (c) c->base = malloc((size_t)size);
+  sprout_chunk *c = malloc(sizeof *c); if (c) c->base = malloc((size_t)size + 16);
   if (!c || !c->base) { fputs("out of memory\n", stderr); exit(1); }
   c->next = 0; c->size = size; c->used = 0; return c;
 }
@@ -2466,6 +2508,7 @@ static void sprout_pin(void *v, char c, _Bool own){   /* a heap value an arena s
   VAR.pin[VAR.npin] = v; VAR.pinc[VAR.npin++] = c;
 }
 char *sprout_str_lift(const char *p);
+static void sprout_marks_drop(const char *p);
 static int64_t *sprout_struct_heap(int64_t n, const char *d){
   int64_t *b;
 #ifndef SPROUT_NO_POOL
@@ -2511,7 +2554,7 @@ int64_t sprout_arena_enter(void){
 }
 void sprout_arena_exit(int64_t tok){
   if (!tok) return;
-  VAR.on = 0;
+  VAR.on = 0; sprout_marks_drop(0);
   for (int64_t i = 0; i < VAR.npin; i++) sprout_release(VAR.pin[i], VAR.pinc[i]);
   VAR.npin = 0;
   int64_t used = 0;
@@ -2662,7 +2705,7 @@ VB *sprout_map_file(const char *path){
 }
 void sprout_write_file(const char *path, VB *b){ FILE *f = fopen(path, "wb"); if (!f) { fprintf(stderr, "runtime error: can't write %s\n", path); exit(1); } fwrite(b->data, 1, b->len, f); fclose(f); }
 _Bool sprout_exists(const char *path){ FILE *f = fopen(path, "rb"); if (f) fclose(f); return f != 0; }
-VA *sprout_arr_new_w(int64_t n, int64_t w){ VA *a = malloc(sizeof *a); a->len = n; a->cap = n > 4 ? n : n ? 4 : 0; a->w = w; a->data = n ? sprout_huge(calloc(a->cap, w), (size_t)a->cap * (size_t)w) : 0; a->rc = 1; a->ed = 0; a->born = sprout_tx_clk_; return a; }
+VA *sprout_arr_new_w(int64_t n, int64_t w){ VA *a = sprout_take(sizeof *a); a->len = n; a->cap = n > 4 ? n : n ? 4 : 0; a->w = w; a->data = n ? sprout_zeros((size_t)a->cap * (size_t)w) : 0; a->rc = 1; a->ed = 0; a->born = sprout_tx_clk_; return a; }
 VA *sprout_arr_new(int64_t n){ return sprout_arr_new_w(n, 8); }
 VA *sprout_arr_fill_w(int64_t n, int64_t v, int64_t w){
   if (n < 0) n = 0; VA *a = sprout_arr_new_w(n, w);
@@ -2714,8 +2757,10 @@ VA *sprout_bits_open(const uint8_t *f, int64_t n){
 }
 int64_t sprout_bits_fill(uint64_t *f, int64_t j, int64_t top, int64_t s, _Bool on){ return on ? bits_fill(f, j, top, s, 1) : bits_fill(f, j, top, s, 0); }
 static void sprout_arr_grow(VA *a){
-  a->cap = a->cap ? a->cap * 2 : 4; a->data = realloc(a->data, (size_t)a->cap * (size_t)a->w); if (!a->data) { fputs("out of memory\n", stderr); exit(1); }
-  sprout_huge(a->data, (size_t)a->cap * (size_t)a->w);
+  size_t was = (size_t)a->cap * (size_t)a->w, n = was ? was * 2 : 4 * (size_t)a->w; a->cap = a->cap ? a->cap * 2 : 4;
+  if (was <= SPROUT_SMALL) { int64_t *d = sprout_take(n); if (was) { memcpy(d, a->data, was); sprout_give(a->data, was); } a->data = d; return; }
+  a->data = realloc(a->data, n + 16); if (!a->data) sprout_no_memory();
+  sprout_huge(a->data, n);
 }
 void sprout_arr_push(VA *a, int64_t v){ if (a->len == a->cap) sprout_arr_grow(a); va_put(a, a->len++, v); }
 void sprout_arr_room(VA *a, int64_t k){ if (!a->cap) a->w = 8 * k; sprout_arr_grow(a); }   /* for more elements of k numbers. A list without any room doesn't know yet how wide its elements are */
@@ -2724,9 +2769,9 @@ void sprout_arr_push_b(VA *a, int64_t v);
    [bool] one byte per element, so it repacks first. Already packed: nothing to do. */
 VA *sprout_arr_as_bools(VA *a){
   if (!a || a->w == 1) return a;
-  uint8_t *d = calloc(a->cap ? a->cap : 1, 1);
+  uint8_t *d = a->cap ? (uint8_t *)sprout_zeros((size_t)a->cap) : 0;
   for (int64_t i = 0; i < a->len; i++) d[i] = a->data[i] != 0;
-  free(a->data); a->data = (int64_t *)d; a->w = 1; return a;
+  sprout_data_give(a); a->data = (int64_t *)d; a->w = 1; return a;
 }
 void sprout_arr_push_b(VA *a, int64_t v){ sprout_arr_as_bools(a); sprout_arr_push(a, v); }   /* push onto a [bool] */
 /* Undo log for failure contexts. Arrays are logged by (array, index), not address, so a later
@@ -2807,12 +2852,15 @@ void sprout_tx_undo(int64_t mark){
 }
 
 /*<runtime-text>*/
-/* ---- text output, strings and maps (copied into C_RUNTIME by tools/bundle.js) ----
+/* ---- text output, strings and maps ----
    A Sprout string is a char* to NUL-terminated UTF-8, so C functions take it directly. Just before
-   the bytes sits a header: { rc, len (bytes), u16 (length in UTF-16 units: what len() returns), hash }.
+   the bytes sits a header: { rc, len (bytes), u16 (length in UTF-16 units: what len() returns), hash, cap, owner }.
    Indexes, slices and lengths count UTF-16 units, exactly like the JS backend; when u16 == len the
    text is ASCII and everything takes the byte fast path. A lone surrogate (from char() or cutting a
    pair) is kept in its 3-byte form, so every JS string has exactly one native spelling.
+   Two things hold for every string. One of fewer than 16 bytes has zeros after it, up to 16: so all of
+   it is one 16-byte number, the same number for equal strings. And from any place in a string, its end
+   included, 16 bytes can be read; what's past the end of a longer one can be anything.
    cap and owner make "s = s + x" in a loop append in place: owner is the variable that holds the
    string and nobody else has read it since (every other read of a string variable clears owner), and
    cap is the room behind the bytes. Outside failure contexts only, so rollback never sees it.
@@ -2825,32 +2873,11 @@ void sprout_tx_undo(int64_t mark){
 typedef struct { int64_t rc, len, u16; uint64_t h; int64_t cap; void *owner; char d[]; } sprout_str;
 #define VS(p) ((sprout_str *)((char *)(p) - offsetof(sprout_str, d)))
 int64_t *sprout_str_rc(void *p){ return &VS(p)->rc; }
-/* Short strings come from a list of free blocks, as small structs do. The room a string was made with (cap)
-   says which it is, and never changes. */
-#define SPROUT_SHORT 15
-static void *sprout_str_pool;
-static sprout_str *sprout_str_room(int64_t cap){
-  sprout_str *s;
-#ifndef SPROUT_NO_POOL
-  if (cap <= SPROUT_SHORT) {
-    if (!(s = sprout_str_pool)) {
-      size_t w = (sizeof *s + SPROUT_SHORT + 1 + 15) & ~(size_t)15; char *m = malloc(w * 64); if (!m) { fputs("out of memory\n", stderr); exit(1); }
-      for (int k = 63; k >= 0; k--) { *(void **)(m + k * w) = s; s = (sprout_str *)(m + k * w); }
-    }
-    sprout_str_pool = *(void **)s;
-  } else
-#endif
-  { s = malloc(sizeof *s + (size_t)cap + 1); if (!s) { fputs("out of memory\n", stderr); exit(1); } }
-  s->cap = cap; return s;
-}
-void sprout_str_free(void *p){
-  sprout_str *s = VS(p);
-#ifndef SPROUT_NO_POOL
-  if (s->cap <= SPROUT_SHORT) { *(void **)s = sprout_str_pool; sprout_str_pool = s; return; }
-#endif
-  free(s);
-}
-static char *sprout_keep(const char *p){ sprout_str *s = VS(p); if (s->rc >= 0) s->rc++; return (char *)p; }   /* hand out another reference */
+static inline int64_t *sprout_str_count(void *p){ return &VS(p)->rc; }
+/* The block of a string with room for cap bytes: always a multiple of 16, and at least 16 for the bytes. */
+static inline size_t sprout_str_size(int64_t cap){ return sizeof(sprout_str) + (((size_t)(cap < 15 ? 15 : cap) + 16) & ~(size_t)15); }
+void sprout_str_free(void *p){ sprout_str *s = VS(p); if (s->u16 != s->len) sprout_marks_drop(p); sprout_give(s, sprout_str_size(s->cap)); }
+static inline char *sprout_keep(const char *p){ sprout_str *s = VS(p); if (s->rc >= 0) s->rc++; return (char *)p; }   /* hand out another reference */
 static void sprout_die(const char *m){ fflush(stdout); fprintf(stderr, "runtime error: %s\n", m); exit(1); }
 void sprout_fail_die(const char *what){ sprout_die(what); }
 
@@ -2869,11 +2896,33 @@ static const char *sprout_memmem(const char *h, int64_t hn, const char *n, int64
   return 0;
 }
 
+/* ---- sixteen bytes at once ---- */
+typedef unsigned __int128 sprout_16;
+static inline sprout_16 sprout_get16(const char *p){ sprout_16 x; memcpy(&x, p, 16); return x; }
+static inline void sprout_put16(char *p, sprout_16 x){ memcpy(p, &x, 16); }
+static inline uint64_t sprout_eight(const void *p){ uint64_t x; memcpy(&x, p, 8); return x; }
+static inline sprout_16 sprout_first(sprout_16 x, int64_t n){ return x & (((sprout_16)1 << (8 * n)) - 1); }      /* n of the 16, n < 16; the rest become zeros */
+#define SPROUT_TOPS (((sprout_16)0x8080808080808080ULL << 64) | 0x8080808080808080ULL)   /* on in every byte that isn't ASCII */
+/* n bytes from any memory to any other, without a call when there are few */
+static inline void sprout_copy(char *to, const char *from, int64_t n){
+  if (n >= 16) {
+    if (n > 160) { memcpy(to, from, (size_t)n); return; }
+    int64_t i = 0; do { sprout_put16(to + i, sprout_get16(from + i)); i += 16; } while (i + 16 <= n);
+    sprout_put16(to + n - 16, sprout_get16(from + n - 16));
+  } else if (n >= 8) { uint64_t a = sprout_eight(from), b = sprout_eight(from + n - 8); memcpy(to, &a, 8); memcpy(to + n - 8, &b, 8); }
+  else if (n >= 4) { uint32_t a, b; memcpy(&a, from, 4); memcpy(&b, from + n - 4, 4); memcpy(to, &a, 4); memcpy(to + n - 4, &b, 4); }
+  else if (n > 0) { char a = from[0], b = from[n >> 1], c = from[n - 1]; to[0] = a; to[n >> 1] = b; to[n - 1] = c; }
+}
+/* is it all ASCII? n bytes somewhere in a string */
+static inline _Bool sprout_ascii(const char *p, int64_t n){
+  if (n < 16) return !(sprout_first(sprout_get16(p), n) & SPROUT_TOPS);
+  sprout_16 any = sprout_get16(p + n - 16); for (int64_t i = 0; i + 16 < n; i += 16) any |= sprout_get16(p + i);
+  return !(any & SPROUT_TOPS);
+}
+
 /* ---- making strings ---- */
-static int64_t sprout_u16_of(const unsigned char *p, int64_t n){
-  int64_t u = 0;
-  for (int64_t i = 0; i < n; ) { unsigned c = p[i]; int k = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4; u += k == 4 ? 2 : 1; i += k; }
-  return u;
+static int64_t sprout_u16_of(const unsigned char *p, int64_t n){            /* a unit for each character, and another for each of four bytes */
+  int64_t u = 0; for (int64_t i = 0; i < n; i++) u += ((p[i] & 0xC0) != 0x80) + (p[i] >= 0xF0); return u;
 }
 /* A lone high surrogate followed by a lone low one is one character: join them into 4 bytes. */
 static int64_t sprout_fix_pairs(unsigned char *p, int64_t n){
@@ -2888,48 +2937,54 @@ static int64_t sprout_fix_pairs(unsigned char *p, int64_t n){
   }
   p[o] = 0; return o;
 }
-static sprout_str *sprout_raw_heap(int64_t n){
-  sprout_str *s = sprout_str_room(n);
-  s->rc = 1; s->len = n; s->h = 0; s->owner = 0; s->d[n] = 0; return s;
+/* A new string of n bytes, with none of them written yet. New strings come from the arena while one is on (rc -2: never counted, freed
+   with the arena), but not those for a place that outlives it (heap). */
+static inline sprout_str *sprout_blank(int64_t n, _Bool heap){
+  size_t z = sprout_str_size(n); sprout_str *s;
+  if (VAR.on && !heap) { s = sprout_arena_alloc((int64_t)z); s->rc = SPROUT_ARENA_RC; } else { s = sprout_take(z); s->rc = 1; }
+  s->len = n; s->h = 0; s->cap = n; s->owner = 0; return s;
 }
-/* New strings come from the arena while one is on (rc -2: never counted, freed with the arena). */
-static sprout_str *sprout_raw(int64_t n){
-  if (!VAR.on) return sprout_raw_heap(n);
-  sprout_str *s = sprout_arena_alloc((int64_t)sizeof *s + n + 1);
-  s->rc = SPROUT_ARENA_RC; s->len = n; s->h = 0; s->cap = n; s->owner = 0; s->d[n] = 0; return s;
-}
+static inline char *sprout_short(sprout_16 x, int64_t n, int64_t u16){ sprout_str *s = sprout_blank(n, 0); s->u16 = u16; sprout_put16(s->d, x); return s->d; }   /* n < 16 bytes, with zeros after them */
+static sprout_str *sprout_raw_heap(int64_t n){ sprout_str *s = sprout_blank(n, 1); sprout_put16(s->d, 0); s->d[n] = 0; return s; }
+static sprout_str *sprout_raw(int64_t n){ sprout_str *s = sprout_blank(n, 0); sprout_put16(s->d, 0); s->d[n] = 0; return s; }
 /* A heap copy (+1) of an arena string, for a place that outlives the arena. */
 char *sprout_str_lift(const char *p){
   sprout_str *s = VS(p), *r = sprout_raw_heap(s->len);
-  memcpy(r->d, s->d, (size_t)s->len); r->u16 = s->u16; r->h = s->h; return r->d;
+  sprout_copy(r->d, s->d, s->len); r->u16 = s->u16; r->h = s->h; return r->d;
 }
-static char *sprout_done(sprout_str *s){ s->len = sprout_fix_pairs((unsigned char *)s->d, s->len); s->u16 = sprout_u16_of((unsigned char *)s->d, s->len); return s->d; }
-char *sprout_str_new(const char *p, int64_t n){ sprout_str *s = sprout_raw(n); memcpy(s->d, p, (size_t)n); return sprout_done(s); }
+/* The bytes are there: join what has become a pair, and count the units. */
+static char *sprout_done(sprout_str *s){
+  if (sprout_ascii(s->d, s->len)) { s->u16 = s->len; return s->d; }
+  int64_t n = sprout_fix_pairs((unsigned char *)s->d, s->len); if (n < 16) sprout_put16(s->d, sprout_first(sprout_get16(s->d), n));
+  s->len = n; s->u16 = sprout_u16_of((unsigned char *)s->d, n); return s->d;
+}
+char *sprout_str_new(const char *p, int64_t n){ sprout_str *s = sprout_raw(n); sprout_copy(s->d, p, n); return sprout_done(s); }
 static sprout_str *sprout_ascii1[128];
-static char *sprout_byte_str(unsigned char c){ if (!sprout_ascii1[c]) { sprout_str *s = sprout_raw_heap(1); s->d[0] = (char)c; sprout_done(s); s->rc = -1; sprout_ascii1[c] = s; } return sprout_ascii1[c]->d; }
-static struct { int64_t rc, len, u16; uint64_t h; int64_t cap; void *owner; char d[8]; } sprout_empty_s = { -1, 0, 0, 0, 0, 0, "" }, sprout_true_s = { -1, 4, 4, 0, 4, 0, "true" }, sprout_false_s = { -1, 5, 5, 0, 5, 0, "false" };
+static inline char *sprout_byte_str(unsigned char c){ if (!sprout_ascii1[c]) { sprout_str *s = sprout_raw_heap(1); s->d[0] = (char)c; s->u16 = 1; s->rc = -1; sprout_ascii1[c] = s; } return sprout_ascii1[c]->d; }
+static struct { int64_t rc, len, u16; uint64_t h; int64_t cap; void *owner; char d[32]; } sprout_empty_s = { -1, 0, 0, 0, 0, 0, "" }, sprout_true_s = { -1, 4, 4, 0, 4, 0, "true" }, sprout_false_s = { -1, 5, 5, 0, 5, 0, "false" };
 #define SPROUT_EMPTY (sprout_empty_s.d)
+/* n bytes from somewhere in a string (ascii: they are for sure) as a string of their own */
+static inline char *sprout_piece(const char *p, int64_t n, _Bool ascii){
+  if (n < 16) {
+    if (!n) return SPROUT_EMPTY;
+    sprout_16 x = sprout_first(sprout_get16(p), n);
+    if (ascii || !(x & SPROUT_TOPS)) return n == 1 ? sprout_byte_str((unsigned char)x) : sprout_short(x, n, n);
+  }
+  sprout_str *s = sprout_raw(n); sprout_copy(s->d, p, n); if (!ascii) return sprout_done(s);
+  s->u16 = n; return s->d;
+}
 void sprout_cap_begin(void){ if (sprout_ncap == 64) sprout_die("output capture nested too deeply"); sprout_caps[sprout_ncap++].n = 0; }
 char *sprout_cap_end(void){ sprout_sb *s = &sprout_caps[--sprout_ncap]; return sprout_str_new(s->b ? s->b : "", s->n); }
 /* Text from C (a char* a library returned): copy it, since C often reuses the buffer. */
 char *sprout_ptr_str(const char *p){ return p ? sprout_str_new(p, (int64_t)strlen(p)) : SPROUT_EMPTY; }
 
-/* ---- UTF-16 views, for the rare non-ASCII index/slice/compare ---- */
-static unsigned sprout_cp_at(const unsigned char *p, int64_t *k){   /* decode one code point, set its byte length */
+/* ---- UTF-16 units, for the rare non-ASCII index, slice or compare ---- */
+static inline unsigned sprout_cp_at(const unsigned char *p, int64_t *k){   /* decode one code point, set its byte length */
   unsigned c = p[0];
   if (c < 0x80) { *k = 1; return c; }
   if (c < 0xE0) { *k = 2; return ((c & 0x1F) << 6) | (p[1] & 0x3F); }
   if (c < 0xF0) { *k = 3; return ((c & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F); }
   *k = 4; return ((c & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
-}
-static uint16_t *sprout_to16(sprout_str *s){
-  uint16_t *u = malloc((size_t)(s->u16 + 1) * 2); if (!u) sprout_die("out of memory");
-  const unsigned char *p = (const unsigned char *)s->d; int64_t n = 0;
-  for (int64_t i = 0, k; i < s->len; i += k) {
-    unsigned cp = sprout_cp_at(p + i, &k);
-    if (cp >= 0x10000) { cp -= 0x10000; u[n++] = 0xD800 + (cp >> 10); u[n++] = 0xDC00 + (cp & 0x3FF); } else u[n++] = (uint16_t)cp;
-  }
-  return u;
 }
 static int sprout_put_cp(unsigned char *o, unsigned cp){
   if (cp < 0x80) { o[0] = cp; return 1; }
@@ -2937,23 +2992,47 @@ static int sprout_put_cp(unsigned char *o, unsigned cp){
   if (cp < 0x10000) { o[0] = 0xE0 | (cp >> 12); o[1] = 0x80 | ((cp >> 6) & 0x3F); o[2] = 0x80 | (cp & 0x3F); return 3; }
   o[0] = 0xF0 | (cp >> 18); o[1] = 0x80 | ((cp >> 12) & 0x3F); o[2] = 0x80 | ((cp >> 6) & 0x3F); o[3] = 0x80 | (cp & 0x3F); return 4;
 }
-static char *sprout_from16(const uint16_t *u, int64_t n){
-  sprout_str *s = sprout_raw(n * 3); unsigned char *o = (unsigned char *)s->d; int64_t k = 0;
-  for (int64_t i = 0; i < n; i++) {
-    unsigned c = u[i];
-    if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && u[i+1] >= 0xDC00 && u[i+1] < 0xE000) { c = 0x10000 + ((c - 0xD800) << 10) + (u[i+1] - 0xDC00); i++; }
-    k += sprout_put_cp(o + k, c);
-  }
-  s->len = k; s->d[k] = 0; s->u16 = n; return s->d;
+/* Finding unit i means going through all the characters before it. So for the last few long strings asked about, where every 64th
+   unit is gets remembered, as far as anyone asked: the byte its character starts at, times two, plus one for the second half of a pair. */
+static struct sprout_marks { const char *of; int64_t n, cap, *at; } sprout_marks[4]; static int sprout_marked;
+static void sprout_marks_drop(const char *p){ for (int k = 0; k < 4; k++) if (sprout_marks[k].of && (!p || sprout_marks[k].of == p)) { free(sprout_marks[k].at); sprout_marks[k].of = 0; } }
+static int64_t sprout_unit_from(const unsigned char *p, int64_t at, int64_t u){  /* u units on from a place written as above */
+  int64_t i = at >> 1; u += at & 1;
+  while (u) { unsigned c = p[i]; if (u == 1 && c >= 0xF0) return i * 2 + 1; u -= c >= 0xF0 ? 2 : 1; i += c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4; }
+  return i * 2;
+}
+static int64_t sprout_unit(sprout_str *s, int64_t i){                       /* 0 <= i <= u16 */
+  const unsigned char *p = (const unsigned char *)s->d;
+  if (i == s->u16) return s->len * 2;
+  if (i < 128) return sprout_unit_from(p, 0, i);
+  struct sprout_marks *m = 0; int64_t k = i >> 6;
+  for (int q = 0; q < 4; q++) if (sprout_marks[q].of == s->d) m = &sprout_marks[q];
+  if (!m) { m = &sprout_marks[sprout_marked++ & 3]; if (m->of) free(m->at); m->of = s->d; m->n = m->cap = 0; m->at = 0; }
+  if (k >= m->cap) { m->cap = k + 1 > m->cap * 2 ? k + 64 : m->cap * 2; m->at = realloc(m->at, (size_t)m->cap * 8); if (!m->at) sprout_die("out of memory"); if (!m->n) m->at[m->n++] = 0; }
+  for (; m->n <= k; m->n++) m->at[m->n] = sprout_unit_from(p, m->at[m->n - 1], 64);
+  return sprout_unit_from(p, m->at[k], i & 63);
+}
+static char *sprout_units(sprout_str *s, int64_t a, int64_t b){             /* units a to b, of a string that isn't all ASCII */
+  int64_t x = sprout_unit(s, a), y = b - a < 64 ? sprout_unit_from((const unsigned char *)s->d, x, b - a) : sprout_unit(s, b), from = x >> 1, to = y >> 1, k;
+  if (!((x | y) & 1)) return sprout_piece(s->d + from, to - from, 0);
+  sprout_str *r = sprout_raw(to - from + 6); unsigned char *o = (unsigned char *)r->d; int64_t n = 0;     /* cut through a pair: half of it is a character of its own */
+  if (x & 1) { unsigned cp = sprout_cp_at((unsigned char *)s->d + from, &k); n = sprout_put_cp(o, 0xDC00 + (cp & 0x3FF)); from += k; }
+  if (to > from) { sprout_copy(r->d + n, s->d + from, to - from); n += to - from; }
+  if (y & 1 && to >= from) { unsigned cp = sprout_cp_at((unsigned char *)s->d + to, &k); n += sprout_put_cp(o + n, 0xD800 + ((cp - 0x10000) >> 10)); }
+  r->len = n; o[n] = 0; r->u16 = b - a; return r->d;
 }
 
 /* ---- the string builtins (arguments and results are Sprout strings) ---- */
 int64_t sprout_str_len(const char *a){ return VS(a)->u16; }
+/* May joining these make one character of two halves? */
+static inline _Bool sprout_halves(sprout_str *a, sprout_str *b){ return (unsigned char)b->d[0] == 0xED && a->len && (unsigned char)a->d[a->len - 1] >= 0x80; }
 char *sprout_str_concat(const char *ap, const char *bp){
-  sprout_str *a = VS(ap), *b = VS(bp);
+  sprout_str *a = VS(ap), *b = VS(bp); int64_t n = a->len + b->len;
   if (!a->len) return sprout_keep(bp); if (!b->len) return sprout_keep(ap);
-  sprout_str *s = sprout_raw(a->len + b->len); memcpy(s->d, a->d, (size_t)a->len); memcpy(s->d + a->len, b->d, (size_t)b->len);
-  if ((unsigned char)a->d[a->len - 1] >= 0x80 && (unsigned char)b->d[0] == 0xED) return sprout_done(s);   /* may join surrogates */
+  _Bool odd = sprout_halves(a, b);
+  if (n < 16 && !odd) return sprout_short(sprout_get16(a->d) | sprout_get16(b->d) << (8 * a->len), n, a->u16 + b->u16);
+  sprout_str *s = sprout_raw(n); sprout_copy(s->d, a->d, a->len); sprout_copy(s->d + a->len, b->d, b->len);
+  if (odd) return sprout_done(s);
   s->u16 = a->u16 + b->u16; return s->d;
 }
 /* x = x + b, where slot is x's variable (the caller stores the result back into it). In place only
@@ -2962,61 +3041,66 @@ extern int64_t sprout_tx_depth;
 char *sprout_str_append(const char *ap, const char *bp, void *slot){
   sprout_str *a = VS(ap), *b = VS(bp);
   if (!b->len) return sprout_keep(ap);
-  int pair = a->len && (unsigned char)a->d[a->len - 1] >= 0x80 && (unsigned char)b->d[0] == 0xED;
-  if (!pair && a->owner == slot && a->rc == 1 && !sprout_tx_depth && a->len + b->len <= a->cap) {
-    memcpy(a->d + a->len, b->d, (size_t)b->len); a->len += b->len; a->u16 += b->u16; a->h = 0; a->d[a->len] = 0;
+  _Bool odd = sprout_halves(a, b);
+  if (!odd && a->owner == slot && a->rc == 1 && !sprout_tx_depth && a->len + b->len <= a->cap) {
+    sprout_copy(a->d + a->len, b->d, b->len); a->len += b->len; a->u16 += b->u16; a->h = 0; a->d[a->len] = 0;
     return sprout_keep(a->d);
   }
-  int64_t n = a->len + b->len, cap = n < 16 ? 32 : n * 2;
-  sprout_str *s = sprout_str_room(cap);
-  s->rc = 1; s->len = n; s->h = 0; s->owner = slot;
-  memcpy(s->d, a->d, (size_t)a->len); memcpy(s->d + a->len, b->d, (size_t)b->len); s->d[n] = 0;
-  if (pair) sprout_done(s); else s->u16 = a->u16 + b->u16;
+  int64_t n = a->len + b->len; sprout_str *s = sprout_blank(n < 16 ? 32 : n * 2, 1);
+  s->len = n; s->owner = slot; sprout_put16(s->d, 0);
+  sprout_copy(s->d, a->d, a->len); sprout_copy(s->d + a->len, b->d, b->len); s->d[n] = 0;
+  if (odd) sprout_done(s); else s->u16 = a->u16 + b->u16;
   return s->d;
 }
-int sprout_str_cmp(const char *ap, const char *bp){          /* UTF-16 code-unit order, like JavaScript */
+/* The order is that of UTF-16 units, like JavaScript's. For ASCII that's the order of the bytes, eight at a time with the first one on
+   top; and also for other characters, unless one of the two that differ first takes four bytes: its first unit comes before U+E000. */
+static inline uint64_t sprout_front(const char *p){ return __builtin_bswap64(sprout_eight(p)); }
+static int sprout_cmp_on(sprout_str *a, sprout_str *b){                      /* the first 16 bytes may differ too */
+  int64_t n = a->len < b->len ? a->len : b->len, i = 0;
+  while (i + 8 <= n && sprout_eight(a->d + i) == sprout_eight(b->d + i)) i += 8;
+  while (i < n && a->d[i] == b->d[i]) i++;
+  if (i == n) return a->len < b->len ? -1 : a->len > b->len;
+  const unsigned char *x = (const unsigned char *)a->d + i, *y = (const unsigned char *)b->d + i;
+  if ((*x < 0xED) | (*y < 0xED) | ((*x < 0xF0) & (*y < 0xF0))) return *x < *y ? -1 : 1;
+  int64_t k; unsigned p = sprout_cp_at(x, &k), q = sprout_cp_at(y, &k);     /* both are whole: the bytes before are the same */
+  if (p >= 0x10000 && q >= 0x10000) return p < q ? -1 : 1;
+  unsigned u = p >= 0x10000 ? 0xD800 + ((p - 0x10000) >> 10) : p, v = q >= 0x10000 ? 0xD800 + ((q - 0x10000) >> 10) : q;
+  if (u != v) return u < v ? -1 : 1;
+  /* half a pair against the same half of a whole one: the next unit decides */
+  _Bool pair = p >= 0x10000; sprout_str *s = pair ? b : a; const unsigned char *z = (pair ? y : x) + 3;
+  unsigned rest = 0xDC00 + (((pair ? p : q) - 0x10000) & 0x3FF), next = z < (const unsigned char *)s->d + s->len ? sprout_cp_at(z, &k) : 0;
+  if (next >= 0x10000) next = 0xD800 + ((next - 0x10000) >> 10);
+  return (next < rest) == pair ? 1 : -1;
+}
+static inline int sprout_cmp(sprout_str *a, sprout_str *b){
+  uint64_t x = sprout_front(a->d), y = sprout_front(b->d);
+  if (x != y && a->u16 == a->len && b->u16 == b->len) return x < y ? -1 : 1;
+  return sprout_cmp_on(a, b);
+}
+int sprout_str_cmp(const char *ap, const char *bp){ return ap == bp ? 0 : sprout_cmp(VS(ap), VS(bp)); }
+static inline _Bool sprout_same(const char *ap, const char *bp){
   sprout_str *a = VS(ap), *b = VS(bp);
-  if (a == b) return 0;
-  if (a->u16 == a->len && b->u16 == b->len) {
-    int64_t n = a->len < b->len ? a->len : b->len; int c = memcmp(a->d, b->d, (size_t)n);
-    return c ? (c < 0 ? -1 : 1) : (a->len < b->len ? -1 : a->len > b->len);
-  }
-  if (a->len == b->len && !memcmp(a->d, b->d, (size_t)a->len)) return 0;
-  uint16_t *x = sprout_to16(a), *y = sprout_to16(b); int64_t n = a->u16 < b->u16 ? a->u16 : b->u16; int r = 0;
-  for (int64_t i = 0; i < n && !r; i++) if (x[i] != y[i]) r = x[i] < y[i] ? -1 : 1;
-  if (!r) r = a->u16 < b->u16 ? -1 : a->u16 > b->u16;
-  free(x); free(y); return r;
+  if (ap == bp) return 1; if (a->len != b->len) return 0;
+  return sprout_get16(ap) == sprout_get16(bp) && (a->len <= 16 || !memcmp(ap + 16, bp + 16, (size_t)a->len - 16));
 }
-static inline uint64_t sprout_eight(const void *p){ uint64_t x; memcpy(&x, p, 8); return x; }
-static inline uint64_t sprout_few(const unsigned char *d, int64_t n){          /* n < 8 bytes as one number, different for different bytes */
-  if (n >= 4) { uint32_t x, y; memcpy(&x, d, 4); memcpy(&y, d + n - 4, 4); return (uint64_t)x << 32 | y; }
-  return n ? (uint64_t)d[0] << 16 | (uint64_t)d[n >> 1] << 8 | d[n - 1] : 0;
-}
-static inline _Bool sprout_same(const char *a, const char *b, int64_t n){      /* memcmp, without the call when it's short */
-  if (n < 8) return sprout_few((const unsigned char *)a, n) == sprout_few((const unsigned char *)b, n);
-  if (n <= 16) return ((sprout_eight(a) ^ sprout_eight(b)) | (sprout_eight(a + n - 8) ^ sprout_eight(b + n - 8))) == 0;
-  return !memcmp(a, b, (size_t)n);
-}
-_Bool sprout_str_eq(const char *ap, const char *bp){ sprout_str *a = VS(ap), *b = VS(bp); return a == b || (a->len == b->len && sprout_same(a->d, b->d, a->len)); }
+_Bool sprout_str_eq(const char *ap, const char *bp){ return sprout_same(ap, bp); }
 char *sprout_str_at(const char *p, int64_t i){              /* s[i]: one UTF-16 unit; null = out of range */
   sprout_str *s = VS(p);
-  if (i < 0 || i >= s->u16) return 0;
-  if (s->u16 == s->len) return sprout_byte_str((unsigned char)s->d[i]);
-  uint16_t *u = sprout_to16(s); char *r = sprout_from16(u + i, 1); free(u); return r;
+  if ((uint64_t)i >= (uint64_t)s->u16) return 0;
+  return s->u16 == s->len ? sprout_byte_str((unsigned char)s->d[i]) : sprout_units(s, i, i + 1);
 }
 char *sprout_str_slice(const char *p, int64_t a, int64_t b){   /* null = bad range (fails) */
   sprout_str *s = VS(p);
   if (a < 0 || a > b || b > s->u16) return 0;
   if (a == b) return SPROUT_EMPTY;
   if (a == 0 && b == s->u16) return sprout_keep(p);
-  if (s->u16 == s->len) { sprout_str *r = sprout_raw(b - a); memcpy(r->d, s->d + a, (size_t)(b - a)); r->u16 = b - a; return r->d; }
-  uint16_t *u = sprout_to16(s); char *r = sprout_from16(u + a, b - a); free(u); return r;
+  return s->u16 == s->len ? sprout_piece(s->d + a, b - a, 1) : sprout_units(s, a, b);
 }
 /* for c in s: code points, as JavaScript's string iterator does. *pos is a byte offset. */
 char *sprout_str_next(const char *p, int64_t *pos){
   unsigned char c = (unsigned char)p[*pos];
   int k = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
-  char *r = k == 1 ? sprout_byte_str(c) : sprout_str_new(p + *pos, k);
+  char *r = k == 1 ? sprout_byte_str(c) : sprout_piece(p + *pos, k, 0);
   *pos += k; return r;
 }
 int64_t sprout_str_bytes(const char *p){ return VS(p)->len; }
@@ -3027,17 +3111,19 @@ int64_t sprout_str_find(const char *p, const char *q){       /* -1 = not found (
   if (!at) return -1;
   return s->u16 == s->len ? at - s->d : sprout_u16_of((const unsigned char *)s->d, at - s->d);
 }
-_Bool sprout_str_starts_with(const char *p, const char *q){ sprout_str *s = VS(p), *x = VS(q); return x->len <= s->len && !memcmp(s->d, x->d, (size_t)x->len); }
-_Bool sprout_str_ends_with(const char *p, const char *q){ sprout_str *s = VS(p), *x = VS(q); return x->len <= s->len && !memcmp(s->d + s->len - x->len, x->d, (size_t)x->len); }
+static inline _Bool sprout_here(const char *p, sprout_str *x){ return x->len < 16 ? sprout_first(sprout_get16(p), x->len) == sprout_get16(x->d) : !memcmp(p, x->d, (size_t)x->len); }
+_Bool sprout_str_starts_with(const char *p, const char *q){ sprout_str *s = VS(p), *x = VS(q); return x->len <= s->len && sprout_here(s->d, x); }
+_Bool sprout_str_ends_with(const char *p, const char *q){ sprout_str *s = VS(p), *x = VS(q); return x->len <= s->len && sprout_here(s->d + s->len - x->len, x); }
 char *sprout_str_repeat(const char *p, int64_t n){
   sprout_str *s = VS(p);
   if (n <= 0 || !s->len) return SPROUT_EMPTY;
   sprout_str *r = sprout_raw(s->len * n);
-  for (int64_t i = 0; i < n; i++) memcpy(r->d + i * s->len, s->d, (size_t)s->len);
+  for (int64_t i = 0; i < n; i++) sprout_copy(r->d + i * s->len, s->d, s->len);
   if ((unsigned char)s->d[0] == 0xED) return sprout_done(r);
   r->u16 = s->u16 * n; return r->d;
 }
-static int sprout_js_space(unsigned cp){                     /* String.prototype.trim's whitespace */
+static inline int sprout_js_space(unsigned cp){              /* String.prototype.trim's whitespace */
+  if (cp > 32 && cp < 0xA0) return 0;
   return cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 32 || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A)
     || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF;
 }
@@ -3049,11 +3135,16 @@ static void sprout_trim_range(sprout_str *s, int64_t *a, int64_t *b){
 }
 char *sprout_str_trim(const char *p){
   sprout_str *s = VS(p); int64_t a, b; sprout_trim_range(s, &a, &b);
-  return a == 0 && b == s->len ? sprout_keep(p) : sprout_str_new(s->d + a, b - a);
+  return a == 0 && b == s->len ? sprout_keep(p) : sprout_piece(s->d + a, b - a, s->u16 == s->len);
 }
 static char *sprout_case(const char *src, int up){
-  sprout_str *s = VS(src), *r = sprout_raw(s->len * 3); unsigned char *o = (unsigned char *)r->d; int64_t n = 0;
-  const unsigned char *p = (const unsigned char *)s->d;
+  sprout_str *s = VS(src); const unsigned char *p = (const unsigned char *)s->d; int64_t n = 0;
+  if (s->u16 == s->len) {
+    sprout_str *r = sprout_raw(s->len); unsigned char *o = (unsigned char *)r->d, from = up ? 'a' : 'A';
+    for (int64_t i = 0; i < s->len; i++) o[i] = p[i] ^ ((unsigned char)(p[i] - from) < 26 ? 32 : 0);
+    r->u16 = s->len; return r->d;
+  }
+  sprout_str *r = sprout_raw(s->len * 3); unsigned char *o = (unsigned char *)r->d;
   for (int64_t i = 0, k; i < s->len; i += k) {
     unsigned c = sprout_cp_at(p + i, &k);
     if (c < 0x80) { o[n++] = up ? (c >= 'a' && c <= 'z' ? c - 32 : c) : (c >= 'A' && c <= 'Z' ? c + 32 : c); continue; }
@@ -3074,33 +3165,52 @@ int64_t sprout_str_code(const char *p){ sprout_str *s = VS(p); int64_t k; return
 VA *sprout_arr_new(int64_t n);
 void sprout_arr_push(VA *a, int64_t v);
 static void sprout_push_str(VA *a, char *s){ union { int64_t i; void *p; } u; u.p = sprout_in_arena(s, 's') ? sprout_str_lift(s) : s; sprout_arr_push(a, u.i); }   /* arrays live on the heap */
-VA *sprout_str_split(const char *sp, const char *sepp){
-  sprout_str *s = VS(sp), *sep = VS(sepp); VA *a = sprout_arr_new(0); a->ed = "s";
-  if (!sep->len) { for (int64_t i = 0; i < s->u16; i++) sprout_push_str(a, sprout_str_at(sp, i)); return a; }   /* "" splits into UTF-16 units */
-  const char *p = s->d, *end = s->d + s->len;
-  for (;;) {
-    const char *q = (end - p >= sep->len) ? sprout_memmem(p, end - p, sep->d, sep->len) : 0;
-    if (!q) { sprout_push_str(a, sprout_str_new(p, end - p)); return a; }
-    sprout_push_str(a, sprout_str_new(p, q - p)); p = q + sep->len;
+/* The first c between p and end, or end: bytes of a string, so some more can be read past them. */
+static inline const char *sprout_seek(const char *p, const char *end, char c){
+  uint64_t all = 0x0101010101010101ULL * (unsigned char)c;
+  for (int k = 0; k < 4; k++, p += 8) {
+    uint64_t x = sprout_eight(p) ^ all; x = (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+    if (end - p < 8) x &= (1ULL << (8 * (end - p))) - 1;
+    if (x) return p + (__builtin_ctzll(x) >> 3);
+    if (end - p <= 8) return end;
   }
+  const char *q = memchr(p, c, (size_t)(end - p)); return q ? q : end;
+}
+/* The next piece of s, up to sep or the end; null after the last one. *pos is where it starts, -1 when there are no more. */
+char *sprout_str_part(const char *sp, const char *sepp, int64_t *pos){
+  sprout_str *s = VS(sp), *sep = VS(sepp); int64_t at = *pos;
+  if (at < 0) return 0;
+  if (!sep->len) { if (at >= s->u16) return 0; *pos = at + 1; return sprout_str_at(sp, at); }       /* "" splits into UTF-16 units */
+  const char *p = s->d + at, *end = s->d + s->len, *q;
+  if (sep->len == 1) q = sprout_seek(p, end, sep->d[0]);
+  else if (!(q = end - p >= sep->len ? sprout_memmem(p, end - p, sep->d, sep->len) : 0)) q = end;
+  *pos = q == end ? -1 : q - s->d + sep->len;                                 /* (the separator can't be at the very end: there it starts before it) */
+  return sprout_piece(p, q - p, s->u16 == s->len);
+}
+VA *sprout_str_split(const char *sp, const char *sepp){
+  VA *a = sprout_arr_new(0); a->ed = "s";
+  int64_t pos = 0; for (char *x; (x = sprout_str_part(sp, sepp, &pos)); ) sprout_push_str(a, x);
+  return a;
 }
 char *sprout_str_join(VA *xs, const char *sepp){             /* join for [str] */
-  sprout_str *sep = VS(sepp); int64_t n = 0;
-  for (int64_t i = 0; i < xs->len; i++) n += VS((char *)(intptr_t)xs->data[i])->len + (i ? sep->len : 0);
+  sprout_str *sep = VS(sepp); int64_t n = 0, u16 = 0; _Bool odd = 0;
+  for (int64_t i = 0; i < xs->len; i++) { sprout_str *x = VS((char *)(intptr_t)xs->data[i]); n += x->len; u16 += x->u16; odd |= (unsigned char)x->d[0] == 0xED; }
+  if (xs->len) { n += (xs->len - 1) * sep->len; u16 += (xs->len - 1) * sep->u16; odd |= (unsigned char)sep->d[0] == 0xED; }
   sprout_str *r = sprout_raw(n); char *o = r->d;
   for (int64_t i = 0; i < xs->len; i++) {
     sprout_str *x = VS((char *)(intptr_t)xs->data[i]);
-    if (i) { memcpy(o, sep->d, (size_t)sep->len); o += sep->len; }
-    memcpy(o, x->d, (size_t)x->len); o += x->len;
+    if (i) { sprout_copy(o, sep->d, sep->len); o += sep->len; }
+    sprout_copy(o, x->d, x->len); o += x->len;
   }
-  return sprout_done(r);
+  if (odd) return sprout_done(r);                            /* may join surrogates */
+  r->u16 = u16; return r->d;
 }
 char *sprout_str_replace(const char *s, const char *a, const char *b){   /* s.split(a).join(b) */
   VA *parts = sprout_str_split(s, a); char *r = sprout_str_join(parts, b); sprout_release(parts, 'a'); return r;
 }
 
 /* to_int: the JS backend's rules (trim, drop _, optional sign, then 0x / 0b / 0o or decimal digits). */
-int64_t sprout_to_int(const char *sp, _Bool *ok){
+static int64_t sprout_to_int_all(const char *sp, _Bool *ok){
   sprout_str *s = VS(sp); int64_t a, b; sprout_trim_range(s, &a, &b);
   char buf[128]; int64_t n = 0; *ok = 0;
   for (int64_t i = a; i < b; i++) { if (s->d[i] == '_') continue; if (n == 127) return 0; buf[n++] = s->d[i]; }
@@ -3108,9 +3218,9 @@ int64_t sprout_to_int(const char *sp, _Bool *ok){
   int neg = 0; char *p = buf; if (*p == '-' || *p == '+') { neg = *p == '-'; p++; }
   int base = 10;
   if (p[0] == '0' && (p[1] == 'x' || p[1] == 'b' || p[1] == 'o')) { base = p[1] == 'x' ? 16 : p[1] == 'b' ? 2 : 8; p += 2; }
-  if (!*p) return 0;
+  if (p == buf + n) return 0;
   uint64_t v = 0; int big = 0;
-  for (; *p; p++) {
+  for (; p < buf + n; p++) {
     int d = *p >= '0' && *p <= '9' ? *p - '0' : *p >= 'a' && *p <= 'f' ? *p - 'a' + 10 : *p >= 'A' && *p <= 'F' ? *p - 'A' + 10 : 99;
     if (d >= base) return 0;
     if (v > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) big = 1; else v = v * (uint64_t)base + (uint64_t)d;
@@ -3119,21 +3229,45 @@ int64_t sprout_to_int(const char *sp, _Bool *ok){
   if (big || v > (uint64_t)INT64_MAX) return neg ? INT64_MIN : INT64_MAX;
   return neg ? -(int64_t)v : (int64_t)v;
 }
+/* the eight digits in x, the first one lowest, as a number */
+static inline uint64_t sprout_from_digits(uint64_t x){
+  x = (x * 10 + (x >> 8)) & 0x00FF00FF00FF00FFULL; x = (x * 100 + (x >> 16)) & 0x0000FFFF0000FFFFULL; return (x * 10000 + (x >> 32)) & 0xFFFFFFFFULL;
+}
+int64_t sprout_to_int(const char *sp, _Bool *ok){
+  sprout_str *s = VS(sp); int64_t n = s->len;
+  if ((uint64_t)(n - 1) < 15) {                              /* nothing but digits, most often: put them at the end of sixteen, with zeros before them */
+    sprout_16 x = (sprout_get16(sp) ^ (((sprout_16)0x3030303030303030ULL << 64) | 0x3030303030303030ULL)) << (8 * (16 - n));
+    uint64_t a = (uint64_t)x, b = (uint64_t)(x >> 64);       /* a byte that's over 9 now wasn't a digit */
+    if (!(((a + 0x7676767676767676ULL) | a | (b + 0x7676767676767676ULL) | b) & 0x8080808080808080ULL)) { *ok = 1; return (int64_t)(sprout_from_digits(a) * 100000000 + sprout_from_digits(b)); }
+  }
+  return sprout_to_int_all(sp, ok);
+}
+/* Up to 19 digits, and a power of ten no larger than 10^22 either way: with both exact as a double, one multiplication or division is the
+   closest double there is. *p has been checked: digits, maybe a point and more digits, maybe an exponent. */
+static double sprout_decimal(const char *p){
+  static const double ten[] = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22 };
+  uint64_t m = 0; int e = 0, n = 0, x = 0, neg = 0; const char *q = p;
+  for (; *q >= '0' && *q <= '9'; q++) { m = m * 10 + (uint64_t)(*q - '0'); n += m != 0; }
+  if (*q == '.') for (q++; *q >= '0' && *q <= '9'; q++) { m = m * 10 + (uint64_t)(*q - '0'); n += m != 0; e--; }
+  if (*q == 'e' || *q == 'E') { q++; if (*q == '+' || *q == '-') neg = *q++ == '-'; for (; *q >= '0' && *q <= '9'; q++) if (x < 10000) x = x * 10 + (*q - '0'); e += neg ? -x : x; }
+  if (n <= 19 && m <= 1ULL << 53 && e >= -22 && e <= 22) return e < 0 ? (double)m / ten[-e] : (double)m * ten[e];
+  return strtod(p, 0);
+}
 /* to_float: decimal with optional exponent, or inf / nan (the JS backend's rules) */
 double sprout_to_float(const char *sp, _Bool *ok){
   sprout_str *s = VS(sp); int64_t a, b; sprout_trim_range(s, &a, &b);
   char buf[512]; int64_t n = b - a; *ok = 0; if (n <= 0 || n > 510) return 0;
-  memcpy(buf, s->d + a, (size_t)n); buf[n] = 0;
+  sprout_copy(buf, s->d + a, n); buf[n] = 0;
   char *p = buf; int neg = 0; if (*p == '-' || *p == '+') { neg = *p == '-'; p++; }
-  if (!strcmp(p, "inf")) { *ok = 1; return neg ? -INFINITY : INFINITY; }
-  if (!strcmp(p, "nan")) { *ok = 1; return NAN; }
+  if (p + 3 == buf + n && !strcmp(p, "inf")) { *ok = 1; return neg ? -INFINITY : INFINITY; }
+  if (p + 3 == buf + n && !strcmp(p, "nan")) { *ok = 1; return NAN; }
   int digits = 0, i = 0;
   while (p[i] >= '0' && p[i] <= '9') { i++; digits++; }
   if (p[i] == '.') { i++; while (p[i] >= '0' && p[i] <= '9') { i++; digits++; } }
   if (!digits) return 0;
   if (p[i] == 'e' || p[i] == 'E') { i++; if (p[i] == '+' || p[i] == '-') i++; if (!(p[i] >= '0' && p[i] <= '9')) return 0; while (p[i] >= '0' && p[i] <= '9') i++; }
-  if (p[i]) return 0;
-  *ok = 1; return strtod(buf, 0);
+  if (p + i != buf + n) return 0;                            /* (a zero inside doesn't end it) */
+  *ok = 1; double x = sprout_decimal(p); return neg ? -x : x;
 }
 /* int("...") is JavaScript's parseInt, with NaN read as 0 */
 int64_t sprout_str_parse_int(const char *sp){
@@ -3154,35 +3288,83 @@ int64_t sprout_str_parse_int(const char *sp){
 double sprout_str_number(const char *sp){
   sprout_str *s = VS(sp); int64_t a, b; sprout_trim_range(s, &a, &b);
   int64_t n = b - a; if (!n) return 0;
-  char buf[512]; if (n > 510) return NAN; memcpy(buf, s->d + a, (size_t)n); buf[n] = 0;
+  char buf[512]; if (n > 510) return NAN; sprout_copy(buf, s->d + a, n); buf[n] = 0;
   char *p = buf;
   if (p[0] == '0' && ((p[1] | 32) == 'x' || (p[1] | 32) == 'o' || (p[1] | 32) == 'b')) {
-    int base = (p[1] | 32) == 'x' ? 16 : (p[1] | 32) == 'o' ? 8 : 2; double v = 0; p += 2; if (!*p) return NAN;
-    for (; *p; p++) { int c = *p | 32, d = *p >= '0' && *p <= '9' ? *p - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 99; if (d >= base) return NAN; v = v * base + d; }
+    int base = (p[1] | 32) == 'x' ? 16 : (p[1] | 32) == 'o' ? 8 : 2; double v = 0; p += 2; if (p == buf + n) return NAN;
+    for (; p < buf + n; p++) { int c = *p | 32, d = *p >= '0' && *p <= '9' ? *p - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 99; if (d >= base) return NAN; v = v * base + d; }
     return v;
   }
   int neg = 0; if (*p == '-' || *p == '+') { neg = *p == '-'; p++; }
-  if (!strcmp(p, "Infinity")) return neg ? -INFINITY : INFINITY;
+  if (p + 8 == buf + n && !strcmp(p, "Infinity")) return neg ? -INFINITY : INFINITY;
   int digits = 0, i = 0;
   while (p[i] >= '0' && p[i] <= '9') { i++; digits++; }
   if (p[i] == '.') { i++; while (p[i] >= '0' && p[i] <= '9') { i++; digits++; } }
   if (!digits) return NAN;
   if (p[i] == 'e' || p[i] == 'E') { i++; if (p[i] == '+' || p[i] == '-') i++; if (!(p[i] >= '0' && p[i] <= '9')) return NAN; while (p[i] >= '0' && p[i] <= '9') i++; }
-  if (p[i]) return NAN;
-  return strtod(buf, 0);
+  if (p + i != buf + n) return NAN;
+  double x = sprout_decimal(p); return neg ? -x : x;
 }
 
 /* ---- numbers and values as text ---- */
+/* The eight digits of v < 10^8, the first one lowest: split in two, and those in two, and those in two again. */
+static inline uint64_t sprout_eight_digits(uint64_t v){
+  uint64_t x = v / 10000 | (v % 10000) << 32, h = x * 10486 >> 20 & 0x0000007F0000007FULL;
+  x = h | (x - h * 100) << 16; h = x * 103 >> 10 & 0x000F000F000F000FULL;
+  return h | (x - h * 10) << 8;
+}
+/* Whole numbers of at most 16 characters, as a string would hold them, and how many those are. */
+#define SPROUT_FITS(v) ((uint64_t)(v) + 999999999999999ULL < 10999999999999999ULL)
+static inline sprout_16 sprout_digits(int64_t v, int64_t *n){
+  uint64_t u = v < 0 ? -(uint64_t)v : (uint64_t)v; sprout_16 x; int64_t k;
+  if (u < 100) { uint64_t t = u * 103 >> 10, two = u >= 10; x = two ? t | (u - t * 10) << 8 | 0x3030 : u | 0x30; k = 1 + (int64_t)two; }
+  else if (u < 100000000) { uint64_t d = sprout_eight_digits(u); int z = __builtin_ctzll(d) & 56; x = (d | 0x3030303030303030ULL) >> z; k = 8 - (z >> 3); }
+  else {
+    uint64_t t = u / 100000000, d = sprout_eight_digits(t); int z = __builtin_ctzll(d) & 56; k = 16 - (z >> 3);
+    x = (d | 0x3030303030303030ULL) >> z | (sprout_16)(sprout_eight_digits(u - t * 100000000) | 0x3030303030303030ULL) << (64 - z);
+  }
+  if (v < 0) { x = x << 8 | '-'; k++; }
+  *n = k; return x;
+}
 static sprout_str *sprout_small_ints[256];                                      /* 0 to 255, made once */
-char *sprout_str_of_int(int64_t x){
-  if ((uint64_t)x < 256 && sprout_small_ints[x]) return sprout_small_ints[x]->d;
-  char b[24], *p = b + 24; uint64_t u = x < 0 ? -(uint64_t)x : (uint64_t)x;
-  do { *--p = (char)('0' + u % 10); u /= 10; } while (u);
-  if (x < 0) *--p = '-';
-  if (b + 24 - p == 1) return sprout_byte_str((unsigned char)*p);
-  _Bool keep = (uint64_t)x < 256; sprout_str *s = keep ? sprout_raw_heap(b + 24 - p) : sprout_raw(b + 24 - p); memcpy(s->d, p, (size_t)s->len); s->u16 = s->len;
-  if (keep) { s->rc = -1; sprout_small_ints[x] = s; }
-  return s->d;
+char *sprout_str_of_int(int64_t v){
+  if ((uint64_t)v < 256) {
+    sprout_str *s = sprout_small_ints[v];
+    if (!s) { if (v < 10) return sprout_byte_str((unsigned char)('0' + v)); int64_t k; sprout_16 x = sprout_digits(v, &k); s = sprout_raw_heap(k); sprout_put16(s->d, x); s->u16 = k; s->rc = -1; sprout_small_ints[v] = s; }
+    return s->d;
+  }
+  if (SPROUT_FITS(v)) { int64_t k; sprout_16 x = sprout_digits(v, &k); if (k < 16) return sprout_short(x, k, k); sprout_str *s = sprout_raw(k); sprout_put16(s->d, x); s->u16 = k; return s->d; }
+  char b[24]; int64_t n = fmt_i(b, v); sprout_str *s = sprout_raw(n); sprout_copy(s->d, b, n); s->u16 = n; return s->d;
+}
+/* a + str(v) */
+char *sprout_str_cat_int(const char *ap, int64_t v){
+  sprout_str *a = VS(ap); int64_t k;
+  if (SPROUT_FITS(v)) {
+    sprout_16 x = sprout_digits(v, &k); int64_t n = a->len + k;
+    if (n < 16) return sprout_short(sprout_get16(ap) | x << (8 * a->len), n, a->u16 + k);
+    char t[16]; sprout_put16(t, x); sprout_str *s = sprout_raw(n); sprout_copy(s->d, ap, a->len); sprout_copy(s->d + a->len, t, k); s->u16 = a->u16 + k; return s->d;
+  }
+  char *b = sprout_str_of_int(v), *r = sprout_str_concat(ap, b); sprout_release(b, 's'); return r;
+}
+/* Two to sixteen strings and whole numbers (bit i of nums: the i-th is one) put together. */
+char *sprout_str_cat(int64_t n, const int64_t *v, int64_t nums){
+  sprout_16 x[16]; const char *far[16]; int64_t l[16], len = 0, u16 = 0; _Bool odd = 0; char big[16][24];
+  for (int64_t i = 0; i < n; i++) {
+    int64_t k; far[i] = 0;
+    if (nums >> i & 1) { if (SPROUT_FITS(v[i])) x[i] = sprout_digits(v[i], &k); else { k = fmt_i(big[i], v[i]); far[i] = big[i]; } u16 += k; }
+    else { const char *p = (const char *)(intptr_t)v[i]; sprout_str *s = VS(p); k = s->len; u16 += s->u16; odd |= (unsigned char)p[0] == 0xED; if (k < 16) x[i] = sprout_get16(p); else far[i] = p; }
+    l[i] = k; len += k;
+  }
+  if (len < 16 && !odd) { sprout_16 r = 0; for (int64_t i = 0, at = 0; i < n; at += l[i++]) r |= x[i] << (8 * at); return sprout_short(r, len, u16); }
+  sprout_str *s = sprout_raw(len); char *o = s->d, *end = (char *)s + sprout_str_size(len) - 16;
+  for (int64_t i = 0; i < n; o += l[i++]) {
+    if (far[i]) sprout_copy(o, far[i], l[i]);
+    else if (o <= end) sprout_put16(o, x[i]);
+    else { char t[16]; sprout_put16(t, x[i]); sprout_copy(o, t, l[i]); }
+  }
+  s->d[len] = 0;
+  if (odd) return sprout_done(s);                            /* may join surrogates */
+  s->u16 = u16; return s->d;
 }
 char *sprout_str_of_float(double x){ char b[64]; fmt_f(b, sizeof b, x); return sprout_str_new(b, (int64_t)strlen(b)); }     /* str(x): 2.0 */
 char *sprout_str_of_float_js(double x){ char b[64]; fmt_js(b, sizeof b, x); return sprout_str_new(b, (int64_t)strlen(b)); }  /* "" + x: 2 */
@@ -3200,7 +3382,9 @@ VB *sprout_bytes_from_ptr(const void *p, int64_t n);
 VB *sprout_bytes_of(const char *s){ return sprout_bytes_from_ptr(s, VS(s)->len); }
 /* text(b) decodes like TextDecoder: each invalid sequence becomes U+FFFD */
 char *sprout_text(VB *b){
-  sprout_str *r = sprout_raw(b->len * 3); const unsigned char *p = b->data; unsigned char *o = (unsigned char *)r->d; int64_t n = 0, i = 0;
+  const unsigned char *p = b->data; int64_t n = 0, i = 0; unsigned char any = 0; for (; i < b->len; i++) any |= p[i];
+  if (any < 0x80) { sprout_str *r = sprout_raw(b->len); sprout_copy(r->d, (const char *)p, b->len); r->u16 = b->len; return r->d; }
+  sprout_str *r = sprout_raw(b->len * 3); unsigned char *o = (unsigned char *)r->d; i = 0;
   while (i < b->len) {
     unsigned c = p[i]; int need = 0; unsigned cp = 0, lo = 0x80, hi = 0xBF;
     if (c < 0x80) { o[n++] = c; i++; continue; }
@@ -3246,18 +3430,17 @@ static void print_quoted(const char *sp){                   /* JSON.stringify(s)
    Maps are reference counted like arrays (code 'm'); ed describes the values once one is stored,
    so a freed map releases counted values (structs, arrays, maps, strings). Each entry holds a
    reference to its key, kept after a remove until the entry is dropped (grow) or the map is freed.
-   Inside a failure context every change is logged, and the old arrays stay alive. */
+   Inside a failure context every change is logged, and the old arrays stay alive.
+   ix finds a key's entry: its slots hold the low half of the key's hash (which is never 0) below the entry's number. */
 typedef struct { char *k; uint64_t h; int64_t v; int64_t live; } sprout_ent;   /* live: this was the how-manieth entry made; negative once removed */
 typedef struct sprout_map { int64_t count, n, cap; sprout_ent *e; int64_t *ix; int64_t icap; int64_t rc; const char *ed; int64_t made; } sprout_map;
 int64_t *sprout_map_rc(void *m){ return &((sprout_map *)m)->rc; }
-static inline uint64_t sprout_mix(uint64_t x){ unsigned __int128 m = (unsigned __int128)(x ^ 0xA0761D6478BD642FULL) * 0xE7037ED1A0B428DBULL; return (uint64_t)m ^ (uint64_t)(m >> 64); }
-static uint64_t sprout_hash(const char *p){
-  sprout_str *s = VS(p);
-  if (s->h) return s->h;
-  /* eight bytes at a time; the last eight may repeat some, and fewer than eight are put together from both ends */
-  const unsigned char *d = (const unsigned char *)s->d; int64_t n = s->len; uint64_t h = (uint64_t)n * 0x9E3779B97F4A7C15ULL ^ 0x2545F4914F6CDD1DULL;
-  if (n < 8) h = sprout_mix(h ^ sprout_few(d, n));
-  else { for (int64_t i = 0; i + 8 < n; i += 8) h = sprout_mix(h ^ sprout_eight(d + i)); h = sprout_mix(h ^ sprout_eight(d + n - 8)); }
+static inline uint64_t sprout_fold(uint64_t a, uint64_t b){ unsigned __int128 m = (unsigned __int128)a * b; return (uint64_t)m ^ (uint64_t)(m >> 64); }
+static inline uint64_t sprout_hash(const char *p){           /* kept with the string */
+  sprout_str *s = VS(p); if (s->h) return s->h;
+  uint64_t h = 0x2545F4914F6CDD1DULL * (uint64_t)s->len; const char *d = p, *last = s->len > 16 ? p + s->len - 16 : p;
+  for (; d < last; d += 16) h = sprout_fold(sprout_eight(d) ^ 0xA0761D6478BD642FULL, sprout_eight(d + 8) ^ h);
+  h = sprout_fold(sprout_eight(last) ^ 0xA0761D6478BD642FULL, sprout_eight(last + 8) ^ 0xE7037ED1A0B428DBULL ^ h);
   return s->h = h | 1;
 }
 sprout_map *sprout_map_new(void){ sprout_map *m = calloc(1, sizeof *m); if (!m) sprout_die("out of memory"); m->rc = 1; return m; }
@@ -3267,29 +3450,30 @@ void sprout_map_free(void *p){
   for (int64_t i = 0; i < m->n; i++) sprout_release(m->e[i].k, 's');
   free(m->e); free(m->ix); free(m);
 }
-static int64_t sprout_map_find(sprout_map *m, const char *k, uint64_t h, int64_t *slot){
+static inline int64_t sprout_map_find(sprout_map *m, const char *k, uint64_t h, int64_t *slot){
   if (!m->icap) { *slot = -1; return -1; }
-  for (int64_t j = (int64_t)(h & (uint64_t)(m->icap - 1)); ; j = (j + 1) & (m->icap - 1)) {
-    int64_t x = m->ix[j];
-    if (x < 0) { *slot = j; return -1; }
-    sprout_ent *e = &m->e[x];
-    if (e->live > 0 && e->h == h && (e->k == k || sprout_str_eq(e->k, k))) { *slot = j; return x; }
+  uint64_t mask = (uint64_t)m->icap - 1;
+  for (uint64_t j = h >> 32 & mask; ; j = (j + 1) & mask) {
+    uint64_t x = (uint64_t)m->ix[j];
+    if (!x) { *slot = (int64_t)j; return -1; }
+    if ((uint32_t)x != (uint32_t)h) continue;
+    sprout_ent *e = &m->e[x >> 32];
+    if (e->live > 0 && e->h == h && sprout_same(e->k, k)) { *slot = (int64_t)j; return (int64_t)(x >> 32); }
   }
 }
 /* Grow (dropping removed entries). Inside a failure context the old arrays stay alive and every
    header field is logged, so a failure puts the map back exactly as it was. */
 static void sprout_map_grow(sprout_map *m){
   int64_t cap = 8; while (cap < m->count * 2 + 2) cap *= 2;
-  int64_t icap = cap * 2;
+  int64_t icap = cap * 2; if (cap >> 32) sprout_die("a map can't hold this many keys");
   for (int k = 0; k < 6; k++) sprout_tx_log(0, (int64_t *)m + k, 0, 0);
-  sprout_ent *e = calloc((size_t)cap, sizeof *e); int64_t *ix = malloc((size_t)icap * 8); if (!e || !ix) sprout_die("out of memory");
-  memset(ix, 0xFF, (size_t)icap * 8);
+  sprout_ent *e = calloc((size_t)cap, sizeof *e); int64_t *ix = calloc((size_t)icap, 8); if (!e || !ix) sprout_die("out of memory");
+  sprout_huge(e, (size_t)cap * sizeof *e); sprout_huge(ix, (size_t)icap * 8);
   int64_t n = 0;
   for (int64_t i = 0; i < m->n; i++) if (m->e[i].live <= 0) { if (sprout_tx_depth) sprout_tx_note(8, 0, (int64_t)(intptr_t)m->e[i].k, 's'); else sprout_release(m->e[i].k, 's'); }   /* dropped entries */
   for (int64_t i = 0; i < m->n; i++) if (m->e[i].live > 0) {
-    e[n] = m->e[i];
-    int64_t j = (int64_t)(e[n].h & (uint64_t)(icap - 1)); while (ix[j] >= 0) j = (j + 1) & (icap - 1);
-    ix[j] = n++;
+    uint64_t h = (e[n] = m->e[i]).h, mask = (uint64_t)icap - 1, j = h >> 32 & mask; while (ix[j]) j = (j + 1) & mask;
+    ix[j] = (int64_t)((uint64_t)n++ << 32 | (uint32_t)h);
   }
   if (!sprout_tx_depth) { free(m->e); free(m->ix); }
   else { sprout_tx_note(6, m->e, 0, 0); sprout_tx_note(6, m->ix, 0, 0); sprout_tx_note(7, e, 0, 0); sprout_tx_note(7, ix, 0, 0); }
@@ -3308,7 +3492,7 @@ int64_t *sprout_map_slot(sprout_map *m, const char *k, const char *d){
   sprout_tx_log(0, &m->count, 0, 0); sprout_tx_log(0, &m->n, 0, 0); sprout_tx_log(0, &m->ix[s], 0, 0);
   sprout_ent *e = &m->e[m->n]; e->k = 0; sprout_tx_log(0, &e->k, 0, 's');   /* the entry's key reference: dropped again on undo */
   e->k = sprout_in_arena((void *)k, 's') ? sprout_str_lift(k) : sprout_keep(k); e->h = h; e->v = 0; e->live = ++m->made;   /* maps live on the heap */
-  m->ix[s] = m->n++; m->count++;
+  m->ix[s] = (int64_t)((uint64_t)m->n++ << 32 | (uint32_t)h); m->count++;
   return &e->v;
 }
 /* Store a plain (uncounted) value into a slot, logged for rollback. */
@@ -3337,7 +3521,7 @@ VA *sprout_map_keys(sprout_map *m){
 }
 /* ---- sort: in place, smallest first, stable ----
    Numbers go through a radix sort (see RADIX; the ones it can't take, 8 bits at a time, skipping bytes
-   that are the same in every element); strings through a merge sort. Inside a failure context the old order is logged. */
+   that are the same in every element); strings go by their first bytes (see sort_strs). Inside a failure context the old order is logged. */
 static inline uint64_t sort_key(int64_t v, char k){
   if (k == 'i') return (uint64_t)v ^ (1ull << 63);
   double d; memcpy(&d, &v, 8);
@@ -3411,14 +3595,77 @@ static void sort_nums(int64_t *a, int64_t n, char k){
   if (from != a) memcpy(a, from, (size_t)n * 8);
   free(tmp); free(c);
 }
-static void sort_strs(int64_t *a, int64_t *tmp, int64_t n){
-  if (n < 12) { for (int64_t i = 1; i < n; i++) { int64_t v = a[i], j = i; while (j > 0 && sprout_str_cmp((char *)(intptr_t)a[j - 1], (char *)(intptr_t)v) > 0) { a[j] = a[j - 1]; j--; } a[j] = v; } return; }
-  int64_t m = n / 2; sort_strs(a, tmp, m); sort_strs(a + m, tmp, n - m);
-  if (sprout_str_cmp((char *)(intptr_t)a[m - 1], (char *)(intptr_t)a[m]) <= 0) return;
-  memcpy(tmp, a, (size_t)m * 8);
+/* Strings, by their first eight bytes as a number next to the string itself: most comparisons then need nothing else. Many at
+   once go through a radix sort of the bits in which those numbers differ; strings that have all eight bytes in common follow
+   with the next eight. at: which eight bytes k holds. */
+typedef struct { uint64_t k; char *p; } sprout_key;
+static inline uint64_t sprout_key_at(const char *p, int64_t at){
+  int64_t n = VS(p)->len - at; if (n <= 0) return 0;
+  uint64_t x = sprout_front(p + at); return n < 8 ? x & ~0ULL << (64 - 8 * n) : x;
+}
+static inline _Bool sprout_key_over(const sprout_key *a, const sprout_key *b){ return a->k != b->k ? a->k > b->k : sprout_str_cmp(a->p, b->p) > 0; }
+static void sort_few(sprout_key *a, sprout_key *tmp, int64_t n){
+  if (n < 12) { for (int64_t i = 1; i < n; i++) { sprout_key v = a[i]; int64_t j = i; while (j > 0 && sprout_key_over(&a[j - 1], &v)) { a[j] = a[j - 1]; j--; } a[j] = v; } return; }
+  int64_t m = n / 2; sort_few(a, tmp, m); sort_few(a + m, tmp, n - m);
+  if (!sprout_key_over(&a[m - 1], &a[m])) return;
+  memcpy(tmp, a, (size_t)m * sizeof *a);
   int64_t i = 0, j = m, o = 0;
-  while (i < m && j < n) a[o++] = sprout_str_cmp((char *)(intptr_t)tmp[i], (char *)(intptr_t)a[j]) <= 0 ? tmp[i++] : a[j++];
+  while (i < m && j < n) { _Bool r = sprout_key_over(&tmp[i], &a[j]); a[o++] = r ? a[j] : tmp[i]; j += r; i += !r; }
   while (i < m) a[o++] = tmp[i++];
+}
+/* the bits of x that are on in mask, next to each other */
+static inline uint64_t sprout_squeeze(uint64_t x, uint64_t mask){
+#ifdef __BMI2__
+  return __builtin_ia32_pext_di(x, mask);
+#else
+  uint64_t r = 0; int at = 0;
+  for (; mask; mask >>= 8, x >>= 8) if (mask & 255) { int w = 32 - __builtin_clz((unsigned)mask & 255); r |= (x & ((1u << w) - 1)) << at; at += w; }
+  return r;
+#endif
+}
+static void sort_strs(sprout_key *a, sprout_key *tmp, int64_t n, int64_t at){
+  for (;;) {
+    if (n < 256) { sort_few(a, tmp, n); return; }
+    uint64_t vary = 0; for (int64_t i = 1; i < n; i++) vary |= a[i].k ^ a[0].k;
+    if (vary) {
+      uint64_t all = sprout_squeeze(vary, vary); for (int s = 1; s < 64; s *= 2) all |= all >> s;            /* the most the squeezed numbers can be: all of its bits */
+#ifndef __BMI2__
+      for (int64_t i = 0; i < n; i++) all |= sprout_squeeze(a[i].k, vary);
+      for (int s = 1; s < 64; s *= 2) all |= all >> s;
+#endif
+      int bits = 64 - __builtin_clzll(all), w = n < 4000 ? 8 : 11, ps = (bits + w - 1) / w; w = (bits + ps - 1) / ps;
+      uint64_t m = (1ULL << w) - 1; uint32_t *c = calloc((size_t)ps << w, 4); if (!c) sprout_die("out of memory");
+      if (n >> 32) sprout_die("a list of more than 4 billion strings can't be sorted");
+      for (int64_t i = 0; i < n; i++) { uint64_t x = sprout_squeeze(a[i].k, vary); for (int p = 0; p < ps; p++) c[((size_t)p << w) + (x >> (p * w) & m)]++; }
+      sprout_key *from = a, *to = tmp;
+      for (int p = 0; p < ps; p++) {
+        uint32_t *h = c + ((size_t)p << w), sum = 0; if (h[sprout_squeeze(from[0].k, vary) >> (p * w) & m] == (uint64_t)n) continue;
+        for (uint64_t x = 0; x <= m; x++) { uint32_t k = h[x]; h[x] = sum; sum += k; }
+        for (int64_t i = 0; i < n; i++) to[h[sprout_squeeze(from[i].k, vary) >> (p * w) & m]++] = from[i];
+        sprout_key *t = from; from = to; to = t;
+      }
+      if (from != a) memcpy(a, from, (size_t)n * sizeof *a);
+      free(c); break;
+    }
+    int64_t most = 0; for (int64_t i = 0; i < n; i++) if (VS(a[i].p)->len > most) most = VS(a[i].p)->len;
+    at += 8; if (at >= most) { sort_few(a, tmp, n); return; }  /* all the same, but maybe for zeros at the end */
+    for (int64_t i = 0; i < n; i++) a[i].k = sprout_key_at(a[i].p, at);
+  }
+  for (int64_t i = 0, j; i < n; i = j) {
+    for (j = i + 1; j < n && a[j].k == a[i].k; ) j++;
+    if (j - i < 2) continue;
+    if (j - i >= 256) for (int64_t k = i; k < j; k++) a[k].k = sprout_key_at(a[k].p, at + 8);
+    sort_strs(a + i, tmp, j - i, at + 8);
+  }
+}
+/* Can eight bytes be compared as a number? Not if there may be characters of four bytes, or from U+D000 on: see sprout_cmp_on. */
+static _Bool sprout_simple(sprout_str *s){ if (s->u16 == s->len) return 1; for (int64_t i = 0; i < s->len; i++) if ((unsigned char)s->d[i] >= 0xED) return 0; return 1; }
+static void sort_texts(int64_t *a, int64_t n){
+  sprout_key *k = malloc((size_t)n * 2 * sizeof *k); if (!k) sprout_die("out of memory"); sprout_huge(k, (size_t)n * 2 * sizeof *k);
+  _Bool simple = 1; for (int64_t i = 0; i < n; i++) { char *p = (char *)(intptr_t)a[i]; k[i].p = p; k[i].k = sprout_front(p); simple &= sprout_simple(VS(p)); }
+  if (simple) sort_strs(k, k + n, n, 0); else { for (int64_t i = 0; i < n; i++) k[i].k = 0; sort_few(k, k + n, n); }
+  for (int64_t i = 0; i < n; i++) a[i] = (int64_t)(intptr_t)k[i].p;
+  free(k);
 }
 void sprout_arr_sort(VA *a, char k){
   int64_t n = a->len; if (n < 2) return;
@@ -3427,7 +3674,7 @@ void sprout_arr_sort(VA *a, char k){
     else for (int64_t i = 0; i < n; i++) { sprout_tx_log(2, a, i, 's'); sprout_retain((void *)(intptr_t)a->data[i], 's'); }   /* the log takes over each slot's reference */
   }
   if (a->w == 1) { uint8_t *b = (uint8_t *)a->data; int64_t t = 0; for (int64_t i = 0; i < n; i++) t += b[i] != 0; memset(b, 0, (size_t)(n - t)); memset(b + n - t, 1, (size_t)t); return; }
-  if (k == 's') { int64_t *tmp = malloc((size_t)n * 8); if (!tmp) { fputs("out of memory\n", stderr); exit(1); } sort_strs(a->data, tmp, n); free(tmp); }
+  if (k == 's') sort_texts(a->data, n);
   else sort_nums(a->data, n, k == 'f' ? 'f' : 'i');
 }
 /* same keys with equal values; order doesn't matter */
