@@ -219,8 +219,8 @@
   //   if (!r.errors.length) r.fns.update(state, input, dt)   // typed ones run as WebAssembly
   // A function that fails throws r.FAIL. Struct values are plain objects ({ $s: 'Name', ...fields }),
   // arrays are arrays. Call load again with edited source and swap in the new r.fns: hot reload.
-  async function load(src, { out = (s) => console.log(s), host = {}, fs = memoryFS(), readFile, modules, wasm, official } = {}) {
-    const r = compile(src, { readFile: readFile || ((p) => fs.read(p)), modules, wasm, official, exports: true });
+  async function load(src, { out = (s) => console.log(s), host = {}, fs = memoryFS(), readFile, modules, wasm, official, simd } = {}) {
+    const r = compile(src, { readFile: readFile || ((p) => fs.read(p)), modules, wasm, official, simd, exports: true });
     if (r.errors.length) return r;
     let ex = null;
     const fn = new Function('$out', '$host', '$fs', r.js);

@@ -81,7 +81,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/stress.js fails_fuzz 40 7` (any tester's name, count and seed) | `chunkedLoop`, `outline` or `mayBeLong` in `wasm.js`: runs that tester with loops changing copies every few rounds (`ANY=1`: inner ones too, between any two rounds). `NATIVE=0` saves time |
 | `tests/live.js` | `live.js`, or how WebAssembly lays out memory (`node --expose-gc tests/live.js` also checks that memory is let go) |
 | `tests/shrink.js` | `shrink.js`, `live.js`, or the runtimes in `jsgen.js` and `wasm.js` (four at once: `0 4`, `1 4`, `2 4`, `3 4`) |
-| `tests/sort.js` | `sort` in WebAssembly or natively (`NATIVE=0` leaves native out) |
+| `tests/sort.js` | `sort` in WebAssembly (with and without vectors) or natively (`NATIVE=0` leaves native out) |
 | `tests/page.js` | `page.js` or `page.sp` (needs Playwright) |
 | `tests/preview.js` | the playground's page preview, or `previewSide` in `page.js` (build the playground first; needs Playwright; give it a folder for pictures) |
 | `tests/lsp.js` | `editor.js`, `lsp.js`, or the syntax (new syntax needs a case in `index` in `editor.js`) |

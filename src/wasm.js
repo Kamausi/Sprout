@@ -80,7 +80,7 @@
   const LOG_NEED = 36, BLOCK = 3;
   // G_NEW: where the heap ended when the innermost failure context that writes memory began (0 outside one).
   // A call only ever adds memory, so whatever lies past it is new: undoing needn't put it back.
-  const G_HEAP = 0, G_D = 1, G_LOG = 2, G_FAIL = 3, G_NEW = 4, G_KEEP = 5, FIXED_GLOBALS = 6, SORT_HERE = 50000;   // then one for each loop that looks for a place in a list
+  const G_HEAP = 0, G_D = 1, G_LOG = 2, G_FAIL = 3, G_NEW = 4, G_KEEP = 5, FIXED_GLOBALS = 6;   // then one for each loop that looks for a place in a list
 
   // A call in emitted code, before functions have their final numbers: `pack` leaves out those nobody calls.
   const callTo = (fi) => -1 - fi;
@@ -303,17 +303,18 @@
     const n = list.length, base = IMPORTS.length;
     const index = new Map(list.map((f, i) => [f, base + i]));
     const H = {}; // helper functions, after the shims
-    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'hold', 'top', 'guard', 'sortrange', 'sortcount', 'sortdeal', 'sortshare', 'sortints', ...Object.keys(V.wasmText.TYPES)];
+    const HELPERS = ['alloc', 'grow', 'newarr', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'hold', 'top', 'guard', 'sortfit', 'sortback', 'sortrange', 'sorted', 'sortcount', 'sortdeal', 'sortnext', 'sortless', 'sortout', 'sortstarts', 'sortshare', 'sortints', ...Object.keys(V.wasmText.TYPES)];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
     const texts = new Map(); let textEnd = HEAP0;   // the text in the program -> where it lies
     const textAt = (s) => { if (!texts.has(s)) { texts.set(s, { at: textEnd, bytes: V.wasmText.constant(s) }); textEnd += texts.get(s).bytes.length; } return texts.get(s).at; };
-    const env = { TOf, anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
+    const env = { TOf, simd: opts.simd !== false && hasSimd(), anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
     const helperTypes = {
       alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], log64: [[I32], []], log32: [[I32], []],
       unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], hold: [[I32, I32], [I32]], top: [[], [I32]], guard: [[], []],
       ...V.wasmText.TYPES,
-      sortrange: [[I32, I32, I32], []], sortcount: [[I32, I32, I32, I32, I32], []], sortdeal: [[I32, I32, I32, I32, I32], []], sortshare: [[I32, I32, I32, I32, I32, I64], []], sortints: [[I32, I32], [I32]],
+      sortfit: [[I32, I32, I32, I64, I32], [I32]], sortback: [[I32, I32, I64], []], sortrange: [[I32, I32, I32], []], sorted: [[I32, I32], [I32]], sortcount: [[I32, I32, I32, I32, I32, I32], []], sortdeal: [[I32, I32, I32, I32, I32], []],
+      sortnext: [[I32, I32, I32, I32, I32, I32, I32], []], sortless: [[I32, I32, I32, I32], []], sortout: [[I32, I32, I32, I32, I32, I64], []], sortstarts: [[I32, I32, I32, I32], []], sortshare: [[I32, I32, I32, I32, I32, I64, I32], []], sortints: [[I32, I32], [I32]],
     };
     const fbodies = [...list.map(f => body(f, env, { noChunk: !!opts.noChunk, noSimd: opts.simd === false })), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
     const sigs = [
@@ -1343,7 +1344,7 @@
           if (quick) end();
           return;
         }
-        if (n === 'sort') {   // long lists of ints here, if they fit in 4 bytes (sortints); the rest in JavaScript, on this memory
+        if (n === 'sort') {   // ints here, if they lie close enough together (sortints); the rest in JavaScript, on this memory
           const at = args[0].ty, stride = arrStride(at), a = newLocal(I32), i = newLocal(I32), end_ = newLocal(I32);
           expr(args[0]); set(a);
           get(a); op(0x28, 2, 8); tee(i); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null);   // a failure puts the old order back
@@ -1354,8 +1355,7 @@
           end(); end(); end();
           const elsewhere = () => { get(a); op(0x28, 2, 8); get(a); op(0x28, 2, 0); if (at.of.k === 'str') { call(IMP.x_sort); return; } op(0x41, { int: 0, float: 1, bool: 2 }[at.of.k]); call(IMP.sort); };
           if (at.of.k !== 'int') { elsewhere(); return; }
-          get(a); op(0x28, 2, 0, 0x41, ...sleb(SORT_HERE), 0x4f, 0x04, I32); labels.push(null); get(a); op(0x28, 2, 8); get(a); op(0x28, 2, 0); call(H.sortints); op(0x05, 0x41, 0); end();
-          op(0x45, 0x04, EMPTY); labels.push(null); elsewhere(); end(); return;
+          get(a); op(0x28, 2, 8); get(a); op(0x28, 2, 0); call(H.sortints); op(0x45, 0x04, EMPTY); labels.push(null); elsewhere(); end(); return;
         }
         if (n === 'pop') {
           const at = args[0].ty, stride = arrStride(at);
@@ -2592,53 +2592,96 @@
         [[LOG_AT, LOG0], [LOG_TO, LOG_END], [LOG_MARK, 0], [HELD_LEN, 0]].forEach(([a, v]) => { i32(0); i32(v); op(0x36, 2, a); });
         break;
       }
-      // Long lists of ints that lie within 2^32 of each other: 4 bytes each are enough, counted from the smallest.
-      // Share them out by their top 8 bits first; then each share fits the processor's cache, and two rounds of
-      // 12 bits sort it. The long loops are functions called for a stretch at a time, because V8 runs a function
-      // slowly until its next call after it noticed that it's busy.
+      // Sorting ints that lie within 2^32 of each other. 4 bytes each are enough then, so they're squeezed into the front half
+      // of the list itself, and its other half is the room to sort them in. A long list is first shared out by its highest
+      // bits, so that each share fits the processor's cache. A share is sorted by 8 to 12 bits at a time, the lowest first,
+      // and the last round writes whole ints back to the front. The long loops are functions called for a stretch at a time,
+      // because V8 runs a function slowly until its next call after it noticed that it's busy.
+      case 'sortfit':     // (from, to, out, base, range) -> where it stopped: ints less `base` to 4 bytes while they fit, and the smallest and largest of them at `range` (four of each)
+        if (env.simd) {   // four at a time. The last ones start early enough to end at `to`; what's taken twice is still there
+          locals = [V128, V128, V128, V128, V128, I32]; const lower = [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27], less = () => { get(5); op(0xfd, 0xd1, 0x01); };
+          get(3); op(0xfd, 0x12); set(5); get(4); op(0xfd, 0, 3, 0); set(6); get(4); op(0xfd, 0, 3, 16); set(7);
+          op(0x02, EMPTY, 0x03, EMPTY);
+          get(0); i32(32); op(0x6a); get(1); op(0x6b); tee(10); i32(0); op(0x4a, 0x04, EMPTY); get(0); get(10); op(0x6b); set(0); get(2); get(10); i32(1); op(0x76, 0x6b); set(2); op(0x0b);
+          get(0); op(0xfd, 0, 3, 0); less(); tee(8); get(0); op(0xfd, 0, 3, 16); less(); tee(9);
+          op(0xfd, 0x50, 0xfd, 12, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0xfd, 0x4e, 0xfd, 0x53, 0x0d, 1);
+          get(2); get(8); get(9); op(0xfd, 13, ...lower); tee(8); op(0xfd, 11, 2, 0);
+          get(6); get(8); op(0xfd, 0xb7, 0x01); set(6); get(7); get(8); op(0xfd, 0xb9, 0x01); set(7);
+          get(2); i32(16); op(0x6a); set(2); get(0); i32(32); op(0x6a); tee(0); get(1); op(0x49, 0x0d, 0, 0x0b, 0x0b);
+          get(4); get(6); op(0xfd, 11, 3, 0); get(4); get(7); op(0xfd, 11, 3, 16); get(0); break;
+        }
+        locals = [I32, I32, I64]; get(4); op(0x28, 2, 0); set(5); get(4); op(0x28, 2, 16); set(6);
+        each(0, 1, 8, () => { get(0); op(0x29, 3, 0); get(3); op(0x7d); tee(7); op(0x42, 32, 0x88, 0x50, 0x45, 0x0d, 1); get(2); get(7); op(0x3e, 2, 0); get(2); i32(4); op(0x6a); set(2);
+          get(7); op(0xa7); get(5); get(7); op(0xa7); get(5); op(0x49, 0x1b); set(5); get(7); op(0xa7); get(6); get(7); op(0xa7); get(6); op(0x4b, 0x1b); set(6); });
+        get(4); get(5); op(0x36, 2, 0); get(4); get(6); op(0x36, 2, 16); get(0); break;
+      case 'sortback':    // (list, how many, base): makes ints of the first ones again
+        op(0x02, EMPTY, 0x03, EMPTY); get(1); op(0x45, 0x0d, 1); get(1); i32(1); op(0x6b); set(1);
+        get(0); get(1); i32(3); op(0x74, 0x6a); get(0); get(1); i32(2); op(0x74, 0x6a, 0x35, 2, 0); get(2); op(0x7c, 0x37, 3, 0); op(0x0c, 0, 0x0b, 0x0b); break;
       case 'sortrange':   // (from, to, where): the smallest and largest so far, at `where` and 8 further
         locals = [I64, I64, I64]; get(2); op(0x29, 3, 0); set(3); get(2); op(0x29, 3, 8); set(4);
         each(0, 1, 8, () => { get(0); op(0x29, 3, 0); set(5); get(5); get(3); get(5); get(3); op(0x53, 0x1b); set(3); get(5); get(4); get(5); get(4); op(0x55, 0x1b); set(4); });
         get(2); get(3); op(0x37, 3, 0); get(2); get(4); op(0x37, 3, 8); break;
-      case 'sortcount':   // (from, to, counts, smallest, shift)
-        locals = [I32]; each(0, 1, 8, () => { get(2); get(0); op(0x28, 2, 0); get(3); op(0x6b); get(4); op(0x76); i32(2); op(0x74, 0x6a); tee(5); get(5); op(0x28, 2, 0); i32(1); op(0x6a, 0x36, 2, 0); }); break;
-      case 'sortdeal':    // (from, to, where each share goes on, smallest, shift)
-        locals = [I32, I32, I32];
-        each(0, 1, 8, () => { get(2); get(0); op(0x28, 2, 0); get(3); op(0x6b); tee(6); get(4); op(0x76); i32(2); op(0x74, 0x6a); tee(5); op(0x28, 2, 0); tee(7); get(6); op(0x36, 2, 0); get(5); get(7); i32(4); op(0x6a, 0x36, 2, 0); }); break;
-      case 'sortshare': { // (from, to, room for as many, counts, out, smallest)
-        const TOP = uleb(16384), at = (top) => { get(3); get(7); if (top) { i32(10); op(0x76); i32(16380); op(0x71); } else { i32(4095); op(0x71); i32(2); op(0x74); } op(0x6a); };
-        locals = [I32, I32, I32, I32, I32, I32];   // 6: here, 7: number, 8 and 9: places, 10: count, 11: end
-        const from = (l) => { get(l); set(6); }, num = () => { get(6); op(0x28, 2, 0); set(7); };
-        get(3); i32(0); i32(32768); op(0xfc, 11, 0);
-        from(0); each(6, 1, 4, () => { num(); at(false); tee(8); get(8); op(0x28, 2, 0); i32(1); op(0x6a, 0x36, 2, 0); at(true); tee(8); get(8); op(0x28, 2, ...TOP); i32(1); op(0x6a, 0x36, 2, ...TOP); });
-        get(2); set(8); get(4); set(9); get(3); i32(16384); op(0x6a); set(11);
-        from(3); each(6, 11, 4, () => { get(6); op(0x28, 2, 0); set(10); get(6); get(8); op(0x36, 2, 0); get(8); get(10); i32(2); op(0x74, 0x6a); set(8);
-          get(6); op(0x28, 2, ...TOP); set(10); get(6); get(9); op(0x36, 2, ...TOP); get(9); get(10); i32(3); op(0x74, 0x6a); set(9); });
-        from(0); each(6, 1, 4, () => { num(); at(false); tee(8); op(0x28, 2, 0); tee(9); get(7); op(0x36, 2, 0); get(8); get(9); i32(4); op(0x6a, 0x36, 2, 0); });
-        get(2); get(1); get(0); op(0x6b, 0x6a); set(11);
-        from(2); each(6, 11, 4, () => { num(); at(true); tee(8); op(0x28, 2, ...TOP); tee(9); get(5); get(7); op(0xad, 0x7c, 0x37, 3, 0); get(8); get(9); i32(8); op(0x6a, 0x36, 2, ...TOP); });
-        break;
+      case 'sorted':      // (from, to) -> 1 if none of these is larger than the one after it
+        each(0, 1, 8, () => { get(0); op(0x29, 3, 0); get(0); op(0x29, 3, 8, 0x55, 0x04, EMPTY); i32(0); op(0x0f, 0x0b); }); i32(1); break;
+      case 'sortcount':   // (from, to, counts, less, shift, mask): how many there are of each digit
+        locals = [I32]; each(0, 1, 4, () => { get(2); get(0); op(0x28, 2, 0); get(3); op(0x6b); get(4); op(0x76); get(5); op(0x71); i32(2); op(0x74, 0x6a); tee(6); get(6); op(0x28, 2, 0); i32(1); op(0x6a, 0x36, 2, 0); }); break;
+      case 'sortstarts':  // (counts, their end, place, shift): from how many there are to where each digit's first one goes
+        locals = [I32]; each(0, 1, 4, () => { get(0); op(0x28, 2, 0); set(4); get(0); get(2); op(0x36, 2, 0); get(2); get(4); get(3); op(0x74, 0x6a); set(2); }); break;
+      case 'sortdeal':    // (from, to, places, less, shift): each to its share
+        locals = [I32, I32, I32]; each(0, 1, 4, () => { get(2); get(0); op(0x28, 2, 0); get(3); op(0x6b); tee(5); get(4); op(0x76); i32(2); op(0x74, 0x6a); tee(6); op(0x28, 2, 0); tee(7); get(5); op(0x36, 2, 0); get(6); get(7); i32(4); op(0x6a, 0x36, 2, 0); }); break;
+      case 'sortless':    // (from, to, out, less)
+        each(0, 1, 4, () => { get(2); get(0); op(0x28, 2, 0); get(3); op(0x6b, 0x36, 2, 0); get(2); i32(4); op(0x6a); set(2); }); break;
+      case 'sortnext':    // (from, to, places, shift, mask, counts, next shift): each to its place by one digit, counting the next digit
+        locals = [I32, I32, I32]; each(0, 1, 4, () => { get(2); get(0); op(0x28, 2, 0); tee(7); get(3); op(0x76); get(4); op(0x71); i32(2); op(0x74, 0x6a); tee(8); op(0x28, 2, 0); tee(9); get(7); op(0x36, 2, 0); get(8); get(9); i32(4); op(0x6a, 0x36, 2, 0);
+          get(5); get(7); get(6); op(0x76); get(4); op(0x71); i32(2); op(0x74, 0x6a); tee(8); get(8); op(0x28, 2, 0); i32(1); op(0x6a, 0x36, 2, 0); }); break;
+      case 'sortout':     // (from, to, places, shift, mask, base): each to its place by the last digit, as a whole int
+        locals = [I32, I32, I32]; each(0, 1, 4, () => { get(2); get(0); op(0x28, 2, 0); tee(6); get(3); op(0x76); get(4); op(0x71); i32(2); op(0x74, 0x6a); tee(7); op(0x28, 2, 0); tee(8); get(6); op(0xad); get(5); op(0x7c, 0x37, 3, 0); get(7); get(8); i32(8); op(0x6a, 0x36, 2, 0); }); break;
+      case 'sortshare': { // (from, how many, room for as many, counts, out, base, bits)
+        locals = [I32, I32, I32, I32, I32];   // 7: bits in a digit, 8: mask, 9: shift, 10: rounds to go, 11: the next digit's counts
+        const size = () => { i32(4); get(7); op(0x74); }, all = () => { get(0); get(0); get(1); i32(2); op(0x74, 0x6a); }, swap = (a, b) => { get(a); get(b); set(a); set(b); }, up = () => { get(6); op(0x6a); i32(1); op(0x6b); };
+        const starts = (to, shift) => { get(3); get(3); size(); op(0x6a); get(to); i32(shift); call(H.sortstarts); };
+        get(6); get(6); op(0x45, 0x72); set(6);                                                   // at least one bit
+        i32(8); i32(12); get(1); i32(3000); op(0x49, 0x1b); tee(7); up(); get(7); op(0x6e); tee(10);   // fewer at a time for a short one: adding up the counts takes time too
+        up(); get(10); op(0x6e); set(7); i32(1); get(7); op(0x74); i32(1); op(0x6b); set(8);
+        get(10); i32(1); op(0x71, 0x04, EMPTY); get(2); get(0); get(1); i32(2); op(0x74, 0xfc, 10, 0, 0); swap(0, 2); op(0x0b);   // the last round starts from `room`, because `out` can lie over `from`
+        get(3); size(); op(0x6a); set(11); get(3); i32(0); size(); op(0xfc, 11, 0); all(); get(3); i32(0); i32(0); get(8); call(H.sortcount);
+        op(0x02, EMPTY, 0x03, EMPTY); get(10); i32(1); op(0x6b); tee(10); op(0x45, 0x0d, 1);
+        starts(2, 2); get(11); i32(0); size(); op(0xfc, 11, 0); all(); get(3); get(9); get(8); get(11); get(9); get(7); op(0x6a); tee(9); call(H.sortnext); swap(0, 2); swap(3, 11); op(0x0c, 0, 0x0b, 0x0b);
+        starts(4, 3); all(); get(3); get(9); get(8); get(5); call(H.sortout); break;
       }
       case 'sortints': {  // (data, count) -> 1 if it sorted them, 0 if they lie too far apart
-        locals = [I32, I32, I32, I32, I32, I32, I32, I32, I32, I64];   // 2: end, 3: here, 4: stop, 5: room, 6: shift, 7: old heap, 8: numbers, 9: most in a share, 10: out, 11: smallest
-        const lo = () => { get(11); op(0xa7); }, stretch = (more) => { get(0); set(3); each(3, 2, 0, () => { get(3); i32(131072); op(0x6a); tee(4); get(2); get(4); get(2); op(0x49, 0x1b); set(4); get(3); get(4); more(); get(4); set(3); }); };
-        const COUNTS = 16, GOES = COUNTS + 1024, DIGITS = GOES + 1024, NUMBERS = DIGITS + 32768, plus = (n) => { get(5); i32(n); op(0x6a); };
-        get(0); get(1); i32(3); op(0x74, 0x6a); set(2); gget(G_HEAP); set(7);
-        get(1); i32(2); op(0x74); i32(NUMBERS); op(0x6a); call(H.alloc); set(5);
-        get(5); get(0); op(0x29, 3, 0, 0x37, 3, 0); get(5); get(0); op(0x29, 3, 0, 0x37, 3, 8);
-        stretch(() => { get(5); call(H.sortrange); });
-        get(5); op(0x29, 3, 0); set(11); get(5); op(0x29, 3, 8); get(11); op(0x7d); op(0x42, ...sleb64(2 ** 32), 0x5a, 0x04, EMPTY); get(7); gset(G_HEAP); i32(0); op(0x0f, 0x0b);
-        i32(24); get(5); op(0x29, 3, 8); get(11); op(0x7d, 0xa7, 0x67, 0x6b); tee(6); i32(0); get(6); i32(0); op(0x4a, 0x1b); set(6);   // so that shifting leaves 8 bits
-        plus(COUNTS); i32(0); i32(1024); op(0xfc, 11, 0);
-        stretch(() => { plus(COUNTS); lo(); get(6); call(H.sortcount); });
-        plus(NUMBERS); set(8); i32(0); set(9); plus(COUNTS); set(3); plus(GOES); set(4);
-        each(3, 4, 4, () => { get(3); get(8); op(0x36, 2, ...uleb(1024)); get(3); op(0x28, 2, 0); tee(10); get(9); get(10); get(9); op(0x4b, 0x1b); set(9); get(8); get(10); i32(2); op(0x74, 0x6a); set(8); });
-        get(9); i32(2); op(0x74); call(H.alloc); set(9);
-        stretch(() => { plus(GOES); lo(); get(6); call(H.sortdeal); });
-        plus(NUMBERS); set(8); get(0); set(10); plus(GOES); set(3); plus(DIGITS); set(4);   // each share now ends where it would go on
-        each(3, 4, 4, () => { get(3); op(0x28, 2, 0); get(8); op(0x47, 0x04, EMPTY); get(8); get(3); op(0x28, 2, 0); get(9); plus(DIGITS); get(10); get(11); call(H.sortshare);
-          get(10); get(3); op(0x28, 2, 0); get(8); op(0x6b); i32(1); op(0x74, 0x6a); set(10); get(3); op(0x28, 2, 0); set(8); op(0x0b); });
-        get(7); gset(G_HEAP); i32(1); break;
+        locals = [I32, I32, I32, I32, I32, I32, I32, I32, I32, I32, I32, I64, I64, I32];   // 2: end, 3: here, 4: stop, 5: tables, 6: old heap, 7: bits, 8: how many of them share the list out, 9: next share, 10: the largest one, and then room for it, 11: smallest, 12: largest, and then out, 13: base, 14: number, 15: count
+        const COUNTS = 32, PLACES = COUNTS + 32768, HOWMANY = PLACES + 4096, plus = (n) => { get(5); i32(n); op(0x6a); }, after = (p, n, shift) => { get(p); get(n); i32(shift); op(0x74, 0x6a); };
+        const stretch = (more) => { get(0); set(3); each(3, 2, 0, () => { get(3); i32(131072); op(0x6a); get(2); get(2); get(3); op(0x6b); i32(131072); op(0x4b, 0x1b); set(4); get(3); get(4); more(); get(4); set(3); }); };
+        const shares = (at) => { plus(at); tee(3); i32(4); get(8); op(0x74, 0x6a); set(4); }, answer = (x) => { i32(x); op(0x0f, 0x0b); };
+        after(0, 1, 3); set(2);
+        get(1); i32(48); op(0x49, 0x04, EMPTY);        // a few: each to its place among the ones before it
+        get(0); i32(8); op(0x6a); set(3); each(3, 2, 8, () => { get(3); op(0x29, 3, 0); set(14); get(3); i32(8); op(0x6b); set(4);
+          op(0x02, EMPTY, 0x03, EMPTY); get(4); get(0); op(0x49, 0x0d, 1); get(4); op(0x29, 3, 0); tee(13); get(14); op(0x57, 0x0d, 1); get(4); get(13); op(0x37, 3, 8); get(4); i32(8); op(0x6b); set(4); op(0x0c, 0, 0x0b, 0x0b);
+          get(4); get(14); op(0x37, 3, 8); });
+        answer(1);
+        get(2); i32(8); op(0x6b); set(2); stretch(() => { call(H.sorted); op(0x45, 0x0d, 1); }); get(3); get(2); op(0x4f, 0x04, EMPTY); answer(1);   // in order already
+        after(0, 1, 3); set(2); gget(G_HEAP); set(6); i32(HOWMANY + 4096); call(H.alloc); set(5); op(0x42, ...sleb64(-(2 ** 31))); set(13);
+        op(0x02, EMPTY, 0x03, EMPTY);
+        get(5); i32(255); i32(16); op(0xfc, 11, 0); plus(16); i32(0); i32(16); op(0xfc, 11, 0);
+        stretch(() => { get(0); get(3); get(0); op(0x6b); i32(1); op(0x76, 0x6a); get(13); get(5); call(H.sortfit); tee(7); get(4); op(0x47, 0x0d, 1); });
+        get(3); get(2); op(0x4f, 0x0d, 1);             // all of them fit
+        get(0); get(7); get(0); op(0x6b); i32(3); op(0x76); get(13); call(H.sortback);          // one doesn't: how far apart are they?
+        get(5); get(0); op(0x29, 3, 0, 0x37, 3, 0); get(5); get(0); op(0x29, 3, 0, 0x37, 3, 8); stretch(() => { get(5); call(H.sortrange); });
+        get(5); op(0x29, 3, 8); get(5); op(0x29, 3, 0); tee(13); op(0x7d, 0x42, 32, 0x88, 0x50, 0x0d, 0); get(6); gset(G_HEAP); i32(0); op(0x0f, 0x0b, 0x0b);
+        i32(-1); set(11); get(5); set(3); plus(16); set(4);
+        each(3, 4, 4, () => { get(3); op(0x28, 2, 0); tee(7); get(11); get(7); get(11); op(0x49, 0x1b); set(11); get(3); op(0x28, 2, 16); tee(7); get(12); get(7); get(12); op(0x4b, 0x1b); set(12); });
+        i32(32); get(12); get(11); op(0x6b); i32(1); op(0x72, 0x67, 0x6b); set(7); get(13); get(11); op(0xad, 0x7c); set(13);
+        after(0, 1, 2); tee(2); set(9); get(1); i32(131072); op(0x4f, 0x04, EMPTY);             // many: shares of 4096 to 8191 on average, but at most 1024 of them, and with at most 24 bits to go
+        const pick = (less) => { set(15); get(8); get(15); get(8); get(15); op(less, 0x1b); set(8); };
+        i32(19); get(1); op(0x67, 0x6b); set(8); i32(10); pick(0x48); get(7); i32(24); op(0x6b); pick(0x4a); get(7); pick(0x48); get(7); get(8); op(0x6b); set(7);
+        plus(HOWMANY); i32(0); i32(4); get(8); op(0x74, 0xfc, 11, 0); stretch(() => { plus(HOWMANY); get(11); get(7); i32(-1); call(H.sortcount); });
+        get(9); set(12); shares(PLACES); each(3, 4, 4, () => { get(3); get(12); op(0x36, 2, 0); get(3); op(0x28, 2, ...uleb(4096)); tee(15); get(10); get(15); get(10); op(0x4b, 0x1b); set(10); after(12, 15, 2); set(12); });
+        stretch(() => { plus(PLACES); get(11); get(7); call(H.sortdeal); });
+        op(0x05); plus(HOWMANY); get(1); tee(10); op(0x36, 2, 0); get(0); get(9); get(9); get(11); call(H.sortless); op(0x0b);
+        get(10); i32(2); op(0x74); call(H.alloc); set(10); get(0); set(12); shares(HOWMANY);
+        each(3, 4, 4, () => { get(3); op(0x28, 2, 0); tee(15); op(0x04, EMPTY); get(9); get(15); get(10); plus(COUNTS); get(12); get(13); get(7); call(H.sortshare); after(9, 15, 2); set(9); after(12, 15, 3); set(12); op(0x0b); });
+        get(6); gset(G_HEAP); i32(1); break;
       }
       case 'top': gget(G_HEAP); break;            // where the heap ends now
       case 'guard': i32(1); gset(G_D); gget(G_HEAP); gset(G_NEW); break;     // after `enter`: record writes, so JavaScript can undo a call that fails

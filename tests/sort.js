@@ -1,9 +1,9 @@
-// Sorting long lists of numbers: WebAssembly (which counts digits from 3000 numbers up) against
-// JavaScript's comparing sort, on numbers chosen to be awkward.
+// Sorting lists of numbers: WebAssembly (which sorts ints by their digits, if they lie close enough together),
+// with and without vectors, against JavaScript's comparing sort, on numbers and lengths chosen to be awkward.
 // Then native code, which picks between several ways to sort (needs clang; NATIVE=0 leaves it out).
 //   node tests/sort.js [count] [seed]
 'use strict';
-const S = require('../src/load.js'); let seed = Number(process.argv[3] || 1), wrong = 0, big = 0; const count = Number(process.argv[2] || 120);
+const S = require('../src/load.js'); let seed = Number(process.argv[3] || 1), wrong = 0, big = 0; const count = Number(process.argv[2] || 400);
 const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; }, pick = (a) => a[rnd(a.length)];
 const wide = () => rnd(2 ** 31 - 1) * 2 ** 21 + rnd(2 ** 21);
 let base = 0, room = 1;   // numbers close enough together to sort as 4 bytes each, or just not
@@ -59,16 +59,23 @@ async function native() {
   if (k >= 0 || a.length < 200) console.log(`WRONG natively: ${a[k]}\n            but: ${b[k]}`); console.log(`sort, native: ${a.length - 1} lists, ${k >= 0 ? 'wrong' : '0 wrong'}`); return k >= 0 || a.length < 200 ? 1 : 0;
 }
 (async () => {
-  const m = await S.load(SRC, { wasm: 'always' }), a = m.fns, b = (await S.load(SRC, { wasm: false })).fns;
+  const m = await S.load(SRC, { wasm: 'always' }), m2 = await S.load(SRC, { wasm: 'always', simd: false }), a = m.fns, plain = m2.fns, b = (await S.load(SRC, { wasm: false })).fns;
   const say = (w, x) => { if (!wrong++) console.log('WRONG', w, x); };
+  // the lengths at which something changes: how many are put in place one by one, bits in a digit, stretches of 16384, shares
+  const LENGTHS = [0, 1, 2, 3, 5, 17, 46, 47, 48, 49, 50, 51, 52, 64, 100, 300, 700, 1500, 2999, 3000, 3001, 5000, 9000], LONG = [16383, 16384, 16385, 16387, 20000, 32769, 49999, 131071, 131072, 131073, 131075, 140001, 270000];
   for (let i = 0; i < count; i++) {
-    base = wide() * pick([1, -1, 0]) - pick([0, 5, 2 ** 31, 2 ** 32]); room = pick([1, 200, 2 ** 24 - 1, 2 ** 24, 2 ** 31, 2 ** 32 - 1, 2 ** 32]); base = Math.max(-(2 ** 53) + 1, Math.min(2 ** 53 - 1 - room, base));
-    const fl = i % 2, make = pick(fl ? FLOATS : INTS), other = pick(fl ? FLOATS : INTS), n = pick([2999, 3000, 3001, 5000, 9000, 40, 700, 20000, ...(fl ? [] : [49999, 50000, 90000])]), mix = rnd(3) === 0;
-    let xs = Array.from({ length: n }, () => (mix && rnd(50) === 0 ? other() : make())); if (rnd(6) === 0) xs.sort((x, y) => x - y); if (rnd(8) === 0) xs.reverse(); if (n >= 3000) big++;
+    base = wide() * pick([1, -1, 0]) - pick([0, 5, 2 ** 31, 2 ** 32]); room = pick([1, 2, 200, 2 ** 11, 2 ** 12 + 1, 2 ** 24 - 1, 2 ** 24, 2 ** 25, 2 ** 31, 2 ** 32 - 1, 2 ** 32]); base = Math.max(-(2 ** 53) + 1, Math.min(2 ** 53 - 1 - room, base));
+    const fl = i % 3 === 2, make = pick(fl ? FLOATS : INTS), other = pick(fl ? FLOATS : INTS), n = fl ? pick([2999, 3000, 3001, 5000, 9000, 40, 700, 20000]) : pick(rnd(5) ? LENGTHS : LONG), mix = rnd(3) === 0;
+    let xs = Array.from({ length: n }, () => (mix && rnd(50) === 0 ? other() : make())); const order = rnd(12);
+    if (order < 3) xs.sort((x, y) => x - y); if (order === 1) xs.reverse(); if (order === 2 && n > 1) { const k = pick([0, n - 2, 16382, 16383, 16384, rnd(n)]) % (n - 1); [xs[k], xs[k + 1]] = [xs[k + 1], xs[k]]; }     // in order, backwards, all but two in order
+    if (!fl && n && rnd(4) === 0) { if (rnd(2)) xs = xs.map(() => rnd(1000)); xs[pick([0, n - 1, rnd(n), rnd(n)])] = pick([2 ** 31 - 1, 2 ** 31, -(2 ** 31), -(2 ** 31) - 1, 2 ** 32 - 1, 2 ** 32, 2 ** 32 + 999, -(2 ** 32), 2 ** 40]); }      // one that doesn't fit in 4 bytes, found early or late
+    if (n >= 3000) big++;
     const want = xs.map((v, k) => [v, k]).sort((p, q) => (p[0] !== p[0] ? (q[0] !== q[0] ? p[1] - q[1] : 1) : q[0] !== q[0] ? -1 : p[0] - q[0] || (p[0] < q[0] ? -1 : p[0] > q[0] ? 1 : p[1] - q[1]))).map((p) => p[0]);
-    for (const [who, r] of [['WebAssembly', a], ['JavaScript', b]]) { const ys = xs.slice(); r[fl ? 'floats' : 'ints'](ys); const k = ys.findIndex((v, j) => !Object.is(v, want[j])); if (k >= 0 || ys.length !== n) say(who, [i, n, k, ys[k], want[k]]); }
+    for (const [who, r] of [['WebAssembly', a], ['WebAssembly without vectors', plain], ['JavaScript', b]]) { const ys = xs.slice(); r[fl ? 'floats' : 'ints'](ys); const k = ys.findIndex((v, j) => !Object.is(v, want[j])); if (k >= 0 || ys.length !== n) say(who, [i, n, k, ys[k], want[k]]); }
     if (!fl) { const ys = xs.slice(); if (a.part(ys) !== 5 || ys.some((v, j) => v !== xs[j])) say('undone after a failure', [i, n]); }
   }
   for (const n of [70, 7000]) { const ys = Array.from({ length: n }, () => rnd(1000) / 4 - 9); a.nans(ys, Infinity); const k = ys.findIndex((v) => v !== v); if (k !== n - n / 7 || ys.slice(k).some((v) => v === v)) say('NaN goes last', [n, k]); }
+  { const n = 2 ** 23 + 5, ys = Array.from({ length: n }, () => Math.floor(Math.random() * 2 ** 32) - 2 ** 31), before = ys.reduce((s, v) => s + v, 0); a.ints(ys); if (ys.some((v, i) => i && ys[i - 1] > v) || ys.reduce((s, v) => s + v, 0) !== before) say('over 8 million numbers', n); }
+  for (const [who, r] of [['with', m], ['without', m2]]) if (r.ast.wasm.error || r.ast.wasm.skipped.length || r.wasmStats.calls < count || r.wasmStats.bails) say(`WebAssembly ${who} vectors didn't do the sorting`, [r.ast.wasm.error, r.wasmStats]);
   console.log(`sort: ${count} lists, ${big} of them long, ${wrong} wrong`); const n = process.env.NATIVE === '0' ? 0 : await native(); process.exit(wrong || n ? 1 : 0);
 })();
