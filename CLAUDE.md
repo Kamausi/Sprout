@@ -49,7 +49,7 @@ A new `src/*.js` module must be added in **both** `src/load.js` and `playground/
 ## Rules that keep it correct
 
 - **Order is left to right**: an assignment works out its target and index, then the value, then checks bounds and stores. The value's code may resize or replace the target, so never keep an element's address across it.
-- **A struct is a value, `&place` is a place.** `f(p, g(&p))`, `print(p, g(&p))` and `p == g(&p)` get `p` as it was when its turn came, whatever `g` does to it. `f(&xs[i], g(xs))` works out `xs` and `i` in their turn, but looks the struct up only when all the other arguments are known, as an assignment looks up what it writes to. During the call the reference stays with that struct, even if another is put in its place. The fields of a struct literal are worked out in the order they're written.
+- **A struct is a value, `&place` is a place.** Storing a struct copies it; so do `slice`, `concat` and `values` with the structs in a list or map. Structs and enum values are equal if what's in them is (with a NaN in it, one isn't even equal to itself); a list or map is always equal to itself. `f(p, g(&p))`, `print(p, g(&p))` and `p == g(&p)` get `p` as it was when its turn came, whatever `g` does to it. `f(&xs[i], g(xs))` works out `xs` and `i` in their turn, but looks the struct up only when all the other arguments are known, as an assignment looks up what it writes to. During the call the reference stays with that struct, even if another is put in its place. The fields of a struct literal are worked out in the order they're written.
 - **Failure undoes.** Inside `try`, `or` or a `<fails>` call, every write to a global, array, map or struct must go through the undo log.
 - **Native memory is reference counted.** Expression results are borrowed unless marked `own`. Anything read before a sibling expression that could free it must be held (`markHolds`).
 - **Ints never wrap silently.** Overflow stops the program with a line number; `wrap_add` and friends wrap on purpose.
@@ -82,6 +82,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/split_fuzz.js` | `planSplit` in `lanes.js`, `splitAhead` or `splitter` in either backend, or how a whole list is remembered for undoing (`sprout_arr_whole`, `hold`). `NATIVE=0` and `VALGRIND=1` as above |
 | `tests/bits_fuzz.js` | `planPacked`, `planFill` or `planOver` in `lanes.js`, or anything about a `packed` list in either backend (`skipBits`, `fillAhead`, `filler`, `sprout_bits_fill`). `NATIVE=0` and `VALGRIND=1` as above |
 | `tests/places_fuzz.js` | `places.js`, `undo.js`, or `choose`, `within` and `risks` in `fastloops.js`. It checks every claim as the program runs as JavaScript, also about another tester's programs (`places_fuzz.js fails_fuzz 40 7`) or a file. `NATIVE=0` and `VALGRIND=1` as above; keep the count below 60 |
+| `tests/structs_fuzz.js` | anything about structs: how they're copied, kept, handed over or compared, `flat.js`, or lists, enums and maps with structs in them. `NATIVE=0`, `VALGRIND=1` and `SPROUT=folder` as above |
 | `tests/fastloops_fuzz.js` | `fastloops.js`, or loops over arrays in either backend (`NATIVE=0` runs only WebAssembly, and is quick) |
 | `tests/contracts_fuzz.js` | contracts, `old(...)`, or how `return`, `break` and `continue` leave a `try` |
 | `tests/nested_fuzz.js` | how arrays go in and out of WebAssembly, arrays inside structs, enums or arrays, `sort` there |
@@ -105,6 +106,7 @@ What has worked, and what has gone wrong without it:
 
 - **Break it on purpose.** After adding an optimization, disable each of its safety conditions in turn and confirm a test fails. Twice the tests were blind.
 - **Stress fallbacks** by shrinking their thresholds temporarily (for lanes: the credit of 192 and 64). That found a wrong-answer bug after normal testing passed. Do this *before* pushing. For loops that move to their outlined copy in WebAssembly, `tests/stress.js` does it.
+- **Make what a tester finds smaller** with `node tools/reduce.js file.sp` (`memory` for what valgrind finds, `web` for WebAssembly): a page of random code becomes a few lines in a minute.
 - **Record fixed bugs** as an example in `examples/`, then `--update`.
 - **Measure before building.** Edit the generated code by hand to see the most an idea could gain. That ruled out a large prover project for quicksort.
 

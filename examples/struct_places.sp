@@ -94,7 +94,7 @@ print(t, names(t, retag(&t), t))
 fn put(xs: [P], i: int) -> int <fails> { xs[i].a = popPush(xs); return xs[i].a }
 print(put(bs, 0) or -1, put(bs, 1) or -1, put(bs, 2) or -1, bs)
 
-# ---- a struct is no more than its fields: with a NaN in one it isn't equal to anything
+# ---- a struct or an enum value is no more than what's in it: with a NaN there it isn't equal to anything
 let nan = sqrt(-1.0)
 let na = P { a: 1, b: nan }
 let nb = [na]

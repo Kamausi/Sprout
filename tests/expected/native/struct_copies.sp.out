@@ -1,0 +1,12 @@
+[V{x: 1, y: 1.5}, V{x: 2, y: 2.5}, V{x: 3, y: 3.5}] [V{x: 101, y: 9}, V{x: 102, y: 2.5}]
+[B{at: V{x: 2, y: 1.5}, tag: "a!", ks: [1, 7, 7]}, B{at: V{x: 2, y: 1.5}, tag: "a!", ks: [1, 7, 7]}] [B{at: V{x: 1, y: 1.5}, tag: "a", ks: [1, 7, 7]}]
+[B{at: V{x: 77, y: 1.5}, tag: "a", ks: [1, 7, 7, 1]}, B{at: V{x: 77, y: 0.5}, tag: "q", ks: [1]}] {"p": B{at: V{x: 1, y: 1.5}, tag: "a", ks: [1, 7, 7, 1]}, "q": B{at: V{x: 5, y: 0.5}, tag: "q", ks: [1]}}
+[E.One(b: B{at: V{x: 1, y: 1.5}, tag: "a", ks: [1, 7, 7, 1]}), E.None, E.One(b: B{at: V{x: 1, y: 1.5}, tag: "a", ks: [1, 7, 7, 1]}), E.None] [E.One(b: B{at: V{x: 1, y: 1.5}, tag: "a", ks: [1, 7, 7, 1]})]
+[V{x: 2, y: 2.5}, V{x: 3, y: 3.5}] [V{x: 1, y: 1.5}, V{x: 2, y: 2.5}, V{x: 3, y: 3.5}]
+[V{x: 6, y: 2.5}, V{x: 3, y: 3.5}] [V{x: 1, y: 1.5}, V{x: 5, y: 2.5}, V{x: 3, y: 3.5}]
+[V{x: 1, y: 1.5}, V{x: 5, y: 2.5}, V{x: 3, y: 3.5}] [V{x: 1, y: 1.5}, V{x: 5, y: 2.5}, V{x: 3, y: 3.5}] [] [1, 2]
+false false true true
+false false true false false
+false false true false
+true false true true true
+[exit 0]

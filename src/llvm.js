@@ -741,7 +741,7 @@
     // Type descriptor for the runtime printer: i f b s y(bytes) a<elem>
     // Structs: S<name>{<field>=<desc>;...}
     // An enum value is a struct box whose slot 0 holds the case number; each case has its own
-    // descriptor (the box carries it), and an enum-typed slot elsewhere is just 'E'.
+    // descriptor (the box carries it), and an enum-typed slot elsewhere is just 'E', or 'E~' if there can be a float in it.
     const caseDescs = new Map();
     function caseDesc(name, vi, n) {
       const k = name + '.' + vi;
@@ -763,7 +763,7 @@
     }
     function desc(tp, n, seen = new Set()) {
       switch (tp.k) {
-        case 'enum': ty(tp, n); return 'E'; case 'int': return 'i'; case 'float': return 'f'; case 'bool': return 'b'; case 'str': return 's'; case 'bytes': return 'y'; case 'arr': return 'a' + desc(tp.of, n, seen);
+        case 'enum': ty(tp, n); return V.holdsFloat(tp, structDefs, enumDefs) ? 'E~' : 'E'; case 'int': return 'i'; case 'float': return 'f'; case 'bool': return 'b'; case 'str': return 's'; case 'bytes': return 'y'; case 'arr': return 'a' + desc(tp.of, n, seen);
         case 'map': ty(tp, n); return 'm' + desc(tp.of, n, seen);
         case 'struct': {
           if (seen.has(tp.name)) no(`printing a struct that contains itself isn't native yet`, n);
@@ -2179,7 +2179,7 @@ void sprout_print_bytes(VB *b){
 }
 static const char *skip_desc(const char *d){
   if (*d == 'a' || *d == 'm') return skip_desc(d + 1);
-  if (*d != 'S') return d + 1;
+  if (*d != 'S') return d + (d[0] == 'E' && d[1] == '~' ? 2 : 1);
   while (*d != '{') d++; d++;
   while (*d != '}') { while (*d != '=') d++; d = skip_desc(d + 1); d++; /* ';' */ }
   return d + 1;
@@ -2233,7 +2233,7 @@ _Bool sprout_val_eq(int64_t a, int64_t b, const char *d){
     case 'a': { VA *p = x.p, *q = y.p; if (p == q) return 1; if (p->len != q->len) return 0; for (int64_t k = 0; k < p->len; k++) if (!sprout_val_eq(va_at(p, k), va_at(q, k), d + 1)) return 0; return 1; }
     case 'm': return x.p == y.p || sprout_map_eq(x.p, y.p, d + 1);
     case 'S': case 'E': {
-      int64_t *p = x.p, *q = y.p; if (p == q && *d == 'E') return 1;   /* a struct is no more than its fields: with a NaN in one it isn't equal to anything */
+      int64_t *p = x.p, *q = y.p; if (p == q && *d == 'E' && d[1] != '~') return 1;   /* a struct or an enum value is no more than what's in it: with a NaN there it isn't equal to anything */
       const char *r = *d == 'E' ? (const char *)(intptr_t)p[-1] : d;
       if (*d == 'E' && (p[0] != q[0])) return 0;
       while (*r != '{') r++; r++;
@@ -2662,6 +2662,10 @@ void sprout_arr_whole(VA *a){
 void sprout_tx_undo(int64_t mark){
   while (ulen > mark) {
     UE e = ulog[--ulen];
+    if ((e.kind >= 2 && e.kind <= 5) || e.kind == 9) {   /* a list made in here, changed in a context inside this one: nobody will see it again, and what
+                                                            happened to it after that context wasn't remembered. Only what the log holds on to is let go. */
+      int64_t *b = (int64_t *)(intptr_t)e.old; if ((e.kind == 9 ? b[0] : ((VA *)e.p)->born) >= sprout_tx_inner) { if (e.kind == 9) free(b); else if (e.c && e.kind != 4) sprout_release(b, e.c); continue; }
+    }
     if (e.kind == 0) { if (e.c) sprout_release(*(void **)e.p, e.c); *(int64_t *)e.p = e.old; }
     else if (e.kind == 1) *(uint8_t *)e.p = (uint8_t)e.old;
     else if (e.kind == 2) { VA *a = e.p; if (e.c) sprout_release((void *)(intptr_t)a->data[e.i], e.c); va_put(a, e.i, e.old); }
@@ -3309,11 +3313,11 @@ static _Bool sprout_map_eq(void *a, void *b, const char *d){
   for (int64_t i = 0; i < p->n; i++) if (p->e[i].live > 0) { int64_t *v = sprout_map_get(q, p->e[i].k); if (!v || !sprout_val_eq(p->e[i].v, *v, d)) return 0; }
   return 1;
 }
-VA *sprout_map_values(sprout_map *m){                          /* a new array sharing the values (counted ones retained) */
+VA *sprout_map_values(sprout_map *m){                          /* a new array of the values: structs are copied, the others shared (counted ones retained) */
   VA *a = sprout_arr_new(0);
   char c = m->ed && counted_desc(m->ed) ? *m->ed : 0;
   if (c) a->ed = m->ed;
-  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live > 0) { if (c) sprout_retain((void *)(intptr_t)m->e[i].v, c); sprout_arr_push(a, m->e[i].v); }
+  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live > 0) { int64_t v = m->e[i].v; if (c == 'S') v = (int64_t)(intptr_t)sprout_struct_lift((int64_t *)(intptr_t)v, m->ed); else if (c) sprout_retain((void *)(intptr_t)v, c); sprout_arr_push(a, v); }
   return a;
 }
 static void print_map(struct sprout_map *m, const char *d){
@@ -3325,9 +3329,10 @@ static void print_map(struct sprout_map *m, const char *d){
   sprout_emit("}", 1);
 }
 __attribute__((constructor)) static void sprout_init_locale(void){ setlocale(LC_CTYPE, "C.UTF-8"); }
-/* concat and slice on arrays: new arrays, like the JS backend; counted elements are shared (retained) */
+/* concat and slice on arrays: new arrays, like the JS backend; structs are copied, other counted elements shared (retained) */
 static VA *sprout_arr_share(VA *r, VA *from){
-  if (from->ed && counted_desc(from->ed)) { r->ed = from->ed; for (int64_t i = 0; i < r->len; i++) sprout_retain((void *)(intptr_t)r->data[i], *from->ed); }
+  if (from->ed && *from->ed == 'S') { r->ed = from->ed; for (int64_t i = 0; i < r->len; i++) r->data[i] = (int64_t)(intptr_t)sprout_struct_lift((int64_t *)(intptr_t)r->data[i], r->ed); }
+  else if (from->ed && counted_desc(from->ed)) { r->ed = from->ed; for (int64_t i = 0; i < r->len; i++) sprout_retain((void *)(intptr_t)r->data[i], *from->ed); }
   return r;
 }
 VA *sprout_arr_concat(VA *a, VA *b){

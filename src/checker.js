@@ -764,7 +764,10 @@
           e.fails = e.fails || argFails;
           if (e.callee.builtin && e.callee.name === 'push' && ats[0] && ats[0].k === 'arr' && !fits(ats[0].of, e.args[1]))
             error(e, `can't push ${show(ats[1])} onto ${show(ats[0])}`);
-          if (e.callee.builtin && (e.callee.name === 'slice' || e.callee.name === 'concat')) return ats[0] || ANY;
+          if (e.callee.builtin && (e.callee.name === 'slice' || e.callee.name === 'concat')) {
+            const bare = (t) => !!t && t.k === 'arr' && (!t.of || t.of.k === 'any');      // [] says nothing about what's in it: the other one may
+            return e.callee.name === 'concat' && bare(ats[0]) && ats[1] && ats[1].k === 'arr' ? ats[1] : ats[0] || ANY;
+          }
           if (e.callee.builtin && (e.callee.name === 'min' || e.callee.name === 'max') && ats.every(t => t && t.k === 'int')) return INT;
           if (e.callee.builtin && e.callee.name === 'array' && ats[1]) return T('arr', { of: ats[1] });
           if (e.callee.builtin && e.callee.name === 'sort' && ats[0] && ats[0].k !== 'any' && !(ats[0].k === 'arr' && ['int', 'float', 'str', 'bool', 'any'].includes(ats[0].of.k)))
@@ -892,6 +895,13 @@
   // A returned plain local (let/var) is already this function's own copy.
   V.needsCopyOnReturn = (e) => V.needsCopy(e) && !(e.kind === 'Ident' && e.rec && !e.rec.param && !e.rec.loopVar && !e.rec.global && !e.rec.byRef && !e.rec.kind);
   V.mayHoldStruct = mayHoldStruct;
+  // Could there be a float in a value of this type? A struct or an enum is what's in it, and with a NaN in it, it isn't even equal to
+  // itself. (A list or a map is the thing itself: always equal to itself, whatever it holds. deep: look in those too.)
+  V.holdsFloat = (t, structs, enums, deep, seen = new Set()) => {
+    if (!t || t.k === 'any' || t.k === 'float') return true; if (t.k === 'arr' || t.k === 'map') return !!deep && V.holdsFloat(t.of, structs, enums, deep, seen);
+    const d = t.k === 'struct' ? structs.get(t.name) : t.k === 'enum' ? enums.get(t.name) : null; if (!d || seen.has(t.name)) return false; seen.add(t.name);
+    return (d.fields || d.variants.flatMap((v) => v.fields)).some((f) => V.holdsFloat(f.type, structs, enums, deep, seen));
+  };
   // Could running this code change a struct in place (so a value we merely alias would change)?
   V.mayMutate = (node) => {
     let hit = false;

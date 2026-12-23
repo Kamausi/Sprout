@@ -438,8 +438,8 @@
           if (!local(e.rec)) throw new Skip(`'${e.name}' isn't a local of this function`, e); return;
         case 'Unary': if (!sc(e.ty)) throw new Skip(`'${e.op}' on a value that isn't a number or bool`, e); ex(e.e); return;
         case 'Bin':
-          if ((e.op === '==' || e.op === '!=') && T.isEnum(e.l.ty) && T.isEnum(e.r.ty)) {
-            if (T.holdsArr(e.l.ty)) throw new Skip(`'${e.op}' on enums that hold arrays`, e);
+          if ((e.op === '==' || e.op === '!=') && T.named(e.l.ty) && T.named(e.r.ty) && e.l.ty.name === e.r.ty.name) {
+            if (T.holdsArr(e.l.ty)) throw new Skip(`'${e.op}' on ${e.l.ty.k}s that hold arrays`, e);
             ex(e.l); ex(e.r); return; }
           if (e.l.ty && e.r.ty && (e.l.ty.k === 'str' || e.r.ty.k === 'str')) {
             const other = (t) => t.k === 'str' || sc(t);
@@ -1185,21 +1185,20 @@
       };
       go(0);
     }
-    // == on enums: the same case, and that case's leaves equal
-    function enumEq(e) {
+    // == on structs: all their leaves equal (a case of an enum in one has zeros where the other cases' are); on enums: the same case, and
+    // that case's leaves equal
+    function valueEq(e) {
       const n = T.tys(e.l.ty), a = temps(n), b = temps(n);
       expr(e.l); popTo(a); expr(e.r); popTo(b);
-      const leaves = T.flat(e.l.ty), en = T.edecls.get(e.l.ty.name);
-      get(a[0]); get(b[0]); op(0x51);
+      const leaves = T.flat(e.l.ty), en = T.edecls.get(e.l.ty.name), same = (j) => { get(a[j]); get(b[j]); if (leaves[j].k === 'str') call(H.teq); else op(leaves[j].k === 'int' ? 0x51 : leaves[j].k === 'bool' ? 0x46 : 0x61); };
+      if (e.l.ty.k === 'struct') { leaves.forEach((_, j) => { same(j); if (j) op(0x71); }); if (e.op === '!=') op(0x45); return; }
+      same(0);
       en.variants.forEach((v, vi) => {
         const { start, fields } = T.caseRange(e.l.ty.name, vi);
         const count = fields.reduce((x, f) => x + f.n, 0);
         if (!count) return;
         get(a[0]); op(0x42, ...sleb64(vi), 0x52);   // not this case, or ...
-        for (let j = start; j < start + count; j++) {
-          get(a[j]); get(b[j]); if (leaves[j].k === 'str') call(H.teq); else op(leaves[j].k === 'int' ? 0x51 : leaves[j].k === 'bool' ? 0x46 : 0x61);
-          if (j > start) op(0x71);   // and
-        }
+        for (let j = start; j < start + count; j++) { same(j); if (j > start) op(0x71); }   // and
         op(0x72);   // or
         op(0x71);   // and with the result so far
       });
@@ -1234,7 +1233,7 @@
     }
     function bin(e, t, node = e) {   // node: what the program wrote ('x += 1' comes here as x + 1)
       const o = e.op, lt = T.tys(e.l.ty)[0], rt = T.tys(e.r.ty)[0];
-      if ((o === '==' || o === '!=') && T.isEnum(e.l.ty)) return enumEq(e);
+      if ((o === '==' || o === '!=') && T.named(e.l.ty)) return valueEq(e);
       if ((e.l.ty && e.l.ty.k === 'str') || (e.r.ty && e.r.ty.k === 'str')) return strBin(e);
       if (o === '&&' || o === '||') {
         expr(e.l); op(0x04, I32); labels.push(null);

@@ -65,6 +65,7 @@ const $walk = (m) => {
 const $cp = (v) => {
   if (v === null || typeof v !== 'object' || v.$s === undefined || v.$v !== undefined) return v;   // enum values never change: shared
   const o = { $s: v.$s }; for (const k in v) if (k[0] !== '$') o[k] = $cp(v[k]); return $new(o); };
+const $cps = (xs) => { if (Array.isArray(xs)) for (let i = 0; i < xs.length; i++) xs[i] = $cp(xs[i]); return xs; };      // a new list of structs others have too
 // Assigning a whole struct through an inout parameter or 'for &x' overwrites it in place.
 const $setall = (o, v) => { for (const k in v) if (k[0] !== '$') $setf(o, k, v[k]); };
 const $setf = (o, k, v) => { if ($logs(o)) { const p = o[k]; $L.push(() => { o[k] = p; }); } o[k] = v; };
@@ -99,11 +100,11 @@ const $imin = (a, b) => (a < b ? a : b), $imax = (a, b) => (a > b ? a : b);
 const $bits = (x) => (typeof x === 'bigint' ? Number(BigInt.asIntN(32, x)) : x);   // bit operations work on 32 bits
 const $div = (a, b) => { if (b === 0) throw $FAIL; return Math.trunc(a / b); };
 const $mod = (a, b) => { if (b === 0) throw $FAIL; return a % b; };
-const $eq = (a, b) => {
-  if (a === b && !(a && a.$s && a.$v === undefined)) return true;      // (a struct is no more than its fields: with a NaN in one it isn't equal to anything)
-  if ((Array.isArray(a) && Array.isArray(b)) || (a instanceof Uint8Array && b instanceof Uint8Array)) return a.length === b.length && a.every((x, i) => $eq(x, b[i]));
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && $eq(v, b.get(k)));
-  if (a && b && typeof a === 'object' && a.$s && a.$s === b.$s && a.$v === b.$v) return Object.keys(a).every(k => k[0] === '$' || $eq(a[k], b[k]));
+const $eq = (a, b, f) => {      // f: there may be floats in them. (A struct or enum with a NaN in it isn't equal to anything, not even to itself)
+  if (a === b && !(f && a && a.$s)) return true;
+  if ((Array.isArray(a) && Array.isArray(b)) || (a instanceof Uint8Array && b instanceof Uint8Array)) return a.length === b.length && a.every((x, i) => $eq(x, b[i], f));
+  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && $eq(v, b.get(k), f));
+  if (a && b && typeof a === 'object' && a.$s && a.$s === b.$s && a.$v === b.$v) return Object.keys(a).every(k => k[0] === '$' || $eq(a[k], b[k], f));
   return false; };
 const $nm = (s) => { const i = s.indexOf('$'); return i < 0 ? s : s.slice(0, i); };   // see src/names.js
 const $isv = (v, e, c) => v !== null && typeof v === 'object' && v.$s === e && v.$v === c;
@@ -726,7 +727,8 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           if (e.dyndiv) return `$ddiv(${a}, ${b})`;
           if (e.op === '==' || e.op === '!=') {
             const prim = ['int', 'float', 'bool', 'str'].includes(e.l.ty && e.l.ty.k);
-            const eq = prim ? `(${a} === ${b})` : `$eq(${a}, ${b})`;
+            const floats = !prim && V.holdsFloat(e.l.ty, prog.structs || new Map(), prog.enums || new Map(), true) && V.holdsFloat(e.r.ty, prog.structs || new Map(), prog.enums || new Map(), true);
+            const eq = prim ? `(${a} === ${b})` : `$eq(${a}, ${b}${floats ? ', 1' : ''})`;
             return e.op === '==' ? eq : `!${eq}`;
           }
           return `(${a} ${e.op} ${b})`;
@@ -766,7 +768,8 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             if (n === 'embed_bytes') return `$b64(${JSON.stringify(e.embedded)})`;
             if (n === 'push') return `$b.push(${each(e.args, (a, i) => (i ? cpVal(a) : expr(a))).join(', ')})`;
             if (suspends(ft)) return `(await $b.${n}($t, ${callArgs(e).join(', ')}))`;
-            return `${held(e, `$b.${n}`)}(${callArgs(e).join(', ')})`;
+            const got = `${held(e, `$b.${n}`)}(${callArgs(e).join(', ')})`;
+            return ['slice', 'concat', 'values'].includes(n) && e.ty && (e.ty.k === 'any' || (e.ty.k === 'arr' && V.mayHoldStruct(e.ty.of || e.ty))) ? `$cps(${got})` : got;
           }
           const callee = expr(e.callee);
           const args = callArgs(e);

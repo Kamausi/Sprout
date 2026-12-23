@@ -26,4 +26,4 @@ P{a: 2001, b: 1} 3001 P{a: 3001, b: 1} 4001
 T{name: "r2", tags: ["z1"], inside: P{a: 2, b: 1}}
 T{name: "r2r2", tags: ["z1"], inside: P{a: 2, b: 1}} r2r2r2new111
 402 502 -1 [P{a: 402, b: 1}, P{a: 502, b: 9}]
-false true false true false true true
+false true false false false true true
