@@ -716,6 +716,7 @@
       }
       let a = expr(e.l), b = expr(e.r);
       const isF = a.t === 'double' || b.t === 'double';
+      if (a.t !== b.t && [a.t, b.t].some((x) => x !== 'i64' && x !== 'double')) no(`'${e.op}' on two different types of value`, e);
       if (isF) { a = { v: conv(a.v, a.t, 'double', e), t: 'double' }; b = { v: conv(b.v, b.t, 'double', e), t: 'double' }; }
       const r = t();
       const cmp = { '==': ['eq', 'oeq'], '!=': ['ne', 'une'], '<': ['slt', 'olt'], '<=': ['sle', 'ole'], '>': ['sgt', 'ogt'], '>=': ['sge', 'oge'] }[e.op];
@@ -1262,6 +1263,71 @@
       return head;
     }
 
+    // How far it is from v to the first round that does something, in a loop where only every so-manieth does (see planEvery). As a number without a sign.
+    function toCounted({ by, at, up }, v) {
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, twos = Number.isInteger(Math.log2(by));
+      let d = ins(`sub i64 ${at}, ${twos ? v : ins(`srem i64 ${v}, ${by}`)}`); d = twos ? ins(`and i64 ${d}, ${by - 1}`) : ins(`add i64 ${d}, ${ins(`and i64 ${ins(`ashr i64 ${d}, 63`)}, ${by}`)}`);
+      return up ? ins(`select i1 ${ins(`icmp slt i64 ${v}, 0`)}, i64 ${ins(`sub i64 ${at}, ${v}`)}, i64 ${d}`) : d;
+    }
+    // For a while, at the start of a round: the counter goes up to the next one that does something. Is there none? Then to the last round, and to `none`.
+    function everyAhead(plan, none) {
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, p = slot(plan.rec, 'i64'), go = L('every.go'), i = ins(`load i64, ptr ${p}`), d = toCounted(plan, i), top = expr(plan.limit.e).v, last = plan.limit.last ? top : ins(`sub i64 ${top}, 1`);
+      const no = ins(`icmp ult i64 ${ins(`sub i64 ${last}, ${i}`)}, ${d}`); emit(`store i64 ${ins(`select i1 ${no}, i64 ${last}, i64 ${ins(`add i64 ${i}, ${d}`)}`)}, ptr ${p}`); emit(`br i1 ${no}, label %${none}, label %${go}`); label(go);
+    }
+    // A loop that only asks something (see planFind) does its first few rounds as written: up to `lim`. Then, at `more`, all the places
+    // that are left are asked about together, and it goes on from the first that says yes: up to `top`, which stays the same. (All of
+    // it as written if it's short: `lim` is `top` then.)
+    // p: where the counter is; last: the loop does a round for `top` too; own: the list it goes over.
+    function findStart(p, top, last) {
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, lim = alloca('i64'), i = ins(`load i64, ptr ${p}`), one = last ? 1 : 0; laneFns.add('declare i64 @llvm.ssub.sat.i64(i64, i64)');
+      const long = ins(`icmp sge i64 ${ins(`call i64 @llvm.ssub.sat.i64(i64 ${top}, i64 ${i})`)}, ${V.FIND_AFTER + V.FIND_LEAST - one}`);
+      emit(`store i64 ${ins(`select i1 ${long}, i64 ${ins(`add i64 ${i}, ${V.FIND_AFTER - one}`)}, i64 ${top}`)}, ptr ${lim}`); return lim;
+    }
+    function findMore({ lists, same, ask, bits }, p, lim, top, last, own, more, head, end) {
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, look = L('find.look'), go = L('find.go'), rest = L('find.rest'), low = Math.min(...lists.map((l) => l.low));
+      label(more); const i = ins(`load i64, ptr ${p}`); emit(`br i1 ${ins(`icmp ${last ? 'sgt' : 'sge'} i64 ${i}, ${top}`)}, label %${end}, label %${look}`); label(look); laneFns.add('declare i64 @llvm.sadd.sat.i64(i64, i64)'); laneFns.add('declare i64 @llvm.smin.i64(i64, i64)');
+      const minus = (a, b) => ins(`call i64 @llvm.ssub.sat.i64(i64 ${a}, i64 ${b})`), arrs = lists.map((l) => (l.node ? expr(l.node).v : own)), rooms = lists.map((l, k) => minus(alen(arrs[k]), l.high ? ins(`add i64 ${i}, ${l.high}`) : i));
+      const far = minus(top, i), left = [last ? ins(`call i64 @llvm.sadd.sat.i64(i64 ${far}, i64 1)`) : far, ...rooms].reduce((a, b) => ins(`call i64 @llvm.smin.i64(i64 ${a}, i64 ${b})`));
+      emit(`br i1 ${ins(`and i1 ${ins(`icmp sge i64 ${left}, ${V.FIND_LEAST}`)}, ${ins(`icmp sge i64 ${i}, ${-low}`)}`)}, label %${go}, label %${rest}`); label(go);
+      const args = lists.map((l, k) => { const q = elt(t()); emit(`${q} = getelementptr ${bits ? 'i8' : 'i64'}, ptr ${adata(arrs[k])}, i64 ${l.low ? ins(`add i64 ${i}, ${l.low}`) : i}`); return `ptr ${q}`; });
+      same.forEach(({ e, t: k }) => { const x = expr(e), to = { int: 'i64', float: 'double', bool: 'i1' }[k]; args.push(`${to} ${to === 'i1' ? 'zeroext ' : ''}${conv(x.v, x.t, to, e)}`); });
+      const n = ins(`call i64 ${finder(lists.length, same.map((x) => x.t), ask, bits)}(${args.join(', ')}, i64 ${left})`);
+      emit(`store i64 ${ins(`add i64 ${i}, ${n}`)}, ptr ${p}`); emit(`br label %${rest}`); label(rest); emit(`store i64 ${top}, ptr ${lim}`); emit(`br label %${head}`);
+    }
+    // The function that asks: (where each list is read first, what stays the same, how many places) -> how many places come before the
+    // first that says yes, all of them if none does. At least FIND_LEAST places. It asks about 8 at a time, or 16 bools; the last ones
+    // together with some it has had already.
+    const finders = new Map();
+    function finder(lists, same, ask, bits) {
+      const key = JSON.stringify([lists, same, ask, bits]); if (finders.has(key)) return finders.get(key);
+      const name = `@sprout.find${finders.size}`, saved = F, N = bits ? 16 : 8, TY = { int: 'i64', float: 'double', bool: 'i1' }; finders.set(key, name); F = newF('i64', false);
+      laneFns.add('declare i64 @llvm.umin.i64(i64, i64)'); laneFns.add(`declare i${N} @llvm.cttz.i${N}(i${N}, i1)`);
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, head = L('f.head'), no = L('f.no'), next = L('f.next'), yes = L('f.yes'), none = L('f.none'), more = t();
+      const wide = same.map((k, n) => { const v = `<${N} x ${TY[k]}>`; return ins(`shufflevector ${v} ${ins(`insertelement ${v} poison, ${TY[k]} %s${n}, i64 0`)}, ${v} poison, <${N} x i32> zeroinitializer`); });
+      const end = ins(`sub i64 %n, ${N}`); emit(`br label %first`); label('first'); emit(`br label %${head}`); label(head); const at = ins(`phi i64 [ 0, %first ], [ ${more}, %${next} ]`);
+      const read = (l, far, type) => { const q = elt(t()); emit(`${q} = getelementptr ${type}, ptr %l${l}, i64 ${far ? ins(`add i64 ${at}, ${far}`) : at}`); return ins(`load <${N} x ${type}>, ptr ${q}, align ${bits ? 1 : 8}`); };
+      const value = ([o, ...x], type) => {
+        const v = `<${N} x ${type}>`; if (o === 'el') return read(x[0], x[1], type); if (o === 'same') return wide[x[0]];
+        const [a, b] = x.map((y) => value(y, type)); if (o === 'neg') return ins(`fneg ${v} ${a}`);
+        if (o === 'abs' || o === 'sqrt') { const f = `@llvm.${o === 'abs' ? 'fabs' : 'sqrt'}.v${N}f64`; laneFns.add(`declare ${v} ${f}(${v})`); return ins(`call ${v} ${f}(${v} ${a})`); }
+        return ins(`${{ '+': 'fadd', '-': 'fsub', '*': 'fmul', '/': 'fdiv' }[o]} ${v} ${a}, ${b}`);
+      };
+      const bool = `<${N} x i1>`, all = `<${Array(N).fill('i1 true').join(', ')}>`, OP = { '<': 'lt', '<=': 'le', '>': 'gt', '>=': 'ge', '==': 'eq', '!=': 'ne' };
+      const test = ([o, ...x]) => {
+        if (o === 'bit') return ins(`icmp ne <${N} x i8> ${read(...x, 'i8')}, zeroinitializer`); if (o === 'flag') return wide[x[0]];
+        if (OP[o]) { const f = x[0] === 'float', type = TY[x[0]], c = OP[o]; return ins(`${f ? `fcmp ${c === 'ne' ? 'u' : 'o'}${c}` : `icmp ${c === 'eq' || c === 'ne' ? '' : 's'}${c}`} <${N} x ${type}> ${value(x[1], type)}, ${value(x[2], type)}`); }
+        const [a, b] = x.map(test); return ins(`${{ '!': 'xor', '^': 'xor', '&&': 'and', '||': 'or' }[o]} ${bool} ${a}, ${o === '!' ? all : b}`);
+      };
+      const found = ins(`bitcast ${bool} ${test(ask)} to i${N}`); emit(`br i1 ${ins(`icmp eq i${N} ${found}, 0`)}, label %${no}, label %${yes}`);
+      label(no); emit(`br i1 ${ins(`icmp ult i64 ${at}, ${end}`)}, label %${next}, label %${none}`);
+      label(next); emit(`${more} = call i64 @llvm.umin.i64(i64 ${ins(`add i64 ${at}, ${N}`)}, i64 ${end})`); emit(`br label %${head}`);
+      label(yes); emit(`ret i64 ${ins(`add i64 ${at}, ${ins(`zext i${N} ${ins(`call i${N} @llvm.cttz.i${N}(i${N} ${found}, i1 true)`)} to i64`)}`)}`);
+      label(none); emit('ret i64 %n');
+      const params = [...Array.from({ length: lists }, (_, k) => `ptr nonnull readonly %l${k}`), ...same.map((k, n) => `${TY[k]} ${k === 'bool' ? 'zeroext ' : ''}%s${n}`), 'i64 %n'];
+      fns.push([`define internal i64 ${name}(${params.join(', ')}) noinline {`, 'entry:', ...F.entry, ...F.body, '}'].join('\n'));
+      F = saved; return name;
+    }
+
     // At the start of a round: pass over rounds that would do nothing (see planSkip). If the next eight all would,
     // back to `head`; otherwise on with the first that does something. `p` holds the counter.
     function skipAhead({ read, not, limit }, p, value, head) {
@@ -1552,16 +1618,18 @@
           const dec = (s.decreases || []).find(x => !x.proven), prev = dec && alloca('i64'), has = dec && alloca('i1');
           if (dec) emit(`store i1 0, ptr ${has}`);   // each time the loop is entered, not once per call
           const stuck = stuckCheck(s), scan = !ahead && V.planScan(s);      // (few places are left after splitAhead)
-          const after = scan && scanAhead(scan);
+          const after = scan && scanAhead(scan), find = V.planFind(s), every = V.planEvery(s), more = find && L('while.more'), top = find && expr(find.limit.e).v, last = find && find.limit.last, lim = find && findStart(slot(find.rec, 'i64'), top, last);
           emit(`br label %${head}`); label(head);
           for (const iv of s.invariants || []) checkClause(iv, 'invariant');
-          const c = expr(s.cond); emit(`br i1 ${c.v}, label %${body}, label %${end}`);
+          if (find) { const a = t(), b = t(), c = t(); emit(`${a} = load i64, ptr ${slot(find.rec, 'i64')}`); emit(`${b} = load i64, ptr ${lim}`); emit(`${c} = icmp ${last ? 'sle' : 'slt'} i64 ${a}, ${b}`); emit(`br i1 ${c}, label %${body}, label %${more}`); findMore(find, slot(find.rec, 'i64'), lim, top, last, null, more, head, end); }
+          else { const c = expr(s.cond); emit(`br i1 ${c.v}, label %${body}, label %${end}`); }
           label(body);
           if (dec) decreasesCheck(dec, prev, has);
           if (stuck) stuck();
-          const skip = V.planSkip(s); if (skip) skipAhead(skip, slot(skip.rec, 'i64'), (x) => expr(x).v, head);
-          F.loops.push({ end, next: head, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
-          if (!F.term) emit(`br label %${head}`); label(end); if (after) after(); return;
+          const skip = !find && V.planSkip(s); if (skip) skipAhead(skip, slot(skip.rec, 'i64'), (x) => expr(x).v, head);
+          F.loops.push({ end, next: head, region: F.region, arenas: F.arenas.length });
+          if (every) { const step = L('every.step'); everyAhead(every, step); block(every.body); if (!F.term) emit(`br label %${step}`); label(step); stmt(every.step); } else block(s.body);
+          F.loops.pop(); if (!F.term) emit(`br label %${head}`); label(end); if (after) after(); return;
         }
         case 'For': {
           const range = s.iter.kind === 'Range';
@@ -1615,16 +1683,22 @@
     function forRounds(s, iter, iv, hi, meta) {
       const range = s.iter.kind === 'Range', ik = range ? 'range' : s.iter.ty.k;
       const head = L('for.head'), body = L('for.body'), next = L('for.next'), end = L('for.end');
-      const wide = range && planLanes(s), lim = wide ? alloca('i64') : hi, more = wide && L('for.more'), again = wide && wideLoop(s, wide, iv, hi, lim, end);   // lim: how far the ordinary loop goes
+      const wide = range && planLanes(s), every = !wide && V.planEvery(s), find = !wide && (range || ik === 'arr') && V.planFind(s), ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, top = find && ins(`load i64, ptr ${hi}`);
+      const lim = wide ? alloca('i64') : find ? findStart(iv, top, false) : hi, more = (wide || find) && L('for.more'), again = wide && wideLoop(s, wide, iv, hi, lim, end);   // lim: how far the ordinary loop goes
+      if (every) {              // to the first round that does something, if there is one
+        const v = ins(`load i64, ptr ${iv}`), h = ins(`load i64, ptr ${hi}`), d = toCounted(every, v), some = ins(`and i1 ${ins(`icmp slt i64 ${v}, ${h}`)}, ${ins(`icmp ugt i64 ${ins(`sub i64 ${h}, ${v}`)}, ${d}`)}`);
+        emit(`store i64 ${ins(`select i1 ${some}, i64 ${ins(`add i64 ${v}, ${d}`)}, i64 ${h}`)}, ptr ${iv}`);
+      }
       emit(`br label %${head}`); label(head);
       let a = t(); const b = t(), c = t();
       emit(`${a} = load i64, ptr ${iv}`); emit(`${b} = load i64, ptr ${lim}`); emit(`${c} = icmp slt i64 ${a}, ${b}`);
-      emit(`br i1 ${c}, label %${body}, label %${wide ? more : end}`);
+      emit(`br i1 ${c}, label %${body}, label %${more || end}`);
+      if (find) findMore(find, iv, lim, top, false, iter && iter.v, more, head, end);
       if (wide) { const x = t(), y = t(); label(more); emit(`${x} = load i64, ptr ${hi}`); emit(`${y} = icmp slt i64 ${a}, ${x}`); emit(`br i1 ${y}, label %${again}, label %${end}`); }
       label(body);
-      const skip = range && !wide && V.planSkip(s), over = !range && packed(s.iter) && V.planOver(s);
+      const skip = range && !wide && !find && V.planSkip(s), over = !range && packed(s.iter) && V.planOver(s);
       if (skip) skipAhead(skip, iv, () => b, head); if (over) { const go = L('skip.go'); skipBits(s.iter, over.not, iv, [], go, head, go); label(go); }
-      if (skip || over) { a = t(); emit(`${a} = load i64, ptr ${iv}`); }
+      if (skip || over || every) { a = t(); emit(`${a} = load i64, ptr ${iv}`); }
       const et = ty(s.rec.type, s); const vs = slot(s.rec, et); s.rec.arenaLevel = F.arenas.length;
       if (range) emit(`store i64 ${a}, ptr ${vs}`);
       else if (ik === 'bytes') { const p = elt(t()), x = t(), z = t(); emit(`${p} = getelementptr i8, ptr ${bdata(iter.v)}, i64 ${a}`); emit(`${x} = load i8, ptr ${p}`); emit(`${z} = zext i8 ${x} to i64`); emit(`store i64 ${z}, ptr ${vs}`); }
@@ -1637,9 +1711,10 @@
         if (cnt(s.rec.type)) setSlot(vs, { v: ev, own }, s.rec.type, false); else emit(`store ${et} ${ev}, ptr ${vs}`);
       }
       for (const iv of s.invariants || []) checkClause(iv, 'invariant');
-      F.loops.push({ end, next, region: F.region, arenas: F.arenas.length }); block(s.body); F.loops.pop();
+      F.loops.push({ end, next, region: F.region, arenas: F.arenas.length }); block(every ? every.body : s.body); F.loops.pop();
       if (!F.term) emit(`br label %${next}`);
-      label(next); const d = t(), e2 = t(); emit(`${d} = load i64, ptr ${iv}`); emit(`${e2} = add i64 ${d}, 1`); emit(`store i64 ${e2}, ptr ${iv}`); emit(`br label %${head}${meta}`);
+      label(next); const d = ins(`load i64, ptr ${iv}`), on = every && ins(`icmp ugt i64 ${ins(`sub i64 ${ins(`load i64, ptr ${hi}`)}, ${d}`)}, ${every.by}`);       // (is there another? asked without adding, which could go past the largest int)
+      emit(`store i64 ${ins(`add i64 ${d}, ${every ? every.by : 1}`)}, ptr ${iv}`); emit(every ? `br i1 ${on}, label %${body}, label %${end}` : `br label %${head}${meta}`);
       label(end);
     }
 

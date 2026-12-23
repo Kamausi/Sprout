@@ -634,7 +634,11 @@
             if (!compatible(BOOL, a) || !compatible(BOOL, b)) error(e, `'${op}' needs bools`);
             return BOOL;
           }
-          if (['==', '!='].includes(op)) return BOOL;
+          if (['==', '!='].includes(op)) {
+            if (!compatible(a, b) && !compatible(b, a) && !(a.k === 'fn' && b.k === 'fn'))
+              error(e, `can't compare ${show(a)} with ${show(b)}`, e.l.kind === 'Bin' && a.k === 'bool' ? 'comparisons go from left to right: put brackets around the second one' : convHint(a, b));
+            return BOOL;
+          }
           if (['&', '|', '^', '<<', '>>'].includes(op)) {
             if (!compatible(INT, a) || !compatible(INT, b)) error(e, `'${op}' works on ints, not ${show(a)} and ${show(b)}`);
             return a.k === 'any' || b.k === 'any' ? (a.later || b.later ? LATER : ANY) : INT;

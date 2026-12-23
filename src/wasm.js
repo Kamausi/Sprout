@@ -443,6 +443,7 @@
             if (['==', '!=', '<', '<=', '>', '>='].includes(e.op) && e.l.ty.k === 'str' && e.r.ty.k === 'str') { ex(e.l); ex(e.r); return; }
             throw new Skip(`'${e.op}' on a string and something else`, e);
           }
+          if (['==', '!='].includes(e.op) && (e.l.ty.k === 'bool') !== (e.r.ty.k === 'bool')) throw new Skip(`'${e.op}' on a bool and a number`, e);
           if (e.dyndiv || !sc(e.l.ty) || !sc(e.r.ty)) throw new Skip(`'${e.op}' on values that aren't typed numbers or bools`, e);
           ex(e.l); ex(e.r); return;
         case 'Field':
@@ -1715,6 +1716,7 @@
     function loopInit(s) {
       if (s.kind === 'While') {   // room to remember the variables that decide whether the loop ends
         const vars = nest && nest.moving.has(s) ? null : V.stuckVars(s), ctx = {};
+        const find = findPlan(s); if (find) findStart(ctx, find, recSlot(find.rec).locals[0], () => { expr(find.limit.e); if (find.limit.last) op(0x42, 1, 0x7c); });
         if (live(s.decreases).length) { ctx.dec = newLocal(I64); op(0x42, ...sleb64(2 ** 62)); set(ctx.dec); }   // above any int that gets this far
         if (!vars) return ctx;
         ctx.st = newLocal(I32); op(0x41, 0); set(ctx.st);
@@ -1733,6 +1735,8 @@
             ctx.wide = { plan, slots: new Map(), home: new Map(), fixed: new Map(), pool: [], bad: newLocal(V128), last: newLocal(I64) };
           }
         }
+        ctx.every = !ctx.wide && V.planEvery(s); if (ctx.every) toCounted(ctx.every, v, s.iter.lo);
+        const find = !ctx.wide && findPlan(s); if (find) findStart(ctx, find, v, () => get(h));
         return ctx;
       }
       if (packed(s.iter)) { const v = newLocal(I64); op(0x42, 0); set(v); return { v, h: flagLen(s.iter.rec), over: V.planOver(s) || {} }; }
@@ -1750,7 +1754,8 @@
       expr(s.iter); set(a); op(0x41, 0); set(i);
       const hd = !s.byRef && s.iter.kind === 'Ident' && nest && nest.arrays.get(s.iter.rec);
       if (s.byRef) slot.set(s.rec, { ref: { arr: a, idx: i, stride } });
-      return { a, i, addr, stride, leaves, hd, sl: s.byRef ? null : recSlot(s.rec) };
+      const ctx = { a, i, addr, stride, leaves, hd, sl: s.byRef ? null : recSlot(s.rec) }, find = findPlan(s); if (find) findStart(ctx, find, i, () => { if (hd) { get(hd.len); op(0xa7); } else { get(a); op(0x28, 2, 0); } });
+      return ctx;
     }
     // a whole round moved none of them: the loop can't end. Rerun on JavaScript, which stops with the message.
     function stuckCheck(s, ctx) {
@@ -1764,6 +1769,45 @@
         op(ty === I32 ? 0x46 : 0x51, 0x71); get(l); set(ctx['p' + k]);
       });
       bailIf(); op(0x41, 1); set(ctx.st);
+    }
+    // A loop of which only every so-manieth round does something (see planEvery): moves v up to the first that does, from v on.
+    // `from`: what v was given, if that's known.
+    function toCounted(plan, v, from) {
+      const { by, at, up } = plan, twos = Number.isInteger(Math.log2(by)), r = newLocal(I64);
+      if (from && from.kind === 'Num' && Number(from.value) < 2 ** 53) { op(0x42, ...sleb64(V.everyFrom(plan, BigInt(from.value)))); set(v); return; }
+      if (up) { get(v); op(0x42, 0, 0x53, 0x04, EMPTY); labels.push(null); op(0x42, ...sleb64(at)); set(v); op(0x05); }      // (at is there already then)
+      op(0x42, ...sleb64(at)); get(v); if (!twos) op(0x42, ...sleb64(by), 0x81); op(0x7d); set(r);                 // how far, give or take `by`
+      get(v); if (twos) { get(r); op(0x42, ...sleb64(by - 1), 0x83); } else { get(r); get(r); op(0x42, 63, 0x87, 0x42, ...sleb64(by), 0x83, 0x7c); } op(0x7c); set(v);
+      if (up) end();
+    }
+    // The same for a while, at the start of a round: up to the next one that does something. Is there none? Then on to the last round, and to `none`.
+    function everyAhead(plan, none) {
+      const i = recSlot(plan.rec).locals[0], x = newLocal(I64), last = newLocal(I64); get(i); set(x); toCounted(plan, x);
+      expr(plan.limit.e); if (!plan.limit.last) op(0x42, 1, 0x7d); set(last);
+      get(x); get(last); get(x); get(last); op(0x53, 0x1b); set(i); get(x); get(last); op(0x55, 0x0d, ...uleb(depthTo(none)));
+    }
+    const findPlan = (s) => (!bopts.noSimd && hasSimd() ? V.planFind(s) : null);
+    // A loop that only asks something (see planFind) does its first few rounds as written: up to `lim`. Then all the places that are
+    // left are asked about together, and it goes on from the first that says yes: up to `top`, where it ends (which stays the same).
+    // (All of it as written if it's short: `lim` is `top` then.)
+    function findStart(ctx, find, i, top) {
+      const type = localType(i), wide = type === I64; ctx.find = find; ctx.top = newLocal(type); ctx.lim = newLocal(type);
+      top(); set(ctx.top); get(i); op(wide ? 0x42 : 0x41, V.FIND_AFTER, wide ? 0x7c : 0x6a); get(ctx.top);
+      get(ctx.top); get(i); op(...(wide ? [0x7d, 0x42, ...sleb64(V.FIND_AFTER + V.FIND_LEAST), 0x59] : [0x6b, 0x41, ...sleb(V.FIND_AFTER + V.FIND_LEAST), 0x4f]), 0x1b); set(ctx.lim);
+    }
+    // Around the loop: another one that asks. (With a call inside the loop itself, V8 wouldn't unroll it.)
+    function findOpen(ctx) { ctx.more = {}; ctx.part = {}; op(0x03, EMPTY); labels.push(ctx.more); block([], ctx.part); }
+    function findTest(ctx, i) { get(i); get(ctx.lim); op(localType(i) === I64 ? 0x59 : 0x4f, 0x0d, ...uleb(depthTo(ctx.part))); }       // at the start of a round
+    function findClose({ find, top, lim, a, hd }, i) {
+      const { lists, same, ask, bits } = find, wide = localType(i) === I64;
+      end(); get(i); get(top); op(wide ? 0x59 : 0x4f, 0x0d, ...uleb(depthTo('brk')));
+      for (const l of lists) {
+        const h = l.node ? nest && nest.arrays.get(l.node.rec) : hd; if (h) { get(h.data); get(h.len); continue; }
+        const x = l.node ? newLocal(I32) : a; if (l.node) { expr(l.node); set(x); } get(x); op(0x28, 2, 8); get(x); op(0x28, 2, 0, 0xad);
+      }
+      same.forEach(({ e, t }) => as(e, { int: I64, float: F64, bool: I32 }[t]));
+      get(i); if (!wide) op(0xad); get(top); if (!wide) op(0xad); op(callTo(finder(lists.map((l) => [l.low, l.high]), same.map((x) => x.t), ask, bits, env, typeOf))); if (!wide) op(0xa7); set(i);
+      get(top); set(lim); op(0x0c, 0); end();
     }
     // At the start of a round: pass over rounds that would do nothing (see planSkip). If the next eight all would,
     // back to `head`; otherwise on with the first that does something. `i` holds the counter.
@@ -1895,31 +1939,34 @@
             end(); op(0x0c, ...uleb(depthTo(whole))); end(); back.done(); op(0x0c, ...uleb(depthTo('brk'))); end();
             back.done(); backEdge(outer); op(0x0c, 0); end(); end(); if (scan) { after(); end(); } return;
           }
-          block([], 'brk'); op(0x03, EMPTY); labels.push('cont');
+          const fi = ctx.find && recSlot(ctx.find.rec).locals[0];
+          block([], 'brk'); if (ctx.find) findOpen(ctx); op(0x03, EMPTY); labels.push('cont');
           live(s.invariants).forEach(guard);
-          condFalse(s.cond, 'brk');
+          if (ctx.find) findTest(ctx, fi); else condFalse(s.cond, 'brk');
           if (ctx.dec !== undefined) {   // at least 0, and less than last round: one comparison without signs is both
             const m = newLocal(I64);
             fails.push('bail'); expr(live(s.decreases)[0].expr); fails.pop();
             tee(m); get(ctx.dec); op(0x5a); bailIf(); get(m); set(ctx.dec);
           }
           if (ctx.st !== undefined) stuckCheck(s, ctx);
-          const skip = V.planSkip(s); if (skip) skipAhead(skip, recSlot(skip.rec).locals[0], (x) => expr(x), 'cont');
-          loopCtx.push([jsDepth, memDepth]); stmts(s.body); loopCtx.pop(); backEdge(outer); op(0x0c, 0); end(); end(); if (scan) { after(); end(); } return;
+          const skip = !ctx.find && V.planSkip(s), every = V.planEvery(s); if (skip) skipAhead(skip, recSlot(skip.rec).locals[0], (x) => expr(x), 'cont');
+          loopCtx.push([jsDepth, memDepth]);
+          if (every) { const none = {}; block([], none); everyAhead(every, none); stmts(every.body); end(); stmt(every.step); } else stmts(s.body);
+          loopCtx.pop(); backEdge(outer); op(0x0c, 0); end(); if (ctx.find) findClose(ctx, fi); end(); if (scan) { after(); end(); } return;
         }
         if (s.iter.kind === 'Range') {
           const { v, h } = ctx;
           const again = {}, two = !ctx.wide && nest && nest.pairs && nest.pairs.get(s);
           block([], 'brk'); if (two) pairRounds(s, two, ctx, outer);
-          op(0x03, EMPTY); labels.push(again);
-          get(v); get(h); op(0x59, 0x0d, 1);
+          if (ctx.find) findOpen(ctx); op(0x03, EMPTY); labels.push(again);
+          if (ctx.find) findTest(ctx, v); else { get(v); get(h); op(0x59, 0x0d, 1); }
           if (ctx.wide) wideRounds(s, ctx, outer, again);
-          const skip = !ctx.wide && V.planSkip(s); if (skip) skipAhead(skip, v, () => get(h), again);
+          const skip = !ctx.wide && !ctx.find && V.planSkip(s); if (skip) skipAhead(skip, v, () => get(h), again);
           const back = givesBack(s) && roundBack();
           live(s.invariants).forEach(guard);
-          block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : undefined]); stmts(s.body); loopCtx.pop(); end(); if (back) back.done();
-          get(v); op(0x42, 1, 0x7c); set(v); backEdge(outer); op(0x0c, 0);
-          end(); end(); return;
+          block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : undefined]); stmts(ctx.every ? ctx.every.body : s.body); loopCtx.pop(); end(); if (back) back.done();
+          get(v); op(0x42, ...sleb64(ctx.every ? ctx.every.by : 1), 0x7c); set(v); backEdge(outer); op(0x0c, 0);
+          end(); if (ctx.find) findClose(ctx, v); end(); return;
         }
         if (ctx.over) {     // the flags of a packed list
           const { v, h, over: { not } } = ctx, again = {}, go = {}, hd = nest && nest.arrays.get(s.iter.rec);
@@ -1934,7 +1981,7 @@
           end(); end(); return;
         }
         const { a, i, addr, stride, leaves, sl, hd } = ctx;
-        block([], 'brk'); op(0x03, EMPTY); labels.push(null);
+        block([], 'brk'); if (ctx.find) findOpen(ctx); op(0x03, EMPTY); labels.push(null);
         if (ctx.text !== undefined || ctx.map !== undefined) {
           const back = givesBack(s) && roundBack(), m = ctx.map, over = {}, key = sl.locals[0], out = () => { if (back) back.done(); };
           block([], over); block([], 'cont');
@@ -1951,14 +1998,14 @@
           if (m !== undefined) { walkNote(m); get(m); get(m); op(0x28, 2, 12, 0x41, 1, 0x6b, 0x36, 2, 12); }
           return;
         }
-        get(i); if (hd) { get(hd.len); op(0xa7); } else { get(a); op(0x28, 2, 0); } op(0x4f, 0x0d, 1);
+        if (ctx.find) findTest(ctx, i); else { get(i); if (hd) { get(hd.len); op(0xa7); } else { get(a); op(0x28, 2, 0); } op(0x4f, 0x0d, 1); }
         if (sl) { if (hd) get(hd.data); else { get(a); op(0x28, 2, 8); } get(i); op(0x41, ...sleb(stride), 0x6c, 0x6a); set(addr); }
         if (sl) { readPlace(memPlace(addr, leaves)); popTo(sl.locals); }
         const back = givesBack(s) && roundBack();
         live(s.invariants).forEach(guard);
         block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : undefined]); stmts(s.body); loopCtx.pop(); end(); if (back) back.done();
         get(i); op(0x41, 1, 0x6a); set(i); backEdge(outer); op(0x0c, 0);
-        end(); end();
+        end(); if (ctx.find) findClose(ctx, i); end();
     }
     // Two rounds of a float loop over lists at once (see planPairs in lanes.js). An odd one goes first, by itself: in
     // `for i in 0..n { for j in i + 1..n` the pairs then fall on the same places for every i. If they didn't, the
@@ -2245,7 +2292,7 @@
       if (!around) { op(0x41, ...sleb(INLINE_ROUNDS)); set(B); }
       if (ahead) {
         if (s.kind === 'While') { const { from, to, step } = climb(s); expr(to); expr(from); op(0x7d); expr(step); op(0x42, ...sleb64(INLINE_ROUNDS), 0x7e, 0x55); }   // 2^53 times 2^14 may wrap: no matter
-        else if (ctx.v !== undefined) { get(ctx.h); get(ctx.v); op(0x7d, 0x42, ...sleb64(INLINE_ROUNDS), 0x55); }
+        else if (ctx.v !== undefined) { get(ctx.h); get(ctx.v); op(0x7d, 0x42, ...sleb64(INLINE_ROUNDS * (ctx.every ? ctx.every.by : 1)), 0x55); }
         else { get(ctx.text !== undefined ? ctx.text : ctx.map !== undefined ? ctx.map : ctx.a); op(0x28, 2, ctx.map !== undefined ? 4 : 0, 0x41, ...sleb(INLINE_ROUNDS), 0x4b); }
         op(0x0d, ...uleb(depthTo(more)));
       }
@@ -2416,6 +2463,53 @@
     iff(() => { get(j); i32(8); op(0x6a); tee(k); get(u, k, u); op(0x49, 0x1b); get(i); i32(8); op(0x6b); tee(k); get(v, k, v); op(0x4b, 0x1b, 0x0f); });
     get(I, J);
     const o = { index: env.outlinedBase + env.outlined.length, type: typeOf([I32, I32, type, I32], [I32, I32]), bytes: [...vec(locals.map((t) => [1, t])), ...c, 0x0b] };
+    env.outlined.push(o); made.set(key, o); return o.index;
+  }
+
+  // The two functions behind findHead (see planFind). `asker` makes (where each list is read first, what stays the same, how many
+  // places) -> how many places come before the first that says yes, all of them if none does. At least FIND_LEAST places, all inside
+  // the lists. It asks about 8 ints or floats at a time, or 16 bools; the last ones together with some it has had already.
+  function asker(lists, same, ask, bits, env, typeOf) {
+    const key = 'ask ' + JSON.stringify([lists, same, ask, bits]), made = env.splitters || (env.splitters = new Map()), had = made.get(key);
+    if (had && env.outlined[had.index - env.outlinedBase] === had) return had.index;
+    const c = [], locals = [], op = (...b) => { for (const x of b) c.push(x); }, params = [...Array(lists).fill(I32), ...same.map((t) => ({ int: I64, float: F64, bool: I32 }[t])), I32], local = (t) => { locals.push(t); return params.length + locals.length - 1; };
+    const get = (l) => op(0x20, ...uleb(l)), set = (l) => op(0x21, ...uleb(l)), tee = (l) => op(0x22, ...uleb(l)), i32 = (n) => op(0x41, ...sleb(n)), sd = (n, ...imm) => op(0xfd, ...uleb(n), ...imm);
+    const vecs = bits ? 1 : 4, each = 16 * vecs, size = bits ? 1 : 8, end = params.length - 1, at = local(I32), ps = Array.from({ length: lists }, () => local(I32)), ms = Array.from({ length: vecs }, () => local(V128)), wide = same.map(() => local(V128));
+    same.forEach((t, n) => { if (t === 'bool') { i32(0); get(lists + n); op(0x6b); sd(15); } else { get(lists + n); sd(t === 'float' ? 20 : 18); } set(wide[n]); });
+    get(end); if (size > 1) { i32(3); op(0x74); } i32(each); op(0x6b); set(end);             // where the last ones to ask start, in bytes
+    const ONE = { neg: 237, abs: 236, sqrt: 239 }, TWO = { '+': 240, '-': 241, '*': 242, '/': 243 }, CMP = { float: { '==': 71, '!=': 72, '<': 73, '>': 74, '<=': 75, '>=': 76 }, int: { '==': 214, '!=': 215, '<': 216, '>': 217, '<=': 218, '>=': 219 } };
+    const emit = ([o, ...x], j) => {
+      if (o === 'el' || o === 'bit') { get(ps[x[0]]); sd(0, size > 1 ? 3 : 0, ...uleb(x[1] * size + 16 * j)); if (o === 'bit') sd(97); return; }        // a bool is 0 or 1: below 0, all its bits are on or off
+      if (o === 'same' || o === 'flag') { get(wide[x[0]]); return; }
+      const t = CMP.int[o] && x.shift(); x.forEach((y) => emit(y, j)); if (o === '!') sd(77); else sd(t ? CMP[t][o] : x.length === 1 ? ONE[o] : TWO[o] || { '&&': 78, '||': 80, '^': 81 }[o]);
+    };
+    op(0x03, EMPTY);
+    ps.forEach((p, n) => { get(n); get(at); op(0x6a); set(p); });
+    ms.forEach((m, j) => { emit(ask, j); set(m); }); ms.forEach((m, j) => { get(m); if (j) sd(80); }); sd(83);
+    op(0x04, EMPTY); get(at); if (size > 1) { i32(3); op(0x76); } ms.forEach((m, j) => { get(m); sd(bits ? 100 : 196); if (j) { i32(2 * j); op(0x74, 0x72); } }); op(0x68, 0x6a, 0x0f, 0x0b);
+    get(at); get(end); op(0x49, 0x04, EMPTY); get(at); i32(each); op(0x6a); tee(at); get(end); get(at); get(end); op(0x49, 0x1b); set(at); op(0x0c, 1, 0x0b, 0x0b);
+    get(end); i32(each); op(0x6a); if (size > 1) { i32(3); op(0x76); }
+    const o = { index: env.outlinedBase + env.outlined.length, type: typeOf(params, [I32]), bytes: [...vec(locals.map((t) => [1, t])), ...c, 0x0b] };
+    env.outlined.push(o); made.set(key, o); return o.index;
+  }
+  // `finder` makes (each list's data and length, what stays the same, i, top) -> the first place from i on that says yes, or how far
+  // it asked: up to top and the ends of the lists. i itself if there are too few places, or if some are before the lists.
+  // near: how far from i each list is read, [low, high]. A stretch at a time, so that V8 can go over to its quick version of `asker`.
+  const FIND_STRETCH = 4096;
+  function finder(near, same, ask, bits, env, typeOf) {
+    const inner = asker(near.length, same, ask, bits, env, typeOf), key = 'find ' + JSON.stringify([near, same, ask, bits]), made = env.splitters, had = made.get(key);
+    if (had && env.outlined[had.index - env.outlinedBase] === had) return had.index;
+    const c = [], op = (...b) => { for (const x of b) c.push(x); }, N = near.length, params = [...near.flatMap(() => [I32, I64]), ...same.map((t) => ({ int: I64, float: F64, bool: I32 }[t])), I64, I64], i = params.length - 2, top = i + 1, left = top + 1, x = top + 2, n = top + 3, r = top + 4;
+    const get = (l) => op(0x20, ...uleb(l)), set = (l) => op(0x21, ...uleb(l)), tee = (l) => op(0x22, ...uleb(l)), bytes = () => { if (!bits) op(0x41, 3, 0x74); }, low = Math.min(...near.map(([l]) => l));
+    get(top); get(i); op(0x7d); set(left);
+    near.forEach(([, high], k) => { get(2 * k + 1); get(i); op(0x7d); if (high) op(0x42, ...sleb64(high), 0x7d); tee(x); get(left); get(x); get(left); op(0x53, 0x1b); set(left); });
+    get(left); op(0x42, ...sleb64(V.FIND_LEAST), 0x53); get(i); op(0x42, ...sleb64(-low), 0x53, 0x72, 0x04, EMPTY); get(i); op(0x0f, 0x0b);
+    near.forEach(([l], k) => { get(2 * k); get(i); op(0xa7); if (l) op(0x41, ...sleb(l), 0x6a); bytes(); op(0x6a); set(2 * k); });
+    op(0x03, EMPTY); op(0x41, ...sleb(FIND_STRETCH)); get(left); op(0xa7); get(left); op(0x42, ...sleb64(2 * FIND_STRETCH), 0x59, 0x1b); set(n);
+    near.forEach((_, k) => get(2 * k)); same.forEach((_, k) => get(2 * N + k)); get(n); op(callTo(inner)); set(r);
+    get(i); get(r); op(0xad, 0x7c); set(i); get(left); get(r); op(0xad, 0x7d); set(left); near.forEach((_, k) => { get(2 * k); get(r); bytes(); op(0x6a); set(2 * k); });
+    get(r); get(n); op(0x46); get(left); op(0x50, 0x45, 0x71, 0x0d, 0, 0x0b); get(i);
+    const o = { index: env.outlinedBase + env.outlined.length, type: typeOf(params, [I64]), bytes: [2, 2, I64, 2, I32, ...c, 0x0b] };
     env.outlined.push(o); made.set(key, o); return o.index;
   }
 

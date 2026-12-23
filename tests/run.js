@@ -122,6 +122,15 @@ function native(code) {
     const uses = S.compile('import stats\nfn f(l: stats.Line) -> float { l.r }\nprint(f(stats.Line { slope: 0.0, start: 0.0, r: 1.0 }))');
     if (!S.lint(uses.ast).some((w) => /imported/.test(w.message))) pass++; else { fail++; console.log('FAIL names: naming a type is using its module'); }
   }
+  // ---- '==' between things that can never be the same is a mistake, and so is `a < b < c`
+  if (mine()) for (const [code, want] of [
+    ['print(1 == "a")', "can't compare int with str"], ['let x = 3\nprint(0 <= x == 1)', "can't compare bool with int"], ['print([1] != 1)', "can't compare [int] with int"],
+    ['struct A { x: int }\nstruct B { x: int }\nprint(A { x: 1 } == B { x: 1 })', "can't compare A with B"], ['fn f(s: str, n: int) -> bool { s != n }\nprint(f("1", 1))', "can't compare str with int"],
+    ['fn f(x: any) -> bool { x == 1 }\nlet none: [int] = []\nprint(1 == 1.0, 2.5 != 2, "a" == "a", none == [], [1.0] == [1.0], f(1), f("1"), true != (1 < 2))', 'true true true true true true false false'],
+  ]) {
+    const lines = []; try { const r = await S.run(code, { out: (s) => lines.push(s) }); for (const e of r.errors) lines.push(e.message); } catch (e) { lines.push('stopped: ' + e.message); }
+    if (lines.join('\n') === want) pass++; else { fail++; console.log(`FAIL comparing: ${code}\n${lines.join('\n')}`); }
+  }
   // ---- the command line: the same program run and built must print the same; bad input exits non-zero
   if (mine()) {
     const cp = require('child_process'), os = require('os'), d = fs.mkdtempSync(path.join(os.tmpdir(), 'sprout-cli-'));

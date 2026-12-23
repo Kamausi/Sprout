@@ -134,6 +134,13 @@
   // compared with (null: it's a bool itself), flip: the test is the other way round, not: it must not hold,
   // limits: [{ e, last }]: the counter stays below e (above, when counting down), or may reach it (last) }.
   const SCAN = 4;
+  // `i`, `i + 2`, `2 + i` or `i - 2`: how far that is from i (at most 1000). Anything else: null.
+  function nearBy(x, rec) {
+    const me = (y) => y.kind === 'Ident' && y.rec === rec, near = (y) => y.kind === 'Num' && !!y.ty && y.ty.k === 'int' && Number(y.value) <= 1000;
+    if (me(x)) return 0; if (x.kind !== 'Bin') return null;
+    if (x.op === '+') return me(x.l) && near(x.r) ? Number(x.r.value) : me(x.r) && near(x.l) ? Number(x.l.value) : null;
+    return x.op === '-' && me(x.l) && near(x.r) ? -Number(x.r.value) : null;
+  }
   function planScan(s) {
     if ((s.invariants || []).some((c) => !c.proven) || (s.decreases || []).some((c) => !c.proven) || s.body.stmts.length !== 1) return null;
     const a = s.body.stmts[0], k = (e) => e.ty && e.ty.k, one = (e) => e.kind === 'Num' && k(e) === 'int' && Number(e.value) === 1;
@@ -142,17 +149,11 @@
     const NO = {}, up = a.op === '+=', KINDS = ['int', 'float', 'bool'], limits = [], me = (y) => y.kind === 'Ident' && y.rec === rec; let found = null;
     const steady = (e) => KINDS.includes(k(e)) && (e.kind === 'Num' || e.kind === 'Bool' || (e.kind === 'Unary' && e.op === '-' && e.e.kind === 'Num') || (e.kind === 'Ident' && !!e.rec && e.rec !== rec && !!e.rec.type && e.rec.type.k === k(e)));
     const list = (e) => e.kind === 'Ident' && !!e.rec && k(e) === 'arr';
-    const isLen = (e) => e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args.length === 1 && list(e.args[0]);
     // the element, whatever it falls back to: that's only for places outside the list
     const read = (e) => {
       if (e.kind === 'Or') { if (e.l.kind !== 'Index' || !steady(e.r) || k(e.r) !== k(e) || k(e.l) !== k(e)) return null; e = e.l; }
       if (e.kind !== 'Index' || !list(e.obj) || !KINDS.includes(e.obj.ty.of && e.obj.ty.of.k) || e.obj.ty.of.k !== k(e)) return null;
-      const x = e.idx, near = (y) => y.kind === 'Num' && k(y) === 'int' && Number(y.value) <= 1000;
-      if (me(x)) return { read: e, at: 0 };
-      if (x.kind !== 'Bin') return null;
-      if (x.op === '+' && me(x.l) && near(x.r)) return { read: e, at: Number(x.r.value) };
-      if (x.op === '+' && me(x.r) && near(x.l)) return { read: e, at: Number(x.l.value) };
-      return x.op === '-' && me(x.l) && near(x.r) ? { read: e, at: -Number(x.r.value) } : null;
+      const at = nearBy(e.idx, rec); return at === null ? null : { read: e, at };
     };
     const TURN = { '<': '>', '>': '<', '<=': '>=', '>=': '<=' };
     const test = (e) => {
@@ -244,22 +245,116 @@
   // (In a packed list, see below, 64 flags are one number, and the simple ones gain too.)
   // Returns null, or { rec: what counts, read: the Index node, not, limit: { e, last } } (see planScan).
   function planSkip(s, packed) {
-    if ((s.invariants || []).some((c) => !c.proven) || (s.decreases || []).some((c) => !c.proven) || s.byRef) return null;
-    const k = (e) => e.ty && e.ty.k, st = s.body.stmts; let rec, limit;
-    if (s.kind === 'For') { if (s.iter.kind !== 'Range' || st.length !== 1) return null; rec = s.rec; limit = { e: s.iter.hi, last: false }; }
-    else {
-      const a = st[1], c = s.cond; if (st.length !== 2 || a.kind !== 'Assign' || a.op !== '+=' || a.target.kind !== 'Ident' || a.value.kind !== 'Num' || k(a.value) !== 'int' || Number(a.value.value) !== 1) return null;
-      rec = a.target.rec; if (!rec || !rec.type || rec.type.k !== 'int' || rec.global || rec.inout || rec.byRef) return null;
-      if (c.kind !== 'Bin' || !['<', '<='].includes(c.op) || c.l.kind !== 'Ident' || c.l.rec !== rec || k(c.r) !== 'int' || !(c.r.kind === 'Num' || (c.r.kind === 'Ident' && c.r.rec && c.r.rec !== rec))) return null;
-      limit = { e: c.r, last: c.op === '<=' };
-    }
-    const f = st[0].kind === 'ExprStmt' ? st[0].expr : st[0]; if (f.kind !== 'If' || f.bind || f.else) return null;
+    const c = counting(s), k = (e) => e.ty && e.ty.k; if (!c || c.st.length !== 1) return null;
+    const f = c.st[0].kind === 'ExprStmt' ? c.st[0].expr : c.st[0]; if (f.kind !== 'If' || f.bind || f.else) return null;
     let e = first(f.cond), not = false; while (e.kind === 'Unary' && e.op === '!') { not = !not; e = e.e; }
-    if (e.kind !== 'Index' || e.obj.kind !== 'Ident' || !e.obj.rec || k(e.obj) !== 'arr' || k(e) !== 'bool' || e.idx.kind !== 'Ident' || e.idx.rec !== rec) return null;
-    return packed || e.obj.rec.packed || busy(f.then) ? { rec, read: e, not, limit } : null;
+    if (e.kind !== 'Index' || e.obj.kind !== 'Ident' || !e.obj.rec || k(e.obj) !== 'arr' || k(e) !== 'bool' || e.idx.kind !== 'Ident' || e.idx.rec !== c.rec) return null;
+    return packed || e.obj.rec.packed || busy(f.then) ? { rec: c.rec, read: e, not, limit: c.limit } : null;
   }
+  // A loop that counts up by one: `for i in a..b { ... }`, or `while i < b { ...; i += 1 }`. Returns null, or
+  // { rec: what counts, limit: { e, last } (it stays below e, or may reach it), st: what each round does, step: the `i += 1` }.
+  function counting(s) {
+    if ((s.invariants || []).some((c) => !c.proven) || (s.decreases || []).some((c) => !c.proven) || s.byRef) return null;
+    const st = s.body.stmts, k = (e) => e.ty && e.ty.k;
+    if (s.kind === 'For') return s.iter.kind === 'Range' ? { rec: s.rec, limit: { e: s.iter.hi, last: false }, st, step: null } : null;
+    const a = st[st.length - 1], c = s.cond; if (!a || a.kind !== 'Assign' || a.op !== '+=' || a.target.kind !== 'Ident' || a.value.kind !== 'Num' || k(a.value) !== 'int' || Number(a.value.value) !== 1) return null;
+    const rec = a.target.rec; if (!rec || !rec.type || rec.type.k !== 'int' || rec.global || rec.inout || rec.byRef) return null;
+    if (c.kind !== 'Bin' || !['<', '<='].includes(c.op) || c.l.kind !== 'Ident' || c.l.rec !== rec || k(c.r) !== 'int' || !(c.r.kind === 'Num' || (c.r.kind === 'Ident' && c.r.rec && c.r.rec !== rec) || isLen(c.r))) return null;
+    return { rec, limit: { e: c.r, last: c.op === '<=' }, st: st.slice(0, -1), step: a };
+  }
+  const isLen = (e) => e.kind === 'Call' && !!e.callee.builtin && e.callee.name === 'len' && e.args.length === 1 && e.args[0].kind === 'Ident' && !!e.args[0].rec && !!e.args[0].ty && e.args[0].ty.k === 'arr';
   const first = (e) => { while (e.kind === 'Bin' && e.op === '&&') e = e.l; return e; };      // what's looked at first, and alone if it's false
   const busy = (b) => { let big = false; walk(b, (n) => { if (n.kind === 'For' || n.kind === 'While' || n.kind === 'Call') big = true; }); return big; };
+  // ---- every so-manieth round ----
+  // `for i in a..b { if i % 1000 == 0 { ... } }`, or the same with a while that counts up by 1: one round in a thousand does
+  // something, and all the others do is work out a remainder. So go from each one that does something straight to the next.
+  // `i % 1000 == 7` never holds below 0 (there % gives a number below 0 or 0), and `i & 7 == 5` goes on below it as above.
+  // Returns null, or { rec: what counts, by: 1000, at: the remainder, up: only numbers from 0 up will do, body: what's left
+  // to do in a round that counts, limit: { e, last }, step } (see `counting`).
+  const EVERY_MOST = 2 ** 31;
+  function planEvery(s) {
+    const c = counting(s), k = (e) => e.ty && e.ty.k, int = (e) => (e.kind === 'Num' && k(e) === 'int' ? Number(e.value) : NaN), me = (e) => e.kind === 'Ident' && e.rec === c.rec;
+    if (!c || c.st.length !== 1) return null;
+    const f = c.st[0].kind === 'ExprStmt' ? c.st[0].expr : c.st[0]; if (f.kind !== 'If' || f.bind || f.else) return null;
+    const e = first(f.cond); if (e.kind !== 'Bin' || !['==', '!='].includes(e.op) || k(e.l) !== 'int' || k(e.r) !== 'int') return null;
+    const m = e.l.kind === 'Bin' ? e.l : e.r; let at = int(m === e.l ? e.r : e.l), by = NaN; if (m.kind !== 'Bin') return null;
+    if (m.op === '%' && me(m.l)) by = int(m.r); else if (m.op === '&' && (me(m.l) || me(m.r))) by = int(me(m.l) ? m.r : m.l) + 1;
+    if (!(by >= 2 && by <= EVERY_MOST && at >= 0 && at < by) || (m.op === '&' && !twos(by))) return null;
+    if (e.op === '!=') { if (by !== 2 || at !== 0) return null; at = 1; }      // odd, below 0 too
+    const up = m.op === '%' && at > 0 && e.op === '==';
+    // the condition without its first part: that holds in every round that counts
+    const rest = (x) => (x === e ? null : (() => { const l = rest(x.l); return l ? { ...x, l } : x.r; })()), left = rest(f.cond);
+    return { ...c, by, at, up, body: left ? { ...f.then, stmts: [{ kind: 'ExprStmt', line: f.line, expr: { ...f, cond: left } }] } : f.then };
+  }
+  const twos = (n) => Number.isInteger(Math.log2(n)) && 2 ** Math.log2(n) === n;
+  // Where the first round that counts is, from v up (0 or more): a BigInt, in and out.
+  const everyFrom = ({ by, at }, v) => { const b = BigInt(by); return v + (((BigInt(at) - v) % b) + b) % b; };
+  // ---- asking for one thing, and leaving ----
+  // `for i in 1..n { if a[i - 1] > a[i] { return false } }`, `for x in xs { if x == y { return true } }`: a loop that does nothing
+  // but ask the same about every place, and leaves at the first that says yes. Is it in order, is it in there, are these two
+  // the same? Several places can be asked at once, as long as all of them are inside the lists: asking changes
+  // nothing, so the lists and where the loop ends stay as they are until it leaves (and no `continue` brings it back after
+  // that). The loop as written does the first FIND_AFTER rounds (often that's all of it), then all that are left are
+  // asked together if there are at least FIND_LEAST, and it goes on from the first that says yes.
+  // Returns null, or { rec: what counts (null in `for x in xs`), limit: { e, last }, lists, same, ask, bits }:
+  //   lists  { node: the list (null: the one that the loop goes over), low, high: how far from the counter it's read }
+  //   same   { e, t }: what stays the same while the loop runs, to be used as an 'int', a 'float' or a 'bool'
+  //   ask    the question. Values: ['el', list, how far from its low], ['same', n], and worked out from those, floats only,
+  //          ['+', a, b], ['-', ..], ['*', ..], ['/', ..], ['neg', a], ['abs', a], ['sqrt', a]. Questions: ['<', 'int' or 'float', a, b]
+  //          and the other comparisons, ['bit', list, how far], ['flag', n], ['!', q], ['&&', p, q], ['||', p, q], ['^', p, q]
+  //   bits   the lists are of bools, a byte each; otherwise of ints or floats, 8 bytes each
+  const FIND_AFTER = 8, FIND_LEAST = 24;
+  const goesOn = (n) => !!n && typeof n === 'object' && (Array.isArray(n) ? n.some(goesOn) : n.kind === 'Continue' || (n.kind !== 'While' && n.kind !== 'For' && Object.keys(n).some((key) => !SKIP.has(key) && goesOn(n[key]))));
+  function planFind(s) {
+    const over = s.kind === 'For' && s.iter.kind !== 'Range', k = (e) => e.ty && e.ty.k, KINDS = ['int', 'float', 'bool'];
+    if (over && (s.byRef || (s.invariants || []).some((c) => !c.proven) || k(s.iter) !== 'arr' || !s.rec.type || (s.iter.kind === 'Ident' && s.iter.rec && s.iter.rec.packed))) return null;
+    const c = over ? { rec: null, limit: null, st: s.body.stmts } : counting(s); if (!c || !c.st.length) return null;
+    const NO = {}, lists = [], same = []; let size = 0, bits = null;
+    const list = (rec, node, of, at) => {
+      if (!KINDS.includes(of) || (bits !== null && bits !== (of === 'bool'))) throw NO; bits = of === 'bool';
+      let n = lists.findIndex((l) => l.rec === rec); if (n < 0) n = lists.push({ rec, node, low: at, high: at }) - 1;
+      lists[n].low = Math.min(lists[n].low, at); lists[n].high = Math.max(lists[n].high, at); return n;
+    };
+    // a place near the counter: [list, how far], or null. (What it falls back to is only for places outside the list.)
+    const place = (e) => {
+      if (over && e.kind === 'Ident' && e.rec === s.rec) return [list(null, null, k(e), 0), 0];
+      if (e.kind === 'Or' && e.l.kind === 'Index' && k(e.l) === k(e)) e = e.l;
+      if (over || e.kind !== 'Index' || e.obj.kind !== 'Ident' || !e.obj.rec || k(e.obj) !== 'arr' || !e.obj.ty.of || e.obj.ty.of.k !== k(e) || e.obj.rec.packed) return null;
+      const at = nearBy(e.idx, c.rec); return at === null ? null : [list(e.obj.rec, e.obj, k(e), at), at];
+    };
+    const steady = (e, t) => {
+      const v = e.kind === 'Unary' && e.op === '-' && e.e.kind === 'Num' ? e.e : e, mine = e.kind === 'Ident' && !!e.rec && !e.rec.kind && e.rec !== c.rec && e.rec !== s.rec && !!e.rec.type && e.rec.type.k === k(e);
+      if (!KINDS.includes(k(e)) || (k(e) !== t && !(t === 'float' && k(e) === 'int')) || !(v.kind === 'Num' || e.kind === 'Bool' || e.constPI || mine || isLen(e))) throw NO;
+      const key = mine ? e.rec : e; let n = same.findIndex((x) => x.key === key && x.t === t); if (n < 0) n = same.push({ e, t, key }) - 1; return n;
+    };
+    const value = (e, t) => {
+      if (++size > 24) throw NO;
+      const p = place(e); if (p) { if (k(e) !== t) throw NO; return ['el', ...p]; }
+      if (k(e) === 'float' && e.kind === 'Unary' && e.op === '-' && e.e.kind !== 'Num') return ['neg', value(e.e, t)];
+      if (k(e) === 'float' && e.kind === 'Bin' && ['+', '-', '*', '/'].includes(e.op) && !e.idiv && !e.dyndiv) return [e.op, value(e.l, t), value(e.r, t)];
+      if (e.kind === 'Call' && e.callee.builtin && ['abs', 'sqrt'].includes(e.callee.name) && e.args.length === 1 && k(e.args[0]) === 'float') return [e.callee.name, value(e.args[0], t)];
+      return ['same', steady(e, t)];
+    };
+    const ask = (e) => {
+      if (k(e) !== 'bool' || ++size > 24) throw NO;
+      if (e.kind === 'Unary' && e.op === '!') return ['!', ask(e.e)];
+      if (e.kind === 'Bin' && (e.op === '&&' || e.op === '||')) return [e.op, ask(e.l), ask(e.r)];
+      if (e.kind === 'Bin' && ['==', '!='].includes(e.op) && k(e.l) === 'bool' && k(e.r) === 'bool') { const x = ['^', ask(e.l), ask(e.r)]; return e.op === '!=' ? x : ['!', x]; }
+      if (e.kind === 'Bin' && ['==', '!=', '<', '<=', '>', '>='].includes(e.op)) {
+        const t = [k(e.l), k(e.r)].includes('float') ? 'float' : 'int'; return [e.op, t, value(e.l, t), value(e.r, t)];
+      }
+      const p = place(e); return p ? ['bit', ...p] : ['flag', steady(e, 'bool')];
+    };
+    const whole = (x) => {          // an `if` that leaves, perhaps inside another
+      const f = x.kind === 'ExprStmt' ? x.expr : x; if (f.kind !== 'If' || f.bind || f.else || !f.then.stmts.length || goesOn(f.then)) throw NO;
+      const q = ask(f.cond), last = f.then.stmts[f.then.stmts.length - 1]; if (['Return', 'Fail', 'Break'].includes(last.kind)) return q;
+      if (f.then.stmts.length !== 1) throw NO; return ['&&', q, whole(last)];
+    };
+    let q; try { q = c.st.map(whole).reduce((a, b) => ['||', a, b]); } catch (e) { if (e !== NO) throw e; return null; }
+    if (!lists.length || lists.length > 4 || same.length > 8) return null;
+    const near = (x) => (!Array.isArray(x) ? x : x[0] === 'el' || x[0] === 'bit' ? [x[0], x[1], x[2] - lists[x[1]].low] : x.map(near));
+    return { rec: c.rec, limit: c.limit, lists, same, ask: near(q), bits };
+  }
   // ---- flags kept as bits ----
   // A sieve: a list of bools that one function makes and nobody else ever sees, where an inner loop switches every
   // so-manieth one. Such a list is "packed": 64 flags to a word instead of one to a byte. It takes an eighth of the
@@ -450,5 +545,5 @@
     }
     return { body: out, places: all, apart: [...apart.values()], clear, least: heavy ? 2 : 5, still, key, place };
   }
-  Object.assign(V, { planPairs, planSkip, planOver, planFill, planPacked, FILL_LEAST, planLanes, laneBreaks, laneFreeStep, laneWalk: walk, planScan, planSplit, SPLIT_LEAST, SCAN, SCAN_MIXED });
+  Object.assign(V, { planPairs, planSkip, planEvery, everyFrom, planFind, FIND_AFTER, FIND_LEAST, planOver, planFill, planPacked, FILL_LEAST, planLanes, laneBreaks, laneFreeStep, laneWalk: walk, planScan, planSplit, SPLIT_LEAST, SCAN, SCAN_MIXED });
 })(globalThis.Sprout = globalThis.Sprout || {});
