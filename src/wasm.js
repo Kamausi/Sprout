@@ -716,6 +716,7 @@
   class TooManyLocals extends Error {}
   function bodyOnce(f, env, bopts) {
     const { index, H, typeOf, sigOf } = env, T = env.TOf(f);
+    V.planPacked(f);
     let code = []; const locals = [];
     let nlocal = 0;
     const newLocal = (t) => { locals.push(t); return nlocal++; };
@@ -723,6 +724,10 @@
     const slot = new Map();
     f.params.forEach(p => { slot.set(p.rec, { locals: T.tys(p.type).map(() => nlocal++) }); });
     const paramLocals = nlocal;
+    // A packed list (planPacked in lanes.js): 64 flags to each element of what is otherwise a list of ints, and how many
+    // flags there are in a local of its own. Nothing about it ever has to be undone.
+    const packed = (e) => e.kind === 'Ident' && !!e.rec && !!e.rec.packed;
+    const flagLen = (rec) => { const sl = recSlot(rec); if (sl.flags === undefined) sl.flags = newLocal(I64); return sl.flags; };
     const recSlot = (rec) => { if (!slot.has(rec)) slot.set(rec, { locals: T.tys(rec.type).map(t => newLocal(t)) }); return slot.get(rec); };
     const op = (...b) => code.push(...b);
     let fails = [], outl = null;
@@ -811,6 +816,14 @@
     // emits the element's address into base.addr (bounds-checked for a[i]). Resolving late, right
     // before the access, keeps the address right even if the array moved since. ----
     function place(e) {
+      if (e.kind === 'Index' && packed(e.obj)) {
+        const rec = e.obj.rec, hd = nest && nest.arrays.get(rec), sure = nest && nest.ok.has(e), il = newLocal(I64), addr = newLocal(I32);
+        if (sure) expr(e.idx); else exact(e.idx); set(il);
+        return { flag: { addr, il }, base: { addr, resolve() {
+          if (!sure) { get(il); get(flagLen(rec)); op(0x54, 0x45, 0x04, EMPTY); labels.push(null); failNow(); end(); }
+          if (hd) get(hd.data); else { get(recSlot(rec).locals[0]); op(0x28, 2, 8); } get(il); op(0x42, 3, 0x88, 0xa7, 0x6a); set(addr);
+        } } };
+      }
       if (e.kind === 'Ident') {
         const s = recSlot(e.rec), ls = T.flat(e.rec.type);
         if (s.ref) {
@@ -841,11 +854,16 @@
     const readPlace = (p) => {
       if (p.locals) { pushFrom(p.locals); return; }
       if (p.base.resolve) p.base.resolve();
+      if (p.flag) { get(p.flag.addr); op(0x2d, 0, 0); get(p.flag.il); op(0xa7, 0x41, 7, 0x71, 0x76, 0x41, 1, 0x71); return; }
       p.leaves.forEach((l, i) => loadLeaf(p.base.addr, p.off + 8 * i, l.k));
     };
     const writePlace = (p, vals) => {   // vals: locals holding the new leaves
       if (p.locals) { p.locals.forEach((l, i) => { get(vals[i]); set(l); }); return; }
       if (p.base.resolve) p.base.resolve();
+      if (p.flag) {
+        const { addr, il } = p.flag, k = newLocal(I32); get(il); op(0xa7, 0x41, 7, 0x71); set(k);
+        get(addr); get(addr); op(0x2d, 0, 0); op(0x41, ...sleb(-2)); get(k); op(0x77, 0x71); get(vals[0]); get(k); op(0x74, 0x72, 0x3a, 0, 0); return;
+      }
       p.leaves.forEach((l, i) => storeLeaf(p.base.addr, p.off + 8 * i, l.k, vals[i], !(nest && nest.noLog)));
     };
     const memPlace = (addr, leaves) => ({ base: { addr }, off: 0, leaves });
@@ -902,6 +920,7 @@
         case 'Ident':
           if (e.constPI) { op(0x44, ...f64(Math.PI)); return; }
           if (e.rec && e.rec.wasmConst) { const v = e.rec.wasmConst.value; if (t === I64) op(0x42, ...sleb64(v)); else if (t === I32) op(0x41, v ? 1 : 0); else op(0x44, ...f64(v)); return; }
+          if (e.opened && packed(e)) { get(recSlot(e.rec).locals[0]); op(0x28, 2, 8); get(flagLen(e.rec)); op(0xa7, callTo(opener(env, typeOf))); return; }
           readPlace(place(e)); return;
         case 'Field':
           if (isPlace(e)) { readPlace(place(e)); return; }
@@ -1306,7 +1325,7 @@
       if (c.builtin) {
         const n = c.name, args = e.args;
         if (refCall(e, ts)) return;
-        if (n === 'len') { const hd = args[0].kind === 'Ident' && nest && nest.arrays.get(args[0].rec); if (hd) { get(hd.len); return; } expr(args[0]); op(0x28, 2, 0, 0xad); return; }
+        if (n === 'len') { const hd = args[0].kind === 'Ident' && nest && nest.arrays.get(args[0].rec); if (hd) { get(hd.len); return; } if (packed(args[0])) { get(flagLen(args[0].rec)); return; } expr(args[0]); op(0x28, 2, 0, 0xad); return; }
         if (n === 'push') {
           const at = args[0].ty, stride = arrStride(at), leaves = elemLeaves(at);
           const a = newLocal(I32), vals = temps(T.tys(at.of));
@@ -1448,7 +1467,7 @@
     function stmts(b) { b.stmts.forEach(stmt); }
     function stmt(s) {
       switch (s.kind) {
-        case 'Let': { const sl = recSlot(s.rec); as(s.value, T.tys(s.rec.type)); popTo(sl.locals); return; }
+        case 'Let': if (s.rec.packed) { newFlags(s); return; } else { const sl = recSlot(s.rec); as(s.value, T.tys(s.rec.type)); popTo(sl.locals); return; }
         case 'Assign': {
           const tt = s.target.ty || s.target.rec.type;
           if (s.target.kind === 'Index' && s.target.obj.ty && s.target.obj.ty.k === 'map') {
@@ -1496,8 +1515,9 @@
           const split = s.kind === 'While' && ahead !== s && !bopts.noSimd && hasSimd() && V.planSplit(s);
           if (split) { splitAhead(split); const had = ahead; ahead = s; try { stmt(s); } finally { ahead = had; } return; }
           if (checkedOnce(s)) return;
+          const fill = V.planFill(s), filled = fill && packed(fill.obj); if (filled) fillAhead(fill);
           const ctx = loopInit(s);
-          const how = bopts.noChunk || outl ? null : budget ? mayBeLong(s) : 'any';
+          const how = bopts.noChunk || outl || filled ? null : budget ? mayBeLong(s) : 'any';
           if (how) chunkedLoop(s, ctx, how === 'ahead');
           else loopPart(s, ctx, false);
           return;
@@ -1511,6 +1531,14 @@
         }
       }
       throw new Error('wasm: ' + s.kind);
+    }
+    function newFlags(s) {     // `let on = array(n, v)`: every word all on or all off
+      const [n, v] = s.value.args, len = flagLen(s.rec), a = recSlot(s.rec).locals[0], nl = newLocal(I64), on = newLocal(I32), words = newLocal(I32);
+      as(n, I64); set(nl); expr(v); set(on);
+      get(nl); op(0x42, 0, 0x53, 0x04, EMPTY); labels.push(null); op(0x42, 0); set(nl); end();
+      get(nl); op(0x42, ...sleb64(2 ** 31), 0x55); bailIf();           // more than memory can hold: see `array`
+      get(nl); op(0x42, 63, 0x7c, 0x42, 6, 0x88, 0xa7); tee(words); op(0x41, 8); call(H.newarr); set(a); get(nl); set(len);
+      get(a); op(0x28, 2, 8, 0x41, 0); get(on); op(0x6b); get(words); op(0x41, 3, 0x74, 0xfc, 11, 0);      // memory.fill
     }
     // ---- loops over arrays that stay put: read where they are once, check their indexes once ----
     // An outermost loop nest that can't resize an array (see planFast) keeps each array's address and
@@ -1528,8 +1556,8 @@
       if (!plan) return false;
       const arrays = new Map(), at = (rec) => {
         if (!arrays.has(rec)) {
-          const a = slot.get(rec).locals[0], hd = { data: newLocal(I32), len: newLocal(I64) };
-          get(a); op(0x28, 2, 8); set(hd.data); get(a); op(0x28, 2, 0, 0xad); set(hd.len); arrays.set(rec, hd);
+          const a = slot.get(rec).locals[0], hd = { data: newLocal(I32), len: rec.packed ? flagLen(rec) : newLocal(I64) };
+          get(a); op(0x28, 2, 8); set(hd.data); if (!rec.packed) { get(a); op(0x28, 2, 0, 0xad); set(hd.len); } arrays.set(rec, hd);
         }
         return arrays.get(rec);
       };
@@ -1543,8 +1571,9 @@
         for (const rec of [...slot.keys()]) if (!had.has(rec)) slot.delete(rec);   // the other copy has its own
       };
       env.nests = (env.nests || 0) + 1;
-      const whole = plan.wrote && plan.covers && plan.rounds;
-      if (!plan.known.length && !plan.wrote) { emitWith(slow); return true; }
+      const writes = plan.writes.filter((rec) => !rec.packed), wrote = plan.wrote && !(plan.covers && !writes.length);   // (a write to a packed list never has to be undone)
+      const whole = wrote && plan.covers && plan.rounds;
+      if (!plan.known.length && !wrote) { emitWith(slow); return true; }
       const ok = newLocal(I32); op(0x41, 1); set(ok);
       const and = () => { get(ok); op(0x71); set(ok); };   // i32 on the stack: one more thing that must hold
       const seen = new Set(), need = (key, test) => { if (!seen.has(key)) { seen.add(key); test(); and(); } };
@@ -1573,12 +1602,12 @@
         need(`< ${typeof to} ${to} ${len}`, () => { put(to); get(len); op(0x53); });
       }
       const moving = plan.finish(w);
-      if (plan.wrote) {
+      if (wrote) {
         if (!plan.covers) { gget(G_NEW); op(0x45); }   // no failure context
-        else { op(0x41, 1); plan.writes.forEach(rec => { get(at(rec).data); gget(G_NEW); op(0x4f, 0x71); }); }   // or everything it writes is new
+        else { op(0x41, 1); writes.forEach(rec => { get(at(rec).data); gget(G_NEW); op(0x4f, 0x71); }); }   // or everything it writes is new
         if (whole) {
           whole.forEach(({ lo, hi }, i) => { put(hi(w)); op(0xb9); put(lo(w)); op(0xb9, 0xa1, 0x44, ...f64(0), 0xa5); if (i) op(0xa2); });
-          plan.writes.forEach((rec, i) => { get(at(rec).len); op(0xb9, 0x44, ...f64(elemLeaves(rec.type).length), 0xa2); if (i) op(0xa0); });
+          writes.forEach((rec, i) => { get(at(rec).len); op(0xb9, 0x44, ...f64(elemLeaves(rec.type).length), 0xa2); if (i) op(0xa0); });
           op(0x44, ...f64(0.125), 0xa2, 0x66, 0x72);   // recording an array is a plain copy: 8 numbers for the price of a round
         }
         and();
@@ -1594,7 +1623,7 @@
       env.fast = (env.fast || 0) + 1;
       get(ok); op(0x04, EMPTY); labels.push(null);
       if (whole) {
-        plan.writes.forEach(rec => { get(at(rec).data); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(slot.get(rec).locals[0]); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); end(); });
+        writes.forEach(rec => { get(at(rec).data); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(slot.get(rec).locals[0]); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); end(); });
       }
       emitWith({ arrays, ok: sure, nsw: plan.nsw, moving, noLog: true, pairs });
       op(0x05); emitWith({ ...slow, second: true }); end();
@@ -1625,6 +1654,7 @@
         }
         return ctx;
       }
+      if (packed(s.iter)) { const v = newLocal(I64); op(0x42, 0); set(v); return { v, h: flagLen(s.iter.rec), over: V.planOver(s) || {} }; }
       const own = T.text && s.iter.ty.k;
       if (own === 'str') {   // its characters
         const p = newLocal(I32), i = newLocal(I32); expr(s.iter); call(H.tflat); set(p); op(0x41, 0); set(i); return { text: p, i, sl: recSlot(s.rec) };
@@ -1657,6 +1687,7 @@
     // At the start of a round: pass over rounds that would do nothing (see planSkip). If the next eight all would,
     // back to `head`; otherwise on with the first that does something. `i` holds the counter.
     function skipAhead({ read, not, limit }, i, value, head) {
+      if (packed(read.obj)) { const go = {}; block([], go); skipBits(read.obj, not, i, [{ last: limit.last, value: () => value(limit.e) }], go, head); end(); return; }
       const hd = nest && nest.arrays.get(read.obj.rec), data = newLocal(I32), room = newLocal(I64), x = newLocal(I64), go = {};
       block([], go);
       if (hd) { get(hd.data); set(data); get(hd.len); } else { const a = newLocal(I32); expr(read.obj); tee(a); op(0x28, 2, 8); set(data); get(a); op(0x28, 2, 0, 0xad); }
@@ -1668,10 +1699,41 @@
       get(i); get(x); op(0x7a, 0x42, 3, 0x88, 0x7c); set(i);
       end();
     }
+    // The same in a packed list, for what's left of the word of 64 flags that the counter is at. If none of them is on
+    // (or off, with `not`): on to the next word, and `none`. Too close to the end of the list or to a limit for a whole
+    // word: `rest`. Otherwise it goes on here, with the counter at the first that is.
+    function skipBits(obj, not, i, limits, rest, none) {
+      const rec = obj.rec, hd = nest && nest.arrays.get(rec), far = newLocal(I64), x = newLocal(I64);
+      get(i); op(0x42, 63, 0x84); tee(far); get(flagLen(rec)); op(0x5a, 0x0d, ...uleb(depthTo(rest)));
+      for (const { last, value } of limits) { get(far); value(); op(last ? 0x55 : 0x59, 0x0d, ...uleb(depthTo(rest))); }
+      if (hd) get(hd.data); else { get(recSlot(rec).locals[0]); op(0x28, 2, 8); }
+      get(i); op(0x42, 3, 0x88, 0xa7, 0x41, ...sleb(-8), 0x71, 0x6a, 0x29, 3, 0); if (not) op(0x42, ...sleb64(-1), 0x85); get(i); op(0x88); tee(x);
+      op(0x50, 0x04, EMPTY); labels.push(null); get(far); op(0x42, 1, 0x7c); set(i); op(0x0c, ...uleb(depthTo(none))); end();
+      get(i); get(x); op(0x7a, 0x7c); set(i);
+    }
+    // A loop that switches every so-manieth flag of a packed list (see planFill): all but the last of them by a function of
+    // its own (`filler`), a word or eight flags at a time. The loop as written starts at that last one (switching it once
+    // more changes nothing), and so does what comes after it: working out the next place, or failing because it isn't in the list.
+    function fillAhead({ rec, obj, on, step, limit }) {
+      const j = recSlot(rec).locals[0], top = newLocal(I64), s = newLocal(I64), len = flagLen(obj.rec), hd = nest && nest.arrays.get(obj.rec), no = {};
+      block([], no);
+      exact(limit.e); if (limit.last) op(0x42, 1, 0x7c); tee(top); get(len); get(top); get(len); op(0x53, 0x1b); set(top);
+      get(j); op(0x42, 0, 0x53, 0x0d, 0); get(j); get(top); op(0x59, 0x0d, 0);
+      exact(step); tee(s); op(0x42, 1, 0x7d, 0x42, ...sleb64(2 ** 40), 0x5a, 0x0d, 0);
+      get(j); get(s); op(0x42, ...sleb64(V.FILL_LEAST), 0x7e, 0x7c); get(top); op(0x59, 0x0d, 0);
+      if (hd) get(hd.data); else { get(recSlot(obj.rec).locals[0]); op(0x28, 2, 8); }
+      get(j); get(top); get(s); op(callTo(filler(on, !bopts.noSimd && hasSimd(), env, typeOf))); set(j);
+      end();
+    }
     // A loop that looks for a place in a list, several places at a time (see planScan). Leaves the block `scanned`
     // with the answer, or falls through to the loop as written when there are too few places left, or when the
     // searches here keep stopping at the same place. Returns what to emit after that loop.
     function scanAhead({ rec, up, read, at, op: cmp, by, flip, not, limits }) {
+      if (packed(read.obj)) {          // (upwards, at the counter itself: `quick` in planPacked)
+        const rest = {}, on = {}; block([], rest); op(0x03, EMPTY); labels.push(on);
+        skipBits(read.obj, !not, recSlot(rec).locals[0], limits.map(({ e, last }) => ({ last, value: () => expr(e) })), rest, on);
+        op(0x0c, ...uleb(depthTo('scanned'))); end(); end(); return () => {};
+      }
       const N = V.SCAN, i = recSlot(rec).locals[0], type = T.tys(read.ty)[0], stride = arrStride(read.obj.ty), leaf = elemLeaves(read.obj.ty)[0].k, simd = !bopts.noSimd && hasSimd() && leaf !== 'bit';
       const from = newLocal(I64), was = newLocal(I32), seen = newLocal(I32), data = newLocal(I32), room = newLocal(I64), addr = newLocal(I32), stops = newLocal(I32), rest = {}, again = {};
       const past = FIXED_GLOBALS + env.scans++, note = (k) => { op(0x41, 2, 0x74); k(); op(0x72); gset(past); };   // where the last eight stopped (see SCAN_MIXED)
@@ -1774,6 +1836,18 @@
           const skip = !ctx.wide && V.planSkip(s); if (skip) skipAhead(skip, v, () => get(h), again);
           const back = givesBack(s) && roundBack();
           live(s.invariants).forEach(guard);
+          block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : undefined]); stmts(s.body); loopCtx.pop(); end(); if (back) back.done();
+          get(v); op(0x42, 1, 0x7c); set(v); backEdge(outer); op(0x0c, 0);
+          end(); end(); return;
+        }
+        if (ctx.over) {     // the flags of a packed list
+          const { v, h, over: { not } } = ctx, again = {}, go = {}, hd = nest && nest.arrays.get(s.iter.rec);
+          block([], 'brk'); op(0x03, EMPTY); labels.push(again);
+          if (not !== undefined) { block([], go); skipBits(s.iter, not, v, [], go, again); end(); }
+          get(v); get(h); op(0x59, 0x0d, 1);
+          if (hd) get(hd.data); else { get(recSlot(s.iter.rec).locals[0]); op(0x28, 2, 8); }
+          get(v); op(0x42, 3, 0x88, 0xa7, 0x6a, 0x2d, 0, 0); get(v); op(0xa7, 0x41, 7, 0x71, 0x76, 0x41, 1, 0x71); set(recSlot(s.rec).locals[0]);
+          const back = givesBack(s) && roundBack(); live(s.invariants).forEach(guard);
           block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : undefined]); stmts(s.body); loopCtx.pop(); end(); if (back) back.done();
           get(v); op(0x42, 1, 0x7c); set(v); backEdge(outer); op(0x0c, 0);
           end(); end(); return;
@@ -2046,7 +2120,7 @@
       // return value. Everything else is a temporary, written before it's read within a round, so the
       // outlined copy doesn't hand it back (returning it would keep it alive across the whole loop).
       const keep = new Set([...retLocals, ...Object.values(ctx).filter(x => typeof x === 'number')]);
-      for (const v of slot.values()) { (v.locals || []).forEach(l => keep.add(l)); if (v.ref) { keep.add(v.ref.arr); keep.add(v.ref.idx); } }
+      for (const v of slot.values()) { (v.locals || []).forEach(l => keep.add(l)); if (v.flags !== undefined) keep.add(v.flags); if (v.ref) { keep.add(v.ref.arr); keep.add(v.ref.idx); } }
       const out = { fn: f, index: env.outlinedBase + env.outlined.length, B, S, jsAt, outerFails, before: nlocal, keep: around ? null : keep };
       env.outlined.push(out); mine.push(out);
       block([], 'chunk.done');
@@ -2228,6 +2302,78 @@
     get(I, J);
     const o = { index: env.outlinedBase + env.outlined.length, type: typeOf([I32, I32, type, I32], [I32, I32]), bytes: [...vec(locals.map((t) => [1, t])), ...c, 0x0b] };
     env.outlined.push(o); made.set(key, o); return o.index;
+  }
+
+  // (data, j, top, s) -> the last of j, j + s, j + 2s, ... below top, with all before it (it too, perhaps) switched on or
+  // off: flags, 64 to a word. The same as bits_fill in the native runtime. Small steps go a word at a time (which flags of a
+  // word are switched comes round again after s words, so 2 s of them are worked out once), big ones eight flags at a time
+  // (together those move on by s bytes, so they keep their places in the bytes).
+  function filler(on, simd, env, typeOf) {
+    const key = `fill ${on}`, made = env.splitters || (env.splitters = new Map()), had = made.get(key);
+    if (had && env.outlined[had.index - env.outlinedBase] === had) return had.index;
+    const c = [], locals = [], labels = [], op = (...b) => { for (const x of b) c.push(x); }, local = (t) => { locals.push(t); return 3 + locals.length; };
+    const get = (...l) => l.forEach((x) => op(0x20, ...uleb(x))), set = (l) => op(0x21, ...uleb(l)), tee = (l) => op(0x22, ...uleb(l)), i32 = (n) => op(0x41, ...sleb(n)), i64 = (n) => op(0x42, ...sleb64(n));
+    const open = (kind, f) => { const l = {}; op(kind, EMPTY); labels.push(l); f(l); labels.pop(); op(0x0b); }, block = (f) => open(0x02, f), loop = (f) => open(0x03, f), iff = (f) => open(0x04, f);
+    const toIf = (l) => op(0x0d, labels.length - 1 - labels.lastIndexOf(l)), to = (l) => op(0x0c, labels.length - 1 - labels.lastIndexOf(l));
+    const data = 0, j = 1, top = 2, s = 3, w = local(I32), e = local(I32), t = local(I32), k = local(I32), size = local(I32), p = local(I64), o = local(I64), r = local(I64), at = Array.from({ length: 8 }, () => local(I32)), m = Array.from({ length: 8 }, () => local(I32));
+    const step = simd ? 16 : 8;
+    const mask = () => { get(p, o); op(0x86); if (!on) { i64(-1); op(0x85); } };                                // which of a word's flags: the first of them is flag o
+    const word = () => { get(w, w); op(0x29, 3, 0); mask(); op(on ? 0x84 : 0x83, 0x37, 3, 0); get(w); i32(8); op(0x6a); set(w); };
+    const next = () => { get(o, r); op(0x7d); tee(o); get(o); i64(63); op(0x87); get(s); op(0x83, 0x7c); set(o); };      // o -= r, and back up by s if that's below 0
+    const one = (addr, m) => { addr(); addr(); op(0x2d, 0, 0); m(); op(on ? 0x72 : 0x71, 0x3a, 0, 0); };
+    get(s); i64(32); op(0x57); op(0x04, EMPTY); labels.push(null);
+    get(data, j); i64(6); op(0x88, 0xa7); i32(3); op(0x74, 0x6a); set(w); get(data, top); i64(6); op(0x88, 0xa7); i32(3); op(0x74, 0x6a); set(e);
+    get(w, e); op(0x49); iff(() => {
+      loop((l) => { get(p); i64(1); get(o); op(0x86, 0x84); set(p); get(o, s); op(0x7c); tee(o); i64(64); op(0x53); toIf(l); });
+      i64(64); get(s); op(0x82); set(r); get(j); i64(63); op(0x83); set(o); word();
+      get(o); i64(63); get(o); op(0x7d); get(s); op(0x80); i64(1); op(0x7c); get(s); op(0x7e, 0x7c); i64(64); op(0x7d); set(o);
+      get(s); op(0xa7); i32(4); op(0x74); set(size);                                                             // 2 s words, in bytes
+      get(e, w); op(0x6b); get(size); i32(1); op(0x74, 0x4e); iff(() => {
+        op(0x23, ...uleb(G_HEAP)); set(k); get(size); op(callTo(env.H.alloc)); set(t); get(k); op(0x24, ...uleb(G_HEAP)); i32(0); set(k);     // (only for a moment)
+        loop((l) => { get(t, k); op(0x6a); mask(); op(0x37, 3, 0); next(); get(k); i32(8); op(0x6a); tee(k); get(size); op(0x49); toIf(l); });
+        loop((l) => {
+          i32(0); set(k);
+          loop((n) => {
+            get(w, k); op(0x6a); tee(at[0]); get(at[0]); if (simd) op(0xfd, 0, 3, 0); else op(0x29, 3, 0); get(t, k); op(0x6a); if (simd) op(0xfd, 0, 3, 0, 0xfd, ...uleb(on ? 80 : 78), 0xfd, 11, 3, 0); else op(0x29, 3, 0, on ? 0x84 : 0x83, 0x37, 3, 0);
+            get(k); i32(step); op(0x6a); tee(k); get(size); op(0x49); toIf(n);
+          });
+          get(w, size); op(0x6a); tee(w); get(size); op(0x6a); get(e); op(0x4d); toIf(l);
+        });
+      });
+      block((done) => loop((l) => { get(w, e); op(0x4f); toIf(done); word(); next(); to(l); }));
+      get(w, data); op(0x6b, 0xad); i64(3); op(0x86); get(o); op(0x7c); tee(j); get(top); op(0x59); iff(() => { get(j, s); op(0x7d, 0x0f); });
+    });
+    op(0x05);
+    get(j, s); i64(3); op(0x86, 0x7c); get(top); op(0x53); iff(() => {
+      get(j); i64(7); op(0x83); set(o);
+      at.forEach((a, n) => { if (n) { get(o); i64(3); op(0x88, 0xa7); set(a); } i32(on ? 1 : -2); get(o); op(0xa7); i32(7); op(0x71, on ? 0x74 : 0x77); set(m[n]); if (n < 7) { get(o, s); op(0x7c); set(o); } });
+      get(data, j); i64(3); op(0x88, 0xa7, 0x6a); set(w); get(s); op(0xa7); set(size);
+      get(top); i64(1); op(0x7d); get(j); op(0x7d); get(s); i64(3); op(0x86, 0x80); set(o);                     // rounds: that leaves at least one for below
+      get(j, o); get(s); op(0x7e); i64(3); op(0x86, 0x7c); set(j); get(w, o); op(0xa7); get(size); op(0x6c, 0x6a); set(e);
+      loop((l) => { at.forEach((a, n) => one(() => { get(w); if (n) { get(a); op(0x6a); } }, () => get(m[n]))); get(w, size); op(0x6a); tee(w); get(e); op(0x47); toIf(l); });
+    });
+    labels.pop(); op(0x0b);
+    loop((l) => {
+      get(data, j); i64(3); op(0x88, 0xa7, 0x6a); set(w); one(() => get(w), () => { i32(on ? 1 : -2); get(j); op(0xa7); i32(7); op(0x71, on ? 0x74 : 0x77); });
+      get(top, j); op(0x7d); get(s); op(0x57); iff(() => { get(j); op(0x0f); });
+      get(j, s); op(0x7c); set(j); to(l);
+    });
+    op(0x00);
+    const o2 = { index: env.outlinedBase + env.outlined.length, type: typeOf([I32, I64, I64, I64], [I64]), bytes: [...vec(locals.map((x) => [1, x])), ...c, 0x0b] };
+    env.outlined.push(o2); made.set(key, o2); return o2.index;
+  }
+
+  // (words, n) -> an ordinary list of the n flags in them, a byte each. Eight at a time; what's past the end is in the room `alloc` rounds up to.
+  function opener(env, typeOf) {
+    const made = env.splitters || (env.splitters = new Map()), had = made.get('open');
+    if (had && env.outlined[had.index - env.outlinedBase] === had) return had.index;
+    const c = [], op = (...b) => { for (const x of b) c.push(x); }, get = (l) => op(0x20, l), set = (l) => op(0x21, l), ONES = sleb64('72340172838076673');
+    get(1); op(0x41, 1, callTo(env.H.newarr)); set(2); get(2); op(0x28, 2, 8); set(3); get(3); get(1); op(0x6a); set(4);
+    op(0x02, EMPTY, 0x03, EMPTY); get(3); get(4); op(0x4f, 0x0d, 1);
+    get(3); get(0); op(0x31, 0, 0, 0x42, ...ONES, 0x7e, 0x42, ...sleb64('-9205322385119247871'), 0x83, 0x42, ...sleb64('9187201950435737471'), 0x7c, 0x42, 7, 0x88, 0x42, ...ONES, 0x83, 0x37, 0, 0);
+    get(3); op(0x41, 8, 0x6a); set(3); get(0); op(0x41, 1, 0x6a); set(0); op(0x0c, 0, 0x0b, 0x0b); get(2);
+    const o = { index: env.outlinedBase + env.outlined.length, type: typeOf([I32, I32], [I32]), bytes: [1, 3, I32, ...c, 0x0b] };
+    env.outlined.push(o); made.set('open', o); return o.index;
   }
 
   // Runtime helpers, written as wasm. Locals: params first.

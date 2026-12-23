@@ -213,8 +213,9 @@
   // `for i in a..b { if on[i] { ...something big... } }`, or the same with a while that counts up by 1: where
   // `on` is a list of bools, eight of them are one 8-byte number, so one test passes over eight rounds that would
   // do nothing. Only when what's inside has a loop or a call in it: LLVM does the simple ones better its own way.
+  // (In a packed list, see below, 64 flags are one number, and the simple ones gain too.)
   // Returns null, or { rec: what counts, read: the Index node, not, limit: { e, last } } (see planScan).
-  function planSkip(s) {
+  function planSkip(s, packed) {
     if ((s.invariants || []).some((c) => !c.proven) || (s.decreases || []).some((c) => !c.proven) || s.byRef) return null;
     const k = (e) => e.ty && e.ty.k, st = s.body.stmts; let rec, limit;
     if (s.kind === 'For') { if (s.iter.kind !== 'Range' || st.length !== 1) return null; rec = s.rec; limit = { e: s.iter.hi, last: false }; }
@@ -225,10 +226,99 @@
       limit = { e: c.r, last: c.op === '<=' };
     }
     const f = st[0].kind === 'ExprStmt' ? st[0].expr : st[0]; if (f.kind !== 'If' || f.bind || f.else) return null;
-    let e = f.cond, not = false; while (e.kind === 'Unary' && e.op === '!') { not = !not; e = e.e; }
+    let e = first(f.cond), not = false; while (e.kind === 'Unary' && e.op === '!') { not = !not; e = e.e; }
     if (e.kind !== 'Index' || e.obj.kind !== 'Ident' || !e.obj.rec || k(e.obj) !== 'arr' || k(e) !== 'bool' || e.idx.kind !== 'Ident' || e.idx.rec !== rec) return null;
-    let big = false; walk(f.then, (n) => { if (n.kind === 'For' || n.kind === 'While' || n.kind === 'Call') big = true; });
-    return big ? { rec, read: e, not, limit } : null;
+    return packed || e.obj.rec.packed || busy(f.then) ? { rec, read: e, not, limit } : null;
+  }
+  const first = (e) => { while (e.kind === 'Bin' && e.op === '&&') e = e.l; return e; };      // what's looked at first, and alone if it's false
+  const busy = (b) => { let big = false; walk(b, (n) => { if (n.kind === 'For' || n.kind === 'While' || n.kind === 'Call') big = true; }); return big; };
+  // ---- flags kept as bits ----
+  // A sieve: a list of bools that one function makes and nobody else ever sees, where an inner loop switches every
+  // so-manieth one. Such a list is "packed": 64 flags to a word instead of one to a byte. It takes an eighth of the
+  // memory, so that a long one fits the processor's cache; a word of flags that are off is passed over with one
+  // test (planSkip); and every 2nd, 3rd, ... flag is switched a word at a time (planFill).
+  // `while j < n { on[j] = false; j += step }`. Returns null, or { rec: j, obj: the list, on: true or false, step, limit: { e, last } }.
+  const FILL_LEAST = 16;        // steps that have to fit, or the loop as written does it all
+  function planFill(s) {
+    if (s.kind !== 'While' || s.body.stmts.length !== 2 || (s.invariants || []).some((c) => !c.proven) || (s.decreases || []).some((c) => !c.proven)) return null;
+    const [a, b] = s.body.stmts, c = s.cond, k = (e) => e.ty && e.ty.k;
+    if (a.kind !== 'Assign' || a.op !== '=' || a.target.kind !== 'Index' || a.target.obj.kind !== 'Ident' || !a.target.obj.rec || k(a.target.obj) !== 'arr' || a.target.obj.ty.of.k !== 'bool' || a.value.kind !== 'Bool' || a.target.idx.kind !== 'Ident') return null;
+    const rec = a.target.idx.rec, me = (e) => e.kind === 'Ident' && e.rec === rec; if (!rec || !rec.type || rec.type.k !== 'int' || rec.global || rec.inout || rec.byRef) return null;
+    // stays the same while the loop runs, and can do nothing but overflow
+    const steady = (e) => k(e) === 'int' && (e.kind === 'Num' || (e.kind === 'Ident' && !!e.rec && !me(e) && !!e.rec.type) || (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && steady(e.l) && steady(e.r)) || (e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args[0].kind === 'Ident' && k(e.args[0]) === 'arr'));
+    if (b.kind !== 'Assign' || b.op !== '+=' || !me(b.target) || !steady(b.value) || c.kind !== 'Bin' || !['<', '<='].includes(c.op) || !me(c.l) || !steady(c.r)) return null;
+    return { rec, obj: a.target.obj, on: a.value.value === true, step: b.value, limit: { e: c.r, last: c.op === '<=' } };
+  }
+  // `for x in on { if x { ... } }`: only the rounds where x is on do something (or off, with `not`).
+  function planOver(s) {
+    if (s.byRef || s.iter.kind !== 'Ident' || s.body.stmts.length !== 1 || (s.invariants || []).some((c) => !c.proven)) return null;
+    const st = s.body.stmts[0], f = st.kind === 'ExprStmt' ? st.expr : st; if (f.kind !== 'If' || f.bind || f.else) return null;
+    let e = first(f.cond), not = false; while (e.kind === 'Unary' && e.op === '!') { not = !not; e = e.e; }
+    return e.kind === 'Ident' && e.rec === s.rec ? { not } : null;
+  }
+  // Marks a function's packed lists (rec.packed), once. A backend then keeps such a list as one of ints, and its
+  // length in a variable of its own. What it takes:
+  //   - it's made by `let on = array(n, true)`, and every other mention is `on[i]`, `on[i] = v`, `len(on)` or `for x in on`,
+  //     none of them in a contract or in a function inside this one. Or it's what the function returns, in the end:
+  //     then the flags are written out into an ordinary list there (such a mention gets `opened`);
+  //   - no write is in a failure context opened after it was made, so nothing about it ever has to be undone;
+  //   - some loop inside another one is a planFill; and any loop that only goes over it place by place is one of the
+  //     kinds that are quick with bits, because with a byte each those run many at a time.
+  function planPacked(f) {
+    if (f.packedDone) return; Object.defineProperty(f, 'packedDone', { value: true, enumerable: false });
+    const lists = new Map(), drop = (rec) => { const l = lists.get(rec); if (l) l.no = true; }, k = (e) => e.ty && e.ty.k;
+    const mine = (e) => e.kind === 'Ident' && !!e.rec && lists.has(e.rec) && !e.rec.global;
+    const isBuiltin = (e, name) => e.kind === 'Call' && e.callee.kind === 'Ident' && !!e.callee.builtin && e.callee.name === name;
+    const end = f.body.stmts[f.body.stmts.length - 1], outs = new Set(end && end.kind === 'ExprStmt' ? [end.expr] : []);
+    // at: { fn, ctx: the innermost failure context, loop: the innermost loop, bare: this isn't worth reading, only a reason to drop }
+    const go = (n, at) => {
+      if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) go(x, at); return; }
+      const use = (rec, node, write, loop = at.loop) => { const l = lists.get(rec); if (at.bare || l.fn !== at.fn || (write && l.ctx !== at.ctx)) l.no = true; else l.uses.push({ node, write, loop }); };
+      const rest = (o, at2, ...not) => { for (const key in o) if (!SKIP.has(key) && !not.includes(key)) go(o[key], at2); }, inner = { ...at, ctx: n };
+      switch (n.kind) {
+        case 'Let':
+          if (n.rec && !n.rec.global && n.rec.type && n.rec.type.k === 'arr' && n.rec.type.of.k === 'bool' && isBuiltin(n.value, 'array') && k(n.value) === 'arr' && n.value.ty.of.k === 'bool') { go(n.value.args, at); lists.set(n.rec, { fn: at.fn, ctx: at.ctx, uses: [], opens: [], fill: false, no: at.bare }); return; }
+          break;
+        case 'Ident': if (mine(n)) { if (outs.has(n) && !at.bare && lists.get(n.rec).fn === at.fn && at.fn === f) lists.get(n.rec).opens.push(n); else drop(n.rec); } return;
+        case 'Return': if (n.value) { outs.add(n.value); go(n.value, at); } return;
+        case 'Index': if (mine(n.obj)) { use(n.obj.rec, n, false); go(n.idx, at); return; } break;
+        case 'Assign': if (n.target.kind === 'Index' && mine(n.target.obj)) { if (n.op !== '=') drop(n.target.obj.rec); use(n.target.obj.rec, n.target, true); go(n.target.idx, at); go(n.value, at); return; } break;
+        case 'Call': if (isBuiltin(n, 'len') && mine(n.args[0])) { if (at.bare || lists.get(n.args[0].rec).fn !== at.fn) drop(n.args[0].rec); return; } break;
+        case 'While': case 'For': {
+          for (const c of [...(n.invariants || []), ...(n.decreases || [])]) if (!c.proven) go(c.expr, { ...at, bare: true });
+          const p = planFill(n), l = p && lists.get(p.obj.rec); if (l && at.loop && p.step.kind !== 'Num') l.fill = true;
+          if (n.kind === 'For') { if (mine(n.iter) && !n.byRef) use(n.iter.rec, n.iter, false, n); else go(n.iter, at); } go(n.kind === 'While' ? [n.cond, n.body] : n.body, { ...at, loop: n }); return;
+        }
+        case 'Assert': if (!n.clause.proven) go(n.clause.expr, { ...at, bare: true }); return;
+        case 'Or': go(n.l, inner); go(n.r, at); return;
+        case 'If': go(n.cond, n.bind || n.condFails ? inner : at); go(n.then, at); go(n.else, at); return;
+        case 'Try': rest(n, inner); return;
+        case 'Fn': case 'Lambda': case 'Spawn': case 'Race': case 'Sync': rest(n, { fn: n, ctx: n, loop: null, bare: at.bare }); return;
+      }
+      rest(n, at);
+    };
+    go(f.body, { fn: f, ctx: null, loop: null, bare: false });
+    // how far an index moves when `v` goes up by one: 0, 1, -1, or something else (2)
+    const moves = (e, v) => {
+      if (e.kind === 'Ident') return e.rec === v ? 1 : 0;
+      if (e.kind === 'Bin' && (e.op === '+' || e.op === '-')) { const a = moves(e.l, v), b = moves(e.r, v); return Math.abs(a) === 2 || Math.abs(b) === 2 ? 2 : e.op === '+' ? a + b : a - b; }
+      let has = false; walk(e, (x) => { if (x.kind === 'Ident' && x.rec === v) has = true; }); return has ? 2 : 0;
+    };
+    const LIGHT = ['len', 'min', 'max', 'abs', 'floor', 'ceil', 'round', 'sqrt', 'int', 'float'], one = (e) => e.kind === 'Num' && Number(e.value) === 1;
+    const quick = (rec, { node, write, loop }) => {
+      if (!loop) return true;
+      let big = false; const by1 = loop.kind === 'For' && loop.iter.kind === 'Range' ? [loop.rec] : [];
+      walk(loop.body, (x) => {
+        if (x.kind === 'For' || x.kind === 'While' || (x.kind === 'Call' && !LIGHT.some((b) => isBuiltin(x, b)))) big = true;
+        if (x.kind === 'Assign' && x.target.kind === 'Ident' && (x.op === '=' ? x.value.kind === 'Bin' && (one(x.value.l) || one(x.value.r)) : one(x.value))) by1.push(x.target.rec);
+      });
+      if (big || (node.kind === 'Index' && !by1.some((v) => Math.abs(moves(node.idx, v)) === 1))) return true;
+      if (node.kind === 'Ident') return !!planOver(loop);
+      const a = planSkip(loop, true); if (a && a.read.obj.rec === rec) return true;       // (nothing else in there runs while it's off)
+      if (write) return !!planFill(loop);
+      const b = loop.kind === 'While' && planScan(loop); return !!(b && b.read === node && b.up && !b.at && !b.by);
+    };
+    for (const [rec, l] of lists) if (!l.no && l.fill && l.uses.every((u) => quick(rec, u))) { rec.packed = true; for (const n of l.opens) n.opened = true; }
   }
   // ---- two rounds at once in a float loop over lists ----
   // `for j in a..b { ...; v[j] = v[j] + dx * m[i]; v[i] = v[i] - dx * m[j] }`: an innermost loop that does float
@@ -332,5 +422,5 @@
     }
     return { body: out, places: all, apart: [...apart.values()], clear, least: heavy ? 2 : 5, still, key, place };
   }
-  Object.assign(V, { planPairs, planSkip, planLanes, laneBreaks, laneFreeStep, laneWalk: walk, planScan, planSplit, SPLIT_LEAST, SCAN, SCAN_MIXED });
+  Object.assign(V, { planPairs, planSkip, planOver, planFill, planPacked, FILL_LEAST, planLanes, laneBreaks, laneFreeStep, laneWalk: walk, planScan, planSplit, SPLIT_LEAST, SCAN, SCAN_MIXED });
 })(globalThis.Sprout = globalThis.Sprout || {});
