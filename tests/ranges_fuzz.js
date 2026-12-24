@@ -89,13 +89,13 @@ const why = (m) => String(m).replace(/^! /, '').replace(/\n[^]*/, '').trim();
       if (a !== b) wrong(at, `${f}(${args}) is ${why(a)} on JavaScript, ${why(b)} on WebAssembly`, src);
       const x = run(tr); if (x[0] !== '!') see(f, x);
     }
-    if (process.env.NATIVE !== '0') {      // all the calls that work in one go, then those that stop, one by one: a file says which
-      const mine = src.replace(/\nvar g = [^]*?\n(?=fn z0)/, '\n'), show = ([f, args]) => `print(${f}(${args.map((x) => (x === -9223372036854775808n ? '-9223372036854775807 - 1' : x)).join(', ')}))`, ours = (l) => l.filter(([f]) => f !== 'change'), good = ours(fine), stop = ours(stopped).slice(0, 8);
-      const test = `${mine}\nlet which = to_int(text(read_file("which") or new_bytes(0))) or -1\nif which < 0 {\n${good.map(show).join('\n')}\n}\n${stop.map((q, z) => `if which == ${z} { ${show(q)} }\n`).join('')}`;
+    if (process.env.NATIVE !== '0') {      // which calls to make stands in a file, or clang would work out the answers while compiling: first all those that work, then those that stop, one by one
+      const mine = src.replace(/\nvar g = [^]*?\n(?=fn z0)/, '\n'), ours = (l) => l.filter(([f]) => f !== 'change'), good = ours(fine), stop = ours(stopped);
+      const test = `${mine}\nfn go(which: int, a: int, b: int) -> int {\n${Array.from({ length: FNS }, (_, k) => `if which == ${k} { return f${k}(a, b) }`).join('\n')}\n0\n}\nlet calls = split(text(read_file("calls") or new_bytes(0)), " ")\nfor i in 0..len(calls) / 3 { try { print(go(to_int(calls[3 * i]), to_int(calls[3 * i + 1]), to_int(calls[3 * i + 2]))) } else { print("no number") } }\n`;
       const n = S.compile(test, {}), r = n.errors.length ? { reason: n.errors[0].message } : S.nativeReport(n.ast), exe = path.join(dir, 'p'); if (!r.ok) { wrong(at, `not native: ${r.reason}`, test); continue; }
-      buildNative(S, r, exe); const run = (z) => { fs.writeFileSync(path.join(dir, 'which'), String(z)); const x = cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000, cwd: dir }); return (x.stdout + x.stderr).trim(); };
-      const got = run(-1).split('\n'); good.forEach(([f, args, w], z) => { if (got[z] !== w) wrong(at, `${f}(${args}) is ${w} on JavaScript, ${got[z]} natively`, test); });
-      stop.forEach(([f, args, w], z) => { const x = run(z); if (why(x) !== why(w)) wrong(at, `${f}(${args}) is ${why(w)} on JavaScript, ${x} natively`, test); });
+      buildNative(S, r, exe); const run = (list) => { fs.writeFileSync(path.join(dir, 'calls'), list.map(([f, a]) => [f.slice(1), ...a].join(' ')).join(' ')); const x = cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000, cwd: dir }); return (x.stdout + x.stderr).trim(); };
+      const got = run(good).split('\n'); good.forEach(([f, args, w], z) => { if (got[z] !== w) wrong(at, `${f}(${args}) is ${w} on JavaScript, ${got[z]} natively`, test); });
+      stop.forEach((q) => { const x = run([q]); if (why(x) !== why(q[2])) wrong(at, `${q[0]}(${q[1]}) is ${why(q[2])} on JavaScript, ${x} natively`, test); });
     }
   }
   fs.rmSync(dir, { recursive: true });

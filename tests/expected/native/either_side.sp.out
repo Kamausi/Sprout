@@ -1,0 +1,27 @@
+steps: 111 118 178
+0 quarter 0 both -1 6
+  next 0
+1 quarter -1 both -1 6
+  next 4
+-1 quarter 1 both -1 6
+  next -2
+7 quarter -3 both 1 6
+  next 22
+-7 quarter 3 both 5 3
+  next -20
+8 quarter 2 both 1 6
+  next 4
+-8 quarter -2 both 5 3
+  next -4
+3074457345618258602 quarter -2 both 1024819115206086199 6
+  next 1537228672809129301
+3074457345618258601 quarter -1 both 1024819115206086199 6
+  next 9223372036854775804
+9223372036854775806 quarter -2 both 3074457345618258601 6
+  next 4611686018427387903
+-9223372036854775806 quarter 2 both 5 3
+  next -4611686018427387903
+-9223372036854775808 quarter -2305843009213693952 both -
+  next -4611686018427387904
+integer overflow: 3 * 3074457345618258603 doesn't fit in 64 bits (line 8)
+[exit 3]

@@ -77,7 +77,7 @@
     const fits = ([lo, hi]) => lo > -Infinity && hi < Infinity;
     // int arithmetic that stops the program when the result doesn't fit in 64 bits. `range`: what the result can be
     function intOp(op, a, b, line, node, range) {
-      if (fits(range) || (fast && node && fast.nsw.has(node))) { const r = t(); emit(`${r} = ${{ '+': 'add', '-': 'sub', '*': 'mul' }[op]} nsw i64 ${a}, ${b}`); return r; }   // known to fit, or its whole range was tested before the loop
+      if (fits(range) || vouched.has(node) || (fast && node && fast.nsw.has(node))) { const r = t(); emit(`${r} = ${{ '+': 'add', '-': 'sub', '*': 'mul' }[op]} nsw i64 ${a}, ${b}`); return r; }   // known to fit, or its whole range was tested before the loop
       const name = { '+': 'sadd', '-': 'ssub', '*': 'smul' }[op], p = t(), r = t(), o = t(), bad = L('ovf'), ok = L('ok');
       emit(`${p} = call { i64, i1 } @llvm.${name}.with.overflow.i64(i64 ${a}, i64 ${b})`);
       emit(`${r} = extractvalue { i64, i1 } ${p}, 0`); emit(`${o} = extractvalue { i64, i1 } ${p}, 1`);
@@ -100,7 +100,7 @@
           emit(`br i1 ${z}, label %${bad}, label %${ok}, !prof !910`); label(bad); overflowed('/', a, b, e.line); label(ok);
         }
       }
-      if (lo < 0 || from < 0) return ins(`${rem ? 'srem' : 'sdiv'} i64 ${a}, ${b}`);
+      if (lo < 0 || from < 0) return ins(`${rem ? 'srem' : exact.has(e) ? 'sdiv exact' : 'sdiv'} i64 ${a}, ${b}`);
       if (rem && hi < from) return a;
       const k = V.log2(c + 1);
       if (rem && c > 1 && k > 0 && c < 2 ** 53 && Math.floor(hi / 2 ** k) < c) {      // a = h * 2^k + l, so h + l has the same remainder; and that's less than two times c
@@ -140,7 +140,7 @@
     // Both do the same thing. Anything the analysis isn't sure of keeps its checks in both copies.
     let planned = false;              // inside a slow copy: don't plan its inner loops again
     let fast = null;                  // while emitting a fast copy: {ok: index nodes, fresh, scopes, nsw}
-    const vouched = new Set();        // while emitting the copy of a try that needs no undo log: the places in it that were tested before it
+    const vouched = new Set();        // while emitting the copy of a try that needs no undo log: the places in it that were tested before it; and sums that were (see V.planPick)
     const laneFns = new Set();        // vector intrinsics to declare
     const scopeMeta = []; let scopeId = 1000;
     // What a test in front of a loop or a try is made of (see fastloops.js). all(): the i1 that says everything held.
@@ -695,7 +695,7 @@
         }
         case 'Unary': {
           const a = expr(e.e);
-          if (e.op === '-' && a.t === 'i64' && e.e.kind !== 'Num') {
+          if (e.op === '-' && a.t === 'i64' && e.e.kind !== 'Num' && !vouched.has(e)) {
             const z = t(), bad = L('ovf'), ok = L('ok'), n = t(); emit(`${z} = icmp eq i64 ${a.v}, -9223372036854775808`); emit(`br i1 ${z}, label %${bad}, label %${ok}, !prof !910`);
             label(bad); overflowed('n', a.v, 0, e.line); label(ok); emit(`${n} = sub nsw i64 0, ${a.v}`); return { v: n, t: 'i64' };
           }
@@ -1282,10 +1282,38 @@
           else { regionOk(failL); doneSince(n); emit(`br i1 ${x.v}, label %${thenL}, label %${elseL}`); }
         });
         handler(failL); emit(`br label %${elseL}`);
-      } else { c = expr(e.cond); doneSince(n); emit(`br i1 ${c.v}, label %${thenL}, label %${elseL}`); }
+      } else {
+        c = expr(e.cond); doneSince(n);
+        if (picking) { bothSides(e, c.v, into, rt); return; }
+        const pick = V.planPick(e, R, 2n ** 63n - 1n), had = pick && pick.fits.filter((x) => !vouched.has(x));
+        if (pick && had.length) {
+          const quick = L('pick.quick'), whole = L('pick.whole'), over = pick.tests.map(({ rec, most, up }) => {
+            const v = t(), r = t(); emit(`${v} = load i64, ptr ${slot(rec, 'i64')}`); let x = v; if (!up) { x = t(); emit(`${x} = add i64 ${v}, ${most}`); }
+            emit(`${r} = icmp ugt i64 ${x}, ${up ? most : 2n * most}`); return r;
+          });
+          let any = over[0]; for (const o of over.slice(1)) { const r = t(); emit(`${r} = or i1 ${any}, ${o}`); any = r; }
+          emit(`br i1 ${any}, label %${whole}, label %${quick}, !prof !910`); label(quick);
+          for (const x of had) vouched.add(x); picking = true;
+          try { bothSides(e, c.v, into, rt); } finally { for (const x of had) vouched.delete(x); picking = false; }
+          emit(`br label %${endL}`); label(whole);
+        }
+        emit(`br i1 ${c.v}, label %${thenL}, label %${elseL}`);
+      }
       label(thenL); if (into) blockInto(e.then, into, rt); else block(e.then); if (!F.term) emit(`br label %${endL}`);
       label(elseL); if (e.else) { if (into) blockInto(e.else, into, rt); else block(e.else); } if (!F.term) emit(`br label %${endL}`);
       label(endL);
+    }
+    // In the copy of an `if` that only picks a number (see V.planPick): works out both sides, and takes what one of them says.
+    let picking = false; const exact = new Set();       // exact: divisions that leave nothing, on the side where they count
+    function bothSides(e, c, into, rt) {
+      const outs = new Map(); if (into) outs.set(into, rt);
+      const find = (b) => { if (b) for (const n of b.stmts) { if (n.kind === 'Assign') outs.set(slot(n.target.rec, ty(n.target.rec.type, n)), ty(n.target.rec.type, n)); else if (n.kind === 'ExprStmt' && n.expr.kind === 'If') { find(n.expr.then); find(n.expr.else); } } };
+      find(e.then); find(e.else);
+      const all = () => [...outs].map(([p, t0]) => { const r = t(); emit(`${r} = load ${t0}, ptr ${p}`); return r; }), put = (vs) => { let i = 0; for (const [p, t0] of outs) emit(`store ${t0} ${vs[i++]}, ptr ${p}`); };
+      const side = (b) => { if (!b) return; if (into) blockInto(b, into, rt); else block(b); };
+      const whole = V.dividesWell(e); whole.forEach((n) => exact.add(n));
+      const before = all(); side(e.then); const a = all(); put(before); side(e.else); const b = all(); whole.forEach((n) => exact.delete(n));
+      let i = 0; put([...outs].map(([, t0]) => { const r = t(); emit(`${r} = select i1 ${c}, ${t0} ${a[i]}, ${t0} ${b[i++]}, !unpredictable !913`); return r; }));      // or clang makes a branch of it again
     }
     // If a test before it shows that nothing in it can fail once it wrote something, a copy of it runs that needs no undo log.
     function tryStmt(e, into, rt) {
@@ -2415,7 +2443,7 @@ end:
       'declare ptr @sprout_map_new()', 'declare ptr @sprout_map_get(ptr, ptr)', 'declare i1 @sprout_map_has(ptr, ptr)', 'declare ptr @sprout_map_slot(ptr, ptr, ptr)', 'declare void @sprout_map_put(ptr, i64)', 'declare void @sprout_map_remove(ptr, ptr)',
       'declare ptr @sprout_map_walk(ptr, ptr, ptr)', 'declare void @sprout_arr_sort(ptr, i8)', 'declare i64 @sprout_map_len(ptr)', 'declare ptr @sprout_map_keys(ptr)', 'declare ptr @sprout_map_values(ptr)', 'declare ptr @sprout_arr_concat(ptr, ptr)', 'declare ptr @sprout_arr_slice(ptr, i64, i64)',
     ];
-    const tbaa = ['!911 = !{i64 0, i64 1152921504606846976}', '!910 = !{!"branch_weights", i32 1, i32 1000000}', '!912 = !{!"branch_weights", i32 1000000, i32 1}', '!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
+    const tbaa = ['!911 = !{i64 0, i64 1152921504606846976}', '!910 = !{!"branch_weights", i32 1, i32 1000000}', '!913 = !{}', '!912 = !{!"branch_weights", i32 1000000, i32 1}', '!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
       '!901 = !{!904, !904, i64 0}', '!902 = !{!905, !905, i64 0}', '!903 = !{!906, !906, i64 0}'];
     // C expects a bool argument to fill its register; without `zeroext` the bits above the first are whatever was there
     const abi = (d) => (/^declare .*@llvm\./.test(d) ? d : d.replace(/\(.*\)/, (ps) => ps.replace(/\bi1\b(?! zeroext)/g, 'i1 zeroext')));

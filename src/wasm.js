@@ -1220,6 +1220,7 @@
       }
       if (rem || most(e.l) / Math.abs(c) <= SAFE) exact(e.l); else expr(e.l);
       const k = V.log2(c), k1 = V.log2(c + 1);
+      if (k >= 0 && halves.has(e)) { n(k); op(0x87); return; }
       if (lo < 0 || c < 0) { n(c); op(DIV); return; }
       if (rem && top < c) return;
       if (k >= 0) { if (rem) { n(c - 1); op(0x83); } else { n(k); op(0x88); } return; }
@@ -1244,6 +1245,8 @@
       const ints = lt === I64 && rt === I64;
       if (o === '==' || o === '!=') {
         if (lt === I32 && rt === I32) { expr(e.l); expr(e.r); op(o === '==' ? 0x46 : 0x47); return; }
+        const d = ints && e.r.kind === 'Num' && e.r.value === 0 && e.l.kind === 'Bin' && e.l.op === '%' && e.l.idiv && e.l.r.kind === 'Num' && !oldAt.has(e.l) ? V.log2(e.l.r.value) : -1;
+        if (d > 0) { exact(e.l.l); op(0x42, ...sleb64(e.l.r.value - 1), 0x83, 0x50); if (o === '!=') op(0x45); return; }      // nothing left of 2^d: the lowest bits are 0, whatever the sign
         if (ints) { exact(e.l); exact(e.r); op(o === '==' ? 0x51 : 0x52); return; }
         as(e.l, F64); as(e.r, F64); op(o === '==' ? 0x61 : 0x62); return;
       }
@@ -1400,9 +1403,43 @@
       const rt = T.tys(g.sig.ret);
       if (rt.length === 1 && rt[0] === I64 && t === F64) op(0xb9);
     }
+    // An `if` that only picks a number: work out both sides, and take one without a branch. All it needs is a look at what's taken.
+    const halves = new Set();      // divisions that leave nothing where they count
+    let ops = 0;
+    // Can this be worked out without looking at anything? Then it doesn't matter if it turns out not to be needed.
+    const easy = (e) => {
+      const k = T.tys(e.ty || {}); if (k.length !== 1 || (k[0] !== I64 && k[0] !== I32) || oldAt.has(e)) return false;
+      switch (e.kind) {
+        case 'Num': case 'Bool': return true;
+        case 'Ident': return !e.$local && !!e.rec && !e.rec.kind && (!!e.rec.wasmConst || !!(slot.get(e.rec) && slot.get(e.rec).locals));
+        case 'Unary': ops++; return easy(e.e) && whole(e.e);
+        case 'If': return !!V.sidesOf(e, true, env.R, easy) && easy(e.cond);
+        case 'Bin': {
+          ops++; const cmp = ['<', '>', '<=', '>=', '==', '!='].includes(e.op); if (T.tys(e.l.ty)[0] !== I64 || T.tys(e.r.ty)[0] !== I64 || !easy(e.l) || !easy(e.r) || [e.l, e.r].some((x) => x.kind === 'If' && !whole(x))) return false;
+          return cmp || unchecked(e) || (whole(e.l) && whole(e.r) && (['&', '|', '^', '<<', '>>'].includes(e.op) || (['/', '%'].includes(e.op) && e.r.kind === 'Num' && e.r.value > 0)));
+        }
+      }
+      return false;
+    };
+    const whole = (e) => (e.kind === 'If' ? V.sides(e).every(whole) : !unchecked(e) || size(env.R.bin(e.op, e.l, e.r)) < SAFE);      // can't be beyond 2^53
+    const loose = (e) => { if (e.kind === 'If') both(e, V.sidesOf(e, true, env.R, () => true), true); else exact(e); };
+    function both(e, outs, inside) {
+      const c = newLocal(I32), vals = []; expr(e.cond); set(c);
+      const well = V.dividesWell(e); well.forEach((n) => halves.add(n));
+      for (const { rec, a, b } of outs) {
+        const now = rec && slot.get(rec).locals[0], t = rec ? T.tys(rec.type)[0] : T.tys(e.ty)[0];
+        if (a) loose(a); else get(now); if (b) loose(b); else get(now);
+        get(c); op(0x1b);
+        if (t === I64 && !inside && ![a, b].every((x) => !x || whole(x))) checkSafe(null);
+        if (rec) { const v = newLocal(t); set(v); vals.push([now, v]); }
+      }
+      well.forEach((n) => halves.delete(n)); for (const [to, v] of vals) { get(v); set(to); }
+    }
     function ifx(e, ts) {
       const valued = ts.length > 0 && !!e.else;
       if (!valued) ts = [];
+      ops = 0; const outs = !valued || (ts.length === 1 && (ts[0] === I64 || ts[0] === I32)) ? V.sidesOf(e, valued, env.R, easy) : null;
+      if (outs && ops <= 6 && outs.length <= 2) { both(e, outs, false); return; }
       if (e.bind) {
         const mark = {};
         block(ts, 'end');
