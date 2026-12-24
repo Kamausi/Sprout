@@ -34,7 +34,10 @@ function buildNative(S, report, out, { portable = false, check = false } = {}) {
   const FLAGS = flags(portable), rt = runtimeObject(S.C_RUNTIME, portable, check), tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sprout-'));
   try {
     fs.writeFileSync(path.join(tmp, 'p.ll'), check ? report.ir.replace('@sprout_.pools = internal constant i1 1', '@sprout_.pools = internal constant i1 0') : report.ir);
-    const r = cp.spawnSync('clang', [...FLAGS, '-o', out, path.join(tmp, 'p.ll'), rt.obj, '-lm', ...(report.libs || []).map((l) => '-l' + l)], { encoding: 'utf8' });
+    // clang pairs up sums that stand next to each other. With floats that's often worth it (vectors, matrices), but a program that mixes the bits
+    // of a few whole numbers all the time (SHA-256) loses more by carrying them to and fro than it gains, and takes half as long again.
+    const count = (what) => (report.ir.match(what) || []).length, pairs = count(/ f(add|sub|mul|div) /g) * 9 > count(/ (add|sub|mul|and|or|xor|shl|lshr|ashr|[us]rem|[us]div) |with\.overflow\.i64\(/g) ? [] : ['-fno-slp-vectorize'];
+    const r = cp.spawnSync('clang', [...FLAGS, ...pairs, '-o', out, path.join(tmp, 'p.ll'), rt.obj, '-lm', ...(report.libs || []).map((l) => '-l' + l)], { encoding: 'utf8' });
     if (r.status !== 0) fail('building the program', r);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); rt.done(); }
 }

@@ -41,7 +41,8 @@
   //   limits   [variable, most]: variables that don't change, and must be at least -most and less than most; ends: so must both ends of the
   //            range (0: they can be anything)
   //   spots    places that are as far from the counter in every round, or always the same (moves: false), each once: { obj, terms, moves, read,
-  //            written, sure }. The counter and all `terms` ({ e, minus }) make the index. Not `sure`: test that it's inside the list, first and last round
+  //            written, sure, firm }. The counter and all `terms` ({ e, minus }) make the index. Not `sure`: test that it's inside the list, first and
+  //            last round. `firm`: it's sure, and there in every round, also where nobody looks it up
   //   there    the indexes these stand for; free: the places (nodes) that can be read in every round, also where a condition says no
   //   exact    sums that can't go wrong whatever is read: what places are worked out from
   //   apart    pairs of lists, [variable, variable], that must not be the same one
@@ -49,7 +50,7 @@
   //   kinds    what becomes of each of `changes`: 'sum', 'max', 'min', { flag: what it's set to }, or 'odd'
   //   bounds   how large each number can get, at most (only for web)
   //   tighter  for web, if there's something to gain: () => a plan for numbers of 32 bits
-  // V.stretchAny = true (for tests): also loops that gain nothing by it. A stretch is STRETCH_FIRST rounds long to begin with, and twice as
+  // V.stretchAny = true (for tests): also loops that gain nothing by it. V.stretchDoubt = true: look at the firm ones too, and stop where one isn't there. A stretch is STRETCH_FIRST rounds long to begin with, and twice as
   // long each time that goes well, up to STRETCH; fewer than STRETCH_FEW aren't worth it. After one that went wrong, the loop as written does
   // as many rounds as the first one had, and twice as many each time that happens again, up to STRETCH_PAUSE.
   Object.assign(V, { STRETCH: 4096, STRETCH_FIRST: 64, STRETCH_FEW: 16, STRETCH_PAUSE: 65536, STRETCH_NEAR: 2 ** 28, STRETCH_BLOCK: 256 });
@@ -68,7 +69,7 @@
       const of = e.obj.kind === 'Ident' && kind(e.obj) === 'arr' && e.obj.ty.of, r = e.obj.rec; if (!of || !r || r.kind || r.packed || !(struct ? o.flat(of) : PLAIN.has(of.k))) throw STOP;
       val(e.idx); places.push({ e, write, read, around: [...around] });
     };
-    const under = (c, f) => { around.push(c); f(); around.pop(); };
+    let asking = false; const under = (c, f) => { if (c) asking = true; around.push(c); f(); around.pop(); };
     const struct = (e) => { if (!o.flat(e.ty)) throw STOP; if (e.kind === 'Ident') variable(e, true); else if (e.kind === 'Index') place(e, true); else if (e.kind === 'Field' && !e.modRec) struct(e.obj); else throw STOP; };
     const same = (e, type) => { if (type.k === kind(e)) return; if (type.k === 'float' && isInt(e)) through.add(e); else throw STOP; };
     // (What can fail here are only places in lists. A stretch starts when all of them are there, so there's never another side to an `or`, a `try` or a condition.)
@@ -158,7 +159,7 @@
     };
     for (const at of spots.values()) widest = Math.max(widest, at.terms.reduce((n, x) => n + size(x.e), 0)); if (widest > 2 ** 60) return null;
     // What a sum is made of may already be wrong, but not the sum's own doing
-    const anyway = (n) => { if (tested.has(n)) return true; const r = n.kind === 'Assign' ? R.bin(n.op[0], n.target, n.value) : n.kind === 'Unary' ? R.of(n) : R.bin(n.op, n.l, n.r); return (r[0] > -Infinity && r[1] < Infinity) || o.exact(n); };
+    const fits = (n) => { const r = n.kind === 'Assign' ? R.bin(n.op[0], n.target, n.value) : n.kind === 'Unary' ? R.of(n) : R.bin(n.op, n.l, n.r); return (r[0] > -Infinity && r[1] < Infinity) || o.exact(n); }, anyway = (n) => tested.has(n) || fits(n);
     // No sum that this is worked out from can have gone wrong
     const writes = new Set(places.filter((p) => p.write).map((p) => p.e.obj.rec));
     const right = (e) => {
@@ -182,12 +183,17 @@
       const w = at.obj.rec; if (!at.moves || others.some((p) => p.e.obj.rec === w) || [...spots.values()].some((x) => x !== at && x.obj.rec === w)) return null;
       if (at.read) first = true; for (const r of lists) if (r !== w && !o.differ(w, r) && !pairs.some(([a, b]) => a === r && b === w)) pairs.push([w, r]);
     }
-    const loose = sums.filter((n) => !anyway(n)); if (!loose.length && !V.stretchAny && !o.web) return null;
-    // a place needs no test if it's known to be there each time it's looked up (and if it's looked up in every round, where all rounds are looked at)
-    for (const at of spots.values()) at.sure = true;
-    for (const p of places) { const at = spotOf.get(p.e); if (at && !(o.sure(p.e) && [...asks, ...p.around].every(first || o.web ? (c) => !c : right))) at.sure = false; }
+    // Where no sum can overflow and there's nothing to ask on the way, clang does several rounds at a time by itself
+    const loose = sums.filter((n) => !anyway(n)); if (!loose.length && !asking && places.every((p) => o.sure(p.e)) && [...tested].every(fits) && !V.stretchAny && !o.web) return null;
+    // A place needs no test if it's known to be there in every round. Or if it's known to be there each time it's looked up, and
+    // whether that's so depends on the counter (`if i > 0 { xs[i - 1] }`): then a test would only say that it isn't there in some rounds.
+    // (Known to be there may mean: because it was there a moment ago, in the same round. So it takes every one that looks there.)
+    const plainly = (p) => [...asks, ...p.around].every((c) => !c);
+    const firm = new Set([...spots.values()].filter((at) => { const l = places.filter((p) => spotOf.get(p.e) === at); return l.some((p) => o.always(p.e)) || (l.every((p) => o.sure(p.e)) && l.some(plainly)); }));
+    const about = (c) => { let yes = false; walk(c, (n) => { if (n.kind === 'Ident' && (n.rec === s.rec || own.has(n.rec) || changes.includes(n.rec))) yes = true; }); return yes; };
+    for (const at of spots.values()) at.sure = (at.firm = firm.has(at)) || (!first && !o.web && places.every((p) => spotOf.get(p.e) !== at || (o.sure(p.e) && [...asks, ...p.around].every((c) => right(c)) && [...asks, ...p.around].some((c) => c && about(c)))));
     // what can be looked up in every round, whatever the conditions say
-    const free = new Set(places.filter((p) => { const at = spotOf.get(p.e); return at && !p.write && (!at.sure || places.some((q) => spotOf.get(q.e) === at && [...asks, ...q.around].every((c) => !c))); }).map((p) => p.e));
+    const free = new Set(places.filter((p) => { const at = spotOf.get(p.e); return at && !p.write && (!at.sure || firm.has(at)); }).map((p) => p.e));
     if (o.web && (others.length || places.some((p) => p.write && [...asks, ...p.around].some((c) => c)))) { if (others.length) return null; first = true; }      // (with numbers that are too large, conditions may say anything there)
     // ---- which numbers have to be small for these sums to fit?
     const atMost = ([lo, hi]) => { const m = Math.max(-lo, hi, 0); return m <= 2 ** 32 ? m : null; }, most = (e) => atMost(R.of(e));      // (a length can be anything below 2^48: then it's better to ask)

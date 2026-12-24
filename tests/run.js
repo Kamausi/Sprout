@@ -123,13 +123,15 @@ function native(code) {
     if (!S.lint(uses.ast).some((w) => /imported/.test(w.message))) pass++; else { fail++; console.log('FAIL names: naming a type is using its module'); }
   }
   // ---- mistakes that are found while compiling, each next to something like it that's fine: '==' between things that can never be
-  // the same, `a < b < c`, a function called before a variable that it uses has its value
+  // the same, `a < b < c`, a function called before a variable that it uses has its value, `inout` for a number
   if (mine()) for (const [code, want] of [
     ['print(1 == "a")', "can't compare int with str"], ['let x = 3\nprint(0 <= x == 1)', "can't compare bool with int"], ['print([1] != 1)', "can't compare [int] with int"],
     ['struct A { x: int }\nstruct B { x: int }\nprint(A { x: 1 } == B { x: 1 })', "can't compare A with B"], ['fn f(s: str, n: int) -> bool { s != n }\nprint(f("1", 1))', "can't compare str with int"],
     ['fn f(x: any) -> bool { x == 1 }\nlet none: [int] = []\nprint(1 == 1.0, 2.5 != 2, "a" == "a", none == [], [1.0] == [1.0], f(1), f("1"), true != (1 < 2))', 'true true true true true true false false'],
     ['let a = f()\nvar g = 5\nfn f() -> int { h(1) }\nfn h(x: int) -> int { if x > 0 { f(); g } else { h(x) } }\nprint(a)', "'f' uses 'g', which has no value yet at this point"], ['let g = 1 + f()\nfn f() -> int { g }\nprint(g)', "'f' uses 'g', which has no value yet at this point"],
     ['print(k(1))\nvar g = 5\nprint(f(), g)\nfn f() -> int { g = 8; k(g) }\nfn k(x: int) -> int { x + 1 }\nlet c = comptime k(6)\nprint(c)', '2\n9 8\n7'], ['var g = 5\nfn f() -> int { g }\nprint(comptime f())', "comptime code can't use 'g': it only exists when the program runs"],
+    ['fn f(n: inout int) { }\nprint(1)', "'n': inout only works on structs for now"], ['extern "m" { fn frexp(x: float, e: inout int) -> float }\nprint(1)', "'e': inout only works on structs for now"],
+    ['struct P { x: int }\nfn f(p: inout P) { p.x += 1 }\nvar p = P { x: 1 }\nf(&p)\nprint(p.x)', '2'],
   ]) {
     const lines = []; try { const r = await S.run(code, { out: (s) => lines.push(s) }); for (const e of r.errors) lines.push(e.message); } catch (e) { lines.push('stopped: ' + e.message); }
     if (lines.join('\n') === want) pass++; else { fail++; console.log(`FAIL mistakes: ${code}\n${lines.join('\n')}`); }

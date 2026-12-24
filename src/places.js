@@ -480,7 +480,7 @@
     const out = new Set(); let odd = false; walk(node, (n) => { if (isOdd(n)) odd = true; if (n.kind !== 'Call' || n.callee.builtin) return; const g = ownFn(n.callee), d = g && doesTo(g); if (d && d.odd) odd = true; if (d) for (const r of d.globals) out.add(r); });
     return odd ? null : out;
   };
-  const found = new WeakMap();
+  const found = new WeakMap(), wholes = new WeakMap();
   // for one function of a program, or for the code outside functions (fn: null)
-  V.places = (prog, fn) => { const k = fn || prog; if (!found.has(k)) found.set(k, find(fn ? fn.body : prog.body, V.ranges(prog), fn)); return found.get(k); };
+  V.places = (prog, fn, whole) => { const k = fn || prog, m = whole ? wholes : found; if (!m.has(k)) m.set(k, find(fn ? fn.body : prog.body, V.ranges(prog, whole), fn)); return m.get(k); };
 })(globalThis.Sprout = globalThis.Sprout || {});

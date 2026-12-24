@@ -13,7 +13,7 @@ const $must = (f, at) => (...a) => { try { return f(...a); } catch (e) { if (e =
 const $big = (a) => BigInt(a), $most = (a, b) => (a > b ? a : b), $least = (a, b) => (a < b ? a : b);
 const $near = (f, at, w) => (a, i) => { const x = w(); if (x && !($big(i) >= x[0] && $big(i) <= x[1])) $wrong(at + ' is ' + i + ', not between ' + x[0] + ' and ' + x[1]); if (x && x.length > 2 && $big(a.length) !== x[2]) $wrong(at + ': the list has another length than before the try'); return f(a, i); };
 const $begin = (l) => { const all = l.every((x) => x && x[0] >= 0n && x[1] < x[2]); globalThis.$tries[all ? 0 : 1]++; return l; };\n`;
-const seen = { sure: 0, near: 0, other: 0, own: 0, lost: 0, tries: 0 }; globalThis.$tries = [0, 0];
+const seen = { whole: 0, sure: 0, near: 0, other: 0, own: 0, lost: 0, tries: 0 }; globalThis.$tries = [0, 0];
 let dice = 7; const chance = (n) => { dice = (dice * 48271) % 2147483647; return dice % n; };
 const toJS = S.toJS; S.toJS = (ast, steps) => (!ast.structs && !ast.body ? toJS(ast, steps) : S.withMiddles(ast, () => checked(ast, steps)));       // (in the backends, a loop that asks about its edges is in parts: middle.js)
 const checked = (ast, steps) => {
@@ -21,7 +21,8 @@ const checked = (ast, steps) => {
   const walk = (n, f) => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) walk(x, f); return; } if (n.kind) f(n); for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee', 'stuck'].includes(k)) walk(n[k], f); };
   for (const x of ast.body) { if (x.kind === 'Fn') fns.push(x); if (x.kind === 'Import' && x.module) for (const y of x.module.body) if (y.kind === 'Fn' && y.rec && y.rec.reachable) fns.push(y); }
   S.withOwn(ast, () => { for (const fn of [...fns, S.mainOf(ast)]) {          // (natively, the code outside functions is one too)
-    const p = S.places(ast, fn); walk(fn.body, (n) => { if (['Index', 'Bin', 'Call', 'Try'].includes(n.kind)) about.set(n, p); });
+    // (natively it also counts what numbers the whole program ever puts in lists and fields and hands to functions: only if nobody calls one from outside)
+    const whole = !ast.exportFns && chance(3) > 0, p = S.places(ast, fn, whole); if (whole) seen.whole++; walk(fn.body, (n) => { if (['Index', 'Bin', 'Call', 'Try'].includes(n.kind)) about.set(n, p); });
     seen.own += new Set(S.ownLists(fn).values()).size; for (const l of S.lostLists(fn).values()) seen.lost += l.size;
   } });
   // What has to hold before a `try` for the places in it to be there (planTry in fastloops.js): worked out when it begins, looked at in each of those places
@@ -46,7 +47,7 @@ const checked = (ast, steps) => {
   };
   try { return HELP + toJS(ast, steps); } finally { S.mustHold = null; }
 };
-const say = () => console.log(`claims: ${seen.sure} places that are always there, ${seen.near} between two bounds, ${seen.other} neither; ${seen.own} lists of a function's own, ${seen.lost} times one that a failure leaves alone; ${seen.tries} \`try\`s that a test can vouch for: it held ${globalThis.$tries[0]} times, and ${globalThis.$tries[1]} times it didn't`);
+const say = () => console.log(`claims: ${seen.sure} places that are always there, ${seen.near} between two bounds, ${seen.other} neither (${seen.whole} functions as part of a whole program); ${seen.own} lists of a function's own, ${seen.lost} times one that a failure leaves alone; ${seen.tries} \`try\`s that a test can vouch for: it held ${globalThis.$tries[0]} times, and ${globalThis.$tries[1]} times it didn't`);
 
 const arg = process.argv[2] || '';
 if (/[a-z]/.test(arg)) {
@@ -120,6 +121,8 @@ fn drop(xs: [int], n: int) -> int { for i in 0..n { let x = pop(xs) or 0; count 
 fn otherList(xs: [int]) -> int { var a = xs; let b = a; if len(b) > 1 { let n = drop(a, if count > 0 { a = [5, 5, 5]; 2 } else { 0 }); n * 100 + (b[1] or 7) } else { -2 } }
 fn goesOn(xs: [int]) -> int { var i = 0; var r = 0; if len(xs) > 0 { for k in 0..4 { r = r * 10 + (xs[i] or 7); if k == 1 { i = 99; continue }; i = 0 } }; r }
 fn stops(xs: [int]) -> int { var i = 0; if len(xs) > 0 { for k in 0..4 { if k == 2 { i = 99; break } }; xs[i] or 7 } else { -2 } }
+fn growsInside(xs: [int], c: int) -> int { let n = len(xs); let v = V { x: if c > 3 { push(xs, 1); 3 } else { push(xs, 2); 4 }, y: 1 }; (xs[n + 1] or 7) * 10 + v.x }
+fn shrinksInside(xs: [int], ys: [int]) -> int { try { let v = V { x: xs[1], y: pop(xs) }; v.x + ys[2] } else { -3 } }
 fn failedCond(xs: [int], ys: [int], i: int, j: int) -> int { if i >= 0 { if ys[j] > 0 || i >= len(xs) { -5 } else { xs[i] or 7 } } else { -2 } }
 
 let ys = [0, 0, 0, 0]
@@ -141,7 +144,7 @@ print(itsElse(), caught(), nextRound(), afterwards())
 let zs = [1, 2, 3, 2]
 inLoop([1, 2, 1, 1], zs, 4); print(zs)
 print(field(), text(0), text(5), global())
-print(changedGlobal([1, 2]), changedStruct([1, 2]), laterPop([4, 5]), otherList([4, 5]), goesOn([1, 2]), stops([1, 2]), failedCond([1, 2], [0], 5, 9))
+print(changedGlobal([1, 2]), changedStruct([1, 2]), laterPop([4, 5]), otherList([4, 5]), goesOn([1, 2]), stops([1, 2]), growsInside([1, 2], 2), growsInside([1, 2], 5), shrinksInside([1, 2], []), failedCond([1, 2], [0], 5, 9))
 `; }
 
 // The same for the test in front of a `try` (planTry in fastloops.js): one for each of its rules
@@ -235,6 +238,9 @@ function main() {
     return pick([() => uses(l, ix(l)), () => uses(l, ix(l)), () => uses(l, i), () => sum(val()), () => newInt('let', rnd(3) ? ix(l) : `len(${l}) - 1`), () => newInt('var', rnd(3) ? ix(l) : `len(${l})`), newList, newList,
       () => (vars.length ? `${pick(vars)} ${pick(['+=', '-=', '='])} ${pick(['1', '1', v(), num()])}` : 't += 1'), () => (vars.length ? `${pick(vars)} = ${ix(l)}` : 't += 1'), () => (owned.length ? `${pick(owned)} = ${xs()}` : 't += 2'), () => { if (owned.length < 2) return 't += 3'; const a = pick(owned), b = pick(owned), c = name('l'); return `let ${c} = ${a}; ${a} = ${b}; ${b} = ${c}`; },
       () => `if len(${l}) < 40 { push(${l}, ${val()} % 50) }`, () => `if let x = pop(${l}) { ${sum('x')} }`, () => `t += pop(${l})`, () => `if ${cond()} { ${leave()} }`, () => `if ${v()} >= len(${l}) { ${leave()} }`, () => `if len(${l}) == 0 { ${leave()} }`,
+      ...Array(2).fill(() => {       // lists that grow and shrink in the middle of an expression
+        const odd = () => pick([() => `pop(${l})`, () => `(pop(${l}) or ${num()})`, ...Array(2).fill(() => `(if ${cond(0)} { push(${l}, ${num()}); ${v()} } else { ${rnd(3) ? `push(${l}, ${num()}); ` : ''}${num()} })`), val])(), a = name('s'), b = name('i'), e = [odd(), odd()];
+        const s = `let ${b} = len(${l})\nif ${b} > 40 { return t }\n${pick([`let ${a} = G { w: ${e[0]}, h: ${e[1]} }; t += ${a}.w`, `let ${a} = G { h: ${e[0]}, w: ${e[1]} }; t += ${a}.w`, `let ${a} = [${e[0]}, ${e[1]}]; t += ${a}[1]`, `let ${a} = max(${e[0]}, ${e[1]}); t += ${a}`])}`; ints.push(b); return `${s}\n${uses(l, pick([b, `${b} + 1`, `${b} + 1`, `${b} - 1`, `${b} - 2`]))}`; }),
       () => (before.length ? sum(`(${call()} or 7)`) : 't += 4'), () => (before.length ? sum(call()) : 't += 5'), () => `${pick(structs)}.${pick(['w', 'h'])} ${pick(['=', '+='])} ${pick(['1', 'n', v()])}`, () => { const a = name('s'), e = pick([`G { w: ${v()}, h: ${num()} }`, pick(structs)]); structs.push(a); return `var ${a} = ${e}`; },
       ...(!wild ? [] : [() => pick([`keep = ${l}`, `box.xs = ${l}`, `push(all, ${l})`, `cur = ${v()}`, `cur += 1`, `poke(${l})`, `print(${l}[${ix(l)}])`]), () => `t += slice(${l}, ${num()}, ${pick([v(), `len(${l})`])})[0]`, () => `t += cur; if cur >= 0 && cur < len(${l}) { ${uses(l, 'cur')} }`]), () => `t += ${v()} ${pick(['/', '%'])} ${pick([v(), `len(${l})`])}`,
       () => (rnd(3) ? sum(`${l}[${ix(l)}]`) : `sort(${l})`), ...deep, ...deep])();

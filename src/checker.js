@@ -202,7 +202,7 @@
       // no `-> T`: what an earlier pass found the body returns, if there was one (see compile)
       const hint = !f.ret && f.kind === 'Fn' && prog.retHints ? prog.retHints.get(retKey(f)) : null;
       const ret = f.ret ? resolveType(f.ret) : (f.kind === 'Extern' ? VOID : hint ? resolveType(JSON.parse(JSON.stringify(hint))) : ANY);
-      for (const p of f.params) if (p.inout && f.kind !== 'Extern' && p.type.k !== 'struct') error(p, `'${p.name}': inout only works on structs for now`, `arrays are already shared, so a function can change them without inout`);
+      for (const p of f.params) if (p.inout && p.type.k !== 'struct') error(p, `'${p.name}': inout only works on structs for now`, f.kind === 'Extern' ? 'C can write into bytes: hand it `new_bytes(8)`, and look at what it wrote with the bin module' : `arrays are already shared, so a function can change them without inout`);
       f.sig = T('fn', { params: f.params.map(p => p.type), inout: f.params.map(p => !!p.inout), ret, effects: f.kind === 'Extern' ? [...f.effects, 'unsafe'] : f.effects });
       f.rec = scope.add(f.name, { name: f.name, type: f.sig, fn: f, mut: false, fnId: -1, kind: f.kind === 'Extern' ? 'extern' : 'fn' });
     }
@@ -620,9 +620,8 @@
         }
         case 'StructLit': {
           const st = structs.get(e.name);
-          e.items = e.fields.map(f => f.value);
-          e.fields.forEach(f => expr(f.value, scope));
-          e.fails = anyFails(...e.items);
+          e.fields.forEach(f => expr(f.value, scope));      // (nothing but `fields` may hold them: what goes through a program would meet them twice)
+          e.fails = anyFails(...e.fields.map(f => f.value));
           if (!st) { error(e, `unknown struct '${e.name}'`); return ANY; }
           for (const f of st.fields) {
             const given = e.fields.find(g => g.name === f.name);

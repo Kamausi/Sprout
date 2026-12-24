@@ -3,7 +3,8 @@
 //
 // A range belongs to a variable for the whole program: the ends of everything it's ever given, wherever that is. So it holds at
 // any moment, whatever order things run in, and also when a failure puts back an earlier value. What comes in from outside
-// (parameters, list elements, struct fields, text) can be anything.
+// (parameters, list elements, struct fields, text) can be anything. But when nothing comes in from outside (`whole`: natively the
+// program is all there is), what's in lists, fields and parameters is only what the program puts there, so they have a range too.
 (function (V) {
   'use strict';
   // Ends are exact below 2^53. From there on they're infinite, or 2^53 - 1 at the side where that says less.
@@ -38,25 +39,107 @@
     return ANY;
   }
 
-  function work(prog) {
+  const isList = (t) => !!t && (t.k === 'arr' || t.k === 'map'), GIVE_UP = {};
+  function work(prog, whole) {
     const gives = new Map(), born = new Set(), now = new Map(), needs = new Map(), seen = new Set(), numbers = new Set();   // gives: variable or function -> everything it's given. born: where the first of it is known
     const give = (rec, f) => { if (!gives.has(rec)) gives.set(rec, []); gives.get(rec).push(f); };
     const NOT = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'stuck']);
+    // ---- who has the same list as whom (only for a whole program) ----
+    // `let a = b`, handing b to a function, putting it in a field or in another list: from then on they have the same one, and a number put in
+    // through one is there for the other. So all that may have the same list are together: a pot, with one range for all the numbers in it, and
+    // one pot for all the lists in it. A slice has a list of its own, but the same numbers. What a field has is known by its name, for all
+    // structs of that type together (`Point.x`), and what comes with a case of an enum by its place (`Shape#2.0`).
+    let settled = false;      // once it's known what's put in each of them, no two can become one
+    const pots = new Map(), put = [], last = (b) => (b.kind === 'Block' ? b.stmts[b.stmts.length - 1] : { kind: 'ExprStmt', expr: b });
+    const root = (p) => { while (p.to) p = p.to; return p; }, fresh = () => ({ to: null, in: null }), LOST = fresh(); LOST.in = LOST;      // LOST: what code we can't see may write to
+    const pot = (k) => { let p = pots.get(k); if (!p) pots.set(k, p = fresh()); return root(p); };
+    const inside = (p) => { p = root(p); return root(p.in || (p.in = fresh())); };
+    const join = (a, b) => {
+      a = root(a); b = root(b); if (a === b) return a; if (settled) return LOST; if (b === LOST) [a, b] = [b, a];
+      const x = a.in, y = b.in; b.to = a; if (x && y) join(x, y); else a.in = x || y; return root(a);
+    };
+    const called = (c) => (c.kind === 'Ident' ? c.rec : c.kind === 'Field' ? c.modRec : null) || null;
+    const potOf = (e) => {
+      switch (e.kind) {
+        case 'Ident': return e.rec ? pot(e.rec) : LOST;
+        case 'Field': return !e.modRec && e.obj.ty && e.obj.ty.k === 'struct' ? pot(`${e.obj.ty.name}.${e.name}`) : LOST;
+        case 'Index': return isList(e.obj.ty) ? inside(potOf(e.obj)) : LOST;
+        case 'Array': return pot(e);
+        case 'Or': return join(potOf(e.l), potOf(e.r));
+        case 'If': return e.else ? join(end(e.then), end(e.else)) : LOST;
+        case 'Match': return e.arms.map((a) => end(a.body)).reduce(join, fresh());
+        case 'Block': return end(e);
+        case 'Try': return join(end(e.body), end(e.else));
+        case 'Call': {
+          const c = e.callee, a = e.args; if (!c.builtin) { const f = called(c); return f && f.kind === 'fn' ? pot(f) : LOST; }
+          if (c.name === 'array' || c.name === 'dict' || c.name === 'keys' || c.name === 'split') return pot(e);
+          if (c.name === 'slice' || c.name === 'values') return potOf(a[0]);
+          if (c.name === 'concat') return join(potOf(a[0]), potOf(a[1]));
+          if (c.name === 'pop') return inside(potOf(a[0]));
+        }
+      }
+      return LOST;
+    };
+    const end = (b) => { const l = last(b); return !l || b.voidTail ? LOST : l.kind === 'ExprStmt' ? potOf(l.expr) : ['Return', 'Fail', 'Break', 'Continue'].includes(l.kind) ? fresh() : LOST; };
+    const same = (p, e) => join(p, isList(e.ty) ? potOf(e) : LOST);
+    const goes = (e, t, k, g) => { if (isInt(t)) give(k, g || { e }); else if (isList(t)) same(pot(k), e); else if (!t || t.k === 'any' || t.k === 'fn') throw GIVE_UP; };
+    const goesIn = (e, t, p, g) => { if (isInt(t)) put.push([p, g || { e }]); else if (isList(t)) same(inside(p), e); else if (!t || t.k === 'any' || t.k === 'fn') throw GIVE_UP; };
+    const early = new Set(), zero = (t) => {      // a function can look at a struct outside functions before it's been given anything: it's all zeros then
+      if (!t || t.k !== 'struct' || early.has(t.name)) return; early.add(t.name);
+      for (const f of (prog.structs.get(t.name) || { fields: [] }).fields) { if (isInt(f.type)) give(`${t.name}.${f.name}`, { e: null, fixed: [0, 0] }); zero(f.type); }
+    };
+    // These only look at the lists they're given
+    const LOOKS = new Set(['print', 'str', 'len', 'keys', 'has', 'remove', 'sort', 'join', 'bytes_from', 'slice', 'values', 'concat', 'pop']);
+    const changed = (n) => (n.op === '=' ? { e: n.value } : { e: { kind: 'Bin', op: n.op.slice(0, -1), l: n.target, r: n.value, idiv: true, ty: n.target.ty } });
+    function also(n, fn) {
+      if (isList(n.ty)) potOf(n);      // (`(a or b)[0]`: that's one of two lists, so these are together, also if it's only read)
+      if (n.rec && n.rec.global && n.kind !== 'Ident') zero(n.rec.type);
+      switch (n.kind) {
+        case 'Let': if (isList(n.rec.type)) same(pot(n.rec), n.value); return;
+        case 'Assign': {
+          const t = n.target; if (t.kind === 'Ident') { if (isList(t.ty)) same(potOf(t), n.value); return; }
+          if (t.kind === 'Index') { if (isList(t.obj.ty)) goesIn(n.value, t.obj.ty.of, potOf(t.obj), changed(n)); else if (t.obj.ty.k !== 'bytes') throw GIVE_UP; return; }
+          if (t.kind !== 'Field' || t.obj.ty.k !== 'struct') throw GIVE_UP; goes(n.value, t.ty, `${t.obj.ty.name}.${t.name}`, changed(n)); return;
+        }
+        case 'For': if (n.iter.kind !== 'Range' && isList(n.rec.type)) join(pot(n.rec), inside(potOf(n.iter))); return;
+        case 'If': if (n.bind) { born.add(n.rec); goes(n.cond, n.rec.type, n.rec); } return;
+        case 'Match': for (const a of n.arms) (a.pat && a.pat.recs || []).forEach((r, i) => {
+          if (!r) return; const k = `${a.pat.en}#${a.pat.idx}.${i}`; born.add(r); if (r.global) zero(r.type);
+          if (isInt(r.type)) give(r, { of: k }); else if (isList(r.type)) join(pot(r), pot(k));
+        }); return;
+        case 'StructLit': for (const f of n.fields) goes(f.value, prog.structs.get(n.name).fields.find((x) => x.name === f.name).type, `${n.name}.${f.name}`); return;
+        case 'EnumLit': prog.enums.get(n.en).variants[n.idx].fields.forEach((f, i) => goes(n.args[i], f.type, `${n.en}#${n.idx}.${i}`)); return;
+        case 'Array': for (const x of n.items) goesIn(x, n.ty.of, pot(n)); return;
+        case 'Return': if (fn && n.value && isList(n.value.ty)) same(pot(fn), n.value); return;
+        case 'Call': {
+          const c = n.callee, f = called(c), lists = n.args.filter((a) => isList(a.ty));
+          if (c.builtin) { if (c.name === 'push') goesIn(n.args[1], n.args[0].ty.of, potOf(n.args[0])); else if (c.name === 'array') goesIn(n.args[1], n.args[1].ty, pot(n)); else if (!LOOKS.has(c.name)) for (const a of lists) join(potOf(a), LOST); return; }
+          if (f && f.kind === 'fn' && f.fn && f.fn.params) { f.fn.params.forEach((p, i) => { if (!p.inout) { born.add(p.rec); goes(n.args[i], p.type, p.rec); } }); return; }
+          if (!f || f.kind !== 'extern' || n.args.some((a) => a.ty.k === 'struct' || a.ty.k === 'enum')) throw GIVE_UP;
+          for (const a of lists) join(potOf(a), LOST); return;
+        }
+        case 'Ident': if (n.rec && n.rec.kind === 'fn') throw GIVE_UP; return;      // a function used as a value: who calls it?
+        case 'Lambda': case 'Sync': case 'Race': case 'Spawn': throw GIVE_UP;
+      }
+    }
     function visit(n, fn) {
       if (!n || typeof n !== 'object' || seen.has(n)) return; seen.add(n);
       if (Array.isArray(n)) { for (const x of n) visit(x, fn); return; }
+      if (whole) also(n, fn);
       switch (n.kind) {
+        case 'Call': if (whole) { visit(n.args, fn); return; } break;
         case 'Num': if (isInt(n.ty) && typeof n.value === 'number') numbers.add(Math.abs(n.value)); return;
         case 'Let': if (n.rec && isInt(n.rec.type)) { born.add(n.rec); give(n.rec, { e: n.value, first: true }); } break;
         case 'Assign': if (n.target.kind === 'Ident' && n.target.rec && isInt(n.target.rec.type)) give(n.target.rec, n.op === '=' ? { e: n.value } : { e: { kind: 'Bin', op: n.op.slice(0, -1), l: n.target, r: n.value, idiv: true, ty: n.target.rec.type } }); break;
         case 'For':
-          if (n.rec && isInt(n.rec.type)) { born.add(n.rec); give(n.rec, n.iter.kind === 'Range' ? { iter: n.iter.says || n.iter } : { e: null, fixed: n.iter.ty && n.iter.ty.k === 'bytes' ? [0, 255] : ANY }); }
+          if (n.rec && isInt(n.rec.type)) { born.add(n.rec); give(n.rec, n.iter.kind === 'Range' ? { iter: n.iter.says || n.iter } : whole && isList(n.iter.ty) ? { pot: potOf(n.iter) } : { e: null, fixed: n.iter.ty && n.iter.ty.k === 'bytes' ? [0, 255] : ANY }); }
           break;
-        case 'Return': if (fn && n.value) give(fn, { e: n.value }); break;
-        case 'Import': if (n.module) visit(n.module.body, null); return;
+        case 'Return': if (fn && n.value && isInt(n.value.ty)) give(fn, { e: n.value }); break;
+        case 'Import': if (n.module) for (const x of n.module.body) visit(x, null); return;
         case 'Fn': {
-          const r = n.rec && n.rec.kind === 'fn' && n.sig && isInt(n.sig.ret) ? n.rec : null;
-          if (r) { if (n.body.voidTail) give(r, { e: null, fixed: ANY }); else give(r, { e: n.body, tail: true }); }
+          if (whole && !(n.rec && n.rec.reachable)) return;      // (nobody calls it)
+          const t = n.rec && n.rec.kind === 'fn' && n.sig ? n.sig.ret : null, r = isInt(t) || (whole && isList(t)) ? n.rec : null;
+          if (r) { if (isList(t)) join(pot(r), end(n.body)); else if (n.body.voidTail) give(r, { e: null, fixed: ANY }); else give(r, { e: n.body, tail: true }); }
           visit(n.body, r); for (const k in n) if (k !== 'body' && !NOT.has(k)) visit(n[k], null);
           return;
         }
@@ -64,8 +147,9 @@
       }
       for (const k in n) if (!NOT.has(k)) visit(n[k], fn);
     }
-    visit(prog.body, null);
+    visit(prog.body, null); settled = true; for (const [p, g] of put) give(root(p), g); if (whole) give(LOST, { e: null, fixed: ANY });
     for (const rec of gives.keys()) {
+      if (typeof rec === 'string' || !rec.name) continue;
       if (rec.global) give(rec, { e: null, fixed: [0, 0] });                       // a function can see it before it's been given anything
       if (rec.kind !== 'fn' && !born.has(rec)) give(rec, { e: null, fixed: ANY });
     }
@@ -75,6 +159,8 @@
       if (!l || b.voidTail) return ANY;
       return l.kind === 'ExprStmt' ? of(l.expr) : ['Return', 'Fail', 'Break', 'Continue'].includes(l.kind) ? null : ANY;
     };
+    let reader = null;      // whoever is being worked out needs all that it reads
+    const read = (k) => { if (!gives.has(k)) return ANY; if (reader !== null) { let s = needs.get(k); if (!s) needs.set(k, s = new Set()); s.add(reader); } return now.get(k) || null; };
     // The range of an expression, or null while nothing it needs has a value yet
     let known = null;      // once all is worked out: expression -> its range
     function of(e) {
@@ -85,7 +171,7 @@
     function find(e) {
       switch (e.kind) {
         case 'Num': return typeof e.value === 'number' ? span(e.value, e.value) : ANY;
-        case 'Ident': return e.range || (e.rec && gives.has(e.rec) ? now.get(e.rec) : ANY);
+        case 'Ident': return e.range || (e.rec ? read(e.rec) : ANY);
         case 'Unary': { const a = e.op === '-' ? of(e.e) : ANY; return a && span(-a[1], -a[0]); }
         case 'Bin': {
           if (!isInt(e.l.ty) || !isInt(e.r.ty)) return ANY;
@@ -96,10 +182,12 @@
         case 'Match': return e.arms.map((a) => tail(a.body)).reduce(both, null);
         case 'Block': return tail(e);
         case 'Try': return both(tail(e.body), tail(e.else));
-        case 'Index': return e.obj.ty && e.obj.ty.k === 'bytes' ? [0, 255] : ANY;
+        case 'Index': return e.obj.ty && e.obj.ty.k === 'bytes' ? [0, 255] : whole && isList(e.obj.ty) ? read(potOf(e.obj)) : ANY;
+        case 'Field': return whole && !e.modRec && e.obj.ty && e.obj.ty.k === 'struct' ? read(`${e.obj.ty.name}.${e.name}`) : ANY;
         case 'Call': {
-          const c = e.callee; if (!c || c.kind !== 'Ident') return ANY;
-          if (!c.builtin) return c.rec && c.rec.kind === 'fn' && gives.has(c.rec) ? now.get(c.rec) : ANY;
+          const c = e.callee; if (!c) return ANY;
+          if (!c.builtin) { const f = called(c); return f && f.kind === 'fn' ? read(f) : ANY; }
+          if (whole && c.name === 'pop' && isList(e.args[0].ty)) return read(potOf(e.args[0]));
           const [a, b] = e.args.map((x) => (isInt(x.ty) ? of(x) : ANY));
           if (c.name === 'len') return [0, 2 ** 48];
           if (c.name === 'code') return [0, 0x10ffff];
@@ -110,22 +198,10 @@
       return ANY;
     }
     const got = (g) => {
-      if (g.fixed) return g.fixed;
+      if (g.fixed) return g.fixed; if (g.pot) return read(root(g.pot)); if (g.of) return read(g.of);
       if (g.iter) { const a = of(g.iter.lo), b = of(g.iter.hi); return a && b && span(a[0], Math.max(a[0], b[1] - 1)); }
       return g.tail ? tail(g.e) : of(g.e);
     };
-    // whose ranges depend on whose
-    for (const [rec, gs] of gives) {
-      const mine = new Set(), look = (n) => {
-        if (!n || typeof n !== 'object') return;
-        if (Array.isArray(n)) { n.forEach(look); return; }
-        if (n.kind === 'Lambda') return;
-        if (n.kind === 'Ident' && n.rec) mine.add(n.rec);
-        for (const k in n) if (!NOT.has(k)) look(n[k]);
-      };
-      gs.forEach((g) => { look(g.e); look(g.iter); });
-      for (const r of mine) if (gives.has(r)) { if (!needs.has(r)) needs.set(r, []); needs.get(r).push(rec); }
-    }
     // Widen until nothing changes. An end that keeps moving goes to the next number that stands in the program: what's in there after `% 1000`,
     // `min(x, 255)` or `& 7` never gets past it. After a few of those it goes to infinity.
     const marks = [...new Set([0, 2 ** 31, 2 ** 48, ...numbers].flatMap((c) => [c - 1, c]))].filter((c) => c >= 0 && c < LIMIT).sort((a, b) => a - b);
@@ -133,12 +209,13 @@
     const down = (x) => (x >= 0 ? 0 : -past(-x)), up = (x) => (x <= 0 ? 0 : past(x));
     const times0 = new Map(), queue = [...gives.keys()], waiting = new Set(queue);
     for (let i = 0; i < queue.length; i++) {
-      const rec = queue[i], old = now.get(rec) || null; waiting.delete(rec);
+      const rec = reader = queue[i], old = now.get(rec) || null; waiting.delete(rec);
       let r = gives.get(rec).map(got).reduce(both, old); if (!r || (old && r[0] === old[0] && r[1] === old[1])) continue;
       const k = (times0.get(rec) || 0) + 1; times0.set(rec, k);
       if (k > 4 && old) r = [r[0] < old[0] ? (k > 12 ? -Infinity : down(r[0])) : r[0], r[1] > old[1] ? (k > 12 ? Infinity : up(r[1])) : r[1]];
       now.set(rec, r); for (const d of needs.get(rec) || []) if (!waiting.has(d)) { waiting.add(d); queue.push(d); }
     }
+    reader = null;
     // Then back: what each one is really given, now that the others have an end. What holds before a step still holds after it
     for (let k = 0, more = true; more && k < 4; k++) { more = false; for (const [rec, gs] of gives) { const old = now.get(rec), r = gs.map(got).reduce(both, null); if (r && (!old || r[0] !== old[0] || r[1] !== old[1])) { now.set(rec, r); more = true; } } }
     known = new Map();
@@ -261,6 +338,9 @@
     if (!sets(b)) look(b); else if (b.stmts[0].kind === 'Assign') look(b.stmts[0].value);      // it changes x: only what's before that
     return out;
   };
-  const done = new WeakMap();
-  V.ranges = (prog) => { if (!done.has(prog)) done.set(prog, work(prog)); return done.get(prog); };
+  const done = new WeakMap(), wholes = new WeakMap();
+  V.ranges = (prog, whole) => {
+    const m = whole ? wholes : done; if (m.has(prog)) return m.get(prog);
+    let R; try { R = work(prog, !!whole); } catch (x) { if (x !== GIVE_UP) throw x; R = V.ranges(prog); } m.set(prog, R); return R;
+  };
 })(globalThis.Sprout);

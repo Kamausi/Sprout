@@ -50,7 +50,7 @@
     const STR = { k: 'str' };
     const zero = (t) => t === 'double' ? '0.0' : t === 'ptr' ? 'null' : t[0] === '%' ? 'zeroinitializer' : '0';
     const countedGlobals = [], globals = [], strings = new Map(), decls = new Set(), fns = [], libs = new Set();
-    let tmp = 0, lbl = 0; const R = V.ranges(prog);
+    let tmp = 0, lbl = 0; const R = V.ranges(prog, true);
     const names = new Map(), uniq = new Map();
     const nameOf = (rec, prefix) => {
       if (!names.has(rec)) {
@@ -169,7 +169,7 @@
       return { w, and, cmp, len, inside, all: () => ok };
     }
     function planFast(s) {
-      const plan = V.planFast(s, { plain: (t) => !cnt(t), flat, risks, within: V.places(prog, F.fn).within, fixed: (rec) => names.has(rec) || !!rec.global }); if (!plan || (!plan.known.length && plan.s === s)) return null;
+      const plan = V.planFast(s, { plain: (t) => !cnt(t), flat, risks, within: V.places(prog, F.fn, true).within, fixed: (rec) => names.has(rec) || !!rec.global }); if (!plan || (!plan.known.length && plan.s === s)) return null;
       const { known, nsw, logs, writes: W, arrays: all } = plan, arrs = new Map(), logged = W.filter((rec) => !rec.packed && !quiet(rec)), whole = logs && logged.length && plan.covers && plan.rounds;
       const arrOf = (rec) => { if (!arrs.has(rec)) { const r = t(); emit(`${r} = load ptr, ptr ${slot(rec, 'ptr')}`); arrs.set(rec, r); } return arrs.get(rec); };
       return {
@@ -201,7 +201,7 @@
             lists.set(r, `, !alias.scope !${mine}` + (rest.length ? `, !noalias !${others}` : ''));
           }
           // `all` may hold two names of one array when neither is written: harmless, reads don't conflict
-          this.info = { ok: new Set(known.map((k) => k.n.idx)), fresh: new Set(logs ? W : []), scopes: W.length ? lists : new Map(), nsw, moving };
+          this.info = { ok: new Set(known.map((k) => k.n.idx)), always: new Set(known.filter((k) => k.always).map((k) => k.n.idx)), fresh: new Set(logs ? W : []), scopes: W.length ? lists : new Map(), nsw, moving };
           return held();
         },
       };
@@ -335,7 +335,7 @@
     // back (undo.js). In memory are globals, maps, every struct in a box, and what an inout parameter stands for. (Not if that's a flat
     // struct: whoever calls the function sees to it that it can be put back, and what fails inside the function has a copy of it.)
     const facts = new Map(), about = (f) => {
-      if (!facts.has(f)) { const sure = V.places(prog, f).sure; facts.set(f, { sure: (e) => sure.has(e), at: new Set([...sure].filter((e) => e.kind === 'Index').map((e) => e.idx)), maps: true, memory: (r) => !!r.global || (!!r.inout && !flat(r.type)), boxed: (e) => !flat(e.ty || (e.rec && e.rec.type)) }); }
+      if (!facts.has(f)) { const sure = V.places(prog, f, true).sure; facts.set(f, { sure: (e) => sure.has(e), at: new Set([...sure].filter((e) => e.kind === 'Index').map((e) => e.idx)), maps: true, memory: (r) => !!r.global || (!!r.inout && !flat(r.type)), boxed: (e) => !flat(e.ty || (e.rec && e.rec.type)) }); }
       return facts.get(f);
     }, deeds = V.callDeeds(about), surely = (e) => about(F.fn).sure(e);
     // A variable that needs no reference of its own (lent.js): what it stands for is somebody else's
@@ -1363,7 +1363,7 @@
     // If a test before it shows that nothing in it can fail once it wrote something, a copy of it runs that needs no undo log.
     function tryStmt(e, into, rt) {
       if (quick) { if (into) blockInto(e.body, into, rt); else block(e.body); return; }       // nothing in there can fail
-      const plan = F.arenas.length ? null : V.planTry(e, { risks, sure: (n) => surely(n) || vouched.has(n) || (!!fast && fast.ok.has(n.idx)), within: V.places(prog, F.fn).within, fixed: (rec) => !isRef(rec) && (names.has(rec) || !!rec.global) });
+      const plan = F.arenas.length ? null : V.planTry(e, { risks, sure: (n) => surely(n) || vouched.has(n) || (!!fast && fast.ok.has(n.idx)), within: V.places(prog, F.fn, true).within, fixed: (rec) => !isRef(rec) && (names.has(rec) || !!rec.global) });
       if (!plan) { tryAs(e, into, rt); return; }
       const arrs = new Map(), arrOf = (rec) => { if (!arrs.has(rec)) { const r = t(); emit(`${r} = load ptr, ptr ${slot(rec, 'ptr')}`); arrs.set(rec, r); } return arrs.get(rec); };
       const test = tester(arrOf), f = L('try.quick'), g = L('try.whole'), done = L('try.done'), had = plan.known.flatMap(({ n }) => [n, n.idx]).filter((x) => !vouched.has(x)); plan.known.forEach(test.inside);
@@ -1994,7 +1994,7 @@
     }
     // A stretch of rounds at a time with plain sums (see stretch.js). Where that doesn't work, the loop as written does the rounds, up to
     // `lim`, and then comes back to the label `again`, if any are left. After a stretch that went well, the next starts at `good`.
-    const planStretch = (s) => V.planStretch(s, { R, flat, sure: (e) => there(e.idx), exact: (n) => !!fast && fast.nsw.has(n), quiet: noLog, differ: (a, b) => !!fast && fast.scopes.has(a) && fast.scopes.has(b) });
+    const planStretch = (s) => V.planStretch(s, { R, flat, sure: (e) => there(e.idx), always: (e) => !!fast && fast.always.has(e.idx), exact: (n) => !!fast && fast.nsw.has(n), quiet: noLog, differ: (a, b) => !!fast && fast.scopes.has(a) && fast.scopes.has(b) });
     function stretches(s, iv, hi, lim, plan, take, again, good) {
       const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, load = (ty0, p) => ins(`load ${ty0}, ptr ${p}`), and = (a, b) => (a === 'true' ? b : ins(`and i1 ${a}, ${b}`)), top = BigInt(plan.top), few = V.STRETCH_FEW;
       const near = (v, m) => ins(`icmp ult i64 ${ins(`add i64 ${v}, ${BigInt(m)}`)}, ${BigInt(m) * 2n}`);       // -m <= v < m
@@ -2023,6 +2023,10 @@
         const arr = expr(p.obj).v; let off = '0'; for (const x of p.terms) off = ins(`${x.minus ? 'sub' : 'add'} i64 ${off}, ${expr(x.e).v}`); const i = p.moves ? ins(`add i64 ${a}, ${off}`) : off;
         if (!p.sure) { const len = lenOf(p.obj, arr); ok = and(ok, ins(`icmp ult i64 ${i}, ${len}`)); if (p.moves) { const room = ins(`sub i64 ${len}, ${i}`); m = ins(`select i1 ${ins(`icmp ult i64 ${room}, ${m}`)}, i64 ${room}, i64 ${m}`); } }
         if (asked) looks.push((j) => look(getRaw(cellPtr(p.obj, arr, p.moves ? ins(`add i64 ${j}, ${off}`) : off), p.obj.ty.of)));
+      }
+      if (V.stretchDoubt) for (const p of plan.spots) if (p.firm) {
+        let i = p.moves ? a : '0'; for (const x of p.terms) i = ins(`${x.minus ? 'sub' : 'add'} i64 ${i}, ${expr(x.e).v}`); const len = lenOf(p.obj, expr(p.obj).v), gone = L('stretch.gone'), fine2 = L('stretch.there');
+        emit(`br i1 ${and(ins(`icmp ult i64 ${i}, ${len}`), p.moves ? ins(`icmp uge i64 ${ins(`sub i64 ${len}, ${i}`)}, ${m}`) : 'true')}, label %${fine2}, label %${gone}`); label(gone); laneFns.add('declare void @llvm.trap()'); emit('call void @llvm.trap()'); emit('unreachable'); label(fine2);
       } });
       const first = plan.first && looks.length ? L('stretch.first') : null; emit(`br i1 ${and(ok, ins(`icmp uge i64 ${m}, ${few}`))}, label %${first || go}, label %${pause}`);
       label(pause); const w = load('i64', wait); emit(`store i64 ${ins(`select i1 ${ins(`icmp ult i64 ${w}, ${V.STRETCH_PAUSE}`)}, i64 ${ins(`shl i64 ${w}, 1`)}, i64 ${w}`)}, ptr ${wait}`); emit(`store i64 ${V.STRETCH_FIRST}, ptr ${size}`);
@@ -2454,13 +2458,13 @@
       return [head, 'entry:', ...F.entry, ...F.body, '}'];
     }
 
-    // Functions: everything the user wrote, plus only the module functions that are reachable.
+    // Functions: all those that something calls. (Nobody can call the others from outside, as on the web.)
     const allFns = [];
-    const walk = (stmts, inModule) => stmts.forEach(s => {
-      if (s.kind === 'Fn') { if (!inModule || (s.rec && s.rec.reachable)) allFns.push(s); walk(s.body.stmts, inModule); }
-      if (s.kind === 'Import' && s.module && !s.module.walked) { s.module.walked = true; walk(s.module.body, true); }
+    const walk = (stmts) => stmts.forEach(s => {
+      if (s.kind === 'Fn') { if (s.rec && s.rec.reachable) allFns.push(s); walk(s.body.stmts); }
+      if (s.kind === 'Import' && s.module && !s.module.walked) { s.module.walked = true; walk(s.module.body); }
     });
-    walk(prog.body, false);
+    walk(prog.body);
     allFns.forEach(fnDef);
     F = newF('i32', false); F.fn = V.mainOf(prog); V.planPacked(F.fn); F.lent = lentOf(F.fn); F.borrowed = new Set(F.lent.keys());
     prog.body.forEach(s => stmt(s));
@@ -2561,6 +2565,7 @@ end:
     const used = new Set(), mine = new Set(), skip = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'stuck']);
     const look = (n, inside) => {
       if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) look(x, inside); return; }
+      if (n.kind === 'Fn' && !(n.rec && n.rec.reachable)) return;      // (nobody calls it)
       if (n.kind === 'Fn' || n.kind === 'Lambda') inside = true;
       for (const r of [n.rec, ...(n.recs || [])]) if (r && !r.kind && r.global) { if (inside) used.add(r); else if (n.kind !== 'Ident') mine.add(r); }
       for (const k in n) if (!skip.has(k)) look(n[k], inside);

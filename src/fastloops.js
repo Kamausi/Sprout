@@ -61,13 +61,15 @@
     return { loops, recs };
   }
   // A loop that gives its lists other names every round (`let t = prev; prev = cur; cur = t`) can promise nothing about them,
-  // but the loops inside it can. Where those know more of their own indexes, there's no plan for the loop around them.
+  // but the loops inside it can. Where those know more of their own indexes, there's no plan for the loop around them. An index worked out
+  // from numbers as they are when the loop starts (`exact`) counts for more than one that's only known to lie between certain bounds
+  // (`within`): those can be far apart, and then the test before the loop says no each time, though all places are there.
   function planFast(s, o) { return choose(s, o).plan; }
   function choose(s, o) {
-    const p = bare(s, o), { loops, recs } = directly(s), count = p ? p.known.length : 0; if (!loops.length) return { plan: p, count };
+    const p = bare(s, o), { loops, recs } = directly(s), sum = (known) => known.reduce((n, k) => n + (k.exact ? 1000 : 1), 0), count = p ? sum(p.known) : 0; if (!loops.length) return { plan: p, count };
     const o2 = { ...o, fixed: (rec) => recs.has(rec) || !o.fixed || o.fixed(rec) }, inside = new Set();
     let theirs = 0; for (const t of loops) { theirs += choose(t, o2).count; walk(t, (n) => inside.add(n)); }
-    return !p || p.known.filter((k) => inside.has(k.n)).length < theirs ? { plan: null, count: theirs } : { plan: p, count };
+    return !p || sum(p.known.filter((k) => inside.has(k.n))) < theirs ? { plan: null, count: theirs } : { plan: p, count };
   }
   function bare(s, o) {
     const p = plan(s, o); if (!p || !p.tries) return p;
@@ -243,7 +245,9 @@
       return null;
     }
     const firm = (rec, len) => steady(rec) && !!rec.type && rec.type.k === (len ? 'arr' : 'int');
-    const known = acc.map((n) => ({ n, r: steady(n.obj.rec) ? range(n.idx, around.get(n) || null) || (o.within ? o.within(n, firm) : null) : null })).filter((x) => x.r).map(({ n, r }) => ({ n, lo: once(r.lo), hi: once(r.hi) }));
+    // (always: what's tested holds for every round, whatever the conditions around the place say)
+    const plainly = (e, chain) => { while (chain && !madeOf(e).has(chain.rec)) chain = chain.up; return !chain; };
+    const known = acc.map((n) => { const c = around.get(n) || null, r = steady(n.obj.rec) ? range(n.idx, c) : null; return { n, r: r || (o.within && steady(n.obj.rec) ? o.within(n, firm) : null), exact: !!r, always: !!r && plainly(n.idx, c) }; }).filter((x) => x.r).map(({ n, r, exact, always }) => ({ n, lo: once(r.lo), hi: once(r.hi), exact, always }));
     let rounds = [], leaves = false;
     walk(s, (n) => { if (['Break', 'Continue', 'Return', 'Fail'].includes(n.kind)) leaves = true; });
     for (let at = s; at && rounds;) {

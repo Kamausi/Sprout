@@ -1661,7 +1661,7 @@
       plan.arrays.forEach(at);
       V.laneWalk(s, (n) => { if (n.kind === 'For' && T.isArr(n.iter.ty) && n.iter.kind === 'Ident' && plan.steady(n.iter.rec)) at(n.iter.rec); });
       if (!arrays.size) return false;
-      const slow = { arrays, ok: NONE, nsw: NONE, moving: NONE, noLog: false };
+      const slow = { arrays, ok: NONE, always: NONE, nsw: NONE, moving: NONE, noLog: false };
       const emitWith = (info, code = s) => {
         const had = new Set(slot.keys()); nest = info;
         try { stmt(code); } finally { nest = null; }
@@ -1696,7 +1696,7 @@
       if (whole) {
         writes.forEach(rec => { get(at(rec).data); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(slot.get(rec).locals[0]); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); end(); });
       }
-      emitWith({ arrays, ok: sure, nsw: plan.nsw, moving, noLog: true, pairs }, plan.s);
+      emitWith({ arrays, ok: sure, always: new Set(plan.known.filter((k) => k.always).map((k) => k.n)), nsw: plan.nsw, moving, noLog: true, pairs }, plan.s);
       op(0x05); emitWith({ ...slow, second: true }); end();
       return true;
     }
@@ -1805,7 +1805,7 @@
     // done as written. `i` counts, `top()` is where it ends (one further if `last`). After a stretch that went wrong, `wait` rounds are done as written.
     const farPlan = (s) => {
       if (bopts.noSimd || !hasSimd()) return null; const flat = (t) => T.isStruct(t) && T.flat(t).every((l) => l.k === 'int' || l.k === 'float' || l.k === 'bool');
-      const plan = V.planStretch(s, { web: true, most: SAFE, R: env.R, flat, sure: (e) => (!!nest && nest.ok.has(e)) || vouched.has(e) || surely(e), exact: (n) => !!nest && nest.nsw.has(n), quiet: (x) => (!!nest && nest.noLog) || quiet(x.rec), differ: () => false });
+      const plan = V.planStretch(s, { web: true, most: SAFE, R: env.R, flat, sure: (e) => (!!nest && nest.ok.has(e)) || vouched.has(e) || surely(e), always: (e) => !!nest && nest.always.has(e), exact: (n) => !!nest && nest.nsw.has(n), quiet: (x) => (!!nest && nest.noLog) || quiet(x.rec), differ: () => false });
       return plan && plan.changes.every((r) => slot.has(r) && slot.get(r).locals) ? V.wasmStretch(s, plan, { T, env, typeOf, leb: { uleb, sleb, sleb64, f64, vec } }) : null;
     };
     function farStart(ctx, far, i, top, last) {

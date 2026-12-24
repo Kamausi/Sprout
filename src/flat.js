@@ -98,7 +98,7 @@
         if (s.kind === 'Import') { if (s.module && !fns.has(s.module)) { fns.set(s.module, true); all(s.module.body, true); } continue; }
         if (s.kind === 'Extern') { for (const p of s.params) given(p.type); if (s.sig) given(s.sig.ret); continue; }
         if (s.kind !== 'Fn') { look(s); continue; }
-        if (module && !(s.rec && s.rec.reachable)) continue;
+        if (!(s.rec && s.rec.reachable)) continue;      // (natively, what nobody calls isn't there)
         for (const p of s.params) type(p.type); if (s.sig) type(s.sig.ret);
         look(s.body); walk(s.body, (n) => { if (n.kind === 'Fn') all([n], false); });
       }

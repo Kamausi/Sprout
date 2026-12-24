@@ -50,7 +50,11 @@ const CASES = [
     'fn all(xs: [int], zs: [int], a: int) -> int <fails> { for i in 0..len(xs) { zs[i] = xs[i] + a }; if a % 2 == 0 { fail }; 1 }', F('g', 'let zs = array(len(xs), 5); let r = all(xs, zs, b) or 0; sum(zs) + r')]],
   ['globals', ['var total = 0', 'var most = 0', F('f', 'total = a; for x in xs { total += x }; total'), F('g', 'total = 0; most = b; for x in xs { let d = x * 2; if d > most { most = d }; total += 1 }; total + most / 2'), F('h', 'total = 5; try { for x in xs { total += x * 2 }; if b % 2 == 0 { fail } } else { }; total')]],
   ['the last round there is', [F('f', 'var t = 0; let e = 9007199254740991; var i = e - len(xs); while i <= e { t += i % 10; i += 1 }; i'), F('g', 'if f(xs, ys, a, b) == 9007199254740992 { 1 } else { 0 }'), F('h', 'var t = 0; let e = 9007199254740991; var i = e - len(xs); while i < e { t += i % 10; i += 1 }; t + i % 1000'),
-    F('k', 'if m(xs, ys, a, b) == 9223372036854775807 { 1 } else { 0 }'), F('m', 'var t = 0; let e = 9223372036854775806; var i = e - len(xs); while i <= e { t += i % 10; i += 1 }; i')]],
+    F('k', 'if m(xs, ys, a, b) == 9223372036854775807 { 1 } else { 0 }'), F('m', 'var t = 0; let e = 9223372036854775806; var i = e - len(xs); while i <= e { t += i % 10; i += 1 }; i'),
+    F('n', 'var t = 0; let e = 9007199254740991; var i = e - len(xs); while i <= e { t += 1; i += 1 }; i'), F('o', 'if n(xs, ys, a, b) == 9007199254740992 { 1 } else { 0 }')]],
+  ['a place that is only there when a sum says so', [F('f', 'var t = 0; try { for j in 0..3 { let c = ys[j] % 40; for i in 0..len(xs) { if i + c >= 0 && i + c < len(xs) { t += xs[i + c] } } } } else { return -1 }; t'),
+    F('g', 'var t = 0; let zs = array(len(ys), 0); try { for j in 0..len(ys) { let c = ys[j] % 40; zs[j] = c; ys[j] += 1; for i in 0..len(xs) { let k = i + c; if !(k < 0 || k >= len(xs)) { t += xs[k] } } } } else { return -1 }; t + sum(zs)'),
+    F('h', 'var t = 0; let zs = array(len(ys), 0); try { for j in 0..len(ys) { let c = ys[j] % 40; zs[j] = c; ys[j] += 1; for i in 0..len(xs) { let k = i + c; if k < 0 || k >= len(xs) { continue }; t += xs[k] } } } else { return -1 }; t + sum(zs)')]],
   ['with while', [F('f', 'var t = 0; var i = 0; while i < len(xs) { t += xs[i] or 0; i += 1 }; t + i'), F('g', 'var t = 0; var i = a; while i <= b { t += i * 2; i += 1 }; t + i'), F('h', 'var t = 0; var i = 0; let n = len(xs) - 1; while i < n { if (xs[i] or 0) < (xs[i + 1] or 0) { t += 1 }; i += 1 }; t * 10 + i'),
     F('k', 'var t = 0; var i = 0; while i < len(xs) { let x = xs[i] or 0; i += 1; if x % 2 == 0 { continue }; t += x }; t + i'), F('m', 'var t = 0; var i = 0; var n = len(xs); while i < n { t += xs[i] or 0; if t % 5 == 0 { n -= 1 }; i += 1 }; t + i'), F('n', 'var t = 0; var i = 0; while i < len(xs) * 1 + 0 { t += i * a; i += 1 }; t + i')]],
   ['with while: not one after the other', [F('f', 'var t = 0; var i = 0; while i < len(xs) { t += xs[i] or 0; i += 2 }; t + i'), F('g', 'var t = 0; var i = 0; while i < len(xs) - i { t += xs[i] or 0; i += 1 }; t * 3 + i'), F('h', 'var t = 0; var i = 0; while i < len(xs) { let x = xs[i] or 0; if x % 4 == 1 { i += 3 }; t += x; i += 1 }; t * 3 + i'),
@@ -146,6 +150,9 @@ const CASES = [
     F('u', 'var t = 0; for x in xs { t += (x >> 3) % 1000 }; t'), F('v', 'var t = 0; for x in xs { t += (x << 2) % 1000 }; t'), F('w', 'var t = 0; for x in xs { if x * x + 1 > x * x { t += 1 } }; t'), F('y', 'var t = 0; for x in xs { let d = x % 1000000000; if d * d * 4 + 1 > d * d * 4 { t += 1 } }; t'),
     F('z', 'var t = 0; for x in xs { let d = if x % 2 == 0 { 2147483648 } else { x % 1000 }; let e = x % 2000000000; if d * e < 0 { t += 1 } }; t'), F('zz', 'var t = 0; for x in xs { let d = if x % 2 == 0 { 3000000000 } else { x % 1000 }; let e = x % 1000000000; if d * e < 0 { t += 1 } }; t')]],
   ['almost without its sign', [F('f', 'var t = 0; for x in xs { t += if x < 0 { 5 - x } else { x } }; t'), F('g', 'var t = 0; for x in xs { t += if x > 0 { x } else { a - x } }; t'), F('h', 'var t = 0; for x in xs { if x < 0 { t += 7 - x } else { t += x } }; t')]],
+  ['looked at twice in a round, in a list that nobody else has', [F('f', 'let zs = array(len(xs), 5); let p = a % 5; for i in 0..len(zs) { try { zs[i + p] = (if zs[i + p] % 2 == 0 { zs[i + p] / 2 + b % 7 } else { zs[i + p] * 3 + 1 }) } else { } }; sum(zs)'),
+    F('g', 'let zs = array(len(xs), 5); let p = b % 5; var t = 0; for i in 0..len(zs) { try { t += zs[i + p] * 3; zs[i + p] = t % 1000 + (xs[i] or 0) } else { } }; sum(zs) + t % 1000'), F('h', 'let zs = array(len(ys), 5); for i in 0..len(xs) { try { let v = zs[i] * 3 + xs[i]; zs[i] = v } else { } }; sum(zs)'),
+    F('k', 'let zs = array(len(xs) / 2, 5); var t = 0; for r in 0..3 { for i in 0..len(xs) { try { if zs[i + r] > 4 { zs[i + r] -= xs[i] }; t += 1 } else { } } }; sum(zs) + t')]],
   ['a place that stays the same', [F('f', 'var t = 0; for x in xs { t += x * (ys[0] or 1) }; t'), F('g', 'let p = a % 5; var t = 0; for i in 0..len(xs) { t += (xs[i] or 0) * (ys[p] or 1) + (xs[p] or 0) * 7 }; t'), F('h', 'var m = 0; for x in xs { m = max(m, x - (ys[0] or 1)) }; m'),
     F('k', 'let p = b % 5; var n = 0; for x in xs { if x * 3 < (ys[p] or 5) + 1 { n += 1 } }; n')]],
   ['a field from outside', [F('f', 'let p = P{x: a, y: b, f: 0.5}; var t = 0; for x in xs { t += x * p.x - p.y }; t'), F('g', 'let p = P{x: a, y: b, f: 0.5}; var n = 0; for x in xs { if x * 2 > p.x + p.y { n += 1 } }; n')]],
@@ -160,7 +167,8 @@ function body() {
     () => `(${atom()} ${pick(['&', '|', '^', '>>', '<<'])} ${1 + rnd(20)})`, ...(d ? [() => `(${sum(d - 1)}) + (${sum(d - 1)})`, () => `(${sum(d - 1)}) * ${1 + rnd(9)}`, () => `(if ${cond(0)} { ${sum(d - 1)} } else { ${sum(d - 1)} })`, () => { const x = atom(); return `(if ${x} ${pick(['<', '>', '>='])} ${pick(['0', '0', num()])} { ${pick([`0 - ${x}`, `-${x}`, '0'])} } else { ${x} })`; }] : [])]);
   const cond = (d) => one([() => `${atom()} ${pick(['<', '<=', '>', '>=', '==', '!='])} ${atom()}`, () => `${sum(0)} > ${num()}`, () => `${atom()} % ${2 + rnd(4)} ${pick(['==', '==', '!='])} ${rnd(3)}`, 'flag', ...(d ? [() => `${cond(0)} && ${cond(0)}`, () => `${cond(0)} || ${cond(0)}`, () => `!(${cond(0)})`] : [])]);
   const set = () => one([() => `t += ${sum(1)}`, () => `t += ${sum(0)}`, () => `u -= ${sum(0)}`, () => `u += ${pick(['1', '1', 't', num()])}`, () => `m = ${pick(['min', 'max'])}(m, ${sum(0)})`, () => { const e = sum(0); return `if ${e} ${pick(['<', '>'])} m { m = ${e} }`; }, () => `${pick(vars)} = ${sum(1)}`, () => `${pick(vars)} = (${sum(1)}) % ${2 + rnd(1e6)}`, () => `flag = ${cond(0)}`,
-    () => `t *= ${rnd(4)}`, ...(writes ? [() => `try { zs[${pick(['i', 'i', 'i + 1', 'i - 1', 'i + k'])}] = ${sum(1)} } else { }`, () => `try { zs[i] = ${sum(0)} } else { }`, () => `try { zs[i] ${pick(['+=', '-='])} ${sum(0)} } else { }`] : [])]);
+    () => `t *= ${rnd(4)}`, ...(writes ? [() => `try { zs[${pick(['i', 'i', 'i + 1', 'i - 1', 'i + k'])}] = ${sum(1)} } else { }`, () => `try { zs[i] = ${sum(0)} } else { }`, () => `try { zs[i] ${pick(['+=', '-='])} ${sum(0)} } else { }`,
+      () => { const p = pick(['i', 'i + k', 'i + k', 'i + 1', 'i - 1']); return `try { ${pick([`zs[${p}] = zs[${p}] * 3 + ${atom()}`, `let v = zs[${p}] + ${atom()}; zs[${p}] = v % 1000`, `if zs[${p}] % 2 == 0 { zs[${p}] = ${sum(0)} }`, `t += zs[${p}] * 2; zs[${p}] -= ${atom()}`])} } else { }`; }] : [])]);
   const line = (d) => one([set, set, set, () => { const v = `d${temps++}`, x = `let ${v} = ${sum(1)}`; if (d) lets.push(v); return x; }, () => `if ${cond(1)} { ${set()} }`, () => `if ${cond(1)} { ${set()} } else { ${set()} }`, ...(over === 'w' ? [] : [() => (rnd(4) ? set() : `if ${cond(0)} { ${rnd(2) ? `${set()}; ` : ''}continue }`)])]);
   if (rnd(3)) vars.splice(rnd(3), 1);
   L.push(`var t = ${pick(['0', '0', 'a', 'b'])}`, `var u = ${pick(['0', 'a', '7'])}`, `var m = ${pick(['0', 'b', '1000'])}`, 'var flag = a > b', `let k = ${pick(['a % 7', 'a % 7', 'b % 3 + 1', 'a'])}`, `let zs = ${pick(['array(len(xs), 3)', 'array(len(xs), 3)', 'array(len(xs), 3)', 'ys', 'xs', 'array(len(xs) / 2, 1)'])}`, 'let ps = points(xs, ys)');
@@ -214,7 +222,7 @@ function promises(s, o, plan, any) {
     const i = val(e.idx), at = plan.spotOf.get(e);
     if (at) {
       if (i.bad || i.v !== base(at) + (at.moves ? from + BigInt(j) : 0n)) no('a place is not where it says', e); if (i.v < 0n || i.v >= FAR) throw END; seen.add(at);
-      if (at.sure && ctl) no('a place counts as sure, under a condition that can be wrong', e);
+      if (at.sure && !at.firm && ctl) no('a place counts as sure, under a condition that can be wrong', e);
     } else if (web || i.bad || ctl) no('a place depends on a sum that can be wrong', e);
     return `${id(e.obj.rec)}[${i.v}]`;
   };
@@ -285,7 +293,7 @@ function promises(s, o, plan, any) {
     for (const at of plan.spots) if (!at.sure) for (const i of at.moves ? [from, from + rounds - 1n] : [0n]) if (base(at) + i < 0n || base(at) + i >= FAR) return null;        // (then it wouldn't have begun)
     for (; j < rounds; j++) {
       seen = new Set(); ctl = 0; rest = false; try { s.body.stmts.forEach(st); } catch (e) { if (e !== NEXT) throw e; }
-      if (web || plan.first) for (const at of plan.spots) if (at.sure && !seen.has(at)) no('a place counts as sure, but it is not looked up in every round');
+      for (const at of plan.spots) if ((at.firm || (at.sure && (web || plan.first))) && !seen.has(at)) no('a place counts as sure, but it is not looked up in every round');
       for (const e of plan.free) { const at = plan.spotOf.get(e); if (at.sure && !seen.has(at)) no('a place can be read in every round, it says, but nobody tested that', e); }
     }
   } catch (e) { if (e === END) return null; if (e.broken) return `${any ? 'any numbers' : 'small numbers'}, round ${j}: ${e.broken}`; throw e; }
@@ -295,7 +303,7 @@ let planned = 0, onWeb = 0, checks = 0; const limits = new Set(), broken = [], w
 S.planStretch = (s, o) => {
   const r = was(s, o); if (!r) return r; if (o.web) onWeb++; else planned++;
   for (const p of [r, r.tighter && r.tighter()]) if (p) for (const x of [p.top, p.start, p.ends, ...p.limits.map((l) => l[1])]) if (x) limits.add(BigInt(x));
-  const plain = { ...o, exact: () => false }, p = checks && was(s, plain);         // (what was tested before the loop isn't known here)
+  const plain = { ...o, exact: () => false, always: () => false }, p = checks && was(s, plain);         // (what was tested before the loop isn't known here: whether it was there after all is looked at as the program runs, `stretchDoubt`)
   for (const q of p ? [p, p.tighter && p.tighter()] : []) if (q) for (let k = 0; k < checks; k++) { const x = promises(s, plain, q, k % 2 === 1); if (x) { broken.push(`${o.web ? 'web' : 'native'}, the loop in line ${s.line}, ${x}`); break; } }
   return r;
 };
@@ -330,8 +338,8 @@ S.planStretch = (s, o) => {
   }
   const SIZES = [[64, 4096, 16, 65536, 256], [2, 16, 1, 8, 8], [1, 4, 1, 1, 4], [16, 256, 4, 64, 32]];
   const [part, parts] = (process.env.PART || '0/1').split('/').map(Number), only = (process.env.ONLY || '').split('|');
-  for (const [what, decls] of CASES.filter(([what]) => only.some((o) => what.includes(o))).filter((_, i) => i % parts === part)) { S.stretchAny = true; await test(`case "${what}"`, decls, 160, SIZES[1]); await test(`case "${what}", long stretches`, decls, 60, SIZES[0]); }
-  for (let i = 0; i < N; i++) { const at = `seed ${seed}`; S.stretchAny = rnd(4) > 0; await test(at, program(), 30, pick(SIZES)); }
+  for (const [what, decls] of CASES.filter(([what]) => only.some((o) => what.includes(o))).filter((_, i) => i % parts === part)) { S.stretchAny = S.stretchDoubt = true; await test(`case "${what}"`, decls, 160, SIZES[1]); await test(`case "${what}", long stretches`, decls, 60, SIZES[0]); }
+  for (let i = 0; i < N; i++) { const at = `seed ${seed}`; S.stretchAny = rnd(4) > 0; S.stretchDoubt = rnd(4) > 0; await test(at, program(), 30, pick(SIZES)); }
   fs.rmSync(dir, { recursive: true });
   console.log(`stretches: ${CASES.length} cases and ${N} programs, ${planned} loops planned natively and ${onWeb} for the web, ${stops} of ${calls} calls stop, ${invalid} not programs, ${bad} wrong`);
   process.exitCode = bad || invalid || !stops || !planned || (!onWeb && process.env.NATIVE !== '1') ? 1 : 0;

@@ -2,7 +2,7 @@
 
 Written 24 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 391 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 402 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -66,6 +66,10 @@ What that took. Every rule below was broken on purpose, one at a time, to see th
 - **Natively, code outside functions is as fast as inside one** (`V.withOwn` in `src/llvm.js`, `examples/outside.sp`): what no function mentions
   is a variable of its own to it. A grid changed inside a `try` 74 to 22 ms, a sieve 232 to 108. `TOP=1 node tests/stress.js TESTER` runs any
   tester with its functions' code moved outside them.
+- **Natively the compiler knows how large the numbers in lists, maps, fields, enum values and parameters can get** (`V.ranges(prog, true)` in
+  `src/ranges.js`, `examples/travelling_numbers.sp`, `tests/whole_fuzz.js`): from everything the whole program ever puts there, with lists that
+  may be the same one taken together. A sum that's known to fit needs no check. For this, functions that nobody calls aren't built. And clang no
+  longer pairs up separate sums in programs with few floats: that made code that mixes bits, like `hash`, a third slower.
 - **Text that grows is no longer copied at every step** (`examples/growing_text.sp`, `tests/grow_fuzz.js`): behind a variable it already
   wasn't; now also in a list, struct, map, global or `arena`, inside a `try`, and after somebody looked at it. Growing one to 200,000 letters
   takes a few thousandths of a second where it took half a second and up to gigabytes. On the web too: a long text there points into a
@@ -81,6 +85,9 @@ What that took. Every rule below was broken on purpose, one at a time, to see th
 
 Bugs found on the way, all fixed. All had been in `main`:
 
+- **A program could read or write past the end of a list, or get wrong numbers**, natively and on the web, if it looked at a list's length or
+  used its places after a struct was written out with a `push` or `pop` in it (`P { a: pop(xs), b: xs[1] }`). The checker kept the values of a
+  struct literal twice, so what the compiler knew about the list's length was off by that one (`examples/in_the_middle.sp`).
 - Natively, letting go of a long row of pieces that hold each other (a linked list of a few hundred thousand) crashed the program.
 - On the web, after `if let v = f(x) { g(x) or 0 } else { xs[0] = 7 }`, a later failure didn't undo what the `else` wrote.
 - Natively, a list made in a `try`, changed in a `try` inside it and again after that, was freed twice when the outer one failed.
@@ -88,6 +95,8 @@ Bugs found on the way, all fixed. All had been in `main`:
   one over a list that gets longer stopped early.
 - Natively, the `invariant` of a loop over a text or a map was never checked.
 - Natively, `if let u = if a { f(x) } else { g(x) }` didn't build when `f` and `g` give nothing back.
+- Natively, a program with a function that nobody calls, but which calls one of a module, didn't build; and a C function with an `inout` number
+  crashed the program (it's refused now: C can write into bytes).
 - Natively, half of a character outside the first 65,536 (half an emoji) was written as bytes that aren't valid text, and was wrong in literals.
 - Natively, a program with a function called `failed` couldn't be built. In JavaScript, a struct field called `new` broke when it was written out
   of order, and an enum case called `toString` or `constructor` stopped the compiler (`tests/names.js` now tries 191 names in 14 places). Two
@@ -140,15 +149,17 @@ round keeps every version until the block ends.
 
 ## Next, in order
 
-1. **Where C or Rust is still ahead natively** (the table above). `hash`: with sums that are known to fit it's level with C, so what's missing is
-   knowing how large the numbers in a list can get: from everything the program ever puts in it, for lists that never go in or out of a function
-   that can be called from outside. `heap`, `queens`, `flips`, `fsort` and `matmul` (several rows at once?): not looked into since the last round.
-   Loops where each round needs the one before (adding up as it goes, counting into a list) aren't done in stretches. A function
+1. **Where C or Rust is still ahead natively** (the table above). What `src/ranges.js` doesn't use yet is what conditions say: `while row != n` keeps
+   `row` below `n`, and `if nd < dist[to]` says how large `nd` is. That's what `queens`, `flips` and `heap` need. Careful: some code works a sum out
+   away from its condition (tests in front of loops and `try`s, both sides of an `if`, stretches). And numbers up to 2^63 could be tracked natively,
+   not just up to 2^53, so that `s * 1103515245 + 12345` needs no check. `fsort` and `matmul` (several rows at once?): not looked into since the last
+   round. Loops where each round needs the one before (adding up as it goes, counting into a list) aren't done in stretches. A function
    marked `<fails>` still makes its caller keep notes for undoing: `planTry` could do for a whole function what it does for a `try`.
 2. **Long-running tries natively.** Lists and structs made in a `try` stay until it ends, and each logged write takes 32 bytes: 3 million writes to one
    counter is 94 MB. Ideas: don't log the same place twice, and let go of what nothing in the log points into.
 3. **On the web:** `split`, `join`, `to_int`, `to_float`, `lower`, `upper` and `replace` go through JavaScript, so `table` is slower than plain JavaScript;
-   sorting floats and texts does too; `slice` and `concat` of lists keep a function on JavaScript.
+   sorting floats and texts does too; `slice` and `concat` of lists keep a function on JavaScript. Code outside functions never runs as
+   WebAssembly at all, so a long loop there is as slow as in plain JavaScript.
 4. **Native `sort`** still takes longer than our own web version at the work itself (the Blood table in `docs/benchmarks.md`). Part of it is that a native
    program gets its memory fresh from the system each time; measure that first, then try sorting inside the list itself.
 5. **Structs that hold a list or map of themselves** (`struct Node { kids: [Node] }`) aren't native yet: only an enum can. Their description would have no

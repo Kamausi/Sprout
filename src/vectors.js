@@ -61,7 +61,7 @@
         if (at.moves) get(from); else i64(0); for (const t of at.terms) { scalar(t.e); op(t.minus ? 0x7d : 0x7c); } set(x); if (at.sure) return;
         get(x, len(at.obj.rec)); op(0x5a, 0x0d, 0); if (at.moves) { room(); get(n); room(); get(n); op(0x54, 0x1b); set(n); }
       });
-      inside(() => { get(data(at.obj.rec), x); op(0xa7); i32(stride); op(0x6c, 0x6a); set(p); }, once); return { p, stride, test };
+      inside(() => { get(data(at.obj.rec), x); op(0xa7); i32(stride); op(0x6c, 0x6a); set(p); }, once); return { p, stride, test, x };
     });
     const where = (e) => {      // a number, a struct or a field of one that's in a list: { at, leaf }
       if (e.kind === 'Field') { const w = where(e.obj); return w && { at: w.at, leaf: w.leaf + T.fieldRange(e.obj.ty, e.name)[0] }; }
@@ -264,6 +264,7 @@
         if (look) for (const e of alone.values()) near(given(e), plan.top);
         for (const [a, b] of plan.apart) { get(data(a), data(b)); op(0x46, 0x0d, 0); }
         for (const { test } of pointers.values()) put(test);
+        if (V.stretchDoubt) for (const [at, { x }] of pointers) if (at.firm) { get(x, len(at.obj.rec)); op(0x5a); if (at.moves) { get(len(at.obj.rec), x); op(0x7d); get(n); op(0x54, 0x72); } op(0x04, 0x40, 0x00, 0x0b); }
         get(n); i64(vecs); op(0x87, 0xa7); tee(turns); i32(Math.ceil(V.STRETCH_FEW / each)); op(0x48, 0x0d, 0);
       });
       const on1 = (ps) => { for (const { p, stride } of ps) { get(p); i32(stride * each); op(0x6a); set(p); } }, again = (l) => { get(k); i32(1); op(0x6b); tee(k); back(l); };

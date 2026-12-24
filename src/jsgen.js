@@ -685,7 +685,9 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
       ind--; emit(`} catch ($e) { if ($e !== $FAIL) throw $e; ${f} = true; }`);
       emit(`if (${f}) {`); ind++; miss(); ind--; emit('}');
     }
-    function expr(e) {
+    // V.watch is for tests/whole_fuzz.js, which looks at every whole number that's worked out
+    function expr(e) { const x = plain(e); return V.watch && isInt(e) ? V.watch(e, x) : x; }
+    function plain(e) {
       switch (e.kind) {
         case 'Num':
           if (!e.isFloat && e.raw && !Number.isSafeInteger(Number(e.raw.replace(/_/g, '')))) return `${BigInt(e.raw.replace(/_/g, ''))}n`;
