@@ -20,10 +20,10 @@ const checked = (ast, steps) => {
   const about = new Map(), fns = [];
   const walk = (n, f) => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) walk(x, f); return; } if (n.kind) f(n); for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee', 'stuck'].includes(k)) walk(n[k], f); };
   for (const x of ast.body) { if (x.kind === 'Fn') fns.push(x); if (x.kind === 'Import' && x.module) for (const y of x.module.body) if (y.kind === 'Fn' && y.rec && y.rec.reachable) fns.push(y); }
-  for (const fn of [...fns, null]) {
-    const p = S.places(ast, fn); walk(fn ? fn.body : ast.body.filter((x) => x.kind !== 'Fn' && x.kind !== 'Import'), (n) => { if (['Index', 'Bin', 'Call', 'Try'].includes(n.kind)) about.set(n, p); });
-    if (fn) { seen.own += new Set(S.ownLists(fn).values()).size; for (const l of S.lostLists(fn).values()) seen.lost += l.size; }
-  }
+  S.withOwn(ast, () => { for (const fn of [...fns, S.mainOf(ast)]) {          // (natively, the code outside functions is one too)
+    const p = S.places(ast, fn); walk(fn.body, (n) => { if (['Index', 'Bin', 'Call', 'Try'].includes(n.kind)) about.set(n, p); });
+    seen.own += new Set(S.ownLists(fn).values()).size; for (const l of S.lostLists(fn).values()) seen.lost += l.size;
+  } });
   // What has to hold before a `try` for the places in it to be there (planTry in fastloops.js): worked out when it begins, looked at in each of those places
   const planned = new Map(), both = (ok, x) => (ok.length ? `!(${ok.join(' && ')}) ? null : ${x}` : x);
   const emitter = (ok) => ({ start: (r) => `$big(${r.js})`, len: (r) => `$big(${r.js}.length)`, op: (o, a, b) => (o === 'max' ? `$most($big(${a}), $big(${b}))` : o === 'min' ? `$least($big(${a}), $big(${b}))` : `($big(${a}) ${o} $big(${b}))`), atLeast0: (v) => ok.push(`$big(${v}) >= 0n`) });

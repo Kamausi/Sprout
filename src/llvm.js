@@ -770,7 +770,7 @@
           handler(failL); giveTo(e.r, sl, rt, e); emit(`br label %${end}`);
           label(end); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt, own };
         }
-        case 'If': { const rt = ty(e.ty, e), sl = alloca(rt), own = handsOver(e, sl); ifStmt(e, sl, rt); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt, own }; }
+        case 'If': { const rt = ty(e.ty, e); if (rt === 'void') { ifStmt(e, null); return { v: null, t: 'void' }; } const sl = alloca(rt), own = handsOver(e, sl); ifStmt(e, sl, rt); const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt, own }; }
         case 'Arena': {
           const rt = ty(e.ty, e);
           if (rt === 'void') { arenaBlock(e, null); return { v: null, t: 'void' }; }
@@ -778,8 +778,8 @@
           const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt, own: !!cnt(e.ty) };
         }
         case 'Block': case 'Unsafe': case 'Try': {
-          const rt = ty(e.ty, e), sl = alloca(rt), own = handsOver(e, sl);
-          if (e.kind === 'Try') tryStmt(e, sl, rt); else blockInto(e.kind === 'Unsafe' ? e.body : e, sl, rt);
+          const rt = ty(e.ty, e), b = e.kind === 'Unsafe' ? e.body : e; if (rt === 'void') { if (e.kind === 'Try') tryStmt(e, null); else b.stmts.forEach((s) => stmt(s)); return { v: null, t: 'void' }; }
+          const sl = alloca(rt), own = handsOver(e, sl); if (e.kind === 'Try') tryStmt(e, sl, rt); else blockInto(b, sl, rt);
           const r = t(); emit(`${r} = load ${rt}, ptr ${sl}`); return { v: r, t: rt, own };
         }
         case 'Field': {
@@ -2462,7 +2462,7 @@
     });
     walk(prog.body, false);
     allFns.forEach(fnDef);
-    F = newF('i32', false);
+    F = newF('i32', false); F.fn = V.mainOf(prog); V.planPacked(F.fn); F.lent = lentOf(F.fn); F.borrowed = new Set(F.lent.keys());
     prog.body.forEach(s => stmt(s));
     if (!F.term) {   // tidy up main's parked temporaries (and the program's globals)
       for (const { s: sl, c } of [...F.counted, ...countedGlobals]) { if (c === HELD) { letGo(sl, c); continue; } const v = t(); emit(`${v} = load ptr, ptr ${sl}`); call('void', '@sprout_release', `ptr ${v}, i8 ${c}`); }
@@ -2554,8 +2554,22 @@ end:
   }
   const fmtF = (x) => { const s = x.toExponential(16); return s.replace(/e\+?/, 'e'); };
 
+  // The code outside functions is a function too: `main`. What it declares is there for every function, but a variable that no function
+  // mentions is as good as one of main's own, and while f runs, that's what it is.
+  V.mainOf = (prog) => ({ kind: 'Fn', name: 'main', params: [], effects: [], body: { kind: 'Block', stmts: prog.body.filter((s) => !['Fn', 'Struct', 'Enum', 'Import'].includes(s.kind)) } });
+  V.withOwn = (prog, f) => {
+    const used = new Set(), mine = new Set(), skip = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'stuck']);
+    const look = (n, inside) => {
+      if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) look(x, inside); return; }
+      if (n.kind === 'Fn' || n.kind === 'Lambda') inside = true;
+      for (const r of [n.rec, ...(n.recs || [])]) if (r && !r.kind && r.global) { if (inside) used.add(r); else if (n.kind !== 'Ident') mine.add(r); }
+      for (const k in n) if (!skip.has(k)) look(n[k], inside);
+    };
+    look(prog.body, false); const own = [...mine].filter((r) => !used.has(r));
+    for (const r of own) r.global = false; try { return f(); } finally { for (const r of own) r.global = true; }
+  };
   function nativeReport(prog) {
-    try { const { ir, libs } = V.withMiddles(prog, () => genLLVM(prog)); return { ok: true, ir, libs }; }
+    try { const { ir, libs } = V.withOwn(prog, () => V.withMiddles(prog, () => genLLVM(prog))); return { ok: true, ir, libs }; }
     catch (e) { if (e instanceof NotNative) return { ok: false, reason: e.message, line: e.line, file: e.file }; throw e; }
   }
 

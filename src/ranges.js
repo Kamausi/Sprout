@@ -39,13 +39,14 @@
   }
 
   function work(prog) {
-    const gives = new Map(), born = new Set(), now = new Map(), needs = new Map(), seen = new Set();   // gives: variable or function -> everything it's given. born: where the first of it is known
+    const gives = new Map(), born = new Set(), now = new Map(), needs = new Map(), seen = new Set(), numbers = new Set();   // gives: variable or function -> everything it's given. born: where the first of it is known
     const give = (rec, f) => { if (!gives.has(rec)) gives.set(rec, []); gives.get(rec).push(f); };
     const NOT = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'stuck']);
     function visit(n, fn) {
       if (!n || typeof n !== 'object' || seen.has(n)) return; seen.add(n);
       if (Array.isArray(n)) { for (const x of n) visit(x, fn); return; }
       switch (n.kind) {
+        case 'Num': if (isInt(n.ty) && typeof n.value === 'number') numbers.add(Math.abs(n.value)); return;
         case 'Let': if (n.rec && isInt(n.rec.type)) { born.add(n.rec); give(n.rec, { e: n.value, first: true }); } break;
         case 'Assign': if (n.target.kind === 'Ident' && n.target.rec && isInt(n.target.rec.type)) give(n.target.rec, n.op === '=' ? { e: n.value } : { e: { kind: 'Bin', op: n.op.slice(0, -1), l: n.target, r: n.value, idiv: true, ty: n.target.rec.type } }); break;
         case 'For':
@@ -125,17 +126,21 @@
       gs.forEach((g) => { look(g.e); look(g.iter); });
       for (const r of mine) if (gives.has(r)) { if (!needs.has(r)) needs.set(r, []); needs.get(r).push(rec); }
     }
-    // Widen until nothing changes: an end that keeps moving goes to infinity
+    // Widen until nothing changes. An end that keeps moving goes to the next number that stands in the program: what's in there after `% 1000`,
+    // `min(x, 255)` or `& 7` never gets past it. After a few of those it goes to infinity.
+    const marks = [...new Set([0, 2 ** 31, 2 ** 48, ...numbers].flatMap((c) => [c - 1, c]))].filter((c) => c >= 0 && c < LIMIT).sort((a, b) => a - b);
+    const past = (x) => { let lo = 0, hi = marks.length; while (lo < hi) { const m = (lo + hi) >> 1; if (marks[m] < x) lo = m + 1; else hi = m; } return lo < marks.length ? marks[lo] : Infinity; };       // the first that's at least x
+    const down = (x) => (x >= 0 ? 0 : -past(-x)), up = (x) => (x <= 0 ? 0 : past(x));
     const times0 = new Map(), queue = [...gives.keys()], waiting = new Set(queue);
     for (let i = 0; i < queue.length; i++) {
       const rec = queue[i], old = now.get(rec) || null; waiting.delete(rec);
       let r = gives.get(rec).map(got).reduce(both, old); if (!r || (old && r[0] === old[0] && r[1] === old[1])) continue;
       const k = (times0.get(rec) || 0) + 1; times0.set(rec, k);
-      if (k > 4 && old) r = [r[0] < old[0] ? -Infinity : r[0], r[1] > old[1] ? Infinity : r[1]];
+      if (k > 4 && old) r = [r[0] < old[0] ? (k > 12 ? -Infinity : down(r[0])) : r[0], r[1] > old[1] ? (k > 12 ? Infinity : up(r[1])) : r[1]];
       now.set(rec, r); for (const d of needs.get(rec) || []) if (!waiting.has(d)) { waiting.add(d); queue.push(d); }
     }
     // Then back: what each one is really given, now that the others have an end. What holds before a step still holds after it
-    for (let k = 0; k < 2; k++) for (const rec of gives.keys()) { const r = gives.get(rec).map(got).reduce(both, null); if (r) now.set(rec, r); }
+    for (let k = 0, more = true; more && k < 4; k++) { more = false; for (const [rec, gs] of gives) { const old = now.get(rec), r = gs.map(got).reduce(both, null); if (r && (!old || r[0] !== old[0] || r[1] !== old[1])) { now.set(rec, r); more = true; } } }
     known = new Map();
     // A variable that only counts: it goes over a range, or it's only ever moved by a fixed step
     const steps = (rec, g) => !!g.iter || (!!g.e && g.e.kind === 'Bin' && ['+', '-'].includes(g.e.op) && g.e.l.kind === 'Ident' && g.e.l.rec === rec && g.e.r.kind === 'Num');

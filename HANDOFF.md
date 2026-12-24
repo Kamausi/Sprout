@@ -2,7 +2,7 @@
 
 Written 24 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 387 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 391 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -63,6 +63,9 @@ What that took. Every rule below was broken on purpose, one at a time, to see th
   counts for nothing and the loop as written does those rounds. That's how clang gets to do eight at a time, and the browser two.
 - **Loops that ask in every round whether they're at the edge of a row** are taken apart into the edges and the middle
   (`src/middle.js`, `examples/rows.sp`, `tests/middle_fuzz.js`). With the step above, `life` 145 to 23 ms.
+- **Natively, code outside functions is as fast as inside one** (`V.withOwn` in `src/llvm.js`, `examples/outside.sp`): what no function mentions
+  is a variable of its own to it. A grid changed inside a `try` 74 to 22 ms, a sieve 232 to 108. `TOP=1 node tests/stress.js TESTER` runs any
+  tester with its functions' code moved outside them.
 - **Text that grows is no longer copied at every step** (`examples/growing_text.sp`, `tests/grow_fuzz.js`): behind a variable it already
   wasn't; now also in a list, struct, map, global or `arena`, inside a `try`, and after somebody looked at it. Growing one to 200,000 letters
   takes a few thousandths of a second where it took half a second and up to gigabytes. On the web too: a long text there points into a
@@ -84,6 +87,7 @@ Bugs found on the way, all fixed. All had been in `main`:
 - Natively, index code that replaces the list or map it indexes used freed memory, a loop over a list that gets shorter read past its end, and
   one over a list that gets longer stopped early.
 - Natively, the `invariant` of a loop over a text or a map was never checked.
+- Natively, `if let u = if a { f(x) } else { g(x) }` didn't build when `f` and `g` give nothing back.
 - Natively, half of a character outside the first 65,536 (half an emoji) was written as bytes that aren't valid text, and was wrong in literals.
 - Natively, a program with a function called `failed` couldn't be built. In JavaScript, a struct field called `new` broke when it was written out
   of order, and an enum case called `toString` or `constructor` stopped the compiler (`tests/names.js` now tries 191 names in 14 places). Two
@@ -139,8 +143,7 @@ round keeps every version until the block ends.
 1. **Where C or Rust is still ahead natively** (the table above). `hash`: with sums that are known to fit it's level with C, so what's missing is
    knowing how large the numbers in a list can get: from everything the program ever puts in it, for lists that never go in or out of a function
    that can be called from outside. `heap`, `queens`, `flips`, `fsort` and `matmul` (several rows at once?): not looked into since the last round.
-   Loops where each round needs the one before (adding up as it goes, counting into a list) aren't done in stretches. **Code outside functions** is
-   slower than the same code inside one where a `try` writes to a list: its variables are seen by everybody, though mostly nobody looks. A function
+   Loops where each round needs the one before (adding up as it goes, counting into a list) aren't done in stretches. A function
    marked `<fails>` still makes its caller keep notes for undoing: `planTry` could do for a whole function what it does for a `try`.
 2. **Long-running tries natively.** Lists and structs made in a `try` stay until it ends, and each logged write takes 32 bytes: 3 million writes to one
    counter is 94 MB. Ideas: don't log the same place twice, and let go of what nothing in the log points into.

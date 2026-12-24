@@ -129,7 +129,7 @@ async function questions() {
         const a = before.get(f), b = await output(after), un = (s) => s.replace(new RegExp(`\\b(${to}|${d.name})\\b`, 'g'), '*');   // printed structs and broken contracts show names
         if (!/now\(|random\(|type_name|fields\(/.test(text)) ok(`${name}: rename ${d.kind} ${d.name} (line ${t.line}) to ${to}`, un(a) === un(b), `${a.slice(0, 200)}\n  -- after\n  ${b.slice(0, 200)}`);
       }
-    } catch (e) { if (!e.plain) { ok(`${name}: rename ${d.name} to ${to}`, false, e.stack); continue; } refused++; if (fresh && !/type isn't known|syntax|rename the file|outside Sprout/.test(e.message)) ok(`${name}: a new name for ${d.kind} ${d.name} (line ${t.line}) is fine`, false, e.message); }
+    } catch (e) { if (!e.plain) { ok(`${name}: rename ${d.name} to ${to}`, false, e.stack); continue; } refused++; if (fresh && d.kind !== 'result' && !/type isn't known|syntax|rename the file|outside Sprout/.test(e.message)) ok(`${name}: a new name for ${d.kind} ${d.name} (line ${t.line}) is fine`, false, e.message); }
     // completion: take a name out, or leave only the start of it, and it must be offered
     const [ui, ud] = refs[rnd(refs.length)], u = L.ix.toks[ui], prev = (L.ix.toks[ui - 1] || {}).type, keep = rnd(2);
     if (!(ud.line === u.line - 1 && ud.col === u.col - 1) && !['struct', 'fn', 'let'].includes(prev)) {

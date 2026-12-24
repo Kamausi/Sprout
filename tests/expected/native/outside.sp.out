@@ -1,0 +1,17 @@
+21884 8 Spot{x: 35, y: 28, name: "none"} 8 1:6
+669 4999
+undone 1 10 [11, 2, 3, 0] 1 108 Spot{x: 0, y: 0, name: "try 0"} 8
+undone 3 19 [11, 2, 20, 0, 2] 2 208 Spot{x: 2, y: 2, name: "try 2"} 8
+19 [11, 2, 20, 0, 2] {"w0": 0, "w2": 2} 208 Spot{x: 2, y: 2, name: "try 2"}
+a! 3
+b! 7
+dot
+box 12 209
+trees
+edistuo2 8
+w0 0
+w2 2
+filled [11, 2, 5, 0, 2]
+no [11, 2, 5, 0, 2]
+filled [5, 2, 5, 0, 2]
+[exit 0]
