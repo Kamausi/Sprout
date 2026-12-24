@@ -49,7 +49,7 @@
         case 'Let': if (n.rec && isInt(n.rec.type)) { born.add(n.rec); give(n.rec, { e: n.value, first: true }); } break;
         case 'Assign': if (n.target.kind === 'Ident' && n.target.rec && isInt(n.target.rec.type)) give(n.target.rec, n.op === '=' ? { e: n.value } : { e: { kind: 'Bin', op: n.op.slice(0, -1), l: n.target, r: n.value, idiv: true, ty: n.target.rec.type } }); break;
         case 'For':
-          if (n.rec && isInt(n.rec.type)) { born.add(n.rec); give(n.rec, n.iter.kind === 'Range' ? { iter: n.iter } : { e: null, fixed: n.iter.ty && n.iter.ty.k === 'bytes' ? [0, 255] : ANY }); }
+          if (n.rec && isInt(n.rec.type)) { born.add(n.rec); give(n.rec, n.iter.kind === 'Range' ? { iter: n.iter.says || n.iter } : { e: null, fixed: n.iter.ty && n.iter.ty.k === 'bytes' ? [0, 255] : ANY }); }
           break;
         case 'Return': if (fn && n.value) give(fn, { e: n.value }); break;
         case 'Import': if (n.module) visit(n.module.body, null); return;

@@ -15,6 +15,8 @@ const F = (d) => !d ? pick(['x', 'y', '1.5', '-0.25', '0.0']) : pick([() => F(0)
   () => `${pick(['min', 'max'])}(${F(d - 1)}, ${M(d - 1)})`, () => `${pick(['min', 'max'])}(${M(d - 1)}, ${F(d - 1)})`, () => `float(${I(d - 1)})`, () => `${pick(['sqrt', 'abs', 'same'])}(${M(d - 1)})`, () => `(-${F(d - 1)})`,
   () => `(if ${B(d - 1)} { ${F(d - 1)} } else { ${M(d - 1)} })`, () => `(ys[${I(d - 1)}] or ${M(d - 1)})`, () => `(P { v: ${M(d - 1)} }).v`, () => `total([${M(d - 1)}, ${M(d - 1)}])`])();
 const B = (d) => `${F(d)} ${pick(['<', '<=', '>', '>=', '==', '!='])} ${F(d)}`, cmp = () => `(${M(1)} ${pick(['<', '<=', '>', '>=', '==', '!='])} ${F(1)})`;
+// (mostly nobody can see which numbers they are before the program runs, or clang would work out the answers itself)
+const HIDDEN = { toString: () => `let zero = if now() < -1.0 { 1 } else { 0 }\nlet ints = [${INTS}]\nlet floats = [${FLOATS}]\n${Array.from({ length: 12 }, () => `run(${[INTS, INTS, FLOATS, FLOATS].map((l, i) => `${i < 2 ? 'ints' : 'floats'}[zero + ${rnd(l.length)}] or ${i < 2 ? '0' : '0.0'}`).join(', ')})`).join('\n')}` };
 const program = () => `struct P { v: float }
 fn same(x: float) -> float { x }
 fn total(xs: [float]) -> float { var s = 0.0; for x in xs { s += x }; s }
@@ -33,7 +35,7 @@ fn go(a: int, b: int, x: float, y: float) -> float {
 let inf = 1e308 * 10.0
 let nan = inf - inf
 fn run(a: int, b: int, x: float, y: float) { let r = go(a, b, x, y); print(r, 1.0 / r) }
-${Array.from({ length: 12 }, () => `run(${pick(INTS)}, ${pick(INTS)}, ${pick(FLOATS)}, ${pick(FLOATS)})`).join('\n')}`;
+${rnd(3) ? HIDDEN : Array.from({ length: 12 }, () => `run(${pick(INTS)}, ${pick(INTS)}, ${pick(FLOATS)}, ${pick(FLOATS)})`).join('\n')}`;
 (async () => {
   const run = async (src, o) => { const L = []; try { const r = await S.run(src, { out: (s) => L.push(s), ...o }); if (r.errors.length) return null; } catch (e) { L.push('STOP ' + e.message); } return L.join('\n').trim(); };
   let ran = 0, bad = 0, invalid = 0, inWasm = 0, stops = 0; const why = {}, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'numbers-'));

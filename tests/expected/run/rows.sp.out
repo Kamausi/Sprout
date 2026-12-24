@@ -1,0 +1,18 @@
+0 alive: 0 0  smooth: []  ring: 7  hills: 0
+1 alive: 0 0  smooth: [0]  ring: 217  hills: 0
+2 alive: 0 0  smooth: [6, 6]  ring: 7499  hills: 1300
+3 alive: 0 0  smooth: [5, 7, 8]  ring: 240177  hills: 1200
+4 alive: 5 5  smooth: [1, 3, 6, 8]  ring: 995949  hills: 900
+5 alive: 14 8  smooth: [8, 7, 4, 2, 1]  ring: 187447  hills: 900
+6 alive: 8 4  smooth: [4, 3, 2, 3, 6, 6]  ring: 620389  hills: 1001
+7 alive: 0 13  smooth: [3, 6, 7, 5, 5, 4, 1]  ring: 849923  hills: 102
+8 alive: 0 21  smooth: [7, 6, 7, 7, 6, 7, 6, 3]  ring: 897312  hills: 1002
+9 alive: 13 18  smooth: [6, 6, 6, 7, 8, 6, 6, 7, 8]  ring: 908487  hills: 1302
+10 alive: 0 25  smooth: [2, 3, 1, 3, 6, 6, 5, 4, 3, 3]  ring: 390609  hills: 602
+11 alive: 4 38  smooth: [7, 6, 5, 3, 4, 5, 4, 3, 2, 3, 7]  ring: 14620  hills: 1703
+larger: 460 120 4118 976230 991
+known: 295
+before: [7, 0, 9, 0, 8, 5, 0, 6, 4]
+0 after: [7, 0, 9, 0, 8, 5, 0, 6, 4]
+0 after: [7, 0, 9, 0, 8, 5, 0, 6, 4]
+far: 187 1000 1000 0

@@ -12,7 +12,7 @@ def edit(s, old, new):
     return s.replace(old, new)
 
 # 1. compiler bundle: 0.4's modules in order, plus verify and the solver
-order = ['lexer', 'parser', 'names', 'checker', 'jsgen', 'comptime', 'ranges', 'calls', 'undo', 'lent', 'places', 'lanes', 'small', 'fastloops', 'text', 'wasm', 'shrink', 'live', 'page', 'flat', 'boxes', 'llvm', 'floatfacts', 'verify', 'smt', 'fmt', 'lint', 'index']
+order = ['lexer', 'parser', 'names', 'checker', 'jsgen', 'comptime', 'ranges', 'calls', 'undo', 'lent', 'places', 'lanes', 'small', 'stretch', 'vectors', 'middle', 'fastloops', 'text', 'wasm', 'shrink', 'live', 'page', 'flat', 'boxes', 'llvm', 'floatfacts', 'verify', 'smt', 'fmt', 'lint', 'index']
 mods = '\n'.join(open(f'src/{m}.js').read().rstrip('\n') for m in order)
 import glob
 std = ''.join(f"Sprout.STDLIB[{json.dumps(os.path.basename(f)[:-3])}] = {json.dumps(open(f).read())};\n" for f in sorted(glob.glob('std/*.sp') + glob.glob('std/checked/*.sp')))

@@ -28,7 +28,7 @@
   const V128 = 0x7b, LANES = 8;
   let simd = null;       // does this device run vector instructions? (every browser since 2023)
   const hasSimd = () => (simd === null ? (simd = typeof WebAssembly !== 'undefined' && WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]))) : simd);
-  const F64 = 0x7c, I32 = 0x7f, I64 = 0x7e, EXT = 0x6f, EMPTY = 0x40, SAFE = 2 ** 53;
+  const F64 = 0x7c, I32 = 0x7f, I64 = 0x7e, EXT = 0x6f, EMPTY = 0x40, SAFE = 2 ** 53 - 1;       // (SAFE: JavaScript holds every int up to here exactly, and keeps larger ones as BigInts)
   const IMPORTS = [ // [name, params, result]
     ['fail', [], null], ['bail', [], null], ['fmod', [F64, F64], F64], ['round', [F64], F64],
     ['sin', [F64], F64], ['cos', [F64], F64], ['tan', [F64], F64], ['atan2', [F64, F64], F64],
@@ -355,7 +355,7 @@
     }
     return { bytes, imports, skipped, fns: list.map(f => f.name),
       only: (names) => pack([...shims, ...glue].filter(([nm]) => names.has(nm))),   // a smaller one: these exports and no others
-      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: inMemory.size, pairs: env.pairs || 0, wide: env.wide || 0, fast: env.fast || 0, nests: env.nests || 0, small: env.small ? env.small.size : 0 };
+      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: inMemory.size, pairs: env.pairs || 0, wide: env.wide || 0, stretches: env.stretches || 0, fast: env.fast || 0, nests: env.nests || 0, small: env.small ? env.small.size : 0 };
   }
 
   // Is this top-level name ever assigned? (A `let` can't be, but check anyway: a constant must stay one.)
@@ -1551,7 +1551,7 @@
         case 'While': case 'For': {
           const split = s.kind === 'While' && ahead !== s && !bopts.noSimd && hasSimd() && V.planSplit(s);
           if (split) { splitAhead(split); const had = ahead; ahead = s; try { stmt(s); } finally { ahead = had; } return; }
-          if (smallAhead(s) || checkedOnce(s)) return;
+          if (!s.edge && (smallAhead(s) || checkedOnce(s))) return;
           const fill = V.planFill(s), filled = fill && packed(fill.obj); if (filled) fillAhead(fill);
           const ctx = loopInit(s);
           const how = bopts.noChunk || outl || filled ? null : budget ? mayBeLong(s) : 'any';
@@ -1706,6 +1706,7 @@
       if (s.kind === 'While') {   // room to remember the variables that decide whether the loop ends
         const vars = nest && nest.moving.has(s) ? null : V.stuckVars(s), ctx = {};
         const find = findPlan(s); if (find) findStart(ctx, find, recSlot(find.rec).locals[0], () => { expr(find.limit.e); if (find.limit.last) op(0x42, 1, 0x7c); });
+        const as1 = !find && !V.planScan(s) && !V.planSkip(s) && !V.planEvery(s) && V.asFor(s), far = as1 && farPlan(as1.s); if (far) farStart(ctx, far, recSlot(as1.s.rec).locals[0], () => expr(as1.s.iter.hi), as1.last);
         if (live(s.decreases).length) { ctx.dec = newLocal(I64); op(0x42, ...sleb64(2 ** 62)); set(ctx.dec); }   // above any int that gets this far
         if (!vars) return ctx;
         ctx.st = newLocal(I32); op(0x41, 0); set(ctx.st);
@@ -1715,7 +1716,7 @@
       if (s.iter.kind === 'Range') {
         const v = recSlot(s.rec).locals[0], h = newLocal(I64);
         as(s.iter.lo, I64); set(v); as(s.iter.hi, I64); set(h);
-        const ctx = { v, h }, plan = !bopts.noSimd && hasSimd() && V.planLanes(s);
+        const ctx = { v, h }; if (s.edge) return ctx; const plan = !bopts.noSimd && hasSimd() && V.planLanes(s);
         if (plan) {
           let size = 0; V.laneWalk(plan.rest, () => { size++; });       // the ordered part is written out once per lane
           if (size <= 80) {
@@ -1726,6 +1727,7 @@
         }
         ctx.every = !ctx.wide && V.planEvery(s); if (ctx.every) toCounted(ctx.every, v, s.iter.lo);
         const find = !ctx.wide && findPlan(s); if (find) findStart(ctx, find, v, () => get(h));
+        const far = !ctx.wide && !ctx.every && !find && !(nest && nest.pairs && nest.pairs.get(s)) && !V.planSkip(s) && farPlan(s); if (far) farStart(ctx, far, v, () => get(h));
         return ctx;
       }
       if (packed(s.iter)) { const v = newLocal(I64); op(0x42, 0); set(v); return { v, h: flagLen(s.iter.rec), over: V.planOver(s) || {} }; }
@@ -1743,7 +1745,8 @@
       expr(s.iter); set(a); op(0x41, 0); set(i);
       const hd = !s.byRef && s.iter.kind === 'Ident' && nest && nest.arrays.get(s.iter.rec);
       if (s.byRef) slot.set(s.rec, { ref: { arr: a, idx: i, stride } });
-      const ctx = { a, i, addr, stride, leaves, hd, sl: s.byRef ? null : recSlot(s.rec) }, find = findPlan(s); if (find) findStart(ctx, find, i, () => { if (hd) { get(hd.len); op(0xa7); } else { get(a); op(0x28, 2, 0); } });
+      const ctx = { a, i, addr, stride, leaves, hd, sl: s.byRef ? null : recSlot(s.rec) }, find = findPlan(s), size = () => { if (hd) { get(hd.len); op(0xa7); } else { get(a); op(0x28, 2, 0); } }; if (find) findStart(ctx, find, i, size);
+      const far = !find && !s.byRef && farPlan(s); if (far) farStart(ctx, far, i, size);
       return ctx;
     }
     // a whole round moved none of them: the loop can't end. Rerun on JavaScript, which stops with the message.
@@ -1797,6 +1800,32 @@
       same.forEach(({ e, t }) => as(e, { int: I64, float: F64, bool: I32 }[t]));
       get(i); if (!wide) op(0xad); get(top); if (!wide) op(0xad); op(callTo(finder(lists.map((l) => [l.low, l.high]), same.map((x) => x.t), ask, bits, env, typeOf))); if (!wide) op(0xa7); set(i);
       get(top); set(lim); op(0x0c, 0); end();
+    }
+    // A loop whose rounds need nothing of each other (see planStretch in stretch.js): a stretch at a time goes to `stretcher`, and what's left is
+    // done as written. `i` counts, `top()` is where it ends (one further if `last`). After a stretch that went wrong, `wait` rounds are done as written.
+    const farPlan = (s) => {
+      if (bopts.noSimd || !hasSimd()) return null; const flat = (t) => T.isStruct(t) && T.flat(t).every((l) => l.k === 'int' || l.k === 'float' || l.k === 'bool');
+      const plan = V.planStretch(s, { web: true, most: SAFE, R: env.R, flat, sure: (e) => (!!nest && nest.ok.has(e)) || vouched.has(e) || surely(e), exact: (n) => !!nest && nest.nsw.has(n), quiet: (x) => (!!nest && nest.noLog) || quiet(x.rec), differ: () => false });
+      return plan && plan.changes.every((r) => slot.has(r) && slot.get(r).locals) ? V.wasmStretch(s, plan, { T, env, typeOf, leb: { uleb, sleb, sleb64, f64, vec } }) : null;
+    };
+    function farStart(ctx, far, i, top, last) {
+      const type = localType(i), wide = type === I64; ctx.far = { ...far, i, last }; ctx.top = newLocal(type); ctx.lim = newLocal(type); ctx.wait = newLocal(type);
+      top(); if (last) op(0x42, 1, 0x7c); set(ctx.top); op(wide ? 0x42 : 0x41, ...sleb(V.STRETCH_FIRST)); set(ctx.wait); farLim(ctx, i, null);
+    }
+    function farLim({ top, lim }, i, w) {      // the rounds as written go up to `lim`: w more, or all that are left if they're few
+      const wide = localType(i) === I64; get(i); if (w !== null) { get(w); op(wide ? 0x7c : 0x6a); } get(top); get(top); get(i); op(wide ? 0x7d : 0x6b); if (w !== null) { get(w); op(wide ? 0x7d : 0x6b); }
+      op(wide ? 0x42 : 0x41, ...sleb(V.STRETCH_FEW), wide ? 0x59 : 0x4e, 0x1b); set(lim);
+    }
+    function farClose(ctx, i) {
+      const { far, top, wait } = ctx, wide = localType(i) === I64, j = newLocal(localType(i)), w = newLocal(localType(i)), same = () => { get(j); get(i); op(wide ? 0x51 : 0x46, 0x1b); };
+      end(); get(i); get(top); op(wide ? 0x59 : 0x4f, 0x0d, ...uleb(depthTo('brk')));
+      for (const a of far.args) {
+        if (a.from) { get(i); if (!wide) op(0xad); } else if (a.top) { get(top); if (far.last) op(0x42, 1, 0x7d); if (!wide) op(0xad); } else if (a.rec) get(recSlot(a.rec).locals[0]); else if (a.e) as(a.e, T.tys(tyOf(a.e)));
+        else { const rec = 'data' in a ? a.data : a.len, hd = rec && nest && nest.arrays.get(rec); if (hd) get('data' in a ? hd.data : hd.len); else { get(rec ? recSlot(rec).locals[0] : ctx.a); op(0x28, 2, 'data' in a ? 8 : 0); if (!('data' in a)) op(0xad); } }
+      }
+      op(callTo(far.index)); if (!wide) op(0xa7); set(j); popTo(far.outs.map((r) => recSlot(r).locals[0]));
+      get(wait); op(wide ? 0x42 : 0x41, 0); same(); set(w); get(wait); op(wide ? 0x42 : 0x41, 1, wide ? 0x86 : 0x74); op(wide ? 0x42 : 0x41, ...sleb(V.STRETCH_FIRST)); same(); set(wait);
+      get(j); set(i); farLim(ctx, i, w); op(0x0c, 0); end();
     }
     // At the start of a round: pass over rounds that would do nothing (see planSkip). If the next eight all would,
     // back to `head`; otherwise on with the first that does something. `i` holds the counter.
@@ -1928,10 +1957,10 @@
             end(); op(0x0c, ...uleb(depthTo(whole))); end(); back.done(); op(0x0c, ...uleb(depthTo('brk'))); end();
             back.done(); backEdge(outer); op(0x0c, 0); end(); end(); if (scan) { after(); end(); } return;
           }
-          const fi = ctx.find && recSlot(ctx.find.rec).locals[0];
-          block([], 'brk'); if (ctx.find) findOpen(ctx); op(0x03, EMPTY); labels.push('cont');
+          const hop = ctx.find || ctx.far, fi = ctx.find ? recSlot(ctx.find.rec).locals[0] : hop && hop.i;
+          block([], 'brk'); if (hop) findOpen(ctx); op(0x03, EMPTY); labels.push('cont');
           live(s.invariants).forEach(guard);
-          if (ctx.find) findTest(ctx, fi); else condFalse(s.cond, 'brk');
+          if (hop) findTest(ctx, fi); else condFalse(s.cond, 'brk');
           if (ctx.dec !== undefined) {   // at least 0, and less than last round: one comparison without signs is both
             const m = newLocal(I64);
             fails.push('bail'); expr(live(s.decreases)[0].expr); fails.pop();
@@ -1941,21 +1970,21 @@
           const skip = !ctx.find && V.planSkip(s), every = V.planEvery(s); if (skip) skipAhead(skip, recSlot(skip.rec).locals[0], (x) => expr(x), 'cont');
           loopCtx.push([jsDepth, memDepth]);
           if (every) { const none = {}; block([], none); everyAhead(every, none); stmts(every.body); end(); stmt(every.step); } else stmts(s.body);
-          loopCtx.pop(); backEdge(outer); op(0x0c, 0); end(); if (ctx.find) findClose(ctx, fi); end(); if (scan) { after(); end(); } return;
+          loopCtx.pop(); backEdge(outer); op(0x0c, 0); end(); if (hop) leap(ctx, fi); end(); if (scan) { after(); end(); } return;
         }
         if (s.iter.kind === 'Range') {
           const { v, h } = ctx;
           const again = {}, two = !ctx.wide && nest && nest.pairs && nest.pairs.get(s);
           block([], 'brk'); if (two) pairRounds(s, two, ctx, outer);
-          if (ctx.find) findOpen(ctx); op(0x03, EMPTY); labels.push(again);
-          if (ctx.find) findTest(ctx, v); else { get(v); get(h); op(0x59, 0x0d, 1); }
+          const hop = ctx.find || ctx.far; if (hop) findOpen(ctx); op(0x03, EMPTY); labels.push(again);
+          if (hop) findTest(ctx, v); else { get(v); get(h); op(0x59, 0x0d, 1); }
           if (ctx.wide) wideRounds(s, ctx, outer, again);
           const skip = !ctx.wide && !ctx.find && V.planSkip(s); if (skip) skipAhead(skip, v, () => get(h), again);
           const back = givesBack(s) && roundBack();
           live(s.invariants).forEach(guard);
           block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : undefined]); stmts(ctx.every ? ctx.every.body : s.body); loopCtx.pop(); end(); if (back) back.done();
           get(v); op(0x42, ...sleb64(ctx.every ? ctx.every.by : 1), 0x7c); set(v); backEdge(outer); op(0x0c, 0);
-          end(); if (ctx.find) findClose(ctx, v); end(); return;
+          end(); if (hop) leap(ctx, v); end(); return;
         }
         if (ctx.over) {     // the flags of a packed list
           const { v, h, over: { not } } = ctx, again = {}, go = {}, hd = nest && nest.arrays.get(s.iter.rec);
@@ -1970,7 +1999,7 @@
           end(); end(); return;
         }
         const { a, i, addr, stride, leaves, sl, hd } = ctx;
-        block([], 'brk'); if (ctx.find) findOpen(ctx); op(0x03, EMPTY); labels.push(null);
+        const hop = ctx.find || ctx.far; block([], 'brk'); if (hop) findOpen(ctx); op(0x03, EMPTY); labels.push(null);
         if (ctx.text !== undefined || ctx.map !== undefined) {
           const back = givesBack(s) && roundBack(), m = ctx.map, over = {}, key = sl.locals[0], out = () => { if (back) back.done(); };
           block([], over); block([], 'cont');
@@ -1987,15 +2016,16 @@
           if (m !== undefined) { walkNote(m); get(m); get(m); op(0x28, 2, 12, 0x41, 1, 0x6b, 0x36, 2, 12); }
           return;
         }
-        if (ctx.find) findTest(ctx, i); else { get(i); if (hd) { get(hd.len); op(0xa7); } else { get(a); op(0x28, 2, 0); } op(0x4f, 0x0d, 1); }
+        if (hop) findTest(ctx, i); else { get(i); if (hd) { get(hd.len); op(0xa7); } else { get(a); op(0x28, 2, 0); } op(0x4f, 0x0d, 1); }
         if (sl) { if (hd) get(hd.data); else { get(a); op(0x28, 2, 8); } get(i); op(0x41, ...sleb(stride), 0x6c, 0x6a); set(addr); }
         if (sl) { readPlace(memPlace(addr, leaves)); popTo(sl.locals); }
         const back = givesBack(s) && roundBack();
         live(s.invariants).forEach(guard);
         block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : undefined]); stmts(s.body); loopCtx.pop(); end(); if (back) back.done();
         get(i); op(0x41, 1, 0x6a); set(i); backEdge(outer); op(0x0c, 0);
-        end(); if (ctx.find) findClose(ctx, i); end();
+        end(); if (hop) leap(ctx, i); end();
     }
+    const leap = (ctx, i) => (ctx.find ? findClose : farClose)(ctx, i);
     // Two rounds of a float loop over lists at once (see planPairs in lanes.js). An odd one goes first, by itself: in
     // `for i in 0..n { for j in i + 1..n` the pairs then fall on the same places for every i. If they didn't, the
     // processor would have to wait for what it had just written. The ordinary loop after it does short loops,
@@ -2241,7 +2271,7 @@
     // It can be told to leave between any two rounds ('any'), or, if it holds no loop itself, only be asked before
     // it starts ('ahead'), so that its rounds stay as quick as they were.
     function mayBeLong(s) {
-      if ((nest && nest.second) || (s.kind === 'For' && s.iter.kind === 'Range' && known(s.iter.hi) - known(s.iter.lo) < 4096)) return null;
+      if (s.edge || (nest && nest.second) || (s.kind === 'For' && s.iter.kind === 'Range' && known(s.iter.hi) - known(s.iter.lo) < 4096)) return null;
       let loops = 0, size = 0; V.laneWalk(s.body, (n) => { size++; if (n.kind === 'While' || n.kind === 'For') loops++; });
       if (loops) return 'any';
       return s.kind === 'For' || climb(s) ? 'ahead' : size > 60 ? 'any' : null;
@@ -3252,6 +3282,6 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
   const toChars = (u8) => { let s = ''; for (const b of u8) s += String.fromCharCode(b > 31 && b < 127 && b !== 34 && b !== 60 && b !== 92 ? b : b + 256); return s; };
   const layoutsJS = (T) => T && T.layouts ? [...T.layouts.values()].join('\n') : '';
 
-  V.genWasm = genWasm; V.WASM_RUNTIME = WASM_RUNTIME; V.wasmB64 = toB64; V.wasmChars = toChars; V.wasmType = vt;
+  V.genWasm = (prog, opts) => V.withMiddles(prog, () => genWasm(prog, opts)); V.WASM_RUNTIME = WASM_RUNTIME; V.wasmB64 = toB64; V.wasmChars = toChars; V.wasmType = vt;
   V.wasmWrapper = wrapper; V.wasmLayouts = layoutsJS;
 })(globalThis.Sprout = globalThis.Sprout || {});

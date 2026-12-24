@@ -93,7 +93,7 @@
         case 'Or': if (!readOnly(n.l)) throw NO; break;
         case 'If': if (!readOnly(n.cond)) throw NO; if (n.bind) assigned.add(n.rec); break;   // `if let x`: a new x each time
         case 'Let': if (!n.rec) throw NO; lets.set(n.rec, n.value); break;
-        case 'For': if (n.byRef) throw NO; if (n.iter.kind === 'Range') loops.set(n.rec, n.iter); else assigned.add(n.rec); break;
+        case 'For': if (n.byRef) throw NO; if (n.iter.kind === 'Range') loops.set(n.rec, n.iter.says || n.iter); else assigned.add(n.rec); break;
         case 'Assign': {
           let g = n.target; while (g.kind === 'Field' && o.flat && o.flat(g.obj.ty)) g = g.obj;
           if (g.kind === 'Ident') { assigned.add(g.rec); if (!sets.has(g.rec)) sets.set(g.rec, []); sets.get(g.rec).push(n); }
@@ -247,9 +247,9 @@
     let rounds = [], leaves = false;
     walk(s, (n) => { if (['Break', 'Continue', 'Return', 'Fail'].includes(n.kind)) leaves = true; });
     for (let at = s; at && rounds;) {
-      const a = at.iter && at.iter.kind === 'Range' ? range(at.iter.lo, null) : null, b = a && range(at.iter.hi, null);
+      const it = at.iter && at.iter.kind === 'Range' ? at.iter.says || at.iter : null, a = it && range(it.lo, null), b = a && range(it.hi, null);
       if (b) rounds.push({ lo: a.lo, hi: b.hi }); else rounds = null;
-      at = at.body.stmts.find((x) => x.kind === 'For' || x.kind === 'While');
+      at = at.body.stmts.find((x) => (x.kind === 'For' || x.kind === 'While') && !x.edge);
     }
     return {
       s, tries, covers: logs && [...writes].every(steady), rounds: leaves ? null : rounds,

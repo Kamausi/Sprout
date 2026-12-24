@@ -1,8 +1,8 @@
 # Handoff
 
-Written 23 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
+Written 24 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 364 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 387 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -56,6 +56,13 @@ What that took. Every rule below was broken on purpose, one at a time, to see th
 - **Native text is built 16 bytes at a time**, in memory from our own lists of free blocks, and put together, counted in maps and split right
   where it's needed, without steps in between (`tests/texts_native.js` calls these functions from C). `words` 72 to 26 ms, `table` 173 to 37,
   sorting texts 121 to 24.
+- **An `if` that only picks a number is no longer guessed at** (`planPick` in `src/ranges.js`, `examples/either_side.sp`,
+  `tests/pick_fuzz.js`): both sides are worked out and one is taken, if their sums can't overflow. `collatz` 494 to 244 ms.
+- **Loops over whole numbers do thousands of rounds without checking each sum** (`src/stretch.js`, `src/vectors.js`,
+  `examples/many_numbers.sp`, `tests/stretch_fuzz.js`): the numbers are looked at along the way, and if one was too large the stretch
+  counts for nothing and the loop as written does those rounds. That's how clang gets to do eight at a time, and the browser two.
+- **Loops that ask in every round whether they're at the edge of a row** are taken apart into the edges and the middle
+  (`src/middle.js`, `examples/rows.sp`, `tests/middle_fuzz.js`). With the step above, `life` 145 to 23 ms.
 - **Text that grows is no longer copied at every step** (`examples/growing_text.sp`, `tests/grow_fuzz.js`): behind a variable it already
   wasn't; now also in a list, struct, map, global or `arena`, inside a `try`, and after somebody looked at it. Growing one to 200,000 letters
   takes a few thousandths of a second where it took half a second and up to gigabytes. On the web too: a long text there points into a
@@ -129,10 +136,12 @@ round keeps every version until the block ends.
 
 ## Next, in order
 
-1. **Where C or Rust is still ahead natively** (the table above). `collatz`: both sides of its `if` hold a sum that's checked for overflow, so clang
-   can't work out both and pick one, as it does for C. Test before the `if` that the variable is small enough for neither to overflow, and leave the checks
-   out of both. `life`, `hash`, `heap`, `queens`, `flips`, `fsort` and `matmul`: not looked into since the last round. A function marked `<fails>` still
-   makes its caller keep notes for undoing: `planTry` could do for a whole function what it does for a `try`.
+1. **Where C or Rust is still ahead natively** (the table above). `hash`: with sums that are known to fit it's level with C, so what's missing is
+   knowing how large the numbers in a list can get: from everything the program ever puts in it, for lists that never go in or out of a function
+   that can be called from outside. `heap`, `queens`, `flips`, `fsort` and `matmul` (several rows at once?): not looked into since the last round.
+   Loops where each round needs the one before (adding up as it goes, counting into a list) aren't done in stretches. **Code outside functions** is
+   slower than the same code inside one where a `try` writes to a list: its variables are seen by everybody, though mostly nobody looks. A function
+   marked `<fails>` still makes its caller keep notes for undoing: `planTry` could do for a whole function what it does for a `try`.
 2. **Long-running tries natively.** Lists and structs made in a `try` stay until it ends, and each logged write takes 32 bytes: 3 million writes to one
    counter is 94 MB. Ideas: don't log the same place twice, and let go of what nothing in the log points into.
 3. **On the web:** `split`, `join`, `to_int`, `to_float`, `lower`, `upper` and `replace` go through JavaScript, so `table` is slower than plain JavaScript;

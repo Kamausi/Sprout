@@ -114,7 +114,7 @@ function body() {
 const LIM = () => (rnd(15) ? pick([20, 40, 50]) : 60);      // a function with a number above 2^53 in it stays on JavaScript
 const FNS = 6, program = () => Array.from({ length: FNS }, (_, k) => `fn f${k}(a: int, b: int) -> int {\n${body()}\n}`).join('\n');
 const ARG = () => one([() => BigInt(rnd(10)), () => -BigInt(rnd(10)), () => BigInt(rnd(1000)), () => BigInt(rnd(2147483647)), () => -BigInt(rnd(2147483647)), () => BigInt(rnd(2147483647)) * 4194304n, () => pick(E), () => pick(E), () => { const m = near(); return m.length ? pick(m) * (rnd(3) ? 1n : -1n) : pick(E); }]);
-const why = (m) => String(m).replace(/^! /, '').replace(/\n[^]*/, '').trim(), outside = (x) => (x >= -P53 && x <= P53 ? Number(x) : x);
+const why = (m) => String(m).replace(/^! /, '').replace(/\n[^]*/, '').trim(), outside = (x) => (x > -P53 && x < P53 ? Number(x) : x);
 
 // Where natively the test says no: the numbers right there are the ones to try
 let planned = 0, sided = 0; const edges = new Set();

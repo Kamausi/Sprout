@@ -403,7 +403,7 @@
         case 'For': {
           const r = n.iter.kind === 'Range' ? n.iter : null, me = n.rec ? id(n.rec) : null, lo = 'l' + me, hi = 'h' + me, inside = [...names(n.body), ...(me === null ? [] : [me])];
           if (me !== null) forget(s, me);
-          if (r) { ex(r.lo, s); ex(r.hi, s); if (touches(r.hi, r.lo)) forget(s, lo); else give(s, lo, r.lo, r.lo.ty); give(s, hi, r.hi, r.hi.ty); } else ex(n.iter, s);
+          if (r) { const x = r.says || r; ex(r.lo, s); ex(r.hi, s); if (touches(r.hi, r.lo)) forget(s, lo); else give(s, lo, x.lo, x.lo.ty); give(s, hi, x.hi, x.hi.ty); } else ex(n.iter, s);        // (says: a part of a loop, see middle.js. In its rounds the counter lies between those)
           repeat(n, s, (w) => {
             const out = copy(w); if (r) { learn(w, one('v' + lo), one('v' + hi), -1); learn(w, one('v' + lo), one('v' + me), 0); learn(w, one('v' + me), one('v' + hi), -1); }
             else if (me !== null && n.iter.ty && n.iter.ty.k === 'str') learn(w, num(1), one('#' + me), 0);       // a character is never empty

@@ -89,22 +89,23 @@ function program() {
     const f = fn(k, before); F.push(f); L.push(f.src);
     if (f.ret === 'int' && !f.fails && !f.ps.some((p) => p.t === 'list' || p.t === 'ref') && f.calls < 3) before.push((sub) => `${f.name}(${f.ps.map((p) => (p.n === 'n' ? (f.up ? '7' : '2') : sub(p.t))).join(', ')})`);
   }
-  // each one called from a function of its own, which says what came back and what's in the lists then
-  const tests = [];
+  // each one called from a function of its own, which says what came back and what's in the lists then. `z` is 0: in most programs it's added to
+  // every number, or clang would see what they are, and work out the answers itself
+  const tests = [], hide = rnd(3) > 0, num = (x) => (hide ? `${x} + z` : String(x));
   for (const f of F) for (let j = 0; j < 5; j++) {
     const lists = f.ps.filter((p) => p.t === 'list'), refs = f.ps.filter((p) => p.t === 'ref'), deep = f.calls > 3 ? 5 : f.calls > 2 ? 6 : f.calls > 1 ? 9 : 20, n = f.up ? 9 - rnd(Math.min(deep, 9)) : rnd(deep);
-    const arg = { int: () => String(rnd(5) ? rnd(12) : rnd(9) * 1000000007), float: () => pick(['0.5', '1.5', '-2.0']), bool: () => pick(['true', 'false']), str: () => pick(['""', '"x"']), P: () => `P { k: ${rnd(9)}, y: 0.25 }` };
-    const call = `${f.name}(${f.ps.map((p) => (p.n === 'n' ? n : p.t === 'list' ? p.n : p.t === 'ref' ? `&${p.n}` : arg[p.t]())).join(', ')})`, t = `t${tests.length}`, own = [...lists.map((p) => `let ${p.n} = [${some(rnd(6), () => rnd(9)).join(', ') || '1'}]`), ...refs.map((p) => `var ${p.n} = ${arg.P()}`)];
+    const arg = { int: () => num(rnd(5) ? rnd(12) : rnd(9) * 1000000007), float: () => pick(['0.5', '1.5', '-2.0']) + (hide ? ' + float(z)' : ''), bool: () => pick(hide ? ['z == 0', 'z != 0'] : ['true', 'false']), str: () => pick(['""', '"x"']), P: () => `P { k: ${num(rnd(9))}, y: 0.25 }` };
+    const call = `${f.name}(${f.ps.map((p) => (p.n === 'n' ? num(n) : p.t === 'list' ? p.n : p.t === 'ref' ? `&${p.n}` : arg[p.t]())).join(', ')})`, t = `t${tests.length}`, own = [...lists.map((p) => `let ${p.n} = [${some(rnd(6), () => num(rnd(9))).join(', ') || '1'}]`), ...refs.map((p) => `var ${p.n} = ${arg.P()}`)];
     const say = f.ret === 'void' ? (f.fails ? `var r = 0\nif let u = (${call}) { r = 1 } else { r = 2 }` : `${call}\nlet r = 0`) : f.fails ? `var r = "none"\nif let u = (${call}) { r = str(${f.ret === 'P' ? 'u.k' : 'u'})${f.ret === 'P' ? ' + " " + str(u.y)' : ''} } else { r = "failed" }` : f.ret === 'P' ? `let u = ${call}\nlet r = str(u.k) + " " + str(u.y)` : `let r = ${call}`;
     if (F.some((x) => x.global)) own.unshift('g = 3');      // (whatever the ones before it left there: natively, those that stop don't run first)
-    L.push(`fn ${t}() -> str { ${own.join('\n')}\n${say}\nstr(r)${lists.map((p) => ` + " " + str(${p.n})`).join('')}${refs.map((p) => ` + " " + str(${p.n}.k) + " " + str(${p.n}.y)`).join('')}${f.global ? ' + " " + str(g)' : ''} }`); tests.push(t);
+    L.push(`fn ${t}(z: int) -> str { ${own.join('\n')}\n${say}\nstr(r)${lists.map((p) => ` + " " + str(${p.n})`).join('')}${refs.map((p) => ` + " " + str(${p.n}.k) + " " + str(${p.n}.y)`).join('')}${f.global ? ' + " " + str(g)' : ''} }`); tests.push(t);
   }
   return { src: L.join('\n'), tests, F };
 }
 const why = (m) => String(m).replace(/^! /, '').replace(/\n[^]*/, '').replace(/^(contract broken: .* \(line \d+\)) with .*/, '$1').trim();      // (natively it doesn't say what the values were)
 
 (async () => {
-  let bad = 0, invalid = 0, stops = 0, asked = 0, mine = 0, here = 0, quick = 0, counted = 0; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'calls-')), reasons = new Map();
+  let bad = 0, invalid = 0, stops = 0, asked = 0, mine = 0, here = 0, quick = 0, counted = 0; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'calls-')), reasons = new Map(); fs.writeFileSync(path.join(dir, 'zero'), '0');
   const wrong = (at, what, src) => { if (bad++ < 5) console.log(`WRONG, seed ${at}: ${what}\n${bad < 3 ? src : ''}`); };
   for (let i = 0; i < N; i++) {
     const at = seed, { src, tests } = program(), c = S.compile(src, { wasm: 'always' });
@@ -114,12 +115,12 @@ const why = (m) => String(m).replace(/^! /, '').replace(/\n[^]*/, '').replace(/^
     for (const f of c.ast.body) if (f.kind === 'Fn' && /^f\d/.test(f.name)) { const s = S.selfCalls && S.selfCalls(f); if (!s) continue; mine++; if (s.first) quick++; if (s.steps) counted++; if (c.wasm.fns.includes(f.name)) here++; else { const r = JSON.stringify((c.wasm.skipped || []).find((x) => JSON.stringify(x).includes(`"${f.name}"`)) || ''); reasons.set(r, (reasons.get(r) || 0) + 1); } }
     const js = await S.load(src, { wasm: false }), wa = await S.load(src, { wasm: 'always' }), fine = [], stopped = [];
     for (const t of tests) {
-      const run = (m) => { try { return String(m.fns[t]()); } catch (e) { return '! ' + e.message; } }, a = run(js), b = run(wa); asked++;
+      const run = (m) => { try { return String(m.fns[t](0)); } catch (e) { return '! ' + e.message; } }, a = run(js), b = run(wa); asked++;
       if (a[0] === '!') { stops++; stopped.push([t, a]); } else fine.push([t, a]);
       if (a !== b) wrong(at, `${t} is ${why(a)} on JavaScript, ${why(b)} on WebAssembly`, src);
     }
     if (process.env.NATIVE !== '0') {      // all the calls that work in one go, then two of those that stop, one by one: a file says which
-      const stop = stopped.slice(0, 2), show = ([t]) => `print(${t}())`, test = `${src}\nlet which = to_int(text(read_file("which") or new_bytes(0))) or -1\nif which < 0 {\n${fine.map(show).join('\n')}\n}\n${stop.map((q, z) => `if which == ${z} { ${show(q)} }\n`).join('')}`;
+      const stop = stopped.slice(0, 2), show = ([t]) => `print(${t}(zero))`, test = `${src}\nlet zero = to_int(text(read_file("zero") or new_bytes(0))) or 1\nlet which = to_int(text(read_file("which") or new_bytes(0))) or -1\nif which < 0 {\n${fine.map(show).join('\n')}\n}\n${stop.map((q, z) => `if which == ${z} { ${show(q)} }\n`).join('')}`;
       const n = S.compile(test, {}), r = n.errors.length ? { reason: n.errors[0].message } : S.nativeReport(n.ast), exe = path.join(dir, 'p'); if (!r.ok) { wrong(at, `not native: ${r.reason}`, test); continue; }
       const mem = process.env.VALGRIND === '1'; try { buildNative(S, r, exe, mem ? { portable: true, check: true } : {}); } catch (e) { wrong(at, `doesn't build: ${why(e.message)}`, test); continue; }
       const run = (z) => { fs.writeFileSync(path.join(dir, 'which'), String(z)); const x = mem ? cp.spawnSync('valgrind', ['-q', '--error-exitcode=9', '--leak-check=full', exe], { encoding: 'utf8', timeout: 60000, maxBuffer: 1e9, cwd: dir }) : cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000, maxBuffer: 1e9, cwd: dir }); if (mem && x.status === 9) wrong(at, `memory: ${x.stderr.slice(0, 600)}`, test); return x.stdout + x.stderr; };

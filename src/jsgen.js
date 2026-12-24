@@ -433,8 +433,8 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           const held = s.byRef && replaced(s.rec.type);
           if (s.iter.kind === 'Range') {
             const lo = expr(s.iter.lo), hi = expr(s.iter.hi), h = fresh('h');
-            const v = declare(s.rec); s.rec.counter = small(s.iter.lo);
-            emit(`for (let ${v} = ${lo}, ${h} = ${hi}; ${v} < ${h}; ${v}++) {`);
+            const v = declare(s.rec), at = s.iter.lo, near = (s.rec.counter = small(at)) || (at.kind === 'Unary' && at.op === '-' && small(at.e)), n = near ? null : fresh('n');     // beyond 2^53, where ints are BigInts, `++` would stand still
+            emit(near ? `for (let ${v} = ${lo}, ${h} = ${hi}; ${v} < ${h}; ${v}++) {` : `for (let ${v} = ${lo}, ${h} = ${hi}, ${n} = typeof ${v} === 'number' && typeof ${h} === 'number'; ${v} < ${h}; ${n} ? ${v}++ : ${v} = $iadd(${v}, 1)) {`);
           } else {
             if (held) { emit('$wa.held++; try {'); ind++; }
             const it = s.iter.ty && s.iter.ty.k;
@@ -738,10 +738,10 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         case 'Index': return `${held(e, dense(e) ? '$ia' : mapped(e) ? '$im' : '$idx')}(${each([e.obj, e.idx], expr).join(', ')})`;
         case 'Quant': {
           const v = declare(e.rec), lo = fresh('lo'), hi = fresh('hi');
-          const body = expr(e.body);
+          const body = expr(e.body), each = `for (let ${v} = ${lo}; ${v} < ${hi}; ${small(e.lo) ? `${v}++` : `${v} = $sadd(${v}, 1)`})`;
           return e.q === 'forall'
-            ? `((${lo}, ${hi}) => { for (let ${v} = ${lo}; ${v} < ${hi}; ${v}++) if (!(${body})) return false; return true; })(${expr(e.lo)}, ${expr(e.hi)})`
-            : `((${lo}, ${hi}) => { for (let ${v} = ${lo}; ${v} < ${hi}; ${v}++) if (${body}) return true; return false; })(${expr(e.lo)}, ${expr(e.hi)})`;
+            ? `((${lo}, ${hi}) => { ${each} if (!(${body})) return false; return true; })(${expr(e.lo)}, ${expr(e.hi)})`
+            : `((${lo}, ${hi}) => { ${each} if (${body}) return true; return false; })(${expr(e.lo)}, ${expr(e.hi)})`;
         }
         case 'Old': {
           // the wrapper copied the parameters at entry; read them instead of the live ones
