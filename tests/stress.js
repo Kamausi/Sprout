@@ -6,7 +6,8 @@
 //   ANY=1: inner loops may also leave between any two rounds, rather than being asked before they start
 //   HASH=1, instead of that: there are only four hashes for the keys of maps, in WebAssembly and natively, so that a look-up finds
 //   other keys in its way. For testers of maps: HASH=1 node tests/stress.js maps_fuzz 40 7
-//   NOTES=1, instead of that: JavaScript looks through its notes for undoing after nearly every one, and remembers lists whole after a few
+//   NOTES=1, instead of that: JavaScript and native programs look through their notes for undoing after nearly every one, and remember lists whole
+//   after a few
 //   TOP=1, instead of that: natively, whatever the code outside functions calls stands there itself (see tests/outside.js)
 'use strict';
 const fs = require('fs'), path = require('path'), real = fs.readFileSync;
@@ -14,7 +15,7 @@ const loops = [['INLINE_ROUNDS = 1 << 14, CHUNK_ROUNDS = 1 << 16', process.env.A
   ['WARM_BYTES = 6e6', 'WARM_BYTES = 3e3'], ['< 4096)) return null', '< 1)) return null'], ["size > 60 ? 'any' : null", "'any'"], ['SPLIT_ROUNDS = 256', 'SPLIT_ROUNDS = 1'],
   ...(process.env.ANY ? [["s.kind === 'For' || climb(s) ? 'ahead' :", '']] : [])];
 const moved = { calls: 0 }; if (process.env.TOP) globalThis.sproutOutside = (prog) => require('./outside.js')(prog, moved);
-const swaps = process.env.NOTES ? { 'jsgen.js': require('./notes.js').often } : process.env.TOP ? { 'llvm.js': [['V.nativeReport = nativeReport;', 'V.nativeReport = (prog) => nativeReport(globalThis.sproutOutside(prog));']] } : process.env.HASH ? { 'text.js': [['i32(0x7fffffff); op(0x71); return [];', 'i32(3); op(0x71); return [];'], ['get(4); i32(0x7fffffff); op(0x71);', 'get(4); i32(3); op(0x71);']], 'llvm.js': [['return s->h = h | 1;', 'return s->h = (h & 0x300000006ULL) | 1;']] } : { 'wasm.js': loops };
+const swaps = process.env.NOTES ? { 'jsgen.js': require('./notes.js').often, 'llvm.js': require('./notes_native.js').often } : process.env.TOP ? { 'llvm.js': [['V.nativeReport = nativeReport;', 'V.nativeReport = (prog) => nativeReport(globalThis.sproutOutside(prog));']] } : process.env.HASH ? { 'text.js': [['i32(0x7fffffff); op(0x71); return [];', 'i32(3); op(0x71); return [];'], ['get(4); i32(0x7fffffff); op(0x71);', 'get(4); i32(3); op(0x71);']], 'llvm.js': [['return s->h = h | 1;', 'return s->h = (h & 0x300000006ULL) | 1;']] } : { 'wasm.js': loops };
 const left = new Set(Object.keys(swaps));
 fs.readFileSync = (p, ...a) => {
   let s = real(p, ...a); const name = path.basename(String(p)); if (!Object.hasOwn(swaps, name) || path.basename(path.dirname(String(p))) !== 'src' || typeof s !== 'string') return s;

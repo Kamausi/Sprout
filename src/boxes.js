@@ -104,7 +104,7 @@ free:
             const p = t(), v = t(); w(`${p} = getelementptr inbounds i64, ptr %p, i64 ${places[i] + from}`); w(`${v} = load ptr, ptr ${p}`);
             if (c === 's') { w(`call void @sprout_.drop(ptr ${v})`); return; }
             if (c !== 'S' || (!same(f.type, type) && reaches(f.type, type))) { w(`call void @sprout_.free(ptr ${v}, i8 ${c.charCodeAt(0)})`); return; }
-            if (type.k === 'enum' && f.type.k === 'struct') { w(`call void ${free(f.type)}(ptr ${v})`); return; }      // (see `free`)
+            if (f.type.k === 'struct') { w(`call void ${free(f.type)}(ptr ${v})`); return; }      // (it may have to wait: see `free`)
             const last = t(), go = label(), next = label(), was = now; w(`${last} = call i1 ${less()}(ptr ${v})`); w(`br i1 ${last}, label %${go}, label %${next}`); at(go);
             if (same(f.type, type)) { const q = t(), r = t(); w(`${q} = getelementptr inbounds i8, ptr ${v}, i64 -16`); w(`store ptr ${row}, ptr ${q}`); w(`br label %${next}`); at(next); w(`${r} = phi ptr [ ${v}, %${go} ], [ ${row}, %${was} ]`); row = r; }
             else { w(`call void ${gone(f.type)}(ptr ${v})`); w(`br label %${next}`); at(next); }
@@ -128,8 +128,8 @@ free:
         return [`define internal void ${me}(ptr %first) nounwind {`, ...lines, '}'].join('\n');
       });
     }
-    // One place less has this box, or none (null). A struct that's let go of in a `try` waits until that's over, because undoing may write
-    // to its fields: the runtime sees to that. Nothing in an enum value is ever changed, so those don't wait.
+    // One place less has this box, or none (null). A struct that's let go of in a `try` waits, because undoing may write to its fields: the
+    // runtime sees to that. Nothing in an enum value is ever changed, so those don't wait.
     const free = (type) => once(`@sprout_.free.${type.name}`, (me) => `define internal void ${me}(ptr %p) nounwind {
   %n = icmp eq ptr %p, null
   br i1 %n, label %end, label %some

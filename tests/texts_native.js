@@ -120,8 +120,8 @@ static void run(void){
   }
   OP("append") { int64_t n = num(); char *x = S(); for (int i = 1; i < n; i++) { char *b = S(); PUT(x, sprout_str_append(x, b, 2)) drop(b); } is(x, word()); }
   OP("tries") {
-    static char *at_[5], *kept[8][5]; static int64_t was[8][5], mark[8]; int deep = 0; char *w; for (int64_t k = 0, n = num(); k < n; k++) { char *x = S(); sprout_set_logged((void **)&at_[k], x, 's', 1); }
-    #define STORE(k, x, own) { if ((k) < 3) sprout_set_logged((void **)&at_[k], x, 's', own); else sprout_set_out((void **)&at_[k], x, 's', own); }
+    static char *at_[5], *kept[8][5]; static int64_t was[8][5], mark[8]; int deep = 0; char *w; for (int64_t k = 0, n = num(); k < n; k++) { char *x = S(); sprout_set_logged((void **)&at_[k], x, 's', 1, 0); }
+    #define STORE(k, x, own) { if ((k) < 3) sprout_set_logged((void **)&at_[k], x, 's', own, 0); else sprout_set_out((void **)&at_[k], x, 's', own); }
     #define SEE for (int j = 0; j < 5; j++) { if (VS(at_[j])->rc > 0) VS(at_[j])->rc++; is(at_[j], word()); }
     while (*(w = word()) != '.') {
       if (*w == '+') { int64_t k = num(); PIECES char *r = sprout_str_grow(at_[k], n, v, nums, k < 3 ? 3 : 2); if (r) STORE(k, r, 1) DROP }
@@ -156,7 +156,7 @@ static void run(void){
   OP("char") { int64_t c = num(); char *a = sprout_str_char(c); if (sprout_str_code(a) != c) wrong("other code"); is(a, word()); }
   OP("map") {
     sprout_map *m = sprout_map_new(); char *w;
-    while (*(w = word()) != '.') { char *k = S(); if (*w == '+') sprout_map_put(sprout_map_slot(m, k, "i"), num()); else if (*w == '-') sprout_map_remove(m, k); else { int64_t *v = sprout_map_get(m, k); if ((v ? *v : -1) != num()) wrong("other value"); } drop(k); }
+    while (*(w = word()) != '.') { char *k = S(); if (*w == '+') *sprout_map_slot(m, k, "i") = num(); else if (*w == '-') sprout_map_remove(m, k); else { int64_t *v = sprout_map_get(m, k); if ((v ? *v : -1) != num()) wrong("other value"); } drop(k); }
     int64_t n = num(), i = 0, last = 0, seen = 0; if (sprout_map_len(m) != n) wrong("other size");
     for (char *k; (k = sprout_map_walk(m, &i, &last)); seen++) if (seen < n) { int64_t v = *sprout_map_get(m, k); if (VS(k)->rc > 0) VS(k)->rc++; is(k, word()); if (v != num()) wrong("other value"); }
     if (seen != n) wrong("other keys"); sprout_release(m, 'm');

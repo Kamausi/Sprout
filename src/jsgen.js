@@ -11,18 +11,25 @@
   const RUNTIME = `
 const $FAIL = { sprout: 'fail' }, $CANCEL = { sprout: 'cancel' };
 // $L: the notes, four places each: a function that undoes it, and what it gets: what changed, where, and what was there.
-// $H: how much there is in the lists that were remembered whole. $P: about how much there may be in long lists and texts that
-// only the notes still have: what was made since they were last looked through. $D: how many contexts are open. $TX: the number of the
-// innermost, higher than any before it; $M, $H0 and $P0: how long $L was and how much $H and $P when it began.
-let $D = 0, $TX = 0, $T = 0, $M = 0, $H = 0, $H0 = 0, $P = 0, $P0 = 0, $N = 4096; const $L = [], $S = [];
+// $D: how many contexts are open. $TX: the number of the innermost, higher than any before it. $M: how long $L was when it began.
+// $K: what else has come since the outermost began: notes that are gone by now, copies, and a sixteenth of what was put in long lists and
+// texts (it may be that only the notes still have those). $B: what $L.length + $K was when the innermost began, $E: when its notes were last
+// looked through ($tidy), and $N: when to do that again.
+let $D = 0, $TX = 0, $T = 0, $M = 0, $K = 0, $B = 0, $E = 0, $N = 4096; const $L = [], $S = [];
 // What was made inside the current context, or remembered whole there, has its number, or that of one inside it that
 // ended well. It needs no notes: if the context fails, nobody can reach it, or it's put back whole.
-const $new = (x) => { if ($D) { x.$tx = $TX; if (x.length > 255) $P += x.length >> 4; } return x; };
+const $new = (x) => { if ($D) { x.$tx = $TX; if (x.length > 255) $K += x.length >> 4; } return x; };
 const $logs = (o) => $D !== 0 && !(o.$tx >= $TX);
-const $enter = () => { $D++; $S.push($TX, $M, $H0, $P0); $TX = ++$T; $H0 = $H; $P0 = $P; return $M = $L.length; };
-const $ok = () => { $P0 = $S.pop(); $H0 = $S.pop(); $M = $S.pop(); $TX = $S.pop(); if (--$D === 0) { $L.length = $H = $P = 0; $N = 4096; } else if ($L.length + $H + $P > $N) $tidy(); };
+const $enter = () => { $D++; $S.push($TX, $M, $B, $E); $TX = ++$T; $M = $L.length; $N = ($B = $E = $M + $K) + 4096; return $M; };
+const $ok = () => {
+  const from = $B, seen = $E - from; $E = $S.pop(); $B = $S.pop(); $M = $S.pop(); $TX = $S.pop();
+  if (--$D === 0) { $L.length = $K = 0; $N = 4096; return; }
+  // What was looked through in there may still be too much out here, unless it's more than all that came before it: then there's little it could go
+  // together with. (So where contexts end one after the other, each around the last, not every one of them looks through the same notes again.)
+  if (seen > from - $B) $E += seen - (from - $B);
+  $N = $E + 4096; if ($L.length + $K > $N) $tidy(); };
 const $R = [];   // what's left to do once everything is undone
-const $back = (m) => { while ($L.length > m) { const o = $L.pop(), k = $L.pop(), a = $L.pop(); $L.pop()(a, k, o); } while ($R.length) $R.pop()(); };
+const $back = (m) => { if ($L.length > m) $K += $L.length - m; while ($L.length > m) { const o = $L.pop(), k = $L.pop(), a = $L.pop(); $L.pop()(a, k, o); } while ($R.length) $R.pop()(); };
 const $undo = (m) => { $back(m); $ok(); $why = null; };
 const $Uat = (a, k, o) => { a[k] = o; }, $Upush = (a) => { a.pop(); }, $Upop = (a, k, o) => { a.push(o); }, $Uvar = (c, tx, o) => { c.set(o); c.$tx = tx; };
 const $Uset = (m, k, o) => { m.set(k, o); }, $Uadd = (m, k) => { $mdel(m, k); };
@@ -30,27 +37,26 @@ const $size = (o) => (o.$s !== undefined ? 8 : o.length);
 const $Uall = (a, tx, o) => {
   if (o.$s !== undefined) Object.assign(a, o);
   else { const n = o.length; if (a.length > n) a.length = n; for (let i = 0; i < n; i++) if (i < a.length) a[i] = o[i]; else a.push(o[i]); }
-  a.$tx = tx; $H -= $size(o); };
-const $note = (f, a, k, o) => { if ($L.length + $H + $P > $N) $tidy(); if (typeof o === 'string' && o.length > 255) $P += o.length > 1023 ? 64 : 16; $L.push(f, a, k, o); };      // (what it's about happens only after this: $tidy may remember a list as it is now)
+  a.$tx = tx; };
+const $note = (f, a, k, o) => { if ($L.length + $K > $N) $tidy(); if (typeof o === 'string' && o.length > 255) $K += o.length > 1023 ? 64 : 16; $L.push(f, a, k, o); };      // (what it's about happens only after this: $tidy may remember a list as it is now)
 // Remember a list or struct whole, as it is now: from here on it needs no notes in this context.
 const $copy = (a) => (a.$s !== undefined ? { ...a } : a.slice());
 const $save = (a) => {
   const all = a.$of; if (all !== undefined) { if (!$logs(all)) return; if (8 * a.length < all.length) { for (let i = 0; i < a.length; i++) $lg(a, i); return; } a = all; }
-  const o = $copy(a); $L.push($Uall, a, a.$tx, o); $H += $size(o); a.$tx = $TX; };
+  const o = $copy(a); $L.push($Uall, a, a.$tx, o); $K += $size(o); a.$tx = $TX; };
 const $saves = (o) => { if ($logs(o)) $save(o); for (const k in o) { const x = o[k]; if (x !== null && typeof x === 'object' && x.$s !== undefined && x.$v === undefined) $saves(x); } };   // with the structs in it
 // Throw away the notes of this context that nobody needs: those about something that was made in it (the contexts inside
 // it, over by now, made notes about that), and those about a variable or a key of a map that has one already. For a list
 // or struct with many notes, one takes the place of all: the whole of it as it was when the context began.
 const $tidy = () => {
-  if (2 * ($M + $H0 + $P0) > $L.length + $H + $P) return;   // most of it is from around this context, and gets its turn when this one ends
+  const all = $L.length, own = all - $M, since = all + $K - $E; if (2 * since < own) { $N = $E + own - since; return; }      // (most of them were looked through already)
   const seen = new Map(), whole = []; let a, s, w = $M;
   const about = (x) => { if (x !== a) { a = x; s = seen.get(x); if (!s) seen.set(x, s = { own: x.$tx >= $TX, tx: x.$tx, one: x instanceof Map, n: 0, all: false, was: null, keys: null }); } };
   for (let r = $L.length - 4; r >= $M; r -= 4) { about($L[r + 1]); if ($L[r] === $Uall || $L[r] === $Uvar) { s.tx = $L[r + 2]; s.own = s.tx >= $TX; } if ($L[r] === $Uall) s.all = true; else s.n++; if ($L[r] === $Uvar) s.one = true; }
   for (const [x, s] of seen) if (!s.own && !s.one && (s.all || (s.n > 3 && (x.$s !== undefined || 4 * s.n >= x.length)))) whole.push(x, s), s.all = true; else s.all = false;
   if (whole.length) for (let r = $L.length - 4; r >= $M; r -= 4) {
     about($L[r + 1]); if (!s.all) continue;
-    if ($L[r] === $Uall) s.was = $L[r + 3]; else $L[r](s.was || (s.was = $copy(a)), $L[r + 2], $L[r + 3]); }
-  $P = $P0;
+    if ($L[r] === $Uall) s.was = $L[r + 3]; else { if (!s.was) { s.was = $copy(a); $K += $size(a); } $L[r](s.was, $L[r + 2], $L[r + 3]); } }
   for (let r = $M; r < $L.length; r += 4) {
     const f = $L[r]; about($L[r + 1]); if (s.own || s.all) continue;
     if (f === $Uvar) s.all = true;
@@ -59,9 +65,9 @@ const $tidy = () => {
       if (f === $Uadd && !a.has(k)) continue; }
     if (w < r) for (let i = 0; i < 4; i++) $L[w + i] = $L[r + i];
     w += 4; }
-  $L.length = w; $H = $H0;
-  for (let i = 0; i < whole.length; i += 2) { const x = whole[i], s = whole[i + 1]; $L.push($Uall, x, s.tx, s.was); $H += $size(s.was); x.$tx = $TX; }
-  $N = Math.max(4096, 2 * ($L.length + $H + $P)); };
+  $L.length = w;
+  for (let i = 0; i < whole.length; i += 2) { const x = whole[i], s = whole[i + 1]; $L.push($Uall, x, s.tx, s.was); x.$tx = $TX; }
+  $K += all - $L.length; $N = ($E = $L.length + $K) + 4096; };
 // Checked boundaries: an untyped value going into a typed function's parameter is checked first.
 let $why = null;
 const $ck = (v, ok, fn, i, p, want, line) => ok(v) ? v : $bad(fn, i, p, want, v, line);
@@ -205,7 +211,7 @@ const $b = {
     if (a.every((v) => Number.isInteger(v) && !Object.is(v, -0))) { const f = Float64Array.from(a).sort(); for (let i = 0; i < f.length; i++) a[i] = f[i]; return; }
     a.sort((x, y) => (x < y ? -1 : x > y ? 1 : x === y ? 0 : x !== x ? (y !== y ? 0 : 1) : -1));
   },
-  push: (a, v) => { if ($D !== 0) { if (!(a.$tx >= $TX)) $note($Upush, a, 0, 0); else if ((a.length & 255) === 255) $P += 16; } a.push(v); },
+  push: (a, v) => { if ($D !== 0) { if (!(a.$tx >= $TX)) $note($Upush, a, 0, 0); else if ((a.length & 255) === 255) $K += 16; } a.push(v); },
   now: () => (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000,
   random: () => Math.random(),
   sqrt: Math.sqrt, abs: Math.abs, floor: Math.floor, round: Math.round,

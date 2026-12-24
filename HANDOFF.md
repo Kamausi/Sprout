@@ -85,7 +85,8 @@ What that took. Every rule below was broken on purpose, one at a time, to see th
 
 Bugs found on the way, all fixed. All had been in `main`:
 
-- In JavaScript and in the browser, a `try` that went on for long remembered every single write, and ran out of memory after some millions of them.
+- A `try` that went on for long remembered every single write, and kept every list and struct that was let go of in it: it ran out of memory after some
+  millions of rounds, natively as well as in JavaScript and in the browser (`examples/long_try.sp`, `tests/notes.js`, `tests/notes_native.js`).
 - **A program could read or write past the end of a list, or get wrong numbers**, natively and on the web, if it looked at a list's length or
   used its places after a struct was written out with a `push` or `pop` in it (`P { a: pop(xs), b: xs[1] }`). The checker kept the values of a
   struct literal twice, so what the compiler knew about the list's length was off by that one (`examples/in_the_middle.sp`).
@@ -150,27 +151,25 @@ round keeps every version until the block ends.
 
 ## Next, in order
 
-1. **Where C or Rust is still ahead natively** (the table above). What `src/ranges.js` doesn't use yet is what conditions say: `while row != n` keeps
-   `row` below `n`, and `if nd < dist[to]` says how large `nd` is. That's what `queens`, `flips` and `heap` need. Careful: some code works a sum out
-   away from its condition (tests in front of loops and `try`s, both sides of an `if`, stretches). And numbers up to 2^63 could be tracked natively,
-   not just up to 2^53, so that `s * 1103515245 + 12345` needs no check. `fsort` and `matmul` (several rows at once?): not looked into since the last
-   round. Loops where each round needs the one before (adding up as it goes, counting into a list) aren't done in stretches. A function
-   marked `<fails>` still makes its caller keep notes for undoing: `planTry` could do for a whole function what it does for a `try`.
-2. **Long-running tries natively.** Lists and structs made in a `try` stay until it ends, and each logged write takes 32 bytes: 3 million writes to one
-   counter is 94 MB. Ideas: don't log the same place twice, and let go of what nothing in the log points into.
-3. **On the web:** `split`, `join`, `to_int`, `to_float`, `lower`, `upper` and `replace` go through JavaScript, so `table` is slower than plain JavaScript;
+1. **Where C or Rust is still ahead natively** (the table above). Knowing more about how large numbers get wouldn't help there: with every overflow check
+   and every look at a list's length taken out by hand, `hash`, `flips`, `queens` and `heap` weren't any faster. So it's in something else, for `heap`
+   perhaps in how `push` and `pop` are called. `fsort` and `matmul` (several rows at once?): not looked into since the last round. Loops where each round
+   needs the one before (adding up as it goes, counting into a list) aren't done in stretches. A function marked `<fails>` still makes its caller keep
+   notes for undoing: `planTry` could do for a whole function what it does for a `try`. (What `src/ranges.js` leaves out: what conditions say, as in
+   `while row != n`, and numbers between 2^53 and 2^63.)
+2. **On the web:** `split`, `join`, `to_int`, `to_float`, `lower`, `upper` and `replace` go through JavaScript, so `table` is slower than plain JavaScript;
    sorting floats and texts does too; `slice` and `concat` of lists keep a function on JavaScript. Code outside functions never runs as
    WebAssembly at all, so a long loop there is as slow as in plain JavaScript.
-4. **Native `sort`** still takes longer than our own web version at the work itself (the Blood table in `docs/benchmarks.md`). Part of it is that a native
+3. **Native `sort`** still takes longer than our own web version at the work itself (the Blood table in `docs/benchmarks.md`). Part of it is that a native
    program gets its memory fresh from the system each time; measure that first, then try sorting inside the list itself.
-5. **Structs that hold a list or map of themselves** (`struct Node { kids: [Node] }`) aren't native yet: only an enum can. Their description would have no
+4. **Structs that hold a list or map of themselves** (`struct Node { kids: [Node] }`) aren't native yet: only an enum can. Their description would have no
    end; a letter in it for "look in the box" would do.
-6. **More of the page library:** storage, then WebGPU. After that: a debugger, and the package commands.
-7. **Where Blood is ahead:** its smallest web program is smaller (1.3 KB against 2.3), its native `words` too (139 KB against 150: leaving out the parts of
+5. **More of the page library:** storage, then WebGPU. After that: a debugger, and the package commands.
+6. **Where Blood is ahead:** its smallest web program is smaller (1.3 KB against 2.3), its native `words` too (139 KB against 150: leaving out the parts of
    the C runtime that a program doesn't use, when linking, should win that back), and its property tests with shrinking are worth having.
-8. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
-9. **Maps everywhere in WebAssembly's memory:** as parameters, results, and inside lists and structs.
-10. **More library:** FFT, primes.
+7. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
+8. **Maps everywhere in WebAssembly's memory:** as parameters, results, and inside lists and structs.
+9. **More library:** FFT, primes.
 
 Smaller ideas for speed, not tried: lists of ints kept in 4 bytes where the ranges show that every value fits (about 5 ms of `sort` on the web); small lists inside structs; a rare hit that doesn't leave the loop (`if xs[i] > limit { count += 1 }`) searched for the same way; result types for functions that give back lists without `-> T`.
 

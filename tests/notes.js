@@ -9,11 +9,12 @@ const S = require('../src/load.js'), rounds = +(process.argv[2] || 400); let see
 const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; }, pick = (a) => a[rnd(a.length)];
 // the runtime as it is, and one that throws notes away all the time, however few there are (also for NOTES=1 in stress.js)
 // (and in the end, none may be left)
-function OVER() { return ['Promise.all($tasks)).catch(', "Promise.all($tasks)).then(() => { if ($D || $S.length || $L.length || $H) throw new Error('something still counts as inside a try: ' + [$D, $S.length, $L.length, $H]); }).catch("]; }
-function OFTEN() { return [['$N = 4096; const $L', '$N = 0; const $L'], ['$P = 0; $N = 4096; }', '$P = 0; $N = 0; }'], ['Math.max(4096, 2 * ($L.length + $H + $P))', '$L.length + $H'], ['2 * ($M + $H0 + $P0) > $L.length + $H + $P', '$T % 5 === 0'], ['s.n > 3 && (x.$s !== undefined || 4 * s.n >= x.length)', 's.n > $T % 3']]; }
+function OVER() { return ['Promise.all($tasks)).catch(', "Promise.all($tasks)).then(() => { if ($D || $S.length || $L.length || $K || $B || $E) throw new Error('something still counts as inside a try: ' + [$D, $S.length, $L.length, $K, $B, $E]); }).catch("]; }
+function OFTEN() { return [['$N = 4096; const $L', '$N = 0; const $L'], ['$K = 0; $N = 4096; return; }', '$K = 0; $N = 0; return; }'], ['$N = ($B = $E = $M + $K) + 4096;', '$N = $B = $E = $M + $K;'], ['$N = $E + 4096; if', '$N = $E; if'], ['$N = ($E = $L.length + $K) + 4096; };', '$N = $E = $L.length + $K; };'],
+  ['if (2 * since < own) {', 'if ($T % 5 === 0) {'], ['s.n > 3 && (x.$s !== undefined || 4 * s.n >= x.length)', 's.n > $T % 3']]; }
 const make = (change) => {
   let text = S.JS_RUNTIME; for (const [a, b] of change) { if (text.split(a).length !== 2) throw new Error('not found once in the runtime: ' + a); text = text.replace(a, () => b); }
-  return new Function('$out', '$host', '$fs', `${text}\nreturn { $new, $enter, $ok, $undo, $logs, $save, $lg, $lv, $set, $setf, $remove, $walk, $b, $L, whole: (x) => $L.some((y, i) => i >= $M && y === $Uall && $L[i + 1] === x), depth: () => $D, number: () => $TX, room: () => { let n = 0; for (let i = 0; i < $L.length; i += 4) if ($L[i] === $Uall) n += $size($L[i + 3]); if (n !== $H) throw new Error('it says that the lists remembered whole hold ' + $H + ', and they hold ' + n); return $L.length + $H; }, FAIL: $FAIL };`)(() => {}, {}, { read: () => null });
+  return new Function('$out', '$host', '$fs', `${text}\nreturn { $new, $enter, $ok, $undo, $logs, $save, $lg, $lv, $set, $setf, $remove, $walk, $b, $L, whole: (x) => $L.some((y, i) => i >= $M && y === $Uall && $L[i + 1] === x), depth: () => $D, number: () => $TX, room: () => { let n = 0; for (let i = 0; i < $L.length; i += 4) if ($L[i] === $Uall) n += $size($L[i + 3]); return $L.length + n; }, FAIL: $FAIL };`)(() => {}, {}, { read: () => null });
 };
 const kinds = [['as it is', make([])], ['all the time', make(OFTEN())]];
 let bad = 0, undone = 0, kept = 0, steps = 0, loops = 0, most = 0; const wrong = (at, what) => { if (bad++ < 5) console.log(`WRONG, ${at}: ${what}`); };
@@ -57,7 +58,7 @@ function round(R, at0) {
     if (String(rest) !== String(want)) wrong(at0, `a loop over a map goes on with ${rest}, not with ${want}`); };
   const context = (deep) => {
     const had = [lists, structs, maps, vars].map((x) => x.length), was = copy(), m = R.$enter(), n = 1 + rnd(pick([3, 9, 40]));
-    for (let i = 0; i < n; i++) if (deep && !rnd(4)) (rnd(4) ? context : (d) => walk(() => context(d)))(deep - 1); else { change(); if (!rnd(20)) R.room(); }
+    for (let i = 0; i < n; i++) if (deep && !rnd(4)) (rnd(4) ? context : (d) => walk(() => context(d)))(deep - 1); else { change(); }
     if (rnd(5) < 2) { R.$undo(m); undone++; [lists, structs, maps, vars].forEach((x, i) => { x.length = had[i]; }); const x = same(was); if (x) wrong(at0, x); } else { R.$ok(); kept++; }
   };
   for (let i = 0; i < 6; i++) { context(4); if (D() || R.$L.length || R.room()) wrong(at0, `notes are left when everything is over: ${R.$L.length}, ${R.room()}`); for (let j = 0; j < 3; j++) change(); }
@@ -78,7 +79,8 @@ for (const [what, enough, f] of [
   ['lists made there, changed in contexts of their own', 5000, (i) => { const l = R.$new([1, 2, 3]); inside(() => { write(l, 1, i); R.$b.sort(l); }); }], ['bytes', 9000, (i) => write(few, i % 50, i % 200)], ['many lists, one after another', 40000, (i) => write(many[i / 1500 | 0], i % 100, i)],
   ['a long list in a struct, made anew every time', 9000, (i) => { if (i % 50 === 0) R.$setf(s, 'x', R.$new(Array(20000).fill(i))); }], ['the same, in contexts of their own', 9000, (i) => { if (i % 50 === 0) inside(() => R.$setf(s, 'x', R.$new(Array(20000).fill(i)))); }],
   ['a long list in a map, made one by one', 9000, (i) => { if (i % 200 === 0) { const l = R.$new([]); for (let k = 0; k < 9000; k++) R.$b.push(l, k); R.$set(m, 'k7', l); } }], ['long texts in a map', 9000, (i) => R.$set(m, 'k7', 'x'.repeat(2000) + i)],
-  ['the same, in contexts of their own', 40000, (i) => inside(() => write(many[i / 1500 | 0], i % 100, i))], ['many structs, one after another', 40000, (i) => inside(() => R.$setf(boxes[i / 600 | 0], i % 2 ? 'x' : 'y', i))], ['maps made there', 5000, (i) => { const l = R.$new(new Map()); inside(() => { R.$set(l, 'a', i); }); }]]) {
+  ['the same, in contexts of their own', 40000, (i) => inside(() => write(many[i / 1500 | 0], i % 100, i))], ['a very long one, in contexts of their own that look through the notes when they\'re nearly over', 26000, (i) => { if (i % 200 === 0) inside(() => R.$setf(s, 'x', R.$new(Array(100000).fill(i)))); }],
+  ['the same, deeper', 26000, (i) => { if (i % 200 === 0) { const go = (d) => inside(() => (d ? go(d - 1) : R.$setf(s, 'x', R.$new(Array(100000).fill(i))))); go(5); } }], ['many structs, one after another', 40000, (i) => inside(() => R.$setf(boxes[i / 600 | 0], i % 2 ? 'x' : 'y', i))], ['maps made there', 5000, (i) => { const l = R.$new(new Map()); inside(() => { R.$set(l, 'a', i); }); }]]) {
   const all = () => JSON.stringify([[...m], s.x, s.y, v.now, many, [...few], boxes.map((b) => [b.x, b.y]), a, big]), was = all(), mark = R.$enter(); let top = 0;
   for (let i = 0; i < LONG; i++) { f(i); if (i % 97 === 0 || i < 9000) top = Math.max(top, R.room() + (i % 97 === 0 ? held() : 0)); }
   R.$undo(mark); most = Math.max(most, top); if (top > enough) wrong(what, `room for ${top} notes`);

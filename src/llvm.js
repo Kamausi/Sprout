@@ -341,7 +341,7 @@
     // A variable that needs no reference of its own (lent.js): what it stands for is somebody else's
     const lentOf = V.lentVars({ counted: (type) => !!cnt(type), structs: structDefs, enums: enumDefs }), lent = (rec) => !!F.borrowed && F.borrowed.has(rec);
     // a variable gets its value where it's declared
-    const begin = (rec, sl, x) => { if (!cnt(rec.type) || lent(rec)) { emit(`store ptr ${x.v}, ptr ${sl}`); return; } setSlot(sl, x, rec.type, false); declared(rec, sl); };
+    const begin = (rec, sl, x) => { if (!cnt(rec.type) || lent(rec)) { emit(`store ptr ${x.v}, ptr ${sl}`); return; } setSlot(sl, x, rec.type); declared(rec, sl); };
     // owner: the `try`, `or` or `if` that takes over when something in `node` fails
     function risks(owner, node, sure) {
       const f = F.fn, own = f && V.ownLists(f), lost = f && V.lostLists(f).get(owner);
@@ -375,21 +375,24 @@
     }
     // Log a write for rollback. The depth test is inline, so code outside any failure context
     // pays one predictable branch instead of a call.
-    function txLog(kind, p, i, cflag = 0, vb = null) {
-      remember((kind >= 2 && kind <= 4 && (!cflag || kind === 4)) || (kind === 1 && vb), p, vb, () => call('void', '@sprout_tx_log', `i32 ${kind}, ptr ${p}, i64 ${i}, i8 ${cflag}`));
+    function txLog(kind, p, i, cflag = 0) {
+      remember(kind >= 2 && kind <= 4 && (!cflag || kind === 4) ? '%VAF' : null, p, () => call('void', '@sprout_tx_log', `i32 ${kind}, ptr ${p}, i64 ${i}, i8 ${cflag}`));
     }
     // the same for n slots in a row
-    const txLogs = (kind, p, i, n) => (n === 1 ? txLog(kind, p, i) : remember(kind === 2, p, null, () => call('void', '@sprout_tx_log_slots', `i32 ${kind}, ptr ${p}, i64 ${i}, i64 ${n}`)));
-    // born: p is a list (or vb bytes) that knows when it was made
-    function remember(born, p, vb, log) {
+    const txLogs = (kind, p, i, n) => (n === 1 ? txLog(kind, p, i) : remember(kind === 2 ? '%VAF' : null, p, () => call('void', '@sprout_tx_log_slots', `i32 ${kind}, ptr ${p}, i64 ${i}, i64 ${n}`)));
+    // the same for n slots from p on, of a struct in a box of its own: p is slot k in there. The note says which struct it's about, because that may
+    // be let go of before the `try` is over.
+    const boxOf = (p, k) => { if (!k) return p; const b = t(); emit(`${b} = getelementptr inbounds i64, ptr ${p}, i64 ${-k}`); return b; }, asInt = (p) => { const i = t(); emit(`${i} = ptrtoint ptr ${p} to i64`); return i; };
+    const boxLogs = (p, k, n) => remember(null, p, () => { const i = asInt(boxOf(p, k)); if (n === 1) call('void', '@sprout_tx_log', `i32 0, ptr ${p}, i64 ${i}, i8 0`); else call('void', '@sprout_tx_log_slots', `i32 0, ptr ${p}, i64 ${i}, i64 ${n}`); });
+    // born: p knows when it was made. It's a list (%VAF), bytes (%VBF) or a map (%MAP)
+    function remember(born, p, log) {
       const d = t(), c = t(), lg = L('log'), go = L('st');
       emit(`${d} = load i64, ptr @sprout_tx_depth`); emit(`${c} = icmp ne i64 ${d}, 0`);
       if (born) {
         // an array born inside the innermost open context needs no undo: test its clock inline
         // (all loads and one branch: nothing here depends on the index, so in a loop it's worked out once)
-        const bp = hdr(t()), b = t(), inn = t(), old = t(), need = t();
-        if (vb) emit(`${bp} = getelementptr %VBF, ptr ${vb}, i32 0, i32 4`);
-        else emit(`${bp} = getelementptr %VAF, ptr ${p}, i32 0, i32 5`); emit(`${b} = load i64, ptr ${bp}`);
+        const bp = born === '%MAP' ? t() : hdr(t()), b = t(), inn = t(), old = t(), need = t();
+        emit(`${bp} = getelementptr ${born}, ptr ${p}, i32 0, i32 ${{ '%VAF': 5, '%VBF': 4, '%MAP': 9 }[born]}`); emit(`${b} = load i64, ptr ${bp}`);
         emit(`${inn} = load i64, ptr @sprout_tx_inner`); emit(`${old} = icmp slt i64 ${b}, ${inn}`);
         emit(`${need} = and i1 ${c}, ${old}`); emit(`br i1 ${need}, label %${lg}, label %${go}, !prof !910`);
       } else emit(`br i1 ${c}, label %${lg}, label %${go}`);
@@ -522,25 +525,25 @@
       if (e.kind === 'Ref') return placeAt(e.e, later, hold, keep);
       const log = (p, k, n) => txLogs(0, p, 0, n), none = () => {}, mine = (x) => x.kind === 'Ident' && !!x.rec && !x.rec.global && !lent(x.rec);       // (mine: nobody else can put another list there)
       if (e.kind === 'Ident') {
-        if (!flat(e.rec && e.rec.type)) return { at: () => elt(expr(e).v), log };
+        if (!flat(e.rec && e.rec.type)) return { at: () => elt(expr(e).v), log: boxLogs };
         // our own variable, or an inout parameter: whoever wants it put back has a copy of it
         return { at: () => varAt(e.rec, e), log: e.rec.byRef ? (p, k, n) => logHome(e.rec, k, n) : e.rec.global && !e.rec.inout ? log : none };
       }
       if (e.kind === 'Field' && !e.modRec) {
         const f = fieldAt(e.obj.ty, e.name, e), o = placeAt(e.obj, later, hold, keep), box = !flat(e.obj.ty);
         if (flat(f.type)) return { at: (r) => { const p = o.at(r && r.obj); if (box && keep) hold(p, e.obj.ty); return step(p, f.at); }, log: (p, k, n) => o.log(p, f.at + k, n) };
-        return { at: (r) => elt(getRaw(step(o.at(r && r.obj), f.at), f.type, e)), log };
+        return { at: (r) => elt(getRaw(step(o.at(r && r.obj), f.at), f.type, e)), log: boxLogs };
       }
       const k = e.kind === 'Index' && e.obj.ty && e.obj.ty.k;
       if (k === 'arr' || k === 'map') {
         const of = e.obj.ty.of, f = flat(of), et = ty(of, e); ty(e.obj.ty, e); const o = expr(e.obj); if (later || !onlyComputes(e.idx) || (f && keep && !mine(e.obj))) hold(o.v, e.obj.ty);
         const i = expr(e.idx);
         if (f) return { at: (r = e) => elemAt(e.obj, r.idx, o, i).p, log: (p, j, n) => { if (!noLog(e.obj)) txLogs(2, o.v, slotAt(i.v, f.slots, j), n); } };
-        if (k === 'arr') return { at: (r = e) => elt(getRaw(elemAt(e.obj, r.idx, o, i).p, of, e)), log };
-        if (later) hold(i.v, STR); return { at: () => { const p = call('ptr', '@sprout_map_get', `ptr ${o.v}, ptr ${i.v}`); nullFails(p, e); const r = t(); emit(`${r} = load i64, ptr ${p}`); return elt(fromBits(r, et)); }, log };
+        if (k === 'arr') return { at: (r = e) => elt(getRaw(elemAt(e.obj, r.idx, o, i).p, of, e)), log: boxLogs };
+        if (later) hold(i.v, STR); return { at: () => { const p = call('ptr', '@sprout_map_get', `ptr ${o.v}, ptr ${i.v}`); nullFails(p, e); const r = t(); emit(`${r} = load i64, ptr ${p}`); return elt(fromBits(r, et)); }, log: boxLogs };
       }
       const x = expr(e); if (flat(e.ty)) { const p = spill(x.v, e.ty); return { at: () => p, log: none }; }
-      if (later) hold(x.v, e.ty); return { at: () => elt(x.v), log };
+      if (later) hold(x.v, e.ty); return { at: () => elt(x.v), log: boxLogs };
     }
     // the x of `for &x in xs`: n of its numbers, from the k-th on, are about to change
     function logHome(rec, k, n) {
@@ -599,13 +602,17 @@
     function expr(e) { const x = exprRaw(e); return x.own ? { v: fresh(x.v, e.ty), t: x.t } : x; }
     // The value to store somewhere: copied if it's a struct someone else can see; may be owned.
     const storable = (node) => cp(node, exprRaw(node));
-    // Store into a variable slot (logged: a global inside a failure context).
-    function setSlot(sl, x, type, logged) { call('void', logged ? '@sprout_set_logged' : '@sprout_set', `ptr ${sl}, ptr ${x.v}, i8 ${cc(type)}, i1 ${x.own ? 1 : 0}`); }
+    // Store into a variable's slot,
+    const setSlot = (sl, x, type) => call('void', '@sprout_set', `ptr ${sl}, ptr ${x.v}, i8 ${cc(type)}, i1 ${x.own ? 1 : 0}`);
+    // into slot k of a struct in a box of its own,
+    const setField = (p, k, x, type) => call('void', '@sprout_set_logged', `ptr ${p}, ptr ${x.v}, i8 ${cc(type)}, i1 ${x.own ? 1 : 0}, ptr ${boxOf(p, k)}`);
+    // and where a map's value is.
+    const setValue = (m, p, x, type) => call('void', '@sprout_map_store', `ptr ${m}, ptr ${p}, ptr ${x.v}, i8 ${cc(type)}, i1 ${x.own ? 1 : 0}`);
     // Assigning a variable: one declared outside the current arena block takes a lifted value;
     // a global declared inside it needs only the undo log.
     function setVar(rec, sl, x) {
       const fn = rec.global ? (F.arenas.length && !outerVar(rec) ? '@sprout_set_logged_keep' : '@sprout_set_logged') : outerVar(rec) ? '@sprout_set_out' : '@sprout_set';
-      call('void', fn, `ptr ${sl}, ptr ${x.v}, i8 ${cc(rec.type)}, i1 ${x.own ? 1 : 0}`);
+      call('void', fn, `ptr ${sl}, ptr ${x.v}, i8 ${cc(rec.type)}, i1 ${x.own ? 1 : 0}${rec.global ? ', ptr null' : ''}`);
     }
     const retainV = (v, type) => { if (cnt(type)) retain(v, cc(type)); };
     // Return through the function's exit block, which releases every counted slot.
@@ -1169,7 +1176,7 @@
           const a = A(0), of = e.args[0].ty.of, et = ty(of, e), ec = cnt(of); let x = storable(e.args[1]);
           if (!ec && !boolArr(e.args[0].ty)) {
             const n = slotsOf(of), v = conv(x.v, x.t, et, e);
-            if (!(e.args[0].kind === 'Ident' && quiet(e.args[0].rec, true))) { if (n === 1) txLog(4, a.v, 0); else remember(true, a.v, null, () => call('void', '@sprout_tx_log_push', `ptr ${a.v}, i64 ${n}`)); }
+            if (!(e.args[0].kind === 'Ident' && quiet(e.args[0].rec, true))) { if (n === 1) txLog(4, a.v, 0); else remember('%VAF', a.v, () => call('void', '@sprout_tx_log_push', `ptr ${a.v}, i64 ${n}`)); }
             const len = alen(a.v), c = t(), more = L('push.more'), go = L('push.go'), p = elt(t()), l2 = t(), lp = hdr(t()); emit(`${c} = icmp slt i64 ${len}, ${field(a.v, '%VA', 1, 'i64')}`);
             emit(`br i1 ${c}, label %${go}, label %${more}, !prof !912`); label(more); call('void', '@sprout_arr_room', `ptr ${a.v}, i64 ${n}`); emit(`br label %${go}`); label(go);
             emit(`${p} = getelementptr ${n > 1 || flat(of) ? et : 'i64'}, ptr ${adata(a.v)}, i64 ${len}`); putRaw(p, of, v);
@@ -1285,7 +1292,7 @@
           if (e.bind) {
             const bt = ty(e.rec.type, e); if (bt === 'void') { regionOk(failL); emit(`br label %${thenL}`); return; }   // it only matters that it didn't fail
             const own = cnt(e.rec.type) && !lent(e.rec), xc = lent(e.rec) ? x : cp(e.cond, x); e.rec.arenaLevel = F.arenas.length;
-            if (own) setSlot(slot(e.rec, bt), xc, e.rec.type, false); else emit(`store ${bt} ${conv(xc.v, xc.t, bt, e)}, ptr ${slot(e.rec, bt)}`);
+            if (own) setSlot(slot(e.rec, bt), xc, e.rec.type); else emit(`store ${bt} ${conv(xc.v, xc.t, bt, e)}, ptr ${slot(e.rec, bt)}`);
             regionOk(failL); doneSince(n); if (own) declared(e.rec, slot(e.rec, bt)); emit(`br label %${thenL}`); }
           else { regionOk(failL); doneSince(n); emit(`br i1 ${x.v}, label %${thenL}, label %${elseL}`); }
         });
@@ -1396,7 +1403,7 @@
           p.recs.forEach((r, k) => {
             if (!r) return;
             const ft = ty(v.fields[k].type, a), val = getRaw(step(elt(x.v), layout(v.fields).at[k] + 1), v.fields[k].type); r.arenaLevel = F.arenas.length;
-            if (cnt(r.type) && !lent(r)) { declared(r, slot(r, ft)); setSlot(slot(r, ft), { v: val, own: false }, r.type, false); } else emit(`store ${ft} ${val}, ptr ${slot(r, ft)}`);
+            if (cnt(r.type) && !lent(r)) { declared(r, slot(r, ft)); setSlot(slot(r, ft), { v: val, own: false }, r.type); } else emit(`store ${ft} ${val}, ptr ${slot(r, ft)}`);
           });
         }
         if (into) giveTo(a.body, into, rt, a.body); else if (a.body.kind === 'Block') block(a.body);
@@ -1888,11 +1895,11 @@
           if (s.rec.packed) {
             const [n, v] = s.value.args.map((a) => expr(a)), ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; };
             const len = ins(`select i1 ${ins(`icmp sgt i64 ${n.v}, 0`)}, i64 ${n.v}, i64 0`), words = ins(`lshr i64 ${ins(`add i64 ${len}, 63`)}, 6`);
-            s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: call('ptr', '@sprout_arr_fill_w', `i64 ${words}, i64 ${ins(`sext i1 ${v.v} to i64`)}, i64 8`), own: true }, s.rec.type, false);
+            s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v: call('ptr', '@sprout_arr_fill_w', `i64 ${words}, i64 ${ins(`sext i1 ${v.v} to i64`)}, i64 8`), own: true }, s.rec.type);
             emit(`store i64 ${len}, ptr ${bitLenAt(s.rec)}`); declared(s.rec, slot(s.rec, 'ptr')); return;
           }
           const type = ty(s.rec.type, s); const x = lent(s.rec) ? expr(s.value) : storable(s.value); s.rec.arenaLevel = F.arenas.length;
-          if (cnt(s.rec.type) && !lent(s.rec)) { setSlot(slot(s.rec, type), x, s.rec.type, false); declared(s.rec, slot(s.rec, type)); return; }
+          if (cnt(s.rec.type) && !lent(s.rec)) { setSlot(slot(s.rec, type), x, s.rec.type); declared(s.rec, slot(s.rec, type)); return; }
           emit(`store ${type} ${conv(x.v, x.t, type, s)}, ptr ${slot(s.rec, type)}`); return;
         }
         case 'Assign': return assign(s);
@@ -2058,7 +2065,7 @@
           let ev = getRaw(cellPtr(s.iter, iter.v, a), s.iter.ty.of);
           let own = false;
           if (!s.byRef && s.rec.type.k === 'struct' && !flat(s.rec.type) && !lent(s.rec) && V.mayChange(s.body, s.rec.type, structDefs)) { ev = clone(ev, s.rec.type); own = true; }   // the loop variable is a snapshot
-          if (cnt(s.rec.type) && !lent(s.rec)) { setSlot(vs, { v: ev, own }, s.rec.type, false); declared(s.rec, vs); } else { if (quick && quick.item) quick.look(ev); emit(`store ${et} ${ev}, ptr ${vs}`); }
+          if (cnt(s.rec.type) && !lent(s.rec)) { setSlot(vs, { v: ev, own }, s.rec.type); declared(s.rec, vs); } else { if (quick && quick.item) quick.look(ev); emit(`store ${et} ${ev}, ptr ${vs}`); }
         }
       };
       const skip = range && !wide && !find && !s.edge && V.planSkip(s), over = !range && packed(s.iter) && V.planOver(s), plain = !wide && !s.edge && !every && !find && !moves && !skip && !over && !quick && planStretch(s);
@@ -2096,7 +2103,7 @@
       const n = call('i64', '@sprout_str_bytes', `ptr ${sp}`);
       emit(`${c} = icmp slt i64 ${p}, ${n}`); emit(`br i1 ${c}, label %${body}, label %${end}`);
       label(body); s.rec.arenaLevel = F.arenas.length;
-      setSlot(slot(s.rec, 'ptr'), { v: call('ptr', '@sprout_str_next', `ptr ${sp}, ptr ${pos}`), own: true }, STR, false); declared(s.rec, slot(s.rec, 'ptr'));
+      setSlot(slot(s.rec, 'ptr'), { v: call('ptr', '@sprout_str_next', `ptr ${sp}, ptr ${pos}`), own: true }, STR); declared(s.rec, slot(s.rec, 'ptr'));
       for (const iv of s.invariants || []) checkClause(iv, 'invariant');
       F.loops.push({ end, next, region: F.region, arenas: F.arenas.length, live: F.live.length }); block(s.body); F.loops.pop();
       if (!F.term) emit(`br label %${next}`);
@@ -2111,7 +2118,7 @@
       const head = L('fp.head'), body = L('fp.body'), end = L('fp.end'), x = t(), p = t(), c = t();
       emit(`br label %${head}`); label(head); emit(`${x} = load ptr, ptr ${sv}`); emit(`${p} = load ptr, ptr ${pv}`);
       const v = call('ptr', '@sprout_str_part', `ptr ${x}, ptr ${p}, ptr ${pos}`); emit(`${c} = icmp eq ptr ${v}, null`); emit(`br i1 ${c}, label %${end}, label %${body}`);
-      label(body); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v, own: true }, STR, false); declared(s.rec, slot(s.rec, 'ptr'));
+      label(body); s.rec.arenaLevel = F.arenas.length; setSlot(slot(s.rec, 'ptr'), { v, own: true }, STR); declared(s.rec, slot(s.rec, 'ptr'));
       for (const iv of s.invariants || []) checkClause(iv, 'invariant');
       F.loops.push({ end, next: head, region: F.region, arenas: F.arenas.length, live: F.live.length }); block(s.body); F.loops.pop();
       if (!F.term) emit(`br label %${head}`);
@@ -2183,15 +2190,15 @@
     // was: the text that's there, as it's written in the program. Its look-up is the first one, which has to check what the other needn't.
     function growing(s, { parts, none, was }, hold) {
       const tg = s.target, name = tg.kind === 'Ident', later = name ? parts.some((x) => mayReassign(x, tg.rec)) : !parts.every(onlyComputes), log = !name || tg.rec.global ? 1 : 0;
-      let at, again, put = (p, x) => call('void', '@sprout_set_logged', `ptr ${p}, ptr ${x.v}, i8 115, i1 ${x.own ? 1 : 0}`), first = null;
+      let at, again, put;
       if (name) { const sl = slot(tg.rec, 'ptr'); at = () => sl; put = (p, x) => setVar(tg.rec, sl, x); }
-      else if (tg.kind === 'Field') { const f = fieldAt(tg.obj.ty, tg.name, s), o = placeAt(tg.obj, later, hold); at = (r) => step(o.at(r && r.obj), f.at); }
+      else if (tg.kind === 'Field') { const f = fieldAt(tg.obj.ty, tg.name, s), o = placeAt(tg.obj, later, hold); at = (r) => step(o.at(r && r.obj), f.at); put = (p, x) => setField(p, f.at, x, STR); }
       else {
         const list = tg.obj.ty.k === 'arr'; ty(tg.obj.ty, s); const o = expr(tg.obj); if (later || !onlyComputes(tg.idx)) hold(o.v, tg.obj.ty);
         const i = expr(tg.idx);
         if (list) { at = (r = tg) => elemAt(tg.obj, r.idx, o, i).p; put = (p, x) => call('void', '@sprout_set_elem', `ptr ${o.v}, i64 ${i.v}, ptr ${x.v}, i8 115, i1 ${x.own ? 1 : 0}`); }
         else {
-          if (later) hold(i.v, STR); const make = () => call('ptr', '@sprout_map_slot', `ptr ${o.v}, ptr ${i.v}, ptr ${strConst(desc(STR, s))}`); again = make;
+          put = (p, x) => setValue(o.v, p, x, STR); if (later) hold(i.v, STR); const make = () => call('ptr', '@sprout_map_slot', `ptr ${o.v}, ptr ${i.v}, ptr ${strConst(desc(STR, s))}`); again = make;
           if (none === null) at = () => mapAt(o, i, s);
           else {
             const p = call('ptr', '@sprout_map_get', `ptr ${o.v}, ptr ${i.v}`), c = t(), have = L('mk.have'), miss = L('mk.make'), end = L('mk.end'), ps = pieces(parts); emit(`${c} = icmp eq ptr ${p}, null`); emit(`br i1 ${c}, label %${miss}, label %${have}`);
@@ -2265,7 +2272,7 @@
       if (cnt(type)) {
         if (s.op !== '=') no('only += works on text', s);
         x = storable(s.value); if (x.own) x = { v: fresh(x.v, type), own: false }; p = at();   // parked: the look-up may fail
-        call('void', '@sprout_set_logged', `ptr ${p}, ptr ${x.v}, i8 ${cc(type)}, i1 ${x.own ? 1 : 0}`); return;
+        setField(p, f.at, x, type); return;
       }
       const v = rhs(s, old, ty(type, s));
       if (!p || later) p = at();
@@ -2311,7 +2318,7 @@
       }
       if (tg.kind === 'Index' && tg.obj.ty && tg.obj.ty.k === 'map') {
         const vt = tg.obj.ty.of, et = ty(vt, s); ty(tg.obj.ty, s); const m = keep(expr(tg.obj)), k = expr(tg.idx); if (busy && tg.idx.ty.k === 'str') held(k.v, tg.idx.ty);
-        const d = strConst(desc(vt, s));
+        const d = strConst(desc(vt, s)), put = (p, v) => { remember('%MAP', m.v, () => call('void', '@sprout_map_note', `ptr ${m.v}, ptr ${p}`)); emit(`store i64 ${v}, ptr ${p}`); };
         if (s.op === '=') {      // the value first, then the slot, as on the JS backend
           const at = twin(tg, s.value, m, k), find = () => call('ptr', '@sprout_map_slot', `ptr ${m.v}, ptr ${k.v}, ptr ${d}`), place = () => {
             if (!at) return find();
@@ -2319,15 +2326,14 @@
             label(make); emit(`store ptr ${find()}, ptr ${at}`); emit(`br label %${have}`); label(have); emit(`${q} = load ptr, ptr ${at}`); return q;
           };
           if (cnt(vt)) {
-            const x = storable(s.value), p = place();
-            call('void', '@sprout_set_logged', `ptr ${p}, ptr ${x.v}, i8 ${cc(vt)}, i1 ${x.own ? 1 : 0}`); return;
+            const x = storable(s.value); setValue(m.v, place(), x, vt); return;
           }
-          const nv = toBits(rhs(s, null, et), et), p = place(); txLog(0, p, 0); emit(`store i64 ${nv}, ptr ${p}`); return;
+          const nv = toBits(rhs(s, null, et), et); put(place(), nv); return;
         }
         const p = mapAt(m, k, s);
         const x = t(); emit(`${x} = load i64, ptr ${p}`); const cur = fromBits(x, et);
         const again = () => (busy ? call('ptr', '@sprout_map_slot', `ptr ${m.v}, ptr ${k.v}, ptr ${d}`) : p);   // the value's code may have grown the table
-        { const nv = toBits(rhs(s, cur, et), et), p = again(); txLog(0, p, 0); emit(`store i64 ${nv}, ptr ${p}`); return; }
+        { const nv = toBits(rhs(s, cur, et), et); put(again(), nv); return; }
       }
       if (tg.kind === 'Index') {
         const o = keep(expr(tg.obj)), i = expr(tg.idx), at = () => elemAt(tg.obj, tg.idx, o, i);
@@ -2338,7 +2344,7 @@
         if (ep.kind === 'bytes') {
           let cur = null; if (s.op !== '=') { const x = t(); cur = t(); emit(`${x} = load i8, ptr ${ep.p}`); emit(`${cur} = zext i8 ${x} to i64`); }
           const v = value(cur, 'i64'); const tr = t(); emit(`${tr} = trunc i64 ${v} to i8`);
-          txLog(1, ep.p, 0, 0, ep.vb); emit(`store i8 ${tr}, ptr ${ep.p}`); return;
+          remember('%VBF', ep.vb, () => call('void', '@sprout_tx_log', `i32 1, ptr ${ep.p}, i64 ${asInt(ep.vb)}, i8 0`)); emit(`store i8 ${tr}, ptr ${ep.p}`); return;
         }
         if (ep.bits) {                 // (an `=`: planPacked allows nothing else)
           const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, m = ins(`shl i8 1, ${bitAt(ep.i)}`), x = ins(`load i8, ptr ${ep.p}`), v = value(null, 'i1');
@@ -2429,7 +2435,7 @@
       // A parameter aliases the caller's struct; copy it if this body could change that struct.
       ps.forEach(({ p }) => {
         if (p.inout || p.type.k !== 'struct' || flat(p.type) || lent(p.rec) || !V.mayChange(f.body, p.type, structDefs)) return;
-        const sl = slot(p.rec, 'ptr'); const v = t(); emit(`${v} = load ptr, ptr ${sl}`); setSlot(sl, { v: clone(v, p.type), own: true }, p.type, false);
+        const sl = slot(p.rec, 'ptr'); const v = t(); emit(`${v} = load ptr, ptr ${sl}`); setSlot(sl, { v: clone(v, p.type), own: true }, p.type);
       });
       const stmts = f.body.stmts;
       stmts.forEach((s, i) => {
@@ -2475,7 +2481,7 @@
     fns.push(['define i32 @main() {', 'entry:', ...F.entry, ...F.body, '}'].join('\n'));
 
     const rt = [
-      '%VB = type { i64, ptr, i64, ptr }', '%VA = type { i64, i64, ptr }', '%VAF = type { i64, i64, ptr, i64, ptr, i64, i64 }', '%VBF = type { i64, ptr, i64, ptr, i64 }',
+      '%VB = type { i64, ptr, i64, ptr }', '%VA = type { i64, i64, ptr }', '%VAF = type { i64, i64, ptr, i64, ptr, i64, i64 }', '%VBF = type { i64, ptr, i64, ptr, i64 }', '%MAP = type { i64, i64, i64, ptr, ptr, i64, i64, ptr, i64, i64 }',
       ...flatTypes.values(), '@sprout_.failed = internal global i1 0',
       // One more place that has a text, and one less: what sprout_retain and sprout_release do, for LLVM to put in place of the call. (A count
       // below zero: it's never freed.)
@@ -2536,8 +2542,8 @@ end:
       'declare ptr @sprout_bytes_from_ptr(ptr, i64)', 'declare ptr @sprout_read_file(ptr)', 'declare ptr @sprout_map_file(ptr)', 'declare i1 @sprout_py_exec(ptr)', 'declare i1 @sprout_py_set(ptr, ptr)', 'declare ptr @sprout_py_eval(ptr, i1)', 'declare ptr @sprout_py_error()', 'declare void @sprout_write_file(ptr, ptr)',
       'declare void @sprout_write_file_str(ptr, ptr)', 'declare i1 @sprout_exists(ptr)',
       'declare ptr @sprout_struct_new(i64, ptr)', 'declare ptr @sprout_struct_clone(ptr)', 'declare void @sprout_box_free(ptr) nounwind', `@sprout_pool = external global [${V.POOLED + 1} x ptr]`, '@sprout_.pools = internal constant i1 1', 'declare void @sprout_struct_set(ptr, ptr, ptr, i1)', 'declare ptr @sprout_arr_fill_structs(i64, ptr, ptr)',
-      'declare i64 @sprout_arena_enter()', 'declare void @sprout_arena_exit(i64)', 'declare ptr @sprout_arena_keep(ptr, i8, i1)', 'declare void @sprout_field_init(ptr, i64, ptr, i8, i1)', 'declare void @sprout_set_out(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged_keep(ptr, ptr, i8, i1)',
-      'declare void @sprout_retain(ptr, i8)', 'declare void @sprout_release(ptr, i8)', 'declare void @sprout_set(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged(ptr, ptr, i8, i1)',
+      'declare i64 @sprout_arena_enter()', 'declare void @sprout_arena_exit(i64)', 'declare ptr @sprout_arena_keep(ptr, i8, i1)', 'declare void @sprout_field_init(ptr, i64, ptr, i8, i1)', 'declare void @sprout_set_out(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged_keep(ptr, ptr, i8, i1, ptr)',
+      'declare void @sprout_retain(ptr, i8)', 'declare void @sprout_release(ptr, i8)', 'declare void @sprout_set(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged(ptr, ptr, i8, i1, ptr)',
       'declare void @sprout_set_elem(ptr, i64, ptr, i8, i1)', 'declare void @sprout_arr_set_desc(ptr, ptr)', 'declare ptr @sprout_arr_fill_c(i64, ptr, ptr)', 'declare i64 @sprout_arr_pop_c(ptr, i8)', 'declare ptr @sprout_arr_new(i64)', 'declare ptr @sprout_arr_fill(i64, i64)', 'declare void @sprout_arr_push(ptr, i64)',
       'declare ptr @sprout_arr_new_w(i64, i64)', 'declare ptr @sprout_arr_fill_w(i64, i64, i64)', 'declare void @sprout_arr_push_b(ptr, i64)', 'declare void @sprout_arr_room(ptr, i64)', 'declare ptr @sprout_arr_fill_n(i64, ptr, i64)', 'declare i64 @sprout_bits_fill(ptr, i64, i64, i64, i1 zeroext)', 'declare ptr @sprout_bits_open(ptr, i64)', 'declare ptr @sprout_arr_as_bools(ptr)',
       '@sprout_tx_depth = external global i64', '@sprout_tx_inner = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_arr_whole(ptr)', 'declare void @sprout_tx_log(i32, ptr, i64, i8) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_slots(i32, ptr, i64, i64) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_push(ptr, i64) memory(read, inaccessiblemem: readwrite) nounwind',
@@ -2546,7 +2552,7 @@ end:
       'declare i1 @sprout_val_eq(i64, i64, ptr)', 'declare i1 @sprout_str_eq(ptr, ptr)', 'declare ptr @sprout_str_grow(ptr, i64, ptr, i64, i64)', 'declare i64 @sprout_str_hold(ptr, ptr)', 'declare void @sprout_str_unheld(ptr)', 'declare void @sprout_str_back(ptr, i64)', 'declare ptr @sprout_str_at(ptr, i64)', 'declare ptr @sprout_str_next(ptr, ptr)', 'declare i64 @sprout_str_bytes(ptr)',
       'declare ptr @sprout_str_char(i64)', 'declare i64 @sprout_str_code(ptr)', 'declare i64 @sprout_str_parse_int(ptr)', 'declare double @sprout_str_number(ptr)',
       'declare ptr @sprout_str_of_float_js(double)', 'declare ptr @sprout_str_of_val(i64, ptr)', 'declare ptr @sprout_join_vals(ptr, ptr, ptr)', 'declare void @sprout_fail_die(ptr)',
-      'declare ptr @sprout_map_new()', 'declare ptr @sprout_map_get(ptr, ptr)', 'declare i1 @sprout_map_has(ptr, ptr)', 'declare ptr @sprout_map_slot(ptr, ptr, ptr)', 'declare void @sprout_map_put(ptr, i64)', 'declare void @sprout_map_remove(ptr, ptr)',
+      'declare ptr @sprout_map_new()', 'declare ptr @sprout_map_get(ptr, ptr)', 'declare i1 @sprout_map_has(ptr, ptr)', 'declare ptr @sprout_map_slot(ptr, ptr, ptr)', 'declare void @sprout_map_note(ptr, ptr)', 'declare void @sprout_map_store(ptr, ptr, ptr, i8, i1)', 'declare void @sprout_map_remove(ptr, ptr)',
       'declare ptr @sprout_map_walk(ptr, ptr, ptr)', 'declare void @sprout_arr_sort(ptr, i8)', 'declare i64 @sprout_map_len(ptr)', 'declare ptr @sprout_map_keys(ptr)', 'declare ptr @sprout_map_values(ptr)', 'declare ptr @sprout_arr_concat(ptr, ptr)', 'declare ptr @sprout_arr_slice(ptr, i64, i64)',
     ];
     const tbaa = ['!911 = !{i64 0, i64 1152921504606846976}', '!910 = !{!"branch_weights", i32 1, i32 1000000}', '!913 = !{}', '!912 = !{!"branch_weights", i32 1000000, i32 1}', '!900 = !{!"sprout.tbaa"}', '!904 = !{!"sprout.hdr", !900, i64 0}', '!905 = !{!"sprout.elt", !900, i64 0}', '!906 = !{!"sprout.txd", !900, i64 0}',
@@ -2743,14 +2749,17 @@ _Bool sprout_val_eq(int64_t a, int64_t b, const char *d){
 void sprout_print_arr(VA *a, const char *d){ union { int64_t i; void *p; } u; u.p = a; print_val(u.i, d); }
 /* ---- reference counting: structs are boxes with a 2-slot header [count, descriptor] before
    the fields; arrays carry the count in their header. Every owner holds one reference. */
+#define SPROUT_APART static __attribute__((noinline))       /* what happens rarely is kept apart from what happens all the time: see sprout_gone_any */
 static int64_t sprout_tx_depth_;
 #define TXD sprout_tx_depth_
 /* Every tx_enter ticks the clock and records it for its depth. An array made after the innermost
    open failure context began didn't exist when any open context started, so no undo can need its
    old contents: writes to it skip the log (as in the JS backend). */
-static int64_t sprout_tx_clk_, *sprout_tx_at_, sprout_tx_atcap_;
+static int64_t sprout_tx_clk_;
 int64_t sprout_tx_inner;   /* clock of the innermost open context; compiled code tests it inline */
-#define VA_FRESH(a) (TXD && ((VA *)(a))->born >= sprout_tx_at_[TXD])
+#define VA_FRESH(a) (TXD && ((VA *)(a))->born >= sprout_tx_inner)
+static int64_t sprout_fresh;                /* bytes got from the system since the outermost context began */
+static void sprout_tx_look(void);           /* a good moment to do that: see sprout_tx_tidy */
 static void **sprout_dfr; static char *sprout_dfc; static int64_t sprout_dfn, sprout_dfcap;
 static void sprout_free_obj(void *p, char c);
 int64_t *sprout_map_rc(void *m);
@@ -2784,10 +2793,10 @@ void sprout_release(void *p, char c){
 static int sprout_deep; static void sprout_flush_deferred(void);
 static void sprout_let_go(void *p, char c){
   if (c == 's') { sprout_free_obj(p, c); return; }
-  if (TXD || sprout_deep > SPROUT_DEEP) {   /* inside a failure context the undo log may still point into it: free later. (Not so for a string: the log has a reference
-                              of its own to each one that it may bring back, and holds those that grew where they are.) */
+  if (TXD || sprout_deep > SPROUT_DEEP) {   /* inside a failure context there may be notes about it: it waits until those are gone, see utx_free. (Not so for a
+                              string: the notes have a reference of their own to each one that they may bring back, and hold those that grew where they are.) */
     if (sprout_dfn == sprout_dfcap) { sprout_dfcap = sprout_dfcap ? sprout_dfcap * 2 : 64; sprout_dfr = realloc(sprout_dfr, sprout_dfcap * sizeof *sprout_dfr); sprout_dfc = realloc(sprout_dfc, sprout_dfcap); }
-    sprout_dfr[sprout_dfn] = p; sprout_dfc[sprout_dfn++] = c; return;
+    sprout_dfr[sprout_dfn] = p; sprout_dfc[sprout_dfn++] = c; sprout_tx_look(); return;
   }
   sprout_deep++; sprout_free_obj(p, c);
   if (--sprout_deep == 0 && sprout_dfn) sprout_flush_deferred();
@@ -2905,7 +2914,7 @@ static int64_t *sprout_struct_heap(int64_t n, const char *d){
 #ifndef SPROUT_NO_POOL
   if (n <= SPROUT_POOLED) {
     if (!(b = sprout_pool[n])) {
-      int64_t w = n + 2; char *m = malloc((size_t)w * 8 * 64); if (!m) { fputs("out of memory\n", stderr); exit(1); }
+      int64_t w = n + 2; char *m = malloc((size_t)w * 8 * 64); if (!m) { fputs("out of memory\n", stderr); exit(1); } sprout_fresh += w * 512;
       for (int k = 63; k >= 0; k--) { int64_t *x = (int64_t *)m + k * w; x[0] = (int64_t)(intptr_t)b; b = x; }
     }
     sprout_pool[n] = (int64_t *)(intptr_t)b[0];
@@ -2976,31 +2985,32 @@ int64_t *sprout_struct_new(int64_t n, const char *d){
   return sprout_struct_heap(n, d);
 }
 void sprout_tx_log(int kind, void *p, int64_t i, char c);
+static void sprout_tx_note(int kind, void *p, int64_t i, int64_t old, char c);
 /* store into a slot owned by a variable; owned values transfer, others are retained */
 void sprout_set(void **slot, void *v, char c, _Bool own){ if (!own) sprout_retain(v, c); void *old = *slot; *slot = v; sprout_release(old, c); }
 /* a variable older than the arena it is set in: the value is lifted out of the arena */
 void sprout_set_out(void **slot, void *v, char c, _Bool own){ if (sprout_in_arena(v, c)) { v = sprout_arena_keep(v, c, own); own = 1; } sprout_set(slot, v, c, own); }
-/* globals and fields: inside a failure context the undo log takes the old reference */
-void sprout_set_logged_keep(void **slot, void *v, char c, _Bool own){
+/* globals and fields (of the struct in): inside a failure context the note takes over the old reference */
+void sprout_set_logged_keep(void **slot, void *v, char c, _Bool own, void *in){
   if (!own) sprout_retain(v, c);
-  if (TXD) sprout_tx_log(0, slot, 0, c); else sprout_release(*slot, c);
-  *slot = v;
+  if (TXD) { sprout_tx_look(); sprout_tx_log(0, slot, (int64_t)(intptr_t)in, c); *slot = v; return; }
+  void *old = *slot; *slot = v; sprout_release(old, c);
 }
-void sprout_set_logged(void **slot, void *v, char c, _Bool own){
+void sprout_set_logged(void **slot, void *v, char c, _Bool own, void *in){
   if (VAR.on) {
     if (sprout_arena_mem(slot)) {   /* a field of an arena struct: holds no counted reference */
       if (!sprout_in_arena(v, c)) sprout_pin(v, c, own);
-      sprout_tx_log(0, slot, 0, 0); *slot = v; return;
+      sprout_tx_log(0, slot, (int64_t)(intptr_t)in, 0); *slot = v; return;
     }
     if (sprout_in_arena(v, c)) { v = sprout_arena_keep(v, c, own); own = 1; }
   }
-  sprout_set_logged_keep(slot, v, c, own);
+  sprout_set_logged_keep(slot, v, c, own, in);
 }
 void sprout_set_elem(VA *a, int64_t i, void *v, char c, _Bool own){
   if (sprout_in_arena(v, c)) { v = sprout_arena_keep(v, c, own); own = 1; }
   if (!own) sprout_retain(v, c);
-  if (TXD && !VA_FRESH(a)) sprout_tx_log(2, a, i, c); else sprout_release((void *)(intptr_t)a->data[i], c);
-  a->data[i] = (int64_t)(intptr_t)v;
+  if (TXD) { sprout_tx_look(); if (!VA_FRESH(a)) { sprout_tx_log(2, a, i, c); a->data[i] = (int64_t)(intptr_t)v; return; } }
+  void *old = (void *)(intptr_t)a->data[i]; a->data[i] = (int64_t)(intptr_t)v; sprout_release(old, c);
 }
 void sprout_arr_set_desc(VA *a, const char *d){ if (!a->ed) a->ed = d; }
 /* field-by-field overwrite of a struct (inout / for & assignment), logged for rollback */
@@ -3008,9 +3018,9 @@ void sprout_struct_set(int64_t *dst, int64_t *src, const char *d, _Bool own){
   const char *q = d + 1; while (*q != '{') q++; q++;
   for (int k = 0; *q != '}'; k++) {
     while (*q != '=') q++; q++;
-    for (int64_t j = desc_slots(q); j > 1; j--) { sprout_tx_log(0, &dst[k], 0, 0); dst[k] = src[k]; k++; }
-    if (counted_desc(q)) sprout_set_logged((void **)&dst[k], (void *)(intptr_t)src[k], *q, 0);
-    else { sprout_tx_log(0, &dst[k], 0, 0); dst[k] = src[k]; }
+    for (int64_t j = desc_slots(q); j > 1; j--) { sprout_tx_log(0, &dst[k], (int64_t)(intptr_t)dst, 0); dst[k] = src[k]; k++; }
+    if (counted_desc(q)) sprout_set_logged((void **)&dst[k], (void *)(intptr_t)src[k], *q, 0, dst);
+    else { sprout_tx_log(0, &dst[k], (int64_t)(intptr_t)dst, 0); dst[k] = src[k]; }
     q = skip_desc(q) + 1;
   }
   if (own) sprout_release(src, 'S');
@@ -3048,6 +3058,7 @@ VA *sprout_arr_fill_c(int64_t n, void *v, const char *d){
 /* pop a counted element: the array's reference moves to the caller. Inside a failure context
    the array keeps it until commit, and the caller gets its own. */
 int64_t sprout_arr_pop_c(VA *a, char c){
+  if (TXD) sprout_tx_look();
   int64_t v = va_at(a, a->len - 1);
   if (TXD && !VA_FRESH(a)) { sprout_tx_log(5, a, a->len, c); sprout_retain((void *)(intptr_t)v, c); }
   a->len--;
@@ -3057,6 +3068,7 @@ double sprout_now(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); 
 /* Memory for a long list: ask for 2 MB pages, which take a fraction of the time to hand out and to look up.
    Only a hint, and only for whole pages inside the block. */
 static void *sprout_huge(void *p, size_t n){
+  sprout_fresh += (int64_t)n;
 #ifdef MADV_HUGEPAGE
   if (n >= 1u << 22 && p) { uintptr_t a = ((uintptr_t)p + 4095) & ~(uintptr_t)4095, e = ((uintptr_t)p + n) & ~(uintptr_t)4095; madvise((void *)a, e - a, MADV_HUGEPAGE); }
 #endif
@@ -3165,88 +3177,255 @@ VA *sprout_arr_as_bools(VA *a){
   sprout_data_give(a); a->data = (int64_t *)d; a->w = 1; return a;
 }
 void sprout_arr_push_b(VA *a, int64_t v){ sprout_arr_as_bools(a); sprout_arr_push(a, v); }   /* push onto a [bool] */
-/* Undo log for failure contexts. Arrays are logged by (array, index), not address, so a later
-   reallocation can't make an undo write to stale memory. */
-/* kinds: 0 int64 at p, 1 byte at p, 2 array element (p = array, i = index), 3 array length,
-   4 push (length + the reused slot), 5 pop of a counted element. c != 0 marks a slot holding a
-   counted reference: the log owns the old reference until commit (released) or undo (restored). */
+/* the entries of a map (see there). live: this was the how-manieth entry made; negative once removed */
+typedef struct { char *k; uint64_t h; int64_t v; int64_t live; } sprout_ent;
+typedef struct sprout_map { int64_t count, n, cap; sprout_ent *e; int64_t *ix; int64_t icap; int64_t rc; const char *ed; int64_t made, born; } sprout_map;
+/* ---- undoing ----
+   While a failure context is open, whatever a failure has to put back is noted here before it changes. What's in lists and maps is noted by its
+   place, not by address: they move when they grow.
+     0 a number at p, 1 a byte at p (i: the struct or the bytes it's in; 0: a variable outside functions)
+     list p: 2 number i in it, 3 its length, 4 one more element (it was i long; old: what was left in that place), 5 one element less (it was i long)
+     string p, which grows where it is: 10 (it was i bytes long, and born at old)
+     map p: 13 the value of entry i, 14 entry i is new (old: where ix has it), 15 entry i is removed
+     and as it was altogether, in a block of its own (old): 9 list p, 11 bytes p, 12 map p
+   -1 is no note any more. c: what kind of thing old is, if it's counted. The note then has the reference that the place had. (9: the block has one to
+   each element.) */
 typedef struct { int kind; char c; void *p; int64_t i, old; } UE;
-static UE *ulog; static int64_t ulen, ucap; int64_t sprout_tx_depth;
-static _Bool udue;      /* is there an entry that needs something when all goes well? (Numbers don't.) */
-int64_t sprout_tx_enter(void){
-  sprout_tx_depth++; TXD = sprout_tx_depth;
-  if (sprout_tx_depth >= sprout_tx_atcap_) { sprout_tx_atcap_ = sprout_tx_atcap_ ? sprout_tx_atcap_ * 2 : 64; sprout_tx_at_ = realloc(sprout_tx_at_, sprout_tx_atcap_ * sizeof *sprout_tx_at_); }
-  sprout_tx_inner = sprout_tx_at_[sprout_tx_depth] = ++sprout_tx_clk_;
-  return ulen;
-}
+static UE *ulog; static int64_t ulen, ucap, ulim; int64_t sprout_tx_depth;
+static _Bool udue;      /* is there a note that needs something when all goes well? (Numbers don't.) */
+static _Bool ubusy;     /* undoing, or looking through the notes */
+/* The open contexts, from 1 on. at: what the clock said when it began, from: how many notes there were, made: what UMADE() was then, and seen: when its
+   notes were last looked through (see sprout_tx_ok) */
+static struct { int64_t at, from, made, seen; } *uopen; static int64_t uopencap;
+/* What has come since the outermost began, also if it's gone again: notes, things that wait, and new memory (256 bytes for one). */
+#define UMADE() (ugone + ulen + sprout_dfn + (sprout_fresh >> 8))
+#define SPROUT_NOTES 4096                        /* room for this many notes is never too much */
+#define SPROUT_MANY 16384                        /* nor is this much of everything. If there's more, and it's more than half of all there is: see sprout_tx_tidy */
+static int64_t ugone, unext = SPROUT_MANY;
+SPROUT_APART void sprout_tx_room(void);
 void sprout_str_unhold(char *p);
 void sprout_str_back(char *p, int64_t len);
 static void sprout_str_born(char *p, int64_t at);
-static void sprout_commit_all(void){
-  if (udue) for (int64_t k = 0; k < ulen; k++) { UE *e = &ulog[k]; if (e->kind == 6) free(e->p); else if (e->kind == 9) free((void *)(intptr_t)e->old); else if (e->kind == 10) sprout_str_unhold(e->p); else if (e->c && e->kind != 4) sprout_release((void *)(intptr_t)e->old, e->c); }
-  ulen = 0; udue = 0;
+static void sprout_map_undo(sprout_map *m, UE *e);
+static void sprout_map_back(sprout_map *m, sprout_map *b);
+static sprout_map *sprout_map_twin(sprout_map *m);
+SPROUT_APART void sprout_tx_deeper(void){ uopencap = uopencap ? uopencap * 2 : 64; uopen = realloc(uopen, (size_t)uopencap * sizeof *uopen); if (!uopen) sprout_no_memory(); }
+int64_t sprout_tx_enter(void){
+  if (++sprout_tx_depth >= uopencap) sprout_tx_deeper();
+  TXD = sprout_tx_depth; uopen[TXD].at = sprout_tx_inner = ++sprout_tx_clk_;
+  if (TXD == 1) { sprout_fresh = 0; uopen[1].made = uopen[1].seen = 0; } else unext = (uopen[TXD].made = uopen[TXD].seen = UMADE()) + SPROUT_MANY;
+  return uopen[TXD].from = ulen;
+}
+/* lets go of what a note has */
+static void utx_drop(UE *e){
+  int kind = e->kind; char c = e->c; int64_t *b = (int64_t *)(intptr_t)e->old; e->kind = -1;
+  if (kind < 9) { if (c && kind != 4) sprout_release(b, c); return; }
+  if (kind == 9 && c) for (int64_t i = 0; i < b[1]; i++) sprout_release((void *)(intptr_t)b[4 + i], c);
+  if (kind == 9 || kind == 11) free(b); else if (kind == 10) sprout_str_unhold(e->p); else if (kind == 12) sprout_map_free(b); else if (c) sprout_release(b, c);
+}
+/* the outermost context is over */
+SPROUT_APART void sprout_tx_end_any(void){
+  if (udue) for (int64_t k = 0; k < ulen; k++) if (ulog[k].kind >= 0) utx_drop(&ulog[k]);
+  ulen = 0; udue = 0; if (sprout_dfn) sprout_flush_deferred();
+  if (ucap > 1 << 16) { free(ulog); ulog = 0; ucap = ulim = 0; }
+}
+static inline void sprout_tx_end(void){
+  TXD = 0; sprout_tx_inner = 0; unext = SPROUT_MANY;
+  if (udue || sprout_dfn || ucap > 1 << 16) sprout_tx_end_any();
+  ulen = ugone = 0;
 }
 void sprout_tx_ok(void){
-  if (--sprout_tx_depth == 0) { TXD = 0; sprout_tx_inner = 0; sprout_commit_all(); sprout_flush_deferred(); } else { TXD = sprout_tx_depth; sprout_tx_inner = sprout_tx_at_[sprout_tx_depth]; }
+  if (--sprout_tx_depth == 0) { sprout_tx_end(); return; }
+  TXD = sprout_tx_depth; sprout_tx_inner = uopen[TXD].at;
+  /* What was looked through in there may still be too much out here, unless it's more than all that came before it: then there's little it could go
+     together with. (So where contexts end one after the other, each around the last, not every one of them looks through the same notes again.) */
+  int64_t seen = uopen[TXD + 1].seen - uopen[TXD + 1].made, before = uopen[TXD + 1].made - uopen[TXD].made; if (seen > before) uopen[TXD].seen += seen - before;
+  unext = uopen[TXD].seen + SPROUT_MANY; sprout_tx_look();
 }
-/* Memory swapped out inside a failure context: 6 = the old block, freed on success (a failure puts it
-   back); 7 = the new block, freed on failure; 8 = a counted value dropped for good, released on success.
-   9 = a whole list of plain values (p) as it was: old = a block of its birth, length, width, slots and what they held.
-   10 = a string (p) that grows where it is, as it was: i = its length, old = its birth. */
-static void sprout_tx_note(int kind, void *p, int64_t old, char c){
-  if (ulen == ucap) { ucap = ucap ? ucap * 2 : 64; ulog = realloc(ulog, ucap * sizeof *ulog); }
-  ulog[ulen++] = (UE){ kind, c, p, 0, old }; udue = 1;
+static void sprout_tx_note(int kind, void *p, int64_t i, int64_t old, char c){
+  if (ulen >= ulim) sprout_tx_room();
+  ulog[ulen++] = (UE){ kind, c, p, i, old }; if (c || (kind >= 9 && kind <= 12)) udue = 1;
 }
-static void sprout_tx_grows(char *p, int64_t len, int64_t born){ sprout_tx_note(10, p, born, 0); ulog[ulen - 1].i = len; }
+static void sprout_tx_grows(char *p, int64_t len, int64_t born){ sprout_tx_note(10, p, len, born, 0); }
+/* Compiled code calls this, and clang has been told that it changes nothing the program can see. */
+void sprout_tx_log(int kind, void *p, int64_t i, char c);
+SPROUT_APART void sprout_tx_log_any(int kind, void *p, int64_t i, char c){ sprout_tx_room(); sprout_tx_log(kind, p, i, c); }
 void sprout_tx_log(int kind, void *p, int64_t i, char c){
   if (!sprout_tx_depth) return;
-  if (kind >= 2 && kind <= 5 && (!c || kind == 4) && VA_FRESH(p)) return;   /* born inside: nothing to undo */
-  if (kind == 4) { VA *a = p; i = a->len; }   /* push: remember the length and the slot it reuses */
+  if (ulen >= ulim) { sprout_tx_log_any(kind, p, i, c); return; }
+  if (kind >= 2 && (!c || kind == 4) && VA_FRESH(p)) return;   /* made in here: nothing to undo */
+  if (kind == 1 && i) {
+    VB *b = (VB *)(intptr_t)i; if (b->base && b->base != SPROUT_MAPPED) b = b->base;      /* (a slice: whose bytes they are) */
+    if (b->born >= sprout_tx_inner) return; i = (int64_t)(intptr_t)b;
+  }
+  if (kind == 4) i = ((VA *)p)->len;
   int64_t old = kind == 0 ? *(int64_t *)p : kind == 1 ? *(uint8_t *)p : kind == 2 ? va_at(p, i)
     : kind == 4 ? (i < ((VA *)p)->cap ? va_at(p, i) : 0) : kind == 5 ? va_at(p, i - 1) : ((VA *)p)->len;
-  if (kind == 4 && c && i >= ((VA *)p)->len) {}   /* slot past the end holds no reference */
-  if (ulen == ucap) { ucap = ucap ? ucap * 2 : 64; ulog = realloc(ulog, ucap * sizeof *ulog); }
   ulog[ulen++] = (UE){ kind, c, p, i, old }; if (c) udue = 1;
 }
-void sprout_tx_log_slots(int kind, void *p, int64_t i, int64_t n){ for (int64_t k = 0; k < n; k++) if (kind) sprout_tx_log(kind, p, i + k, 0); else sprout_tx_log(0, (int64_t *)p + k, 0, 0); }
+void sprout_tx_log_slots(int kind, void *p, int64_t i, int64_t n){ for (int64_t k = 0; k < n; k++) if (kind) sprout_tx_log(kind, p, i + k, 0); else sprout_tx_log(0, (int64_t *)p + k, i, 0); }
 /* About to add an element of k numbers: the length, and what's in its slots (a pop can have left them there, for a failure to bring back). */
 void sprout_tx_log_push(VA *a, int64_t k){
   if (!sprout_tx_depth || VA_FRESH(a)) return;
   if (a->len < a->cap) sprout_tx_log_slots(2, a, a->len * k, k);
   sprout_tx_log(3, a, 0, 0);
 }
-/* About to change much of a list of plain values: remember all of it at once. It then counts as made in here, so
-   nothing else that happens to it needs remembering, until a context inside this one opens. */
+static char utx_code(const char *ed){ return ed && counted_desc(ed) ? *ed : 0; }
+/* A list as it is now, in a block: when it was made, how long and how wide it is, how many places come along, and what's in them. */
+static int64_t *utx_list_copy(VA *a, int64_t n, char c){
+  size_t w = (size_t)n * (size_t)a->w; int64_t *b = malloc(w + 32); if (!b) sprout_no_memory(); sprout_fresh += (int64_t)w;
+  b[0] = a->born; b[1] = a->len; b[2] = a->w; b[3] = n; if (w) memcpy(b + 4, a->data, w);
+  if (c) for (int64_t i = 0; i < a->len; i++) sprout_retain((void *)(intptr_t)a->data[i], c);
+  return b;
+}
+static void utx_list_back(VA *a, int64_t *b){
+  char c = utx_code(a->ed); if (c) for (int64_t i = 0; i < a->len; i++) sprout_release((void *)(intptr_t)a->data[i], c);
+  VA was; was.w = b[2]; was.data = b + 4; a->born = b[0]; a->len = b[1];
+  if (a->w != was.w) for (int64_t i = 0; i < b[3]; i++) va_put(a, i, va_at(&was, i)); else if (b[3]) memcpy(a->data, was.data, (size_t)b[3] * (size_t)a->w);
+  free(b);
+}
+static int64_t *utx_bytes_copy(VB *y){
+  int64_t *b = malloc((size_t)y->len + 16); if (!b) sprout_no_memory(); sprout_fresh += y->len;
+  b[0] = y->born; b[1] = y->len; memcpy(b + 2, y->data, (size_t)y->len); return b;
+}
+/* About to change much of a list: remember all of it at once. It then counts as made in here, so nothing else that happens to it needs a note,
+   until a context inside this one opens. */
 void sprout_arr_whole(VA *a){
-  if (!sprout_tx_depth || VA_FRESH(a)) return;
-  int64_t n = ulen ? a->cap : a->len;   /* an earlier pop may count on what's in the slots past the end */
-  int64_t *b = malloc((size_t)n * (size_t)a->w + 32); if (!b) { fputs("out of memory\n", stderr); exit(1); }
-  b[0] = a->born; b[1] = a->len; b[2] = a->w; b[3] = n; memcpy(b + 4, a->data, (size_t)n * (size_t)a->w);
-  sprout_tx_note(9, a, (int64_t)(intptr_t)b, 0); a->born = sprout_tx_inner;
+  if (!TXD || VA_FRESH(a)) return;
+  sprout_tx_look(); if (VA_FRESH(a)) return;
+  char c = utx_code(a->ed); int64_t *b = utx_list_copy(a, ulen ? a->cap : a->len, c);   /* (an earlier pop may count on what's in the places past the end) */
+  sprout_tx_note(9, a, 0, (int64_t)(intptr_t)b, c); a->born = sprout_tx_inner;
+}
+/* When was it made, what this note is about? (Structs and variables don't know.) */
+static int64_t utx_born(UE *e){
+  int k = e->kind; void *b = (void *)(intptr_t)e->old;
+  return k < 2 ? -1 : k < 9 ? ((VA *)e->p)->born : k == 10 ? e->old : k == 12 ? ((sprout_map *)b)->born : k < 12 ? *(int64_t *)b : ((sprout_map *)e->p)->born;
+}
+/* takes back what a note says about a list, there or in a copy of it */
+static void utx_list_undo(VA *a, UE *e){
+  int64_t i = e->i;
+  if (e->c && e->kind != 5) sprout_release((void *)(intptr_t)a->data[i], e->c);
+  if (e->kind == 2) va_put(a, i, e->old);
+  else if (e->kind == 3) a->len = e->old;
+  else if (e->kind == 4) { if (i < a->cap) va_put(a, i, e->old); a->len = i; }
+  else { va_put(a, i - 1, e->old); a->len = i; }      /* the element is back, with the reference that the list had to it */
 }
 void sprout_tx_undo(int64_t mark){
+  ubusy = 1; if (ulen > mark) ugone += ulen - mark;
   while (ulen > mark) {
-    UE e = ulog[--ulen];
-    if ((e.kind >= 2 && e.kind <= 5) || e.kind == 9) {   /* a list made in here, changed in a context inside this one: nobody will see it again, and what
-                                                            happened to it after that context wasn't remembered. Only what the log holds on to is let go. */
-      int64_t *b = (int64_t *)(intptr_t)e.old; if ((e.kind == 9 ? b[0] : ((VA *)e.p)->born) >= sprout_tx_inner) { if (e.kind == 9) free(b); else if (e.c && e.kind != 4) sprout_release(b, e.c); continue; }
-    }
+    UE e = ulog[--ulen]; if (e.kind < 0) continue;
+    /* Made in here, and changed in a context inside this one? Nobody will see it again, and what happened to it after that context wasn't noted. */
+    if (utx_born(&e) >= sprout_tx_inner) { utx_drop(&e); continue; }
     if (e.kind == 0) { if (e.c) sprout_release(*(void **)e.p, e.c); *(int64_t *)e.p = e.old; }
     else if (e.kind == 1) *(uint8_t *)e.p = (uint8_t)e.old;
-    else if (e.kind == 2) { VA *a = e.p; if (e.c) sprout_release((void *)(intptr_t)a->data[e.i], e.c); va_put(a, e.i, e.old); }
-    else if (e.kind == 4) { VA *a = e.p; if (e.c) sprout_release((void *)(intptr_t)a->data[e.i], e.c); if (e.i < a->cap) va_put(a, e.i, e.old); a->len = e.i; }
-    else if (e.kind == 7) free(e.p);
-    else if (e.kind == 6 || e.kind == 8) {}
+    else if (e.kind < 9) utx_list_undo(e.p, &e);
+    else if (e.kind == 9) utx_list_back(e.p, (int64_t *)(intptr_t)e.old);
     else if (e.kind == 10) { sprout_str_back(e.p, e.i); sprout_str_born(e.p, e.old); sprout_str_unhold(e.p); }
-    else if (e.kind == 9) {
-      VA *a = e.p, was = *a; int64_t *b = (int64_t *)(intptr_t)e.old; was.w = b[2]; was.data = b + 4; a->born = b[0]; a->len = b[1];
-      if (a->w == was.w) memcpy(a->data, was.data, (size_t)b[3] * (size_t)a->w); else for (int64_t i = 0; i < b[3]; i++) va_put(a, i, va_at(&was, i));
-      free(b);
-    }
-    else if (e.kind == 5) { VA *a = e.p; a->len = e.i; }   /* the element is back in the array, which still owns it */
-    else ((VA *)e.p)->len = e.old;
+    else if (e.kind == 11) { VB *y = e.p; int64_t *b = (int64_t *)(intptr_t)e.old; y->born = b[0]; memcpy(y->data, b + 2, (size_t)b[1]); free(b); }
+    else if (e.kind == 12) sprout_map_back(e.p, (sprout_map *)(intptr_t)e.old);
+    else sprout_map_undo(e.p, &e);
   }
-  if (--sprout_tx_depth == 0) { TXD = 0; sprout_tx_inner = 0; sprout_commit_all(); sprout_flush_deferred(); } else { TXD = sprout_tx_depth; sprout_tx_inner = sprout_tx_at_[sprout_tx_depth]; }
+  ubusy = 0; sprout_tx_ok();
+}
+/* ---- looking through the notes ----
+   A try can go on for as long as it likes, so once in a while the notes that nobody needs are thrown away. Of those about the same place, only the
+   oldest one of a context says anything. What was made in a context needs none in it. For a list, bytes or a map with many of them, a copy as it was
+   when the context began takes less room. And what nobody has any more can't come back, so notes about that don't matter either, and it can be freed.
+   all: what the notes have may be let go of, and what waits be freed. Not so when compiled code notes a number: see sprout_tx_log. */
+typedef struct { void *p; int32_t last, n; char t; } UO;       /* what notes are about: the last of them, how many of them are from this context. t: what it is, as in sprout_release; v: a variable */
+static struct { UO *o; UE *log; int64_t n, cap, from; int32_t *at, *prev; _Bool all; } utx;
+static UO *utx_find(void *p, _Bool make){
+  uint64_t h = (uint64_t)(uintptr_t)p * 0x9E3779B97F4A7C15ull >> 20, mask = (uint64_t)utx.cap * 2 - 1; int32_t x;
+  for (; (x = utx.at[h & mask]); h++) if (utx.o[x - 1].p == p) return &utx.o[x - 1];
+  if (!make) return 0;
+  if (utx.n == utx.cap) {
+    utx.cap *= 2; mask = (uint64_t)utx.cap * 2 - 1; free(utx.at); utx.o = realloc(utx.o, (size_t)utx.cap * sizeof *utx.o); utx.at = calloc((size_t)utx.cap * 2, 4); if (!utx.o || !utx.at) sprout_no_memory();
+    for (int64_t i = 0; i < utx.n; i++) { for (h = (uint64_t)(uintptr_t)utx.o[i].p * 0x9E3779B97F4A7C15ull >> 20; utx.at[h & mask]; ) h++; utx.at[h & mask] = (int32_t)i + 1; }
+    for (h = (uint64_t)(uintptr_t)p * 0x9E3779B97F4A7C15ull >> 20; utx.at[h & mask]; ) h++;
+  }
+  utx.at[h & mask] = (int32_t)++utx.n; utx.o[utx.n - 1] = (UO){ p, -1, 0, 0 }; return &utx.o[utx.n - 1];
+}
+/* Frees what waits. What it had goes with it, unless somebody else has that too. */
+static void utx_free(void){
+  while (sprout_dfn) {
+    void *p = sprout_dfr[--sprout_dfn]; char c = sprout_dfc[sprout_dfn]; UO *o = utx_find(p, 0);
+    if (o) { for (int64_t k = o->last; k >= 0; k = utx.prev[k]) if (utx.log[k].kind >= 0) utx_drop(&utx.log[k]); o->last = -1; o->n = 0; }
+    sprout_free_obj(p, c);
+  }
+}
+/* Leaves only the oldest note about each place of this, going from the newest to the oldest. set: the one about that place so far. gone: the
+   element that was there was taken out after that; what it was then doesn't matter if it was already another one. */
+static void utx_oldest(UO *o){
+  static struct { int64_t j, set, gone; } *seen; static int64_t room; int64_t size = 8; while (size < 2 * o->n) size *= 2;
+  if (size > room) { free(seen); seen = malloc((size_t)(room = size) * sizeof *seen); if (!seen) sprout_no_memory(); }
+  for (int64_t i = 0; i < size; i++) seen[i].j = -1;
+  for (int64_t k = o->last; k >= utx.from; k = utx.prev[k]) {
+    UE *e = &utx.log[k]; int kind = e->kind; if (kind < 0 || (e->c && !utx.all)) continue;
+    int64_t j = kind == 0 ? (int64_t)(intptr_t)e->p >> 3 : kind == 5 ? e->i - 1 : kind == 1 || kind == 10 ? 0 : e->i, h = (int64_t)((uint64_t)j * 0x9E3779B97F4A7C15ull >> 20) & (size - 1);
+    while (seen[h].j >= 0 && seen[h].j != j) h = (h + 1) & (size - 1);
+    if (seen[h].j < 0) { seen[h].j = j; seen[h].set = seen[h].gone = -1; }
+    int64_t *set = &seen[h].set, *gone = &seen[h].gone; UE *g = *gone < 0 ? 0 : &utx.log[*gone];
+    if (kind == 5 || kind == 15) { if (e->c) *gone = k; continue; }      /* (what's not counted stays where it is) */
+    if (kind == 4 || kind == 14) {              /* it was only put there in this context */
+      if (*set >= 0) utx_drop(&utx.log[*set]);
+      if (g && kind == 4) { utx_drop(g); utx_drop(e); } else if (g && g->c) { sprout_release((void *)(intptr_t)g->old, g->c); g->old = 0; }
+      *set = *gone = -1; continue;
+    }
+    if (g) { if (g->c) sprout_release((void *)(intptr_t)g->old, g->c); g->old = e->old; e->kind = -1; continue; }
+    if (*set >= 0) utx_drop(&utx.log[*set]);
+    *set = k;
+  }
+}
+/* A list, bytes or a map */
+static void utx_whole(UO *o){
+  VA *a = o->p; VB *y = o->p; sprout_map *m = o->p; char t = o->t, c = t == 'a' ? utx_code(a->ed) : 0;
+  if (!utx.all && (c || t == 'm')) return;
+  int64_t born = t == 'a' ? a->born : t == 'y' ? y->born : m->born, n = 0, first = -1, whole = -1, size = t == 'a' ? a->cap * a->w : t == 'y' ? y->len : m->cap * 48;
+  for (int64_t k = o->last; k >= utx.from; k = utx.prev[k]) { UE *e = &utx.log[k]; if (e->kind < 0) continue; n++; first = k; if (e->kind == 9 || e->kind == 11 || e->kind == 12) { born = utx_born(e); whole = k; } }
+  if (born >= sprout_tx_inner) { for (int64_t k = o->last; k >= utx.from; k = utx.prev[k]) if (utx.log[k].kind >= 0) utx_drop(&utx.log[k]); return; }    /* made in here */
+  if (whole < 0 && (n < 4 || 32 * n < size)) { if (n > 1 && (c || t == 'm')) utx_oldest(o); return; }
+  int64_t *b = whole >= 0 ? (int64_t *)(intptr_t)utx.log[whole].old : t == 'a' ? utx_list_copy(a, a->cap, c) : t == 'y' ? utx_bytes_copy(y) : (int64_t *)sprout_map_twin(m);
+  if (whole >= 0) utx.log[whole].kind = -1; else if (t == 'a') a->born = sprout_tx_inner; else if (t == 'y') y->born = sprout_tx_inner; else m->born = sprout_tx_inner;
+  for (int64_t k = o->last; k >= utx.from; k = utx.prev[k]) {
+    UE *e = &utx.log[k]; if (e->kind < 0) continue;
+    if (k > whole && whole >= 0) { utx_drop(e); continue; }
+    if (t == 'a') { VA was; was.len = b[1]; was.w = b[2]; was.cap = b[3]; was.data = b + 4; utx_list_undo(&was, e); b[1] = was.len; }
+    else if (t == 'y') ((uint8_t *)(b + 2))[(uint8_t *)e->p - y->data] = (uint8_t)e->old;
+    else sprout_map_undo((sprout_map *)b, e);
+    e->kind = -1;
+  }
+  utx.log[first] = (UE){ t == 'a' ? 9 : t == 'y' ? 11 : 12, c, o->p, 0, (int64_t)(intptr_t)b }; udue = 1;
+}
+static void sprout_tx_tidy(_Bool all){
+  int64_t from = uopen[TXD].from, low = all ? 0 : from, n = ulen - low, was = ulen + sprout_dfn, seen = uopen[TXD].seen, own = UMADE() - seen; UO *o = 0;
+  if (ubusy || n > INT32_MAX) return;
+  /* Most of it is from around this context, and gets its turn when this one is over */
+  if (all && 2 * own < was) { unext = seen + was - own; return; }
+  if (!all && 2 * n < ulen) return;
+  ubusy = 1; utx.log = ulog + low; utx.from = from - low; utx.all = all; utx.n = 0; utx.cap = 64;
+  utx.o = malloc(64 * sizeof *utx.o); utx.at = calloc(128, 4); utx.prev = malloc((size_t)n * 4 + 4); if (!utx.o || !utx.at || !utx.prev) sprout_no_memory();
+  for (int64_t k = 0; k < n; k++) {
+    UE *e = &utx.log[k]; int kind = e->kind; if (kind < 0) continue;
+    void *p = kind < 2 && e->i ? (void *)(intptr_t)e->i : e->p; if (!o || o->p != p) o = utx_find(p, 1);
+    o->t = kind < 2 ? !e->i ? 'v' : kind ? 'y' : 'S' : kind < 10 ? 'a' : kind == 10 ? 's' : kind == 11 ? 'y' : 'm'; utx.prev[k] = o->last; o->last = (int32_t)k; o->n += k >= utx.from;
+  }
+  if (all) utx_free();
+  for (int64_t i = 0; i < utx.n; i++) {
+    o = &utx.o[i]; if (!o->n || (o->t == 's' && !all)) continue;
+    if (o->t == 'a' || o->t == 'y' || o->t == 'm') utx_whole(o); else if (o->n > 1) utx_oldest(o);
+    if (o->t == 's') for (int64_t k = o->last; k >= utx.from; k = utx.prev[k]) { UE *e = &utx.log[k]; if (e->kind >= 0 && (e->old >= sprout_tx_inner || !*sprout_str_rc(e->p))) utx_drop(e); }
+  }
+  if (all) utx_free();
+  int64_t to = from; for (int64_t k = from; k < ulen; k++) if (ulog[k].kind >= 0) ulog[to++] = ulog[k];
+  ulen = to; free(utx.o); free(utx.at); free(utx.prev); ubusy = 0; ugone += was - ulen - sprout_dfn;
+  if (all) unext = (uopen[TXD].seen = UMADE()) + SPROUT_MANY;
+}
+static void sprout_tx_look(void){ if (TXD && !ubusy && UMADE() > unext) sprout_tx_tidy(1); }
+/* no room for another note */
+SPROUT_APART void sprout_tx_room(void){
+  if (ulen >= SPROUT_NOTES) sprout_tx_tidy(0);
+  if (2 * ulen >= ucap) { ucap = ucap ? ucap * 2 : 64; ulog = realloc(ulog, (size_t)ucap * sizeof *ulog); if (!ulog) sprout_no_memory(); }
+  ulim = ucap;
 }
 
 /*<runtime-text>*/
@@ -3282,7 +3461,6 @@ static inline int64_t *sprout_str_count(void *p){ return &VS(p)->rc; }
 void sprout_str_free(void *p){ sprout_str *s = VS(p); if (s->u16 != s->len) sprout_marks_drop(p); sprout_give(s, SPROUT_BLOCKS(s) * 16); }
 /* Making a string and letting go of one have a quick way that calls nothing (and so saves no registers), and leave everything else to a function
    of its own, whose name ends in _any. */
-#define SPROUT_APART static __attribute__((noinline))
 /* a block for a string of n bytes, its header filled in but for the units, if there's one at hand; null: see sprout_blank */
 static inline __attribute__((always_inline)) sprout_str *sprout_at_hand(int64_t n){
 #ifndef SPROUT_NO_POOL
@@ -3975,10 +4153,8 @@ static void print_quoted(const char *sp){                   /* JSON.stringify(s)
    Maps are reference counted like arrays (code 'm'); ed describes the values once one is stored,
    so a freed map releases counted values (structs, arrays, maps, strings). Each entry holds a
    reference to its key, kept after a remove until the entry is dropped (grow) or the map is freed.
-   Inside a failure context every change is logged, and the old arrays stay alive.
+   Inside a failure context every change is noted, unless the map was made in it.
    ix finds a key's entry: its slots hold the low half of the key's hash (which is never 0) below the entry's number. */
-typedef struct { char *k; uint64_t h; int64_t v; int64_t live; } sprout_ent;   /* live: this was the how-manieth entry made; negative once removed */
-typedef struct sprout_map { int64_t count, n, cap; sprout_ent *e; int64_t *ix; int64_t icap; int64_t rc; const char *ed; int64_t made; } sprout_map;
 int64_t *sprout_map_rc(void *m){ return &((sprout_map *)m)->rc; }
 static inline uint64_t sprout_fold(uint64_t a, uint64_t b){ unsigned __int128 m = (unsigned __int128)a * b; return (uint64_t)m ^ (uint64_t)(m >> 64); }
 static inline uint64_t sprout_hash(const char *p){           /* kept with the string */
@@ -3988,7 +4164,7 @@ static inline uint64_t sprout_hash(const char *p){           /* kept with the st
   h = sprout_fold(sprout_eight(last) ^ 0xA0761D6478BD642FULL, sprout_eight(last + 8) ^ 0xE7037ED1A0B428DBULL ^ h);
   return s->h = h | 1;
 }
-sprout_map *sprout_map_new(void){ sprout_map *m = calloc(1, sizeof *m); if (!m) sprout_die("out of memory"); m->rc = 1; return m; }
+sprout_map *sprout_map_new(void){ sprout_map *m = calloc(1, sizeof *m); if (!m) sprout_die("out of memory"); m->rc = 1; m->born = sprout_tx_clk_; return m; }
 void sprout_map_free(void *p){
   sprout_map *m = p;
   if (m->ed && counted_desc(m->ed)) for (int64_t i = 0; i < m->n; i++) if (m->e[i].live > 0) release_bits(m->e[i].v, m->ed);
@@ -4006,23 +4182,41 @@ static inline int64_t sprout_map_find(sprout_map *m, const char *k, uint64_t h, 
     if (e->live > 0 && e->h == h && sprout_same(e->k, k)) { *slot = (int64_t)j; return (int64_t)(x >> 32); }
   }
 }
-/* Grow (dropping removed entries). Inside a failure context the old arrays stay alive and every
-   header field is logged, so a failure puts the map back exactly as it was. */
+/* Grow (dropping removed entries). What the map was before that is one note, if there has to be one: it then has the old arrays, and the map counts
+   as made in here. */
 static void sprout_map_grow(sprout_map *m){
   int64_t cap = 8; while (cap < m->count * 2 + 2) cap *= 2;
   int64_t icap = cap * 2; if (cap >> 32) sprout_die("a map can't hold this many keys");
-  for (int k = 0; k < 6; k++) sprout_tx_log(0, (int64_t *)m + k, 0, 0);
   sprout_ent *e = calloc((size_t)cap, sizeof *e); int64_t *ix = calloc((size_t)icap, 8); if (!e || !ix) sprout_die("out of memory");
   sprout_huge(e, (size_t)cap * sizeof *e); sprout_huge(ix, (size_t)icap * 8);
-  int64_t n = 0;
-  for (int64_t i = 0; i < m->n; i++) if (m->e[i].live <= 0) { if (sprout_tx_depth) sprout_tx_note(8, 0, (int64_t)(intptr_t)m->e[i].k, 's'); else sprout_release(m->e[i].k, 's'); }   /* dropped entries */
+  _Bool due = TXD && m->born < sprout_tx_inner; char c = utx_code(m->ed); int64_t n = 0;
   for (int64_t i = 0; i < m->n; i++) if (m->e[i].live > 0) {
     uint64_t h = (e[n] = m->e[i]).h, mask = (uint64_t)icap - 1, j = h >> 32 & mask; while (ix[j]) j = (j + 1) & mask;
+    if (due) { sprout_keep(e[n].k); if (c) sprout_retain((void *)(intptr_t)e[n].v, c); }
     ix[j] = (int64_t)((uint64_t)n++ << 32 | (uint32_t)h);
-  }
-  if (!sprout_tx_depth) { free(m->e); free(m->ix); }
-  else { sprout_tx_note(6, m->e, 0, 0); sprout_tx_note(6, m->ix, 0, 0); sprout_tx_note(7, e, 0, 0); sprout_tx_note(7, ix, 0, 0); }
+  } else if (!due) sprout_release(m->e[i].k, 's');
+  if (due) { sprout_map *b = malloc(sizeof *b); if (!b) sprout_die("out of memory"); *b = *m; sprout_tx_note(12, m, 0, (int64_t)(intptr_t)b, 0); m->born = sprout_tx_inner; }
+  else { free(m->e); free(m->ix); }
   m->e = e; m->ix = ix; m->icap = icap; m->cap = cap; m->n = n;
+}
+/* For undoing: a map as it is now, */
+static sprout_map *sprout_map_twin(sprout_map *m){
+  size_t x = (size_t)m->cap * sizeof(sprout_ent), y = (size_t)m->icap * 8; char c = utx_code(m->ed);
+  sprout_map *b = malloc(sizeof *b); if (!b) sprout_die("out of memory"); *b = *m; b->e = malloc(x + 1); b->ix = malloc(y + 1); if (!b->e || !b->ix) sprout_die("out of memory");
+  if (x) { memcpy(b->e, m->e, (size_t)m->n * sizeof(sprout_ent)); memcpy(b->ix, m->ix, y); } sprout_fresh += (int64_t)(x + y);
+  for (int64_t i = 0; i < m->n; i++) { sprout_keep(m->e[i].k); if (c && m->e[i].live > 0) sprout_retain((void *)(intptr_t)m->e[i].v, c); }
+  return b;
+}
+/* the map as it was, */
+static void sprout_map_back(sprout_map *m, sprout_map *b){
+  sprout_map now = *m; *m = *b; m->rc = now.rc; m->ed = now.ed; m->made = now.made; *b = now; sprout_map_free(b);
+}
+/* and one change taken back, in the map itself or in a copy of it. */
+static void sprout_map_undo(sprout_map *m, UE *u){
+  sprout_ent *e = &m->e[u->i]; char c = utx_code(m->ed);
+  if (u->kind == 13) { if (c) sprout_release((void *)(intptr_t)e->v, c); e->v = u->old; }
+  else if (u->kind == 14) { if (c) sprout_release((void *)(intptr_t)e->v, c); sprout_release(e->k, 's'); m->ix[u->old] = 0; m->n = u->i; m->count--; }
+  else { if (c) e->v = u->old; e->live = -e->live; m->count++; }
 }
 SPROUT_APART int64_t *sprout_map_get_any(sprout_map *m, const char *k){
   int64_t s, x = sprout_map_find(m, k, sprout_hash(k), &s); return x < 0 ? 0 : &m->e[x].v;
@@ -4042,22 +4236,38 @@ int64_t *sprout_map_slot(sprout_map *m, const char *k, const char *d){
   if (!m->ed) m->ed = d;
   uint64_t h = sprout_hash(k); int64_t s, x = sprout_map_find(m, k, h, &s);
   if (x >= 0) return &m->e[x].v;
+  if (TXD) sprout_tx_look();
   if (m->n == m->cap || (m->n + 1) * 2 > m->icap) { sprout_map_grow(m); sprout_map_find(m, k, h, &s); }
-  sprout_tx_log(0, &m->count, 0, 0); sprout_tx_log(0, &m->n, 0, 0); sprout_tx_log(0, &m->ix[s], 0, 0);
-  sprout_ent *e = &m->e[m->n]; e->k = 0; sprout_tx_log(0, &e->k, 0, 's');   /* the entry's key reference: dropped again on undo */
+  if (TXD && m->born < sprout_tx_inner) sprout_tx_note(14, m, m->n, s, 0);
+  sprout_ent *e = &m->e[m->n];
   e->k = sprout_in_arena((void *)k, 's') ? sprout_str_lift(k) : sprout_keep(k); e->h = h; e->v = 0; e->live = ++m->made;   /* maps live on the heap */
   m->ix[s] = (int64_t)((uint64_t)m->n++ << 32 | (uint32_t)h); m->count++;
   return &e->v;
 }
-/* Store a plain (uncounted) value into a slot, logged for rollback. */
-void sprout_map_put(int64_t *slot, int64_t v){ sprout_tx_log(0, slot, 0, 0); *slot = v; }
+/* Does a change to the value of entry i need a note? Not if the map was made in this context, nor if the last thing noted there is that this entry is new. */
+static inline _Bool sprout_map_due(sprout_map *m, int64_t i){
+  if (!TXD || m->born >= sprout_tx_inner) return 0;
+  sprout_tx_look(); if (m->born >= sprout_tx_inner) return 0;
+  return !(ulen > uopen[TXD].from && ulog[ulen - 1].kind == 14 && ulog[ulen - 1].p == m && ulog[ulen - 1].i == i);
+}
+static inline int64_t sprout_map_at(sprout_map *m, int64_t *slot){ return ((char *)slot - (char *)&m->e->v) / (int64_t)sizeof(sprout_ent); }
+/* About to store a number in a slot. */
+void sprout_map_note(sprout_map *m, int64_t *slot){ int64_t i = sprout_map_at(m, slot); if (sprout_map_due(m, i)) sprout_tx_note(13, m, i, *slot, 0); }
+/* Store something that's counted. */
+void sprout_map_store(sprout_map *m, int64_t *slot, void *v, char c, _Bool own){
+  if (sprout_in_arena(v, c)) { v = sprout_arena_keep(v, c, own); own = 1; }
+  if (!own) sprout_retain(v, c);
+  int64_t i = sprout_map_at(m, slot); _Bool due = sprout_map_due(m, i); void *old = (void *)(intptr_t)*slot;
+  if (due) sprout_tx_note(13, m, i, *slot, c);
+  *slot = (int64_t)(intptr_t)v; if (!due) sprout_release(old, c);
+}
 void sprout_map_remove(sprout_map *m, const char *k){
+  if (TXD) sprout_tx_look();
   int64_t s, x = sprout_map_find(m, k, sprout_hash(k), &s); if (x < 0) return;
-  sprout_ent *e = &m->e[x];
-  char c = m->ed && counted_desc(m->ed) ? *m->ed : 0;
-  sprout_tx_log(0, &e->live, 0, 0); sprout_tx_log(0, &m->count, 0, 0);
-  if (c) { if (sprout_tx_depth) sprout_tx_log(0, &e->v, 0, c); else sprout_release((void *)(intptr_t)e->v, c); e->v = 0; }
-  e->live = -e->live; m->count--;
+  sprout_ent *e = &m->e[x]; char c = utx_code(m->ed); int64_t v = e->v; _Bool due = TXD && m->born < sprout_tx_inner;
+  if (due) sprout_tx_note(15, m, x, c ? v : 0, c);
+  if (c) e->v = 0; e->live = -e->live; m->count--;
+  if (c && !due) sprout_release((void *)(intptr_t)v, c);
 }
 /* The next key of a loop over a map, null at the end. The entry before *at is the last one it gave, made *last-th;
    if that isn't so any more, the entries have moved (grown, or a failure put the old ones back). */
@@ -4223,10 +4433,7 @@ static void sort_texts(int64_t *a, int64_t n){
 }
 void sprout_arr_sort(VA *a, char k){
   int64_t n = a->len; if (n < 2) return;
-  if (sprout_tx_depth && !VA_FRESH(a)) {
-    if (k != 's') sprout_arr_whole(a);
-    else for (int64_t i = 0; i < n; i++) { sprout_tx_log(2, a, i, 's'); sprout_retain((void *)(intptr_t)a->data[i], 's'); }   /* the log takes over each slot's reference */
-  }
+  sprout_arr_whole(a);
   if (a->w == 1) { uint8_t *b = (uint8_t *)a->data; int64_t t = 0; for (int64_t i = 0; i < n; i++) t += b[i] != 0; memset(b, 0, (size_t)(n - t)); memset(b + n - t, 1, (size_t)t); return; }
   if (k == 's') sort_texts(a->data, n);
   else sort_nums(a->data, n, k == 'f' ? 'f' : 'i');
