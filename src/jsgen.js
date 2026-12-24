@@ -34,7 +34,9 @@ const $Uall = (a, tx, o) => {
 const $note = (f, a, k, o) => { if ($L.length + $H + $P > $N) $tidy(); if (typeof o === 'string' && o.length > 255) $P += o.length > 1023 ? 64 : 16; $L.push(f, a, k, o); };      // (what it's about happens only after this: $tidy may remember a list as it is now)
 // Remember a list or struct whole, as it is now: from here on it needs no notes in this context.
 const $copy = (a) => (a.$s !== undefined ? { ...a } : a.slice());
-const $save = (a) => { const o = $copy(a); $L.push($Uall, a, a.$tx, o); $H += $size(o); a.$tx = $TX; };
+const $save = (a) => {
+  const all = a.$of; if (all !== undefined) { if (!$logs(all)) return; if (8 * a.length < all.length) { for (let i = 0; i < a.length; i++) $lg(a, i); return; } a = all; }
+  const o = $copy(a); $L.push($Uall, a, a.$tx, o); $H += $size(o); a.$tx = $TX; };
 const $saves = (o) => { if ($logs(o)) $save(o); for (const k in o) { const x = o[k]; if (x !== null && typeof x === 'object' && x.$s !== undefined && x.$v === undefined) $saves(x); } };   // with the structs in it
 // Throw away the notes of this context that nobody needs: those about something that was made in it (the contexts inside
 // it, over by now, made notes about that), and those about a variable or a key of a map that has one already. For a list
@@ -73,7 +75,8 @@ const $ia = (a, i) => { if (i >= 0 && i < a.length) return a[i]; throw $FAIL; };
 // Maps the checker has typed, with a string key: a direct lookup, and the write is only logged when it can be undone.
 const $im = (m, k) => { const v = m.get(k); if (v === undefined && !m.has(k)) throw $FAIL; return v; };
 const $sm = (m, k, v) => { if ($D !== 0) $set(m, k, v); else m.set(k, v); };
-const $lg = (a, k) => { if (a.$tx > $TX) a.$tx = $TX; else $note($Uat, a, k, a[k]); };   // cold: writes are inlined, notes aren't
+// cold: writes are inlined, notes aren't. (A slice of bytes is a window on them, so it's them that the note is about: $of)
+const $lg = (a, k) => { const all = a.$of; if (all !== undefined) { k += a.byteOffset - all.byteOffset; a = all; } if (a.$tx >= $TX) a.$tx = $TX; else $note($Uat, a, k, a[k]); };
 const $lv = (c, o) => { if (c.$tx > $TX) c.$tx = $TX; else { $note($Uvar, c, c.$tx, o); c.$tx = $TX; } };   // a variable: one note in each context
 const $set = (a, i, v) => {
   if (a instanceof Map) {
@@ -212,7 +215,8 @@ const $b = {
   text: (b) => new TextDecoder().decode(b),
   slice: (x, a, b) => {
     if (!(Number.isInteger(a) && Number.isInteger(b) && 0 <= a && a <= b && b <= x.length)) throw $FAIL;
-    return x instanceof Uint8Array ? x.subarray(a, b) : x.slice(a, b); },   // bytes: a view, no copy
+    if (!(x instanceof Uint8Array)) return x.slice(a, b);
+    const part = x.subarray(a, b); part.$of = x.$of || x; return part; },   // bytes: a view, no copy
   read_file: (p) => { const d = $fs.read(p); if (!d) throw $FAIL; return d; },
   py_exec: (c) => { if (!$py().exec(c)) throw $FAIL; },
   py_eval: (e, j) => { const r = $py().eval(e, j); if (r == null) throw $FAIL; return r; },

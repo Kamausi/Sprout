@@ -71,3 +71,11 @@ fn long(xs: [int], m: map[int], n: int) -> int {
 }
 let few: map[int] = dict()
 print(long(xs, few, 1000000), xs[7] or 0, len(few), visits)
+
+# A slice of bytes is a window on them: what's written through it is put back too, however often
+fn windows(data: bytes, rounds: int) -> int {
+  try { let part = slice(data, 5, 45); for r in 0..rounds { part[r % 40] = r % 200; data[r % 60] = r % 100; part[3] = r % 7 }; fail } else { return len(data) }
+  0
+}
+let raw = bytes_of("some bytes, sixty of them, changed directly and through a sl")
+print(windows(raw, 10), windows(raw, 50000), text(raw))
