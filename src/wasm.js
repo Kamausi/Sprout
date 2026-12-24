@@ -3219,7 +3219,7 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
     return q;
   },
   commit(d0) { while ($D > d0) $ok(); },   // the call's own transaction, and any a return left open
-  rollback(d0, m0) { while ($L.length > m0) $L.pop()(); while ($R.length) $R.pop()(); while ($D > d0) { $TX = $S.pop(); $D--; } if ($D === 0) $L.length = 0; $why = null; this.bad = 0; },
+  rollback(d0, m0) { $back(m0); while ($D > d0) $ok(); $why = null; this.bad = 0; },
   view() { const b = this.mem.buffer; if (b !== this.buf) { this.buf = b; this.F = new Float64Array(b); this.I = new Int32Array(b); this.U = new Uint8Array(b); } },
   room(end) { const have = this.mem.buffer.byteLength; if (end > have) this.mem.grow(Math.ceil((end - have) / 65536)); this.view(); },
   L: { float: { n: 1 }, int: { n: 1, int: true }, bool: { n: 1 / 8, bool: true } },
@@ -3234,13 +3234,9 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
     else { for (let i = 0; i < n; i++) { const v = a[i]; if (typeof v !== 'number') return -1; F[o + i] = v; } if (L.int && !this.x.chk(data, n)) return -1; }
     return (end + 15) & ~15;
   },
-  refill(o, v) { for (const k in v) if (k[0] !== '$') { const x = v[k]; if (x !== null && typeof x === 'object' && x.$s !== undefined && x.$v === undefined) this.refill(o[k], x); else o[k] = x; } },
   copyBack(a, p, L) {
     const I = this.I, F = this.F, n = I[p / 4], o = I[p / 4 + 2] / 8;
-    if ($logs(a)) {   // structs are put back in place: an older undo step may hold on to the same one
-      const old = a.slice(), was = L.set ? a.map($cp) : null;
-      $L.push(() => { a.length = old.length; for (let i = 0; i < old.length; i++) { a[i] = old[i]; if (was) this.refill(old[i], was[i]); } });
-    }
+    if ($D) { if ($logs(a)) $save(a); if (L.set) for (const x of a) $saves(x); }   // structs are written in place
     const keep = Math.min(n, a.length);
     if (L.set) { for (let i = 0; i < keep; i++) L.set(a[i], F, o + i * L.n); for (let i = keep; i < n; i++) a[i] = L.get(F, o + i * L.n); }
     else if (L.get) for (let i = 0; i < n; i++) a[i] = L.get(F, o + i * L.n);

@@ -2,7 +2,7 @@
 
 Written 24 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 402 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 406 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -85,6 +85,7 @@ What that took. Every rule below was broken on purpose, one at a time, to see th
 
 Bugs found on the way, all fixed. All had been in `main`:
 
+- In JavaScript and in the browser, a `try` that went on for long remembered every single write, and ran out of memory after some millions of them.
 - **A program could read or write past the end of a list, or get wrong numbers**, natively and on the web, if it looked at a list's length or
   used its places after a struct was written out with a `push` or `pop` in it (`P { a: pop(xs), b: xs[1] }`). The checker kept the values of a
   struct literal twice, so what the compiler knew about the list's length was off by that one (`examples/in_the_middle.sp`).

@@ -3,19 +3,63 @@
 // Sprout -> JavaScript backend. Stands on V8/SpiderMonkey JITs the way the native backend
 // stands on LLVM: typed numeric code becomes plain JS arithmetic the JIT can specialise.
 //
-// Failure + rollback: every write that could be inside a live transaction is logged as an
-// undo closure. When a failure context fails, the log is unwound back to its mark.
+// Failure + rollback: before something changes inside a live transaction (a 'failure context'), a note is made of
+// what was there. When the context fails, the notes are gone through backwards, back to where it began. Notes that
+// have become unnecessary are thrown away from time to time ($tidy), so a `try` can go on for as long as it likes.
+// A function's own variables need no notes: the code of the `try` keeps what was in them.
 (function (V) {
   const RUNTIME = `
 const $FAIL = { sprout: 'fail' }, $CANCEL = { sprout: 'cancel' };
-let $D = 0, $TX = 0, $T = 0; const $L = [], $S = [];
-// Objects born inside the current transaction need no undo log: if it fails they're unreachable.
-const $new = (x) => { if ($D) x.$tx = $TX; return x; };
-const $logs = (o) => $D && o.$tx !== $TX;
-const $enter = () => { $D++; $S.push($TX); $TX = ++$T; return $L.length; };
-const $ok = () => { $TX = $S.pop(); if (--$D === 0) $L.length = 0; };
+// $L: the notes, four places each: a function that undoes it, and what it gets: what changed, where, and what was there.
+// $H: how much there is in the lists that were remembered whole. $P: about how much there may be in long lists and texts that
+// only the notes still have: what was made since they were last looked through. $D: how many contexts are open. $TX: the number of the
+// innermost, higher than any before it; $M, $H0 and $P0: how long $L was and how much $H and $P when it began.
+let $D = 0, $TX = 0, $T = 0, $M = 0, $H = 0, $H0 = 0, $P = 0, $P0 = 0, $N = 4096; const $L = [], $S = [];
+// What was made inside the current context, or remembered whole there, has its number, or that of one inside it that
+// ended well. It needs no notes: if the context fails, nobody can reach it, or it's put back whole.
+const $new = (x) => { if ($D) { x.$tx = $TX; if (x.length > 255) $P += x.length >> 4; } return x; };
+const $logs = (o) => $D !== 0 && !(o.$tx >= $TX);
+const $enter = () => { $D++; $S.push($TX, $M, $H0, $P0); $TX = ++$T; $H0 = $H; $P0 = $P; return $M = $L.length; };
+const $ok = () => { $P0 = $S.pop(); $H0 = $S.pop(); $M = $S.pop(); $TX = $S.pop(); if (--$D === 0) { $L.length = $H = $P = 0; $N = 4096; } else if ($L.length + $H + $P > $N) $tidy(); };
 const $R = [];   // what's left to do once everything is undone
-const $undo = (m) => { while ($L.length > m) $L.pop()(); while ($R.length) $R.pop()(); $TX = $S.pop(); if (--$D === 0) $L.length = 0; $why = null; };
+const $back = (m) => { while ($L.length > m) { const o = $L.pop(), k = $L.pop(), a = $L.pop(); $L.pop()(a, k, o); } while ($R.length) $R.pop()(); };
+const $undo = (m) => { $back(m); $ok(); $why = null; };
+const $Uat = (a, k, o) => { a[k] = o; }, $Upush = (a) => { a.pop(); }, $Upop = (a, k, o) => { a.push(o); }, $Uvar = (c, tx, o) => { c.set(o); c.$tx = tx; };
+const $Uset = (m, k, o) => { m.set(k, o); }, $Uadd = (m, k) => { $mdel(m, k); };
+const $size = (o) => (o.$s !== undefined ? 8 : o.length);
+const $Uall = (a, tx, o) => {
+  if (o.$s !== undefined) Object.assign(a, o);
+  else { const n = o.length; if (a.length > n) a.length = n; for (let i = 0; i < n; i++) if (i < a.length) a[i] = o[i]; else a.push(o[i]); }
+  a.$tx = tx; $H -= $size(o); };
+const $note = (f, a, k, o) => { if ($L.length + $H + $P > $N) $tidy(); if (typeof o === 'string' && o.length > 255) $P += o.length > 1023 ? 64 : 16; $L.push(f, a, k, o); };      // (what it's about happens only after this: $tidy may remember a list as it is now)
+// Remember a list or struct whole, as it is now: from here on it needs no notes in this context.
+const $copy = (a) => (a.$s !== undefined ? { ...a } : a.slice());
+const $save = (a) => { const o = $copy(a); $L.push($Uall, a, a.$tx, o); $H += $size(o); a.$tx = $TX; };
+const $saves = (o) => { if ($logs(o)) $save(o); for (const k in o) { const x = o[k]; if (x !== null && typeof x === 'object' && x.$s !== undefined && x.$v === undefined) $saves(x); } };   // with the structs in it
+// Throw away the notes of this context that nobody needs: those about something that was made in it (the contexts inside
+// it, over by now, made notes about that), and those about a variable or a key of a map that has one already. For a list
+// or struct with many notes, one takes the place of all: the whole of it as it was when the context began.
+const $tidy = () => {
+  if (2 * ($M + $H0 + $P0) > $L.length + $H + $P) return;   // most of it is from around this context, and gets its turn when this one ends
+  const seen = new Map(), whole = []; let a, s, w = $M;
+  const about = (x) => { if (x !== a) { a = x; s = seen.get(x); if (!s) seen.set(x, s = { own: x.$tx >= $TX, tx: x.$tx, one: x instanceof Map, n: 0, all: false, was: null, keys: null }); } };
+  for (let r = $L.length - 4; r >= $M; r -= 4) { about($L[r + 1]); if ($L[r] === $Uall || $L[r] === $Uvar) { s.tx = $L[r + 2]; s.own = s.tx >= $TX; } if ($L[r] === $Uall) s.all = true; else s.n++; if ($L[r] === $Uvar) s.one = true; }
+  for (const [x, s] of seen) if (!s.own && !s.one && (s.all || (s.n > 3 && (x.$s !== undefined || 4 * s.n >= x.length)))) whole.push(x, s), s.all = true; else s.all = false;
+  if (whole.length) for (let r = $L.length - 4; r >= $M; r -= 4) {
+    about($L[r + 1]); if (!s.all) continue;
+    if ($L[r] === $Uall) s.was = $L[r + 3]; else $L[r](s.was || (s.was = $copy(a)), $L[r + 2], $L[r + 3]); }
+  $P = $P0;
+  for (let r = $M; r < $L.length; r += 4) {
+    const f = $L[r]; about($L[r + 1]); if (s.own || s.all) continue;
+    if (f === $Uvar) s.all = true;
+    else if (s.one) {               // (a map:) once a key was new, or was removed, nothing that happened to it later matters. Was it new, and is it gone: nothing at all
+      const keys = s.keys || (s.keys = new Map()), k = $L[r + 2], had = keys.get(k), what = f === $Uset ? 1 : 2; if (had >= what) continue; keys.set(k, what);
+      if (f === $Uadd && !a.has(k)) continue; }
+    if (w < r) for (let i = 0; i < 4; i++) $L[w + i] = $L[r + i];
+    w += 4; }
+  $L.length = w; $H = $H0;
+  for (let i = 0; i < whole.length; i += 2) { const x = whole[i], s = whole[i + 1]; $L.push($Uall, x, s.tx, s.was); $H += $size(s.was); x.$tx = $TX; }
+  $N = Math.max(4096, 2 * ($L.length + $H + $P)); };
 // Checked boundaries: an untyped value going into a typed function's parameter is checked first.
 let $why = null;
 const $ck = (v, ok, fn, i, p, want, line) => ok(v) ? v : $bad(fn, i, p, want, v, line);
@@ -29,13 +73,15 @@ const $ia = (a, i) => { if (i >= 0 && i < a.length) return a[i]; throw $FAIL; };
 // Maps the checker has typed, with a string key: a direct lookup, and the write is only logged when it can be undone.
 const $im = (m, k) => { const v = m.get(k); if (v === undefined && !m.has(k)) throw $FAIL; return v; };
 const $sm = (m, k, v) => { if ($D !== 0) $set(m, k, v); else m.set(k, v); };
-const $lg = (a, i) => { const o = a[i]; $L.push(() => { a[i] = o; }); };   // cold: writes are inlined, logging isn't
+const $lg = (a, k) => { if (a.$tx > $TX) a.$tx = $TX; else $note($Uat, a, k, a[k]); };   // cold: writes are inlined, notes aren't
+const $lv = (c, o) => { if (c.$tx > $TX) c.$tx = $TX; else { $note($Uvar, c, c.$tx, o); c.$tx = $TX; } };   // a variable: one note in each context
 const $set = (a, i, v) => {
   if (a instanceof Map) {
-    if ($logs(a)) { const had = a.has(i), o = a.get(i); $L.push(() => { if (had) a.set(i, o); else $mdel(a, i); }); }
+    if ($logs(a)) { if (a.has(i)) $note($Uset, a, i, a.get(i)); else $note($Uadd, a, i, 0); }
     a.set(i, v); return; }
   if (!(Number.isInteger(i) && i >= 0 && i < a.length)) throw $FAIL;
-  if ($logs(a)) { const o = a[i]; $L.push(() => { a[i] = o; }); } a[i] = v; };
+  if ($logs(a)) $lg(a, i);
+  a[i] = v; };
 // A removal that's undone puts the key back where it was, and a JavaScript Map only adds at the end. So a map
 // that had a removal to undo gets numbers for its keys, in order (m.$o: how far 'it' has got): $order sorts by
 // them. Loops over the map (m.$w) hold their place: 'cur' is the last key they gave, 'at' its number.
@@ -52,10 +98,11 @@ const $order = (m) => {
   for (const [k] of late) m.delete(k);
   for (const [k, v] of late) m.set(k, v);
   for (const [w, left] of walks) { w.it = m.keys(); for (let i = m.size - left; i > 0; i--) w.it.next(); } };
+const $Umdel = (m, k, [v, n]) => { m.set(k, v); m.$o.n.set(k, n); if (n < m.$o.low) { if (m.$o.low === Infinity) $R.push(() => $order(m)); m.$o.low = n; } };
 const $remove = (m, k) => {
   if (!m.has(k)) return;
   if (m.$w) for (const w of m.$w) if (w.cur === k && w.at === undefined) w.at = $num(m, k);
-  if ($logs(m)) { const v = m.get(k), n = $num(m, k); $L.push(() => { m.set(k, v); m.$o.n.set(k, n); if (n < m.$o.low) { if (m.$o.low === Infinity) $R.push(() => $order(m)); m.$o.low = n; } }); }
+  if ($logs(m)) $note($Umdel, m, k, [m.get(k), $num(m, k)]);
   $mdel(m, k); };
 const $walk = (m) => {
   const w = { it: m.keys(), cur: undefined, at: 0 }, off = () => { const i = m.$w.indexOf(w); if (i >= 0) m.$w.splice(i, 1); };
@@ -68,7 +115,7 @@ const $cp = (v) => {
 const $cps = (xs) => { if (Array.isArray(xs)) for (let i = 0; i < xs.length; i++) xs[i] = $cp(xs[i]); return xs; };      // a new list of structs others have too
 // Assigning a whole struct through an inout parameter or 'for &x' overwrites it in place.
 const $setall = (o, v) => { for (const k in v) if (k[0] !== '$') $setf(o, k, v[k]); };
-const $setf = (o, k, v) => { if ($logs(o)) { const p = o[k]; $L.push(() => { o[k] = p; }); } o[k] = v; };
+const $setf = (o, k, v) => { if ($logs(o)) $lg(o, k); o[k] = v; };
 // Untyped division: two whole numbers divide like ints (as typed code would); otherwise float.
 const $ddiv = (a, b) => Number.isInteger(a) && Number.isInteger(b) ? $div(a, b) : a / b;
 // int is 64-bit on every backend. Here an int is a plain number while JavaScript holds it exactly
@@ -151,11 +198,11 @@ const $b = {
   // smallest first, stable; NaN goes last. Whole numbers take the engine's numeric sort.
   sort: (a) => {
     if (!Array.isArray(a)) throw $FAIL;
-    if ($logs(a)) { const o = a.slice(); $L.push(() => { for (let i = 0; i < o.length; i++) a[i] = o[i]; a.length = o.length; }); }
+    if ($logs(a)) $save(a);
     if (a.every((v) => Number.isInteger(v) && !Object.is(v, -0))) { const f = Float64Array.from(a).sort(); for (let i = 0; i < f.length; i++) a[i] = f[i]; return; }
     a.sort((x, y) => (x < y ? -1 : x > y ? 1 : x === y ? 0 : x !== x ? (y !== y ? 0 : 1) : -1));
   },
-  push: (a, v) => { if ($logs(a)) $L.push(() => { a.pop(); }); a.push(v); },
+  push: (a, v) => { if ($D !== 0) { if (!(a.$tx >= $TX)) $note($Upush, a, 0, 0); else if ((a.length & 255) === 255) $P += 16; } a.push(v); },
   now: () => (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000,
   random: () => Math.random(),
   sqrt: Math.sqrt, abs: Math.abs, floor: Math.floor, round: Math.round,
@@ -206,7 +253,7 @@ const $b = {
     if (v === null || typeof v !== 'object') return $new(new Array(n).fill(v));   // plain values need no copy
     return $new(Array.from({ length: n }, () => $cp(v)));
   },
-  pop: (a) => { if (!a.length) throw $FAIL; const v = a.pop(); if ($logs(a)) $L.push(() => { a.push(v); }); return v; },
+  pop: (a) => { if (!a.length) throw $FAIL; if ($logs(a)) $note($Upop, a, 0, a[a.length - 1]); return a.pop(); },
   read_f32: (b, i) => { if (!(Number.isInteger(i) && i >= 0 && i + 4 <= b.length)) throw $FAIL; return new DataView(b.buffer, b.byteOffset).getFloat32(i, true); },
   read_f64: (b, i) => { if (!(Number.isInteger(i) && i >= 0 && i + 8 <= b.length)) throw $FAIL; return new DataView(b.buffer, b.byteOffset).getFloat64(i, true); },
   f32_bytes: (x) => { const b = new Uint8Array(4); new DataView(b.buffer).setFloat32(0, x, true); return b; },
@@ -273,6 +320,21 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     // the same, for values that are looked at when all of them are known: a struct that a later one changes is copied first
     const values = (nodes, f) => { const later = V.changedLater(nodes, prog.structs); return each(nodes, (n, i) => (later[i] ? `$cp(${f(n, i)})` : f(n, i))); };
 
+    // Variables that a function changes though they aren't its own: a note is made each time (see $lv), through a cell that
+    // stands beside the variable. `declares`: whose each variable is.
+    const cells = new Set(), declares = new Map(), SKIP = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee', 'stuck']);
+    const eachNode = (n, f) => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { n.forEach((x) => eachNode(x, f)); return; } if (n.kind && f(n) === false) return; for (const k in n) if (!SKIP.has(k)) eachNode(n[k], f); };
+    const isFn = (n) => n.kind === 'Fn' || n.kind === 'Lambda';
+    const owns = (top, me) => eachNode(top, (n) => { if (n.kind === 'Let') declares.set(n.rec, me); else if (n.kind === 'Import') owns(n.module.body, null); else if (isFn(n)) { owns(n.body, n); return false; } });
+    const lends = (top, me) => eachNode(top, (n) => { if (n.kind === 'Assign' && n.target.kind === 'Ident' && declares.has(n.target.rec) && declares.get(n.target.rec) !== me) cells.add(n.target.rec); else if (n.kind === 'Import') lends(n.module.body, null); else if (isFn(n)) { lends(n.body, n); return false; } });
+    owns(prog.body, null); lends(prog.body, null);
+    // the variables from before `nodes` that they change, and that need no notes
+    const changes = (nodes) => {
+      const out = new Set(), own = new Set();
+      eachNode(nodes, (n) => { if (isFn(n)) return false; if (n.kind === 'Let') own.add(n.rec); if (n.kind === 'Assign' && n.target.kind === 'Ident' && n.target.rec && declares.has(n.target.rec) && !cells.has(n.target.rec)) out.add(n.target.rec); });
+      return [...out].filter((r) => !own.has(r));
+    };
+
     // The transaction pattern used by if/try/or:  run `body`; on failure roll back, run `onFail`.
     // Code that can't write anything has nothing to roll back: a failure in it just jumps to
     // the handler, with no transaction (the same rule as the native backend's light regions).
@@ -302,10 +364,10 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         if (onFail) { emit(`if (${f}) {`); ind++; onFail(); ind--; emit('}'); }
         return f;
       }
-      const f = fresh('f'), m = fresh('m');
-      emit(`let ${f} = false; const ${m} = $enter();`);
+      const f = fresh('f'), m = fresh('m'), was = changes(nodes).map((rec) => [rec.js, fresh('w')]);
+      emit(`let ${f} = false; const ${[`${m} = $enter()`, ...was.map(([x, w]) => `${w} = ${x}`)].join(', ')};`);
       emit('try {'); ind++; body(); ind--;
-      emit(`} catch ($e) { ${f} = true; $undo(${m}); if ($e !== $FAIL) throw $e; } finally { if (!${f}) $ok(); }`);
+      emit(`} catch ($e) { ${f} = true; $undo(${m}); ${was.map(([x, w]) => `${x} = ${w}; `).join('')}if ($e !== $FAIL) throw $e; } finally { if (!${f}) $ok(); }`);
       if (onFail) { emit(`if (${f}) {`); ind++; onFail(); ind--; emit('}'); }
       return f;
     }
@@ -391,7 +453,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           emit(`// ---- end ${s.name} ----`);
           return;
         }
-        case 'Let': { const v = cpVal(s.value); emit(`let ${declare(s.rec)} = ${v};`); return; }
+        case 'Let': { const v = cpVal(s.value), x = declare(s.rec); emit(`let ${x} = ${v};`); if (cells.has(s.rec)) { s.rec.cell = fresh('c'); emit(`const ${s.rec.cell} = { $tx: $TX, set: (o) => { ${x} = o; } };`); } return; }
         case 'Assign': return assign(s);
         case 'Return': emit(s.value ? `return ${cpRet(s.value)};` : 'return;'); return;
         case 'Fail': emit('throw $FAIL;'); return;
@@ -487,7 +549,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
       if (t.kind === 'Ident' && s.op === '=' && (t.rec.inout || t.rec.byRef)) { emit(`$setall(${t.rec.js}, ${cpVal(s.value)});`); return; }
       if (t.kind === 'Ident') {
         const n = t.rec.js;
-        if (s.log) emit(`if ($D) { const $o = ${n}; $L.push(() => { ${n} = $o; }); }`);
+        if (cells.has(t.rec)) emit(`if ($D && ${t.rec.cell}.$tx !== $TX) $lv(${t.rec.cell}, ${n});`);
         emit(`${n} = ${rhs(n)};`);
       } else if (t.kind === 'Index') {
         const a = fresh('a'), i = fresh('i');
