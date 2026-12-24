@@ -33,8 +33,298 @@
     tfind: [[I32, I32], [I64]], tcode: [[I32], [I64]], tchar: [[I64], [I32]], tnext: [[I32, I32, I32], [I32]], thash: [[I32], [I32]], thashon: [[I32, I32, I32], [I32]], ttrim: [[I32], [I32]], tspace: [[I32], [I32]],
     note: [[I32], []], mnew: [[], [I32]], mfind: [[I32, I32], [I32]], madd: [[I32, I32], [I32]], mroom: [[I32], []], mdel: [[I32, I32], []], mlist: [[I32, I32], [I32]],
   };
+  // The longer functions, in the small language of low.js. Letters are looked at four at a time, as one number of 64 bits: what
+  // `(x - 0x1000100010001) & ~x & 0x8000800080008000` leaves says which of the four is 0, right up to the first one that is.
+  const NONE = -(2n ** 63n), ASK = NONE + 1n;      // what ttoint gives for a text that isn't a whole number, and for one that JavaScript has to look at
+  const LONGER = String.raw`
+// Where the letters of \`by\` (8 before the first of them; there are \`few\`) come next, from \`at\` on: or the end
+fn tseek(at, end, by, few) -> i32 {
+  let one = wide(u16[by, 8]) * 0x1000100010001
+  while at < end {
+    let x = i64[at] ^ one, z = (x - 0x1000100010001) & ~x & 0x8000800080008000
+    if z == 0 { at += 8; continue }
+    at += low(ctz(z) >> 3) & 6
+    if at + 2 * few > end { return end }
+    if few == 1 || tat(at, by, 2 * few) { return at }
+    at += 2
+  }
+  return end
+}
+// How often they come
+fn tcount(at, end, by, few) -> i32 {
+  let n = 0
+  if few != 1 { while 1 { at = tseek(at, end, by, few); if at == end { return n }; n += 1; at += 2 * few } }
+  let one = wide(u16[by, 8]) * 0x1000100010001
+  while at < end {
+    let x = i64[at] ^ one, z = ~((x & 0x7fff7fff7fff7fff) + 0x7fff7fff7fff7fff | x) & 0x8000800080008000      // (this one is right for all four)
+    if end - at < 8 { z = z & (1 << wide(8 * (end - at))) - 1 }
+    n += low(ones(z)); at += 8
+  }
+  return n
+}
+// Copies n bytes, and up to 7 more. Where they end
+fn tcopy(to, from, n) -> i32 {
+  let end = to + n
+  if n > 256 { copy(to, from, n); return end }
+  while to < end { i64[to] = i64[from]; to += 8; from += 8 }
+  return end
+}
+// Writes the letters of a text, and up to 32 bytes more. Where they end
+fn tadd(to, t) -> i32 {
+  let n = 2 * u32[t]
+  if u32[t, 4] <s 0 { tfill(t, to); return to + n }
+  i64[to] = i64[t, 8]; i64[to, 8] = i64[t, 16]; i64[to, 16] = i64[t, 24]; i64[to, 24] = i64[t, 32]
+  if n > 32 { return tcopy(to + 32, t + 40, n - 32) }
+  return to + n
+}
+fn tsplit(t, sep) -> i32 {
+  let few = u32[sep], n = u32[t], at = tflat(t) + 8, end = at + 2 * n
+  if n > 0x4000000 { bail(); trap }
+  if few == 0 {               // every letter on its own
+    let list = newarr(n, 8), to = u32[list, 8], p = alloc(16 * n)
+    while at < end { f64[to] = float(p); i64[p] = 1; i64[p, 8] = wide(u16[at]); to += 8; p += 16; at += 2 }
+    return list
+  }
+  let by = tflat(sep), parts = tcount(at, end, by, few) + 1, list = newarr(parts, 8), to = u32[list, 8]
+  let p = alloc(16 * parts + 2 * n + 40)               // enough, wherever it's cut
+  while 1 {
+    let stop = tseek(at, end, by, few), m = stop - at >> 1
+    f64[to] = float(p); to += 8
+    if m >= JOIN { u32[p] = m; u32[p, 4] = -3; u32[p, 8] = at - 8; u32[p, 12] = 0; p += 16 } else {
+      i64[p] = wide(m); i64[p, 8] = i64[at]; i64[p, 16] = i64[at, 8]; i64[p, 24] = i64[at, 16]; i64[p, 32] = i64[at, 24]
+      if m > SHORT { tcopy(p + 40, at + 32, 2 * m - 32) }
+      p += 2 * m + 15 & -8
+    }
+    if stop == end { break }
+    at = stop + 2 * few
+  }
+  HEAP = p
+  return list
+}
+fn tjoin(list, sep) -> i32 {
+  let n = u32[list], p = u32[list, 8], end = p + 8 * n, few = u32[sep], by = tflat(sep)
+  if n == 0 { return tnew(0) }
+  let all = wide(few) * wide(n - 1), q = p
+  while q < end { all += wide(u32[addr(f64[q])]); q += 8 }
+  if all > LONGEST { bail(); trap }
+  let t = alloc(2 * low(all) + 48), to = t + 8
+  while 1 {
+    to = tadd(to, addr(f64[p])); p += 8
+    if p == end { break }
+    if few == 1 { u16[to] = u16[by, 8]; to += 2 } else { to = tadd(to, sep) }
+  }
+  return tend(t, to)
+}
+// Every \`a\` in it becomes a \`b\`. (0 if a is empty: that's for JavaScript.)
+fn treplace(t, a, b) -> i32 {
+  let few = u32[a], n = u32[t], m = u32[b]
+  if few == 0 { return 0 }
+  let at = tflat(t) + 8, end = at + 2 * n, by = tflat(a), put = tflat(b) + 8, times = tcount(at, end, by, few)
+  if times == 0 { return t }
+  let all = wide(n) + wide(times) * wide(m) - wide(times) * wide(few)
+  if all > LONGEST { bail(); trap }
+  let r = alloc(2 * low(all) + 24), to = r + 8
+  while 1 {
+    let stop = tseek(at, end, by, few)
+    to = tcopy(to, at, stop - at)
+    if stop == end { break }
+    to = tcopy(to, put, 2 * m); at = stop + 2 * few
+  }
+  return tend(r, to)
+}
+fn trepeat(t, n: i64) -> i32 {
+  let had = 2 * u32[t]
+  if n <=s 0 || had == 0 { return tnew(0) }
+  if n == 1 { return t }
+  if n > LONGEST || n * wide(had >> 1) > LONGEST { bail(); trap }
+  let from = tflat(t) + 8, all = low(n) * had, r = alloc(all + 24), to = r + 8, end = to + all
+  if had == 2 { let x = wide(u16[from]) * 0x1000100010001; while to < end { i64[to] = x; to += 8 } } else {
+    to = tcopy(to, from, had)
+    while to < end { let k = end - to < had ? end - to : had; copy(to, r + 8, k); to += k; had += k }      // twice as much each time
+  }
+  return tend(r, end)
+}
+// Capitals become small (a: 65), or small letters capitals (97). 0 if there's a letter in it that isn't in ASCII: JavaScript knows about those
+fn tcase(t, a) -> i32 {
+  let n = u32[t], at = tflat(t) + 8, end = at + 2 * n, r = alloc(2 * n + 16), to = r + 8, first = wide(128 - a) * 0x1000100010001, past = wide(102 - a) * 0x1000100010001
+  while at < end {
+    let x = i64[at]
+    if end - at < 8 { x = x & (1 << wide(8 * (end - at))) - 1 }
+    if (x & 0xff80ff80ff80ff80) != 0 { HEAP = r; return 0 }
+    i64[to] = x ^ (x + first & ~(x + past) & 0x80008000800080) >> 2
+    at += 8; to += 8
+  }
+  return tend(r, r + 8 + 2 * n)
+}
+// A whole number that's written out
+fn ttoint(t) -> i64 {
+  let n = u32[t]
+  if n == 0 { return NONE }
+  let at = tflat(t) + 8, end = at + 2 * n, c = u16[at], minus = c == 45, v: i64 = 0
+  if minus | c == 43 { at += 2; if at == end { return NONE } }
+  let far = at + 30
+  while at < end {
+    c = u16[at]
+    if c - 48 > 9 { return c <= 32 | c > 126 | c == 95 | c == 120 | c == 98 | c == 111 ? ASK : NONE }      // white space at an end, 1_000, and 0x, 0b, 0o
+    if at == far { return ASK }                                                                          // more than 15 digits
+    v = v * 10 + wide(c - 48); at += 2
+  }
+  return minus ? 0 - v : v
+}
+// A number with up to 15 digits and maybe a dot in it: both it and the power of ten to divide it by are exact, so that's rounded once. NaN: JavaScript has to look
+fn ttofloat(t) -> f64 {
+  let n = u32[t], at = tflat(t) + 8, end = at + 2 * n, dot = 0, digits = 0, minus = 0, v: i64 = 0, by: f64 = 1
+  if n != 0 { let c = u16[at]; minus = c == 45; if minus | c == 43 { at += 2 } }
+  while at < end {
+    let c = u16[at]; at += 2
+    if c == 46 && dot == 0 { dot = at; continue }
+    digits += 1
+    if c - 48 > 9 || digits > 15 { return unbits(0x7ff8000000000000) }
+    v = v * 10 + wide(c - 48); if dot { by = by * 10 }
+  }
+  if digits == 0 { return unbits(0x7ff8000000000000) }
+  return floats(v) / (minus ? 0 - by : by)
+}
+
+// ---- sorting texts ----
+// By eight letters at a time, as one number: or by four, if there's one among them that needs both of its bytes. An entry has 16 bytes: that number,
+// the text, and where its letters are. Entries with the same number go on with the letters after that.
+fn tkeys(a, end, at) -> i32 {      // writes those numbers, for the letters from \`at\` on. How many letters each stands for: 0 if none of the texts goes on this far
+  let p = a, more = 0, any: i64 = 0
+  while p < end {
+    let n = u32[u32[p, 8]], x: i64 = 0, y: i64 = 0
+    if n > at {
+      let q = u32[p, 12] + 2 * at
+      n -= at; more = 1; x = i64[q]
+      if n > 4 { y = i64[q, 8]; if n < 8 { y = y & (1 << wide(16 * n - 64)) - 1 } } else { if n < 4 { x = x & (1 << wide(16 * n)) - 1 } }
+      any = any | x | y
+      x = (x << 8 | x >> 16) & 0xffff0000ffff; y = (y << 8 | y >> 16) & 0xffff0000ffff
+      x = (x << 16 | x >> 32) << 32 | (y << 16 | y >> 32) & 0xffffffff
+    }
+    i64[p] = x; p += 16
+  }
+  if more == 0 { return 0 }
+  if (any & 0xff00ff00ff00ff00) == 0 { return 8 }
+  p = a
+  while p < end {
+    let n = u32[u32[p, 8]], x: i64 = 0
+    if n > at { n -= at; x = i64[u32[p, 12] + 2 * at]; if n < 4 { x = x & (1 << wide(16 * n)) - 1 }; x = rotl((x & 0xffff0000ffff) << 16 | x >> 16 & 0xffff0000ffff, 32) }
+    i64[p] = x; p += 16
+  }
+  return 4
+}
+// Does the text of entry p come after that of q? Up to letter \`at\` they're the same
+fn tafter(p, q, at) -> i32 {
+  let n = u32[u32[p, 8]], m = u32[u32[q, 8]], least = n < m ? n : m
+  p = u32[p, 12]; q = u32[q, 12]
+  while at < least {
+    let x = i64[p + 2 * at], y = i64[q + 2 * at], d = x ^ y, few = least - at
+    if few < 4 { d = d & (1 << wide(16 * few)) - 1 }
+    if d != 0 { let k = ctz(d) & 48; return low(x >> k & 65535) > low(y >> k & 65535) }
+    at += 4
+  }
+  return n > m
+}
+// Sorts these entries by their numbers alone. far: how far on there's room for as many. counts: room for 64 KB
+fn tdeal(a, end, far, counts) {
+  let p = a + 16
+  if end - a <= 384 {
+    while p < end {
+      let k = i64[p], x = i64[p, 8], q = p
+      while q > a && i64[q - 16] > k { i64[q] = i64[q - 16]; i64[q, 8] = i64[q - 8]; q -= 16 }
+      i64[q] = k; i64[q, 8] = x; p += 16
+    }
+    return
+  }
+  // of each byte only as many bits as differ anywhere, next to each other
+  let first = i64[a], vary: i64 = 0
+  while p < end { vary = vary | i64[p] ^ first; p += 16 }
+  if vary == 0 { return }
+  vary = vary | vary >> 32; vary = vary | vary >> 16; vary = vary | vary >> 8
+  let w = 32 - clz(low(vary) & 255)
+  if w < 8 {
+    let s = wide(8 - w), bits = ((1 << wide(w)) - 1) * 0x101010101010101
+    p = a
+    while p < end {
+      let x = i64[p] & bits
+      x = x & 0xff00ff00ff00ff | (x & 0xff00ff00ff00ff00) >> s
+      x = x & 0xffff0000ffff | (x & 0xffff0000ffff0000) >> 2 * s
+      i64[p] = x & 0xffffffff | (x & 0xffffffff00000000) >> 4 * s; p += 16
+    }
+  }
+  // then by so many bits at a time, from the lowest up
+  let n = end - a >> 4, d = n < 4096 ? 8 : 11, times = (8 * w + d - 1) / d, size = 4 << d, mask = (1 << d) - 1, k = times, c = counts
+  fill(counts, 0, times * size); p = a
+  while p < end {
+    let x = i64[p]
+    c = counts; k = times
+    while k { let q = c + 4 * (low(x) & mask); u32[q] += 1; x >>= wide(d); c += size; k -= 1 }
+    p += 16
+  }
+  let from = a, to = a + far, shift: i64 = 0
+  c = counts; k = times
+  while k {
+    if u32[c + 4 * (low(i64[from] >> shift) & mask)] != n {      // (all the same here: nothing to do)
+      let q = c, sum = to
+      while q < c + size { let had = u32[q]; u32[q] = sum; sum += 16 * had; q += 4 }
+      p = from; end = from + 16 * n
+      while p < end { let x = i64[p], place = c + 4 * (low(x >> shift) & mask), r = u32[place]; i64[r] = x; i64[r, 8] = i64[p, 8]; u32[place] = r + 16; p += 16 }
+      q = from; from = to; to = q
+    }
+    c += size; shift += wide(d); k -= 1
+  }
+  if from != a { copy(a, from, 16 * n) }
+}
+// Sorts the texts of these entries, which have the same letters up to \`at\`
+fn tsortfrom(a, end, at, far, counts) {
+  while end - a > 16 {
+    let p = a + 16
+    if end - a <= 192 {
+      while p < end {
+        let x = i64[p, 8], q = p
+        i64[end + far - 16, 8] = x            // (the one that's looking for its place, in the room behind)
+        while q > a && tafter(q - 16, end + far - 16, at) { i64[q, 8] = i64[q - 8]; q -= 16 }
+        i64[q, 8] = x; p += 16
+      }
+      return
+    }
+    let few = tkeys(a, end, at)
+    if few == 0 { p = a; while p < end { i64[p] = wide(u32[u32[p, 8]]); p += 16 } }      // all at their end: only letters 0 can tell them apart, so the shortest first
+    tdeal(a, end, far, counts)
+    if few == 0 { return }
+    // the most that still are the same go on here, the others by a call: so that can't go deep
+    let big = a, most = a
+    at += few; p = a
+    while p < end {
+      let k = i64[p], q = p + 16
+      while q < end && i64[q] == k { q += 16 }
+      if q - p > 16 { if q - p > most - big { tsortfrom(big, most, at, far, counts); big = p; most = q } else { tsortfrom(p, q, at, far, counts) } }
+      p = q
+    }
+    a = big; end = most
+  }
+}
+fn tsort(d, n) {
+  let end = d + 8 * n, p = d
+  while p < end { tflat(addr(f64[p])); p += 8 }          // from here on, no letters move
+  p = d + 8
+  while p < end && tcmp(addr(f64[p - 8]), addr(f64[p])) <=s 0 { p += 8 }
+  if p >= end { return }                                // in order already
+  if n > 0x2000000 { bail(); trap }
+  let had = HEAP, size = 16 * n, a = alloc(2 * size + 65536), q = a
+  p = d
+  while p < end { let t = addr(f64[p]); u32[q, 8] = t; u32[q, 12] = (u32[t, 4] <s 0 ? u32[t, 8] : t) + 8; q += 16; p += 8 }
+  tsortfrom(a, a + size, 0, size, a + 2 * size)
+  p = d; q = a
+  while p < end { f64[p] = float(u32[q, 8]); q += 16; p += 8 }
+  HEAP = had
+}
+`.replace(/\\`/g, '`');
+  const KNOWN = { ...TYPES, alloc: [[I32], [I32]], newarr: [[I32, I32], [I32]], bail: [[], []] }, longer = V.low(LONGER, KNOWN, { JOIN, SHORT, LONGEST, NONE, ASK });
+  for (const n of longer.names) TYPES[n] = KNOWN[n];
   // k: what wasm.js gives to write with. Returns the types of the locals that follow the parameters.
   function helper(name, k) {
+    const l = longer(name, k); if (l) return l;
     const { op, get, set, tee, i32, call, H, IMP, gget, gset, G_HEAP, G_NEW, G_KEEP, sleb64, uleb } = k;
     let depth = 0;
     const block = (fn) => { op(0x02, EMPTY); const at = ++depth; fn(at); depth--; op(0x0b); };
@@ -308,5 +598,5 @@
     while (out.length % 8) out.push(0);
     return out;
   }
-  V.wasmText = { TYPES, helper, constant, JOIN, MAGIC };
+  V.wasmText = { TYPES, helper, constant, JOIN, MAGIC, NONE, ASK };
 })(globalThis.Sprout = globalThis.Sprout || {});

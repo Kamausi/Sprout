@@ -70,6 +70,9 @@ What that took. Every rule below was broken on purpose, one at a time, to see th
   `src/ranges.js`, `examples/travelling_numbers.sp`, `tests/whole_fuzz.js`): from everything the whole program ever puts there, with lists that
   may be the same one taken together. A sum that's known to fit needs no check. For this, functions that nobody calls aren't built. And clang no
   longer pairs up separate sums in programs with few floats: that made code that mixes bits, like `hash`, a third slower.
+- **On the web, `split`, `join`, `replace`, `repeat`, `lower`, `upper`, `to_int`, `to_float` and sorting texts work in WebAssembly's own memory**
+  (`LONGER` in `src/text.js`, written in the small language of `src/low.js`; `ONLY=parts` and `ONLY=sorting` of `tests/texts.js`). They went through
+  JavaScript, one text at a time. `table` 612 to 148 ms and `ssort` 392 to 63, where plain JavaScript takes 254 and 197.
 - **Text that grows is no longer copied at every step** (`examples/growing_text.sp`, `tests/grow_fuzz.js`): behind a variable it already
   wasn't; now also in a list, struct, map, global or `arena`, inside a `try`, and after somebody looked at it. Growing one to 200,000 letters
   takes a few thousandths of a second where it took half a second and up to gigabytes. On the web too: a long text there points into a
@@ -90,6 +93,13 @@ Bugs found on the way, all fixed. All had been in `main`:
 - **A program could read or write past the end of a list, or get wrong numbers**, natively and on the web, if it looked at a list's length or
   used its places after a struct was written out with a `push` or `pop` in it (`P { a: pop(xs), b: xs[1] }`). The checker kept the values of a
   struct literal twice, so what the compiler knew about the list's length was off by that one (`examples/in_the_middle.sp`).
+- On the web, a program stopped ("Cannot convert a BigInt value to a number") when `to_int` read a number beyond 2^53, or a map held one. And `to_int`
+  of a number that doesn't fit in 64 bits wrapped it round in JavaScript, and gave the largest number natively: now it fails, everywhere. `int` of
+  such a text stops the program, as `int` of a float that's too large does (`examples/numbers_in_text.sp`, `examples/numbers_as_values.sp`).
+- **On the web, wrong numbers were put back when a long `try` with small ones inside it failed** (from 65,536 notes on): the notes for undoing need more
+  room then, and got it where rounds of the loop had given memory back, while old notes about that memory were still there and wrote into the others.
+- **On the web, a text could turn into another one in a `while` loop whose condition changes it** (`while next(&p) { ... }`): what the condition does
+  wasn't looked at when deciding whether a round may give back the memory it took. Both are cases in `tests/text_fuzz.js` now.
 - Natively, letting go of a long row of pieces that hold each other (a linked list of a few hundred thousand) crashed the program.
 - On the web, after `if let v = f(x) { g(x) or 0 } else { xs[0] = 7 }`, a later failure didn't undo what the `else` wrote.
 - Natively, a list made in a `try`, changed in a `try` inside it and again after that, was freed twice when the outer one failed.
@@ -157,9 +167,9 @@ round keeps every version until the block ends.
    needs the one before (adding up as it goes, counting into a list) aren't done in stretches. A function marked `<fails>` still makes its caller keep
    notes for undoing: `planTry` could do for a whole function what it does for a `try`. (What `src/ranges.js` leaves out: what conditions say, as in
    `while row != n`, and numbers between 2^53 and 2^63.)
-2. **On the web:** `split`, `join`, `to_int`, `to_float`, `lower`, `upper` and `replace` go through JavaScript, so `table` is slower than plain JavaScript;
-   sorting floats and texts does too; `slice` and `concat` of lists keep a function on JavaScript. Code outside functions never runs as
-   WebAssembly at all, so a long loop there is as slow as in plain JavaScript.
+2. **On the web:** enums that hold themselves keep a function on JavaScript, so `trees` is slower than plain JavaScript; `slice` and `concat` of lists do
+   too; sorting floats goes through JavaScript. Code outside functions never runs as WebAssembly at all, so a long loop there is as slow as in plain
+   JavaScript.
 3. **Native `sort`** still takes longer than our own web version at the work itself (the Blood table in `docs/benchmarks.md`). Part of it is that a native
    program gets its memory fresh from the system each time; measure that first, then try sorting inside the list itself.
 4. **Structs that hold a list or map of themselves** (`struct Node { kids: [Node] }`) aren't native yet: only an enum can. Their description would have no

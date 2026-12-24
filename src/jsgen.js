@@ -150,6 +150,10 @@ const $sdiv = (a, b) => { if (typeof a === 'number' && typeof b === 'number') { 
 // a float to an int: stops when it doesn't fit (NaN never does); + 0 turns -0 into 0
 const $toi = (r, x, name, line) => { if (typeof x === 'bigint') return x; if (!(r >= -9223372036854775808 && r < 9223372036854775808)) throw new Error('integer overflow: ' + name + '(' + $showf(x) + ") doesn't fit in 64 bits (line " + line + ')'); return $In(BigInt(r)); };
 const $int = (x, l) => { const r = typeof x === 'number' ? Math.trunc(x) : x; return r >= -$MS && r <= $MS ? Number(r) + 0 : $toi(r, x, 'int', l); };
+// int("12 apples") is the whole number a text begins with, 0 if there's none
+const $ints = (s, l) => { const m = /^([-+]?)(0[xX][0-9a-fA-F]+|[0-9]+)/.exec(s.trim()); if (!m) return 0;
+  if (m[2].length < 16) { const n = Number(m[2]); return m[1] === '-' ? 0 - n : n; }
+  const v = m[1] === '-' ? -BigInt(m[2]) : BigInt(m[2]); if (v !== BigInt.asIntN(64, v)) throw new Error("integer overflow: int() of a text whose number doesn't fit in 64 bits (line " + l + ')'); return $In(v); };
 const $floor = (x, l) => { const r = typeof x === 'number' ? Math.floor(x) : x; return r >= -$MS && r <= $MS ? Number(r) + 0 : $toi(r, x, 'floor', l); };
 const $round = (x, l) => { const r = typeof x === 'number' ? Math.round(x) : x; return r >= -$MS && r <= $MS ? Number(r) + 0 : $toi(r, x, 'round', l); };
 const $imin = (a, b) => (a < b ? a : b), $imax = (a, b) => (a > b ? a : b);
@@ -202,7 +206,7 @@ const $b = {
   wrap_add: (a, b) => $Iw(BigInt(a) + BigInt(b)), wrap_sub: (a, b) => $Iw(BigInt(a) - BigInt(b)), wrap_mul: (a, b) => $Iw(BigInt(a) * BigInt(b)),
   len: (x) => x instanceof Map ? x.size : x.length,
   str: (x) => typeof x === 'string' ? x : $show(x),
-  int: (x) => typeof x === 'string' ? (Number.isNaN(parseInt(x)) ? 0 : parseInt(x)) : typeof x === 'bigint' ? x : Math.trunc(x),
+  int: (x, l) => typeof x === 'string' ? $ints(x, l) : $int(typeof x === 'boolean' ? +x : x, l),
   float: (x) => Number(x),
   // smallest first, stable; NaN goes last. Whole numbers take the engine's numeric sort.
   sort: (a) => {
@@ -251,7 +255,7 @@ const $b = {
   repeat: (s, n) => s.repeat(Math.max(0, n)),
   to_int: (s) => { const t = s.trim().replace(/_/g, ''); if (!/^[-+]?(0x[0-9a-fA-F]+|0b[01]+|0o[0-7]+|[0-9]+)$/.test(t)) throw $FAIL;
     const neg = t[0] === '-', u = t.replace(/^[-+]/, '');
-    if (u.length > 15) { const v = BigInt(u); return $Iw(neg ? -v : v); }   // exact past 2^53
+    if (u.length > 15) { const v = neg ? -BigInt(u) : BigInt(u); if (v !== BigInt.asIntN(64, v)) throw $FAIL; return $Iw(v); }   // exact past 2^53; what takes more than 64 bits isn't an int
     const n = /^0[box]/.test(u) ? parseInt(u.slice(2), { b: 2, o: 8, x: 16 }[u[1]]) : parseInt(u, 10); return neg ? -n : n; },
   to_float: (s) => { const t = s.trim(); if (!/^[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$|^[-+]?(inf|nan)$/.test(t)) throw $FAIL;
     return /inf/.test(t) ? (t[0] === '-' ? -Infinity : Infinity) : /nan/.test(t) ? NaN : Number(t); },
@@ -767,7 +771,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         case 'Str': return JSON.stringify(e.value);
         case 'Bool': return String(e.value);
         case 'Null': return 'null';
-        case 'Ident': return e.constInt ? (e.constInt[0] === '-' ? '(-9223372036854775808n)' : '9223372036854775807n') : e.constPI ? 'Math.PI' : e.builtin ? `$b.${e.name}`
+        case 'Ident': return e.constInt ? (e.constInt[0] === '-' ? '(-9223372036854775808n)' : '9223372036854775807n') : e.constPI ? 'Math.PI' : e.builtin ? (['int', 'floor', 'round'].includes(e.name) ? `((x) => $${e.name === 'int' ? 'b.int' : e.name}(x, ${e.line}))` : `$b.${e.name}`)
           : e.rec.kind === 'extern' ? (e.rec.fn.lib ? `$native(${JSON.stringify(e.name)}, ${JSON.stringify(e.rec.fn.lib)})` : `$host.${e.name}`) : e.rec.js;
         case 'Array': return `$new([${each(e.items, cpVal).join(', ')}])`;
         case 'StructLit': {
@@ -837,7 +841,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             if (n === 'len' && ['arr', 'str', 'bytes', 'map'].includes(k0)) return `(${expr(e.args[0])}).${k0 === 'map' ? 'size' : 'length'}`;
             if (n === 'str' && e.args[0] && e.args[0].ty && e.args[0].ty.k === 'float') return `$showf(${expr(e.args[0])})`;
             if (['int', 'floor', 'round'].includes(n) && k0 === 'int') return expr(e.args[0]);
-            if ((['floor', 'round'].includes(n)) || (n === 'int' && k0 === 'float')) return `$${n}(${expr(e.args[0])}, ${e.line})`;
+            if (['int', 'floor', 'round'].includes(n)) return `${n !== 'int' || k0 === 'float' ? '$' + n : k0 === 'str' ? '$ints' : '$b.int'}(${expr(e.args[0])}, ${e.line})`;
             if ((n === 'min' || n === 'max') && e.args.every(isInt)) return `$i${n}(${each(e.args, expr).join(', ')})`;
             if (n === 'float' && (k0 === 'int' || k0 === 'float')) return k0 === 'int' ? num(expr(e.args[0]), e.args[0]) : expr(e.args[0]);
             if (n === 'embed') return JSON.stringify(e.embedded);

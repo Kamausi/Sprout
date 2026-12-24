@@ -8,7 +8,8 @@ What Sprout is built on, and what looks worth building next. Nothing here is cop
 |---|---|---|
 | Text of a float (native) | Schubfach: the shortest digits that read back exactly, using one 128-bit table | Raffaello Giulietti, *The Schubfach way to render doubles* |
 | `sort` on numbers (native and WebAssembly) | Radix sort, 4 bytes a number where they lie close enough together | |
-| `sort` on text (native) | Merge sort | |
+| `sort` on text (native and WebAssembly) | The next letters of each text side by side as one number (eight bytes natively, four or eight letters on the web), radix sort by those of its bits in which any two differ, and only texts that are equal so far go on with the letters after that | `sort_strs` in `src/llvm.js`, `tsort` in `src/text.js` |
+| `split`, `join`, `replace` (WebAssembly) | Four letters looked at in one go; the length first, then all of it into its place once. A long part of a text is a note that says where it lies | `src/text.js` |
 | Loop index checks (native and WebAssembly) | Interval analysis, tested once before the loop; the loop then runs unchecked | `src/fastloops.js` |
 | Loops over floats with an inner loop (native and WebAssembly) | Eight rounds of the *outer* loop at once, one per vector lane, with a mask for the ones still going; the part of the body with effects then runs in order | `src/lanes.js` |
 | Overflow checks and division (native and WebAssembly) | Interval analysis of the whole program, with widening: the smallest and largest value of every whole number | `src/ranges.js`; Patrick and Radhia Cousot, *Abstract interpretation* |

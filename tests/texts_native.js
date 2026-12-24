@@ -53,11 +53,15 @@ const OPS = {
   split() { const a = text(), b = often(50) ? pick([',', ' ', 'a', '\0', '']) : a.slice(rnd(a.length + 1)).slice(0, 1 + rnd(3)); if (b && (!whole(a) || !whole(b))) return; const p = a.split(b), c = text(rnd(4)); add('split', T(a), T(b), p.length, ...p.map(T)); add('join', p.length, ...p.map(T), T(c), T(p.join(c))); add('replace', T(a), T(b), T(c), T(p.join(c))); },
   to_int() {
     let a = often(60) ? decimal() : often(50) ? String(int()) : pick(['0x', '0b', '0o', '']) + decimal(); if (often(30)) a = pick(['-', '+', ' ', '_', '\n', 'é']) + a; if (often(15)) a += pick([' ', '_1', 'a', '.', '\0', '\0' + '1', '\u3000']);
-    const t = a.trim().replace(/_/g, ''); if (t.length > 120) return;
-    const ok = /^[-+]?(0x[0-9a-fA-F]+|0b[01]+|0o[0-7]+|[0-9]+)$/.test(t); let v = ok ? BigInt(t.replace(/^[-+]/, '')) : 0n; if (t[0] === '-') v = -v; v = v > 9223372036854775807n ? 9223372036854775807n : v < -9223372036854775808n ? -9223372036854775808n : v;
-    add('to_int', T(a), +ok, v);
+    if (often(10)) a = a.replace(/\d/, (d) => (often(50) ? '0'.repeat(rnd(300)) : '_'.repeat(rnd(4))) + d + '_'.repeat(rnd(2)));
+    const t = a.trim().replace(/_/g, ''); let ok = /^[-+]?(0x[0-9a-fA-F]+|0b[01]+|0o[0-7]+|[0-9]+)$/.test(t), v = ok ? BigInt(t.replace(/^[-+]/, '')) : 0n; if (t[0] === '-') v = -v; if (v !== BigInt.asIntN(64, v)) { ok = false; v = 0n; }
+    add('to_int', T(a), +ok, v); if (often(10)) for (const b of ['9223372036854775807', '9223372036854775808', '-9223372036854775808', '-9223372036854775809', '18446744073709551616', '0x7fffffffffffffff', '0x8000000000000000', '-0x8000000000000000', '0b' + '1'.repeat(63), '0b' + '1'.repeat(64)]) { const w = b[0] === '-' ? -BigInt(b.slice(1)) : BigInt(b), fits = w === BigInt.asIntN(64, w); add('to_int', T(b), +fits, fits ? w : 0n); }
+    // int(): the whole number a text begins with. One that's too large stops the program: a few of those, each in a process of its own
+    const m = /^([-+]?)(0[xX][0-9a-fA-F]+|[0-9]+)/.exec(a.trim()), w = !m ? 0n : m[1] === '-' ? -BigInt(m[2]) : BigInt(m[2]); if (w === BigInt.asIntN(64, w)) add('begins', T(a), w); else if (!often(97) && process.env.VALGRIND !== '1') add('stops', T(a));
+    // float() of a number in another base: as many digits as you like, rounded once
+    const base = rnd(3), many = pick(['0x', '0o', '0b', '0X', '0B'].slice(base)) + Array.from({ length: 1 + (often(10) ? rnd(1200) : rnd([18, 24, 70][base])) }, () => often(30) ? 0 : rnd([16, 8, 2][base]).toString(16)).join(''); add('number', T(many), F(Number(many)));
   },
-  to_float() { let a = number(); if (often(20)) a = pick([' ', 'x', '\n', '']) + a + pick(['', ' ', '.', 'e', '\0', '\0' + '1']); const t = a.trim(), ok = /^[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$/.test(t); add('to_float', T(a), +ok, ok ? F(Number(t)) : 0); add('number', T(a), F(Number(a))); },
+  to_float() { let a = number(); if (often(3)) a = a.replace(/\d/, (d) => '0'.repeat(rnd(1200)) + d); if (often(20)) a = pick([' ', 'x', '\n', '']) + a + pick(['', ' ', '.', 'e', '\0', '\0' + '1']); const t = a.trim(), ok = /^[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$/.test(t); add('to_float', T(a), +ok, ok ? F(Number(t)) : 0); add('number', T(a), F(Number(a))); },
   of_int() { const n = int(); add('of_int', n, T(String(n))); },
   bytes() { let b = often(50) ? bytes(text()) : Buffer.from(Array.from({ length: len() }, () => often(70) ? 97 : rnd(256))); add('bytes', 's' + b.toString('hex'), T(new TextDecoder('utf-8', { ignoreBOM: true }).decode(b))); },
   char() { const c = pick([rnd(128), rnd(0x800), rnd(0x10000), rnd(0x110000), 0xD800 + rnd(2048)]), s = String.fromCodePoint(c); add('char', c, T(s)); },
@@ -75,6 +79,8 @@ const OPS = {
 if (process.env.ONLY) for (const k in OPS) if (!process.env.ONLY.split(',').includes(k)) delete OPS[k];
 for (let i = 0; i < N; i++) OPS[pick(Object.keys(OPS))]();
 const MAIN = String.raw`
+#include <sys/wait.h>
+#include <unistd.h>
 static char *line, *at; static long ln, bad; static int inside;
 static char *word(void){ while (*at == ' ') at++; char *w = at; while (*at && *at != ' ') at++; if (*at) *at++ = 0; return w; }
 static long long num(void){ char *w = word(); return *w == '-' && !w[1] ? -999 : strtoll(w, 0, 10); }
@@ -151,6 +157,8 @@ static void run(void){
   OP("to_int") { char *a = S(); int64_t v = sprout_to_int(a, &ok); if (ok != num()) wrong("a number or not"); else if (ok && v != num()) wrong("other number"); drop(a); }
   OP("to_float") { char *a = S(); double x = sprout_to_float(a, &ok); if (ok != num()) wrong("a number or not"); else if (ok) { uint64_t u; memcpy(&u, &x, 8); if (u != strtoull(word(), 0, 10)) wrong("other number"); } drop(a); }
   OP("number") { char *a = S(); double x = sprout_str_number(a); uint64_t u; memcpy(&u, &x, 8); if (u != strtoull(word(), 0, 10)) wrong("other number"); drop(a); }
+  OP("stops") { char *a = S(); int how = 0; fflush(stdout); pid_t kid = fork(); if (!kid) { for (int i = 2; i < 64; i++) close(i); sprout_str_parse_int(a, 1); _exit(0); } if (kid < 0 || waitpid(kid, &how, 0) != kid || !WIFEXITED(how) || WEXITSTATUS(how) != 3) wrong("goes on with a number that's too large"); drop(a); }
+  OP("begins") { char *a = S(); if (sprout_str_parse_int(a, 1) != num()) wrong("other number"); drop(a); }
   OP("of_int") { char *w = word(); is(sprout_str_of_int(strtoll(w, 0, 10)), word()); }
   OP("bytes") { int64_t n = raw(word()); VB *b = sprout_bytes_from_ptr(buf, n); is(sprout_text(b), word()); sprout_release(b, 'y'); }
   OP("char") { int64_t c = num(); char *a = sprout_str_char(c); if (sprout_str_code(a) != c) wrong("other code"); is(a, word()); }

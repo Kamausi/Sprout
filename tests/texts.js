@@ -1,7 +1,7 @@
 // The functions of src/text.js by themselves, called from outside: texts of every length up to 40 and some long
 // ones, ints of every size, with what they work on right up against the end of memory (where a copy that runs
 // past the end of its text would stop the program), and maps whose keys were made in different ways.
-//   node tests/texts.js [seed]        ONLY=long: only the last part, long texts that grow
+//   node tests/texts.js [seed]        ONLY=long: only the last part, long texts that grow (the others: short, parts, sorting, maps)
 // Afterwards nothing that was there before may have changed, and the end of memory must still be some way off.
 const fs = require('fs'), real = fs.readFileSync, AT = {};
 fs.readFileSync = (p, ...a) => {   // the same compiler, but its WebAssembly module shows these functions and where memory in use ends
@@ -26,19 +26,22 @@ const module_ = new WebAssembly.Module(c.bytes), stub = new Proxy({}, { get: (_,
 let x, was;
 const start = () => { x = new WebAssembly.Instance(module_, { m: stub }).exports; was = x.mem.buffer.byteLength; };
 const view = () => new DataView(x.mem.buffer), size = () => x.mem.buffer.byteLength;
-// a text as others would have left it, with something else in what's left of its last 8 bytes
+// a text as others would have left it, with something else in what's left of its last 8 bytes (sometimes only letters that need one byte)
+let plain = 0;
 const put = (s) => {
   const p = x.alloc(8 + 2 * s.length), v = view(); v.setInt32(p, s.length, true); v.setInt32(p + 4, 0, true);
   for (let i = 0; i < s.length; i++) v.setUint16(p + 8 + 2 * i, s.charCodeAt(i), true);
-  for (let i = p + 8 + 2 * s.length; i < x.heap.value; i += 2) v.setUint16(i, rnd(65536), true);
+  for (let i = p + 8 + 2 * s.length; i < x.heap.value; i += 2) v.setUint16(i, plain ? 97 + rnd(4) : rnd(65536), true);
   return p;
 };
 const read = (p) => { const f = x.tflat(p), v = view(), n = v.getInt32(p, true); let s = ''; for (let i = 0; i < n; i++) s += String.fromCharCode(v.getUint16(f + 8 + 2 * i, true)); return s; };
+const lines = (p) => { const v = view(), n = v.getInt32(p, true), d = v.getInt32(p + 8, true), a = []; for (let i = 0; i < n; i++) a.push(v.getFloat64(d + 8 * i, true)); return a.map(read); };       // a list of texts
+const list = (ps) => { const d = x.alloc(8 * ps.length), p = x.alloc(16), v = view(); v.setInt32(p, ps.length, true); v.setInt32(p + 4, ps.length, true); v.setInt32(p + 8, d, true); ps.forEach((q, i) => v.setFloat64(d + 8 * i, q, true)); return p; };
 const word = (n) => { let s = ''; const kind = rnd(7); while (s.length < n) s += String.fromCharCode(kind === 6 ? pick([0xd83d, 0xde00, 97]) : kind === 0 ? 0 : kind === 1 ? 97 : kind === 2 ? rnd(65536) : kind === 3 ? pick([0, 97, 0xffff, 48]) : 97 + rnd(26)); return s; };
 // Call f on these arguments (a string is put in memory first), with memory in use ending `left` bytes before the end
 // of all memory, and look at what it answers and does. Sometimes the arguments themselves lie right up against that end.
 function near(left, args, f, want, what) {
-  tried++; if (size() !== was) start();
+  tried++; plain = rnd(2); if (size() !== was) start();
   const all = view(); for (let i = size() - 256; i < size(); i += 4) all.setInt32(i, rnd(2147483647), true);   // (whatever: nobody may count on it)
   if (rnd(2)) x.heap.value = size() - left - args.reduce((n, s) => n + (typeof s === 'string' ? 8 + 2 * s.length + 7 & ~7 : 0), 0);
   const ps = args.map((s) => (typeof s === 'string' ? put(s) : s)), from = x.heap.value = size() - left, before = new Uint8Array(x.mem.buffer.slice(from - 2048, from)); let r;
@@ -47,7 +50,11 @@ function near(left, args, f, want, what) {
   const now = new Uint8Array(x.mem.buffer, from - 2048, 2048), hash = new Set(ps.filter((p, j) => typeof args[j] === 'string').flatMap((p) => [4, 5, 6, 7].map((k) => p + k))), end = x.heap.value;
   for (let i = 0; i < 2048; i++) if (now[i] !== before[i] && !hash.has(i + from - 2048)) { wrong(`changed what was there, ${2048 - i} bytes before the end`); break; }
   if (end % 8 || end < from || end + 16 > size()) wrong(`leaves memory's end at ${end} of ${size()}`);
-  if (typeof want === 'string') {
+  if (Array.isArray(want)) {
+    const got = lines(r), v = view(), i = want.findIndex((s, i) => s !== got[i]); if (got.length !== want.length) wrong(`a list of ${got.length}, not ${want.length}`); else if (i >= 0) wrong(`${show(got[i])}, not ${show(want[i])}, at place ${i} of ${want.length}`);
+    for (let i = 0, d = v.getInt32(r + 8, true); i < got.length; i++) { const q = v.getFloat64(d + 8 * i, true); if (q % 8 || q < 8 || (q >= from && q + 8 > end) || (v.getInt32(q + 4, true) >= 0 && q >= from && q + 8 + 2 * got[i].length > end)) { wrong(`the text at place ${i} isn't where a text can be`); break; } }
+    for (let i = 0, d = v.getInt32(r + 8, true), n = got.length; i < n; i++) if (got[i].length > 255 || rnd(16) === 0) { const q = view().getFloat64(d + 8 * i, true), h = x.thash(q); if (h !== x.thash(put(got[i]))) { wrong(`the hash of the text at place ${i} isn't that of the same text made in one go`); break; } }
+  } else if (typeof want === 'string') {
     const got = read(r), h = view().getInt32(r + 4, true); if (got !== want) wrong(`${show(got)}, not ${show(want)}`);
     if (h >= 0 && r + 8 + 2 * want.length > end && r >= from) wrong("the text ends after memory's end");
     if (h < 0 && want.length < 256) wrong(`its hash is ${h}`);
@@ -56,7 +63,7 @@ function near(left, args, f, want, what) {
   x.heap.value = first;
 }
 start(); const first = x.heap.value;
-const all = [short, maps, long], only = process.env.ONLY; for (const f of all) if (!only || only === f.name) f();
+const all = [short, parts, sorting, maps, long], only = process.env.ONLY; for (const f of all) if (!only || only === f.name) f();
 console.log(`texts: ${tried} calls, ${bad} wrong`); process.exit(bad ? 1 : 0);
 function short() {
 const lefts = [16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 160], some = [16, pick(lefts), pick(lefts)];
@@ -92,6 +99,62 @@ for (let i = 0; i < 6000; i++) {
 for (let i = 0; i < 65536; i++) { tried++; if (x.tspace(i) !== +(String.fromCharCode(i).trim() === '')) say(`tspace(${i})`); }
 const blank = () => { let s = ''; for (let n = rnd(5); n > 0; n--) s += pick([' ', ' ', '\n', '\t', '\r', '\v', '\f', '\u00a0', '\u1680', '\u2000', '\u200a', '\u2028', '\u3000', '\ufeff', '\u0085', '\u200b', '!', 'é', '\u007f', '\u0080']); return s; };
 for (let i = 0; i < 6000; i++) { const s = blank() + word(rnd(i % 50 ? 8 : 300)) + blank(); near(pick(lefts), [s], (p) => x.ttrim(p), s.trim(), `trim(${show(s)})`); }
+}
+// Splitting, joining and so on: against what JavaScript makes of the same texts
+function parts() {
+  const lefts = [16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 160, 400], left = () => pick(lefts), stops = (f, what) => { tried++; try { f(); say(`${what} goes on`); } catch (e) { if (e.message !== 'asked for bail') say(`${what}: ${e.message}`); } };
+  // few different letters, so that what's looked for is there, also twice in a row, half, or on top of itself
+  const some = (n) => { const l = pick(['a', 'ab', 'ab', 'abc', 'a\0', 'aĀ', 'a\u8000', '\0\u0100', ', ', 'xyé']); let s = ''; while (s.length < n) s += l[rnd(l.length)]; return s; };
+  const long = (s) => {        // the same text in one of the ways a long one can be there
+    const how = s.length < 256 ? 0 : rnd(4), k = 1 + rnd(s.length); if (how === 0) return put(s); if (how === 1) return x.tslice(put('xy' + s + 'z'), 2n, BigInt(2 + s.length));
+    const p = x.tcat(put(s.slice(0, k)), put(s.slice(k))); if (how === 2) x.tflat(p); return p;
+  };
+  const sizes = (i) => (i % 40 === 0 ? 250 + rnd(20) : i % 41 === 0 ? 1000 + rnd(3000) : rnd(i % 3 ? 14 : 60));
+  for (let i = 0; i < 12000; i++) {
+    const s = some(sizes(i)), k = rnd(6) ? 1 + rnd(3) : rnd(20), at = rnd(s.length + 1), sep = rnd(4) ? some(rnd(3) ? 1 : k) : s.slice(at, at + k), by = some(rnd(4) ? rnd(4) : rnd(60)), cut = s.split(sep);
+    near(left(), [s, sep], (p, q) => x.tsplit(p, q), cut, `split(${show(s)}, ${show(sep)})`);
+    near(left(), [s, sep, by], (p, q, r) => x.treplace(p, q, r), sep ? cut.join(by) : 0, `replace(${show(s)}, ${show(sep)}, ${show(by)})`);
+    if (s.length > 255) near(left(), [], () => x.tsplit(long(s), long(sep)), cut, `split of a long text (${s.length} letters, ${cut.length} parts)`);
+    if (s.length > 255 && sep) near(left(), [], () => x.treplace(long(s), long(sep), long(by)), cut.join(by), `replace in a long text (${s.length} letters, ${cut.length} parts)`);
+  }
+  for (let i = 0; i < 5000; i++) {
+    const ws = Array.from({ length: rnd(i % 5 ? 6 : 40) }, () => word(rnd(20) ? rnd(24) : rnd(600))), sep = word(rnd(3) ? rnd(3) : rnd(40)); near(left(), rnd(2) ? ws : [], (...ps) => { const p = list(ps.length ? ps : ws.map(long)), q = put(sep); return x.tjoin(p, q); }, ws.join(sep), `join of ${ws.length} texts with ${show(sep)}`);
+    const s = word(rnd(i % 30 ? 12 : 400)), n = pick([0, 1, 2, 3, 5, 9, 33, -1, -9007199254740991, rnd(300)]); near(left(), [], () => x.trepeat(long(s), BigInt(n)), s.repeat(Math.max(0, n)), `repeat(${show(s)}, ${n})`);
+  }
+  // capitals and small letters: every letter there is, at every place
+  for (let i = 0; i < 65536; i += i < 300 ? 1 : 1 + rnd(90)) for (const a of [65, 97]) {
+    const s = word(rnd(9)).replace(/[^ -~]/g, 'Zz'[rnd(2)]) + String.fromCharCode(i) + 'aAzZ[`@{'.slice(rnd(9)); near(left(), [s], (p) => x.tcase(p, a), i > 127 ? 0 : a === 65 ? s.toLowerCase() : s.toUpperCase(), `${a === 65 ? 'lower' : 'upper'}(${show(s)})`);
+  }
+  // numbers: JavaScript may be asked, but not about plain ones
+  const { NONE, ASK } = S.wasmText, whole = (s) => { const t = s.trim().replace(/_/g, ''), m = /^([-+]?)(0x[0-9a-fA-F]+|0b[01]+|0o[0-7]+|[0-9]+)$/.exec(t); return m ? (m[1] === '-' ? -BigInt(m[2]) : BigInt(m[2])) : null; };
+  const real = (s) => { const t = s.trim(); return /^[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$/.test(t) ? Number(t) : /^[-+]?(inf|nan)$/.test(t) ? NaN : null; };
+  const one = (s) => {
+    const w = whole(s), f = real(s), plain = /^[-+]?\d{1,15}$/.test(s), flat = /^[-+]?(\d+\.?\d*|\.\d+)$/.test(s) && s.replace(/\D/g, '').length < 16;
+    near(left(), [s], (p) => { const r = x.ttoint(p); return (r === ASK && !plain) || (r === NONE && w === null) || (r === w && w <= 9007199254740991n && w >= -9007199254740991n) ? 1 : String(r); }, 1, `to_int(${show(s)})`);
+    near(left(), [s], (p) => { const r = x.ttofloat(p); return (Number.isNaN(r) && !flat) || (f !== null && Object.is(r, f)) ? 1 : String(r); }, 1, `to_float(${show(s)})`);
+  };
+  for (const s of ['', '-', '+', '.', '-.', '5.', '.5', '-.5', '+5', '-0', '-0.0', '0', '00012', '1_000', '_', '0x1f', '-0x1F', '0b101', '0o17', '0x', '1e5', '1E-3', 'inf', '-nan', ' 12', '12 ', '\u00a012', '- 5', '--5', '1.2.3', '1-', '٣', '\uff11', '1\0', '999999999999999', '9999999999999999', '000000000000000000012', '0.1', '0.3', '123456.789012345', '9007199254740993', '.000000000000001', '0000000000000001.5']) one(s);
+  for (let i = 0; i < 12000; i++) { let s = pick(['', '', '-', '+']) + (rnd(3) ? int() : rnd(1000)); if (rnd(3) === 0) { const k = rnd(s.length + 1); s = s.slice(0, k) + '.' + s.slice(k); } if (rnd(6) === 0) { const k = rnd(s.length + 1); s = s.slice(0, k) + pick(['.', ' ', '_', 'x', 'e', '-', 'é', '/', ':', '\0', 'o', 'b', '٣']) + s.slice(k); } one(s); }
+  function int() { let s = ''; for (let n = 1 + rnd(18); n > 0; n--) s += rnd(10); return s; }
+  // too long for a text: JavaScript has to say so
+  const big = (n) => { const p = put('ab'); view().setInt32(p, n, true); return p; }, LONGEST = 2 ** 29 - 24;
+  near(16, [], () => { stops(() => x.trepeat(put('abc'), BigInt(Math.floor(LONGEST / 3) + 1)), 'a text repeated too often'); stops(() => x.trepeat(put('a'), 2n ** 52n), 'a text repeated far too often'); stops(() => x.trepeat(put('ab'.repeat(2048)), 2n ** 52n), 'a text repeated so often that its length is 0 again'); stops(() => x.tsplit(big(2 ** 26 + 1), put(',')), 'a very long text that is split');
+    stops(() => x.tjoin(list([big(2 ** 28), big(2 ** 28)]), put('')), 'texts that are too long together'); stops(() => x.tjoin(list([put('a'), put('b'), put('c')]), big(2 ** 28)), 'a separator that is too long'); stops(() => x.treplace(put('aaaa'), put('a'), big(2 ** 27)), 'a text that gets too long'); return 1; }, 1, 'texts that are too long');
+}
+// Sorting: by the letters, as numbers, and a text before every longer one that begins with it
+function sorting() {
+  const kinds = [(n) => 'k' + rnd(n), (n) => String(rnd(n)).padStart(8, '0'), () => word(rnd(12)), () => 'a'.repeat(rnd(40)), () => '\0'.repeat(rnd(20)) + (rnd(3) ? '' : 'a'), (n) => 'the same long beginning, more than one look can see ' + rnd(n), (n) => 'é' + rnd(n), (n) => (rnd(50) ? '' : 'Ā') + 'word' + rnd(n),
+    (n) => 'ab'.repeat(rnd(5)) + (rnd(2) ? 'é' : '\u0100') + rnd(9), () => 'xy', (n, i) => String(1e6 + i), (n, i) => String(9e6 - i), (n, i) => String(1e6 + (i ^ (i % 97 === 0))), () => String.fromCharCode(rnd(65536), rnd(65536)), () => 'long '.repeat(50 + rnd(3)) + rnd(40), () => String.fromCharCode(...Array.from({ length: 8 + rnd(3) }, () => pick([0, 1, 128, 255])))];
+  const by = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  for (const n of [0, 1, 2, 3, 4, 7, 11, 12, 13, 14, 23, 24, 25, 26, 40, 100, 300, 1000, 4095, 4096, 4097, 9000]) kinds.forEach((kind, k) => {
+    for (let again = n < 30 ? 12 : n < 2000 ? 3 : 1; again > 0; again--) {
+      const ws = Array.from({ length: n }, (_, i) => kind(rnd(2) ? n + 1 : 10, i)), way = rnd(3);
+      near(16 + 8 * rnd(20), n < 12 ? ws : [], (...ps) => {
+        const all = n < 12 ? ps : ws.map((s) => (s.length > 255 && way ? x.tcat(put(s.slice(0, way)), put(s.slice(way))) : put(s))), p = list(all), d = view().getInt32(p + 8, true), had = x.heap.value; x.tsort(d, n);
+        if (ws.every((s) => s.length < 256) && x.heap.value !== had) say(`sorting ${n} texts leaves ${x.heap.value - had} bytes behind`); const v = view(), now = new Set(Array.from({ length: n }, (_, i) => v.getFloat64(d + 8 * i, true))); if (all.some((q) => !now.has(q))) say(`sorting ${n} texts loses one`); return p;
+      }, [...ws].sort(by), `sort of ${n} texts (kind ${k})`);
+    }
+  });
 }
 // maps: a key is found again however it was made: in one go, joined from two, or from a text and an int; and nothing else is
 function maps() {

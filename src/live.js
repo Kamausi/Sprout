@@ -241,7 +241,7 @@ const $live = (D, x) => {
     // only what the JavaScript here calls is exported, and only what those functions call is in the module
     const names = new Set([...d.fns.map((f) => f.w), ...[...live.matchAll(/\bx\.(\w+)\(/g)].map((m) => m[1])]);
     const needs = prog.wasm.only(names).imports;
-    if (needs.includes('full') || needs.includes('x_split')) names.add('alloc');   // $wa.full makes room for the undo log
+    if (needs.includes('full')) names.add('alloc');   // $wa.full makes room for the undo log
     if (d.types.some((t) => t.k === 'str') || needs.some((n) => n.startsWith('x_'))) names.add('tnew').add('tflat');   // what $wa.made and $wa.str call
     const { bytes, imports } = prog.wasm.only(names);
     return V.shrink(`${V.JS_RUNTIME}\n${V.WASM_RUNTIME}\n${live}

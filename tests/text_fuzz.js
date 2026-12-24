@@ -115,17 +115,43 @@ const CASES = {
   'pieces from an arena, in a list that stays': ['', `var keep: [str] = []; var more: [str] = []; let s = "a text to cut up,, in pieces,, that are long enough,, " + str(n); arena { keep = split(s, ","); more = split(s, ",,"); push(keep, "one more, and long enough too " + str(n)) }
     arena { var x = ""; for i in 0..9 { let y = "other letters in its place " + str(i); x = y + x }; if len(x) < 9 { push(keep, x) } }; join(keep, "|") + join(more, "|")`],
   'letters that begin like half a character': ['', 'var t = ""; for x in bytes_of("힣" + repeat("\\u{D83D}", n) + "x퀀\\u{DE00}ퟻ") { t += str(x) + "," }; t'],
+  'a map that a condition empties': ['', `var m: map[int] = dict(); m["a"] = n; var w: map[str] = dict(); w["k"] = "v"; for i in 0..4 { if has(m, str(i - 1)) { m = dict() }; if has(w, "l") { w = dict() } else { w["l"] = str(i) }; m[str(i)] = i }; ${SHOW('m')}; r_m + str(len(w)) + (w["k"] or "none")`],
+  'a condition that changes a text': ['struct Step { s: str, n: int }\nfn step(p: inout Step) -> bool { p.s = str(p.n) + "-" + p.s; p.n += 1; p.n < 5 }', 'var p = Step { s: "a", n: 0 }; var h = 0; while step(&p) { let t = "abc" + str(p.n) + "0123456789"; h += len(t) }; p.s + str(h)'],
+  'many notes about what is gone, and then a failure': [`fn noted(n: int, w: str) -> str {
+  let old = array(500, 7); var t = 0
+  try {
+    for i in 0..n {
+      let word = w + str(i); let pad = array(if i > 20000 && i % 20 == 0 { 1 + (i / 20) % 900 } else { 1 }, 0); let xs = array(4, i)
+      try { xs[i % 4] = 1; old[i % 500] = i; if len(word) > 9 { fail } } else { t += 1 }
+      t = (t + (xs[i % 4] or 0) + len(pad)) % 1000003
+    }
+    if t >= 0 { fail }
+  } else { t = 1 }
+  for x in old { t = (t * 3 + x) % 1000003 }
+  str(t)
+}`, 'noted(34000, "a")'],
+  'a number in text that is too large': ['', 'let a = "9007199254740" + 990 + n; str(to_int(a) or 0) + str(to_int(a + "00000") or 7)'],
+  'what JavaScript has to look at': ['', 'let a = "é" + n; let u = slice(a, 5, 9) or ""; upper(a) + lower("ÀB" + n) + upper("stra\\u{DF}e" + n) + replace("ab" + n, u, "-") + replace(a, "", "") + str(to_int("1_00" + n) or 0) + str(to_int(" 7" + n) or 0) + str(to_int(a) or -1) + (if (to_float("1e" + n) or 0.0) == 1000.0 { "f" } else { "?" }) + (if (to_float(a) or -1.0) < 0.0 { "f" } else { "?" })'],
   'sorted by units': ['', 'let xs = ["\\u{FF61}", "😀", "z", "\\u{D83D}", "\\u{DE00}a", "é", "힣", "\\u{E000}", "😀a", "Z", "\\u{DE00}", ""]; sort(xs); str(xs)'],
 };
+// These don't have their text in WebAssembly's memory: numbers that are too large, maps in structs or handed on, variables outside functions,
+// the text of a whole list, arenas, bytes
+const ELSEWHERE = ['many big numbers', 'a value that changes the map', 'made in a try, changed there, and gone before it fails', 'counted under another key', 'the key is another one when it is looked for again', 'pieces from an arena, in a list that stays', 'letters that begin like half a character', 'sorted by units'];
+const TOO_LARGE = ['a number in text that is too large'];      // and these are worked out again as JavaScript
 const cases = Object.entries(CASES), CASED = [...cases.map(([, [head, body]], i) => `${head}\nfn case${i}(n: int) -> str { ${body} }`), ...cases.map((x, i) => `print("${i}: " + case${i}(3))`)].join('\n');
 (async () => {
   const run = async (src, o) => { const L = []; try { const r = await S.run(src, { out: (s) => L.push(s), ...o }); if (r.errors.length) return null; } catch (e) { L.push('STOP' + (/internal|undefined|wasm|memory access/i.test(e.message || e) ? e.stack || e : '')); } return L.join('\n').trim(); };
   let ran = 0, bad = 0, invalid = 0, inWasm = 0, why = {}, not = {}; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'text-'));
+  for (const [name, [head, body]] of cases) if (!ELSEWHERE.includes(name)) {
+    const wasmStats = { calls: 0, bails: 0 }; await run(`${head}\nfn alone(n: int) -> str { ${body} }\nprint(alone(3))`, { wasm: 'always', host: { wasmStats } });
+    if (TOO_LARGE.includes(name) ? !wasmStats.bails : !wasmStats.calls || wasmStats.bails) { bad++; console.log(`WRONG: '${name}' is called ${wasmStats.calls} times in WebAssembly, and goes back to JavaScript ${wasmStats.bails} times: it may test nothing`); }
+  }
   while (ran < N + 1 && bad < 6) {
     const src = ran ? program() : CASED, js = await run(src, { wasm: false });
     if (js === null && !ran) { console.log(`WRONG: the cases don't compile: ${S.compile(src).errors.slice(0, 3).map((e) => `${e.line}: ${e.message}`).join(' | ')}`); process.exit(1); }
     if (js === null) { const e = S.compile(src).errors[0].message; why[e] = (why[e] || 0) + 1; if (++invalid > 40 * N) { console.log(why); process.exit(1); } continue; }
     const c = S.compile(src, { wasm: 'always' }).wasm; if (c.error) { bad++; console.log(c.error); }
+    if (!ran) cases.forEach(([name], i) => { if (!c.memory.includes('case' + i) !== ELSEWHERE.includes(name)) { bad++; console.log(`WRONG: '${name}' ${ELSEWHERE.includes(name) ? 'has its text in memory now' : "doesn't have its text in WebAssembly's memory, so it tests nothing there"}: ${JSON.stringify(c.skipped.find((s) => s.name === 'case' + i))}`); } });
     ran++; const got = { WebAssembly: await run(src, { wasm: 'always' }), ...(ran % 3 ? {} : { mixed: await run(src, {}), 'JavaScript strings': await run(src, { wasm: 'always', wasmText: false }) }) };
     if (c.fns.includes('go')) inWasm++; else { const r = (c.skipped.find((s) => s.name === 'go') || {}).reason; not[r] = (not[r] || 0) + 1; }
     if (process.env.NATIVE !== '0' && ran % 4 === 1 && !js.includes('STOP')) {

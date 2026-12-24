@@ -1097,7 +1097,7 @@
         }
         case 'str': return { v: toStr(e.args[0], true), t: 'ptr' };
         case 'float': { if (K(0) === 'str') return { v: call('double', '@sprout_str_number', `ptr ${A(0).v}`), t: 'double' }; const x = A(0); return { v: conv(x.v, x.t, 'double', e), t: 'double' }; }
-        case 'int': { if (K(0) === 'str') return { v: call('i64', '@sprout_str_parse_int', `ptr ${A(0).v}`), t: 'i64' }; const x = A(0); if (x.t === 'i64') return x; if (x.t !== 'double') no(`int() of ${V.showType(e.args[0].ty)} isn't native`, e); return toInt(x.v, x.v, 'int', e.line); }
+        case 'int': { if (K(0) === 'str') return { v: call('i64', '@sprout_str_parse_int', `ptr ${A(0).v}, i64 ${e.line || 0}`), t: 'i64' }; const x = A(0); if (x.t === 'i64') return x; if (x.t !== 'double') no(`int() of ${V.showType(e.args[0].ty)} isn't native`, e); return toInt(x.v, x.v, 'int', e.line); }
         case 'floor': case 'round': {
           const x = A(0); if (x.t === 'i64') return x;
           const f2 = t(); declare('declare double @llvm.floor.f64(double)'); emit(`${f2} = call double @llvm.floor.f64(double ${x.v})`);
@@ -2550,7 +2550,7 @@ end:
       'declare i64 @sprout_to_int(ptr, ptr)', 'declare double @sprout_to_float(ptr, ptr)',
       // strings, maps, text of values (the text runtime)
       'declare i1 @sprout_val_eq(i64, i64, ptr)', 'declare i1 @sprout_str_eq(ptr, ptr)', 'declare ptr @sprout_str_grow(ptr, i64, ptr, i64, i64)', 'declare i64 @sprout_str_hold(ptr, ptr)', 'declare void @sprout_str_unheld(ptr)', 'declare void @sprout_str_back(ptr, i64)', 'declare ptr @sprout_str_at(ptr, i64)', 'declare ptr @sprout_str_next(ptr, ptr)', 'declare i64 @sprout_str_bytes(ptr)',
-      'declare ptr @sprout_str_char(i64)', 'declare i64 @sprout_str_code(ptr)', 'declare i64 @sprout_str_parse_int(ptr)', 'declare double @sprout_str_number(ptr)',
+      'declare ptr @sprout_str_char(i64)', 'declare i64 @sprout_str_code(ptr)', 'declare i64 @sprout_str_parse_int(ptr, i64)', 'declare double @sprout_str_number(ptr)',
       'declare ptr @sprout_str_of_float_js(double)', 'declare ptr @sprout_str_of_val(i64, ptr)', 'declare ptr @sprout_join_vals(ptr, ptr, ptr)', 'declare void @sprout_fail_die(ptr)',
       'declare ptr @sprout_map_new()', 'declare ptr @sprout_map_get(ptr, ptr)', 'declare i1 @sprout_map_has(ptr, ptr)', 'declare ptr @sprout_map_slot(ptr, ptr, ptr)', 'declare void @sprout_map_note(ptr, ptr)', 'declare void @sprout_map_store(ptr, ptr, ptr, i8, i1)', 'declare void @sprout_map_remove(ptr, ptr)',
       'declare ptr @sprout_map_walk(ptr, ptr, ptr)', 'declare void @sprout_arr_sort(ptr, i8)', 'declare i64 @sprout_map_len(ptr)', 'declare ptr @sprout_map_keys(ptr)', 'declare ptr @sprout_map_values(ptr)', 'declare ptr @sprout_arr_concat(ptr, ptr)', 'declare ptr @sprout_arr_slice(ptr, i64, i64)',
@@ -3849,25 +3849,25 @@ char *sprout_str_replace(const char *s, const char *a, const char *b){   /* s.sp
   VA *parts = sprout_str_split(s, a); char *r = sprout_str_join(parts, b); sprout_release(parts, 'a'); return r;
 }
 
-/* to_int: the JS backend's rules (trim, drop _, optional sign, then 0x / 0b / 0o or decimal digits). */
+/* to_int: the JS backend's rules (trim, drop _, optional sign, then 0x / 0b / 0o or decimal digits; and it has to fit). */
 static int64_t sprout_to_int_all(const char *sp, _Bool *ok){
-  sprout_str *s = VS(sp); int64_t a, b; sprout_trim_range(s, &a, &b);
-  char buf[128]; int64_t n = 0; *ok = 0;
-  for (int64_t i = a; i < b; i++) { if (s->d[i] == '_') continue; if (n == 127) return 0; buf[n++] = s->d[i]; }
-  buf[n] = 0; if (!n) return 0;
-  int neg = 0; char *p = buf; if (*p == '-' || *p == '+') { neg = *p == '-'; p++; }
-  int base = 10;
-  if (p[0] == '0' && (p[1] == 'x' || p[1] == 'b' || p[1] == 'o')) { base = p[1] == 'x' ? 16 : p[1] == 'b' ? 2 : 8; p += 2; }
-  if (p == buf + n) return 0;
-  uint64_t v = 0; int big = 0;
-  for (; p < buf + n; p++) {
+  sprout_str *s = VS(sp); int64_t a, b; sprout_trim_range(s, &a, &b); const char *p = s->d + a, *e = s->d + b, *q; *ok = 0;
+  while (p < e && *p == '_') p++;
+  int neg = 0, base = 10; if (p < e && (*p == '-' || *p == '+')) neg = *p++ == '-';
+  while (p < e && *p == '_') p++;
+  if (p < e && *p == '0') {
+    for (q = p + 1; q < e && *q == '_'; q++) { }
+    if (q < e && (*q == 'x' || *q == 'b' || *q == 'o')) { base = *q == 'x' ? 16 : *q == 'b' ? 2 : 8; p = q + 1; }
+  }
+  uint64_t v = 0; int any = 0, big = 0;
+  for (; p < e; p++) {
+    if (*p == '_') continue;
     int d = *p >= '0' && *p <= '9' ? *p - '0' : *p >= 'a' && *p <= 'f' ? *p - 'a' + 10 : *p >= 'A' && *p <= 'F' ? *p - 'A' + 10 : 99;
     if (d >= base) return 0;
-    if (v > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) big = 1; else v = v * (uint64_t)base + (uint64_t)d;
+    any = 1; if (v > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) big = 1; else v = v * (uint64_t)base + (uint64_t)d;
   }
-  *ok = 1;
-  if (big || v > (uint64_t)INT64_MAX) return neg ? INT64_MIN : INT64_MAX;
-  return neg ? -(int64_t)v : (int64_t)v;
+  if (!any || big || v > (uint64_t)INT64_MAX + (uint64_t)neg) return 0;
+  *ok = 1; return neg ? (int64_t)(0 - v) : (int64_t)v;
 }
 /* the eight digits in x, the first one lowest, as a number */
 static inline uint64_t sprout_from_digits(uint64_t x){
@@ -3897,10 +3897,16 @@ static double sprout_decimal(const char *p){
   return strtod(p, 0);
 }
 /* to_float: decimal with optional exponent, or inf / nan (the JS backend's rules) */
+static double sprout_float_in(char *buf, const char *d, int64_t n, _Bool *ok);
 double sprout_to_float(const char *sp, _Bool *ok){
   sprout_str *s = VS(sp); int64_t a, b; sprout_trim_range(s, &a, &b);
-  char buf[512]; int64_t n = b - a; *ok = 0; if (n <= 0 || n > 510) return 0;
-  sprout_copy(buf, s->d + a, n); buf[n] = 0;
+  char few[512]; int64_t n = b - a; *ok = 0; if (n <= 0) return 0;
+  if (n < 512) return sprout_float_in(few, s->d + a, n, ok);
+  char *buf = malloc((size_t)n + 1); if (!buf) sprout_no_memory();
+  double x = sprout_float_in(buf, s->d + a, n, ok); free(buf); return x;
+}
+static double sprout_float_in(char *buf, const char *d, int64_t n, _Bool *ok){      /* (buf: room for them and one more) */
+  sprout_copy(buf, d, n); buf[n] = 0;
   char *p = buf; int neg = 0; if (*p == '-' || *p == '+') { neg = *p == '-'; p++; }
   if (p + 3 == buf + n && !strcmp(p, "inf")) { *ok = 1; return neg ? -INFINITY : INFINITY; }
   if (p + 3 == buf + n && !strcmp(p, "nan")) { *ok = 1; return NAN; }
@@ -3912,31 +3918,37 @@ double sprout_to_float(const char *sp, _Bool *ok){
   if (p + i != buf + n) return 0;                            /* (a zero inside doesn't end it) */
   *ok = 1; double x = sprout_decimal(p); return neg ? -x : x;
 }
-/* int("...") is JavaScript's parseInt, with NaN read as 0 */
-int64_t sprout_str_parse_int(const char *sp){
+/* int("12 apples") is the whole number a text begins with, 0 if there's none */
+int64_t sprout_str_parse_int(const char *sp, int64_t line){
   sprout_str *s = VS(sp); int64_t a, b; sprout_trim_range(s, &a, &b);
-  const char *p = s->d + a, *e = s->d + b; int neg = 0, base = 10;
+  const char *p = s->d + a, *e = s->d + b; int neg = 0, base = 10, big = 0; uint64_t v = 0;
   if (p < e && (*p == '-' || *p == '+')) { neg = *p == '-'; p++; }
-  if (e - p >= 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { base = 16; p += 2; }
-  double v = 0; int any = 0;
+  if (e - p > 2 && p[0] == '0' && (p[1] | 32) == 'x') { base = 16; p += 2; }
   for (; p < e; p++) {
-    int c = *p | 32, d = *p >= '0' && *p <= '9' ? *p - '0' : c >= 'a' && c <= 'z' ? c - 'a' + 10 : 99;
-    if (d >= base) break; v = v * base + d; any = 1;
+    int c = *p | 32, d = *p >= '0' && *p <= '9' ? *p - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 99; if (d >= base) break;
+    if (v > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) big = 1; else v = v * (uint64_t)base + (uint64_t)d;
   }
-  if (!any) return 0;
-  v = neg ? -v : v;
-  return v >= 9.2233720368547758e18 ? INT64_MAX : v <= -9.2233720368547758e18 ? INT64_MIN : (int64_t)v;
+  if (big || v > (uint64_t)INT64_MAX + (uint64_t)neg) { fflush(stdout); fprintf(stderr, "integer overflow: int() of a text whose number doesn't fit in 64 bits (line %lld)\n", (long long)line); exit(3); }
+  return neg ? (int64_t)(0 - v) : (int64_t)v;
 }
 /* float("...") is JavaScript's Number(...) */
+static double sprout_number_in(char *buf, const char *d, int64_t n);
 double sprout_str_number(const char *sp){
   sprout_str *s = VS(sp); int64_t a, b; sprout_trim_range(s, &a, &b);
-  int64_t n = b - a; if (!n) return 0;
-  char buf[512]; if (n > 510) return NAN; sprout_copy(buf, s->d + a, n); buf[n] = 0;
-  char *p = buf;
+  char few[512]; int64_t n = b - a; if (!n) return 0;
+  if (n < 512) return sprout_number_in(few, s->d + a, n);
+  char *buf = malloc((size_t)n + 1); if (!buf) sprout_no_memory();
+  double x = sprout_number_in(buf, s->d + a, n); free(buf); return x;
+}
+static double sprout_number_in(char *buf, const char *from, int64_t n){      /* (buf: room for them and one more) */
+  sprout_copy(buf, from, n); buf[n] = 0; char *p = buf;
   if (p[0] == '0' && ((p[1] | 32) == 'x' || (p[1] | 32) == 'o' || (p[1] | 32) == 'b')) {
-    int base = (p[1] | 32) == 'x' ? 16 : (p[1] | 32) == 'o' ? 8 : 2; double v = 0; p += 2; if (p == buf + n) return NAN;
-    for (; p < buf + n; p++) { int c = *p | 32, d = *p >= '0' && *p <= '9' ? *p - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 99; if (d >= base) return NAN; v = v * base + d; }
-    return v;
+    int k = (p[1] | 32) == 'x' ? 4 : (p[1] | 32) == 'o' ? 3 : 1, e = 0; uint64_t v = 0; p += 2; if (p == buf + n) return NAN;
+    for (; p < buf + n; p++) {       /* what no longer fits only counts for how it's rounded: whether anything there isn't 0 */
+      int c = *p | 32, d = *p >= '0' && *p <= '9' ? *p - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 99; if (d >= 1 << k) return NAN;
+      if (v >> 59) { v |= d != 0; if (e < 2000) e += k; } else v = v << k | (uint64_t)d;
+    }
+    return ldexp((double)v, e);
   }
   int neg = 0; if (*p == '-' || *p == '+') { neg = *p == '-'; p++; }
   if (p + 8 == buf + n && !strcmp(p, "Infinity")) return neg ? -INFINITY : INFINITY;

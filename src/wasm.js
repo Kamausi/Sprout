@@ -45,11 +45,11 @@
     ['m_setn', [EXT, EXT, F64], null], ['m_setb', [EXT, EXT, I32], null], ['m_sets', [EXT, EXT, EXT], null],
     ['m_has', [EXT, EXT], I32], ['m_del', [EXT, EXT], null], ['m_len', [EXT], F64],
     ['sort', [I32, I32, I32], null],   // (data, length, kind: 0 int, 1 float, 2 bool)
-    ['full', [I32], I32],   // the undo log is full: make room, and say where it now ends
+    ['full', [I32, I32], I32],   // the undo log ends here and is full, and what lies from there on is new since the innermost context began: make room, and say where it now ends
     ['tx_enter', [], F64], ['tx_ok', [], null], ['tx_undo', [F64], null],
     // the same for text in memory (see text.js), where compiled code doesn't do it itself: 0 for a failure
     ['x_str', [F64], I32], ['x_showf', [F64], I32], ['x_lower', [I32], I32], ['x_upper', [I32], I32], ['x_replace', [I32, I32, I32], I32],
-    ['x_repeat', [I32, F64], I32], ['x_char', [F64], I32], ['x_toint', [I32], F64], ['x_tofloat', [I32], F64], ['x_split', [I32, I32], I32], ['x_join', [I32, I32], I32], ['x_sort', [I32, I32], null],
+    ['x_char', [F64], I32], ['x_toint', [I32], F64], ['x_tofloat', [I32], F64],
   ];
   const IMP = Object.fromEntries(IMPORTS.map((x, i) => [x[0], i]));
   const MATH1 = { sqrt: 0x9f, abs: 0x99, floor: 0x9c };
@@ -61,10 +61,11 @@
     code: ['s', 'n', 's_code', true], find: ['ss', 'n', 's_find', true], to_int: ['s', 'n', 's_toint', true], to_float: ['s', 'f', 's_tofloat', true],
     has: ['ms', 'b', 'm_has'], remove: ['ms', '', 'm_del'], dict: ['', 'm', 'm_new'],
   };
-  // The same for text in memory: a name that starts with x_ is an import, the others are in text.js.
+  // The same for text in memory, by functions in text.js. A name that starts with x_ is an import: what JavaScript does with a text that the function in
+  // text.js leaves to it (an empty text to replace, letters that aren't in ASCII to make small or large, a number that isn't just a few digits).
   const TCALLS = {
-    trim: ['s', 's', 'ttrim'], lower: ['s', 's', 'x_lower'], upper: ['s', 's', 'x_upper'], replace: ['sss', 's', 'x_replace'], repeat: ['sn', 's', 'x_repeat'],
-    split: ['ss', 'a', 'x_split'], join: ['as', 's', 'x_join'], to_int: ['s', 'n', 'x_toint', true], to_float: ['s', 'f', 'x_tofloat', true],
+    trim: ['s', 's', 'ttrim'], lower: ['s', 's', 'tcase', false, 'x_lower'], upper: ['s', 's', 'tcase', false, 'x_upper'], replace: ['sss', 's', 'treplace', false, 'x_replace'], repeat: ['si', 's', 'trepeat'],
+    split: ['ss', 'a', 'tsplit'], join: ['as', 's', 'tjoin'], to_int: ['s', 'n', 'ttoint', true, 'x_toint'], to_float: ['s', 'f', 'ttofloat', true, 'x_tofloat'],
     starts_with: ['ss', 'b', 'tstarts'], ends_with: ['ss', 'b', 'tends'], char: ['i', 's', 'tchar'], code: ['s', 'n', 'tcode', true], find: ['ss', 'n', 'tfind', true],
     has: ['ms', 'b', 'mfind'], remove: ['ms', '', 'mdel'], dict: ['', 'm', 'mnew'], keys: ['m', 'a', 'mlist'], values: ['m', 'a', 'mlist'],
   };
@@ -355,7 +356,7 @@
     }
     return { bytes, imports, skipped, fns: list.map(f => f.name),
       only: (names) => pack([...shims, ...glue].filter(([nm]) => names.has(nm))),   // a smaller one: these exports and no others
-      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: inMemory.size, pairs: env.pairs || 0, wide: env.wide || 0, stretches: env.stretches || 0, fast: env.fast || 0, nests: env.nests || 0, small: env.small ? env.small.size : 0 };
+      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: inMemory.size, memory: list.filter((f) => inMemory.has(f)).map((f) => f.name), pairs: env.pairs || 0, wide: env.wide || 0, stretches: env.stretches || 0, fast: env.fast || 0, nests: env.nests || 0, small: env.small ? env.small.size : 0 };
   }
 
   // Is this top-level name ever assigned? (A `let` can't be, but check anyway: a constant must stay one.)
@@ -419,7 +420,7 @@
     // inside loops decide whether a call from JavaScript should enter WebAssembly at all.
     const quants = new Set();   // names bound by the forall/exists being scanned
     const spec = (cs) => live(cs).forEach(c => ex(c.expr));
-    const inJS = (e) => e.kind === 'Call' ? (TCALLS[e.callee.name] ? TCALLS[e.callee.name][2][1] === '_' : e.callee.name === 'str' && e.args[0].ty.k === 'float') : e.kind === 'Bin' && e.op === '+' && (e.l.ty.k === 'float' || e.r.ty.k === 'float');
+    const inJS = (e) => e.kind === 'Call' ? e.callee.name === 'str' && e.args[0].ty.k === 'float' : e.kind === 'Bin' && e.op === '+' && (e.l.ty.k === 'float' || e.r.ty.k === 'float');
     const refOp = () => { facts.refs = true; if (loop) facts.loopRef++; };
     const ex = (e) => {
       const was = oldExpr(e);
@@ -1055,12 +1056,17 @@
       const d = TCALLS[n];
       if (!d) return false;
       if (n === 'code' && a[0].kind === 'Index' && a[0].obj.ty.k === 'str') { letterAt(a[0]); op(0xad); return true; }
-      a.forEach((x, i) => { if (d[0][i] === 'n') as(x, F64); else expr(x); });
+      if (d[4]) {              // JavaScript may have to look at it
+        const ls = a.map((x) => { const l = newLocal(I32); expr(x); set(l); return l; }), rt = { to_int: I64, to_float: F64 }[n] || I32, r = newLocal(rt), ask = (yes) => { op(0x04, EMPTY); labels.push(null); yes(); end(); };
+        ls.forEach(get); if (n === 'lower' || n === 'upper') op(0x41, ...sleb(n === 'lower' ? 65 : 97)); call(H[d[2]]); set(r);
+        if (rt === I64) { get(r); op(0x42, ...sleb64(V.wasmText.ASK), 0x57); ask(() => { get(r); op(0x42, ...sleb64(V.wasmText.NONE), 0x51); ask(failNow); ls.forEach(get); call(IMP[d[4]]); badFails(); toSafeInt(); set(r); }); }
+        else { get(r); if (rt === F64) { get(r); op(0x62); } else op(0x45); ask(() => { ls.forEach(get); call(IMP[d[4]]); if (d[3]) badFails(); set(r); }); }
+        get(r); return true;
+      }
+      a.forEach((x) => expr(x));
       if (n === 'keys' || n === 'values') op(0x41, n === 'keys' ? 0 : 8);
-      const js = d[2][1] === '_'; call(js ? IMP[d[2]] : H[d[2]]);
-      if (n === 'has') op(0x45, 0x45);
-      if (d[3] && js) { badFails(); if (d[1] === 'n') toSafeInt(); }
-      else if (d[3]) { const v = newLocal(I64); tee(v); op(0x42, 0, 0x53, 0x04, EMPTY); labels.push(null); failNow(); end(); get(v); }
+      call(H[d[2]]); if (n === 'has') op(0x45, 0x45);
+      if (d[3]) { const v = newLocal(I64); tee(v); op(0x42, 0, 0x53, 0x04, EMPTY); labels.push(null); failNow(); end(); get(v); }
       return true;
     }
     // the entries of a map that are looked up once: `m[k] = (m[k] or 0) + 1` asks for the same one twice
@@ -1111,7 +1117,7 @@
         if (x && T.holdsAddr(t.ty || x.type)) changed.add(x);
         for (const k in n) if (!NOT_CODE.has(k)) walk(n[k]);
       };
-      walk(s.body); return [...changed].every(x => own.has(x));
+      walk(s.body); if (s.cond) walk(s.cond); return [...changed].every(x => own.has(x));
     }
     const keepLeast = (l) => { gget(G_KEEP); get(l); gget(G_KEEP); get(l); op(0x49, 0x1b); gset(G_KEEP); };
     const walkNote = (m) => { get(m); op(0x41, 12, 0x6a); call(H.note); };   // a failure in a walk ends it
@@ -1341,7 +1347,7 @@
           get(i); get(end_); op(0x4f, 0x0d, ...uleb(depthTo('logged')));
           get(i); call(stride === 1 ? H.log8 : H.log64); get(i); op(0x41, ...sleb(stride), 0x6a); set(i); op(0x0c, 0);
           end(); end(); end();
-          const elsewhere = () => { get(a); op(0x28, 2, 8); get(a); op(0x28, 2, 0); if (at.of.k === 'str') { call(IMP.x_sort); return; } op(0x41, { int: 0, float: 1, bool: 2 }[at.of.k]); call(IMP.sort); };
+          const elsewhere = () => { get(a); op(0x28, 2, 8); get(a); op(0x28, 2, 0); if (at.of.k === 'str') { call(H.tsort); return; } op(0x41, { int: 0, float: 1, bool: 2 }[at.of.k]); call(IMP.sort); };
           if (at.of.k !== 'int') { elsewhere(); return; }
           get(a); op(0x28, 2, 8); get(a); op(0x28, 2, 0); call(H.sortints); op(0x45, 0x04, EMPTY); labels.push(null); elsewhere(); end(); return;
         }
@@ -1408,7 +1414,7 @@
     let ops = 0;
     // Can this be worked out without looking at anything? Then it doesn't matter if it turns out not to be needed.
     const easy = (e) => {
-      const k = T.tys(e.ty || {}); if (k.length !== 1 || (k[0] !== I64 && k[0] !== I32) || oldAt.has(e)) return false;
+      const k = T.tys(e.ty || {}) || []; if (k.length !== 1 || (k[0] !== I64 && k[0] !== I32) || oldAt.has(e)) return false;
       switch (e.kind) {
         case 'Num': case 'Bool': return true;
         case 'Ident': return !e.$local && !!e.rec && !e.rec.kind && (!!e.rec.wasmConst || !!(slot.get(e.rec) && slot.get(e.rec).locals));
@@ -2660,7 +2666,7 @@
     // for (; p < end; p += step) body
     const each = (p, end, step, body) => { op(0x02, EMPTY, 0x03, EMPTY); get(p); get(end); op(0x4f, 0x0d, 1); body(); if (step) { get(p); i32(step); op(0x6a); set(p); } op(0x0c, 0, 0x0b, 0x0b); };
     const lost = () => { if (env.anyText) { i32(0); gset(G_KEEP); } };   // the undo log moved to the end of memory: nothing there can go
-    let locals = V.wasmText.helper(name, { op, get, set, tee, i32, call, H, IMP, gget, gset, G_HEAP, G_NEW, G_KEEP, sleb64, uleb }) || [];
+    let locals = V.wasmText.helper(name, { op, get, set, tee, i32, call, H, IMP, gget, gset, G_HEAP, G_NEW, G_KEEP, GLOBALS: { HEAP: G_HEAP, NEW: G_NEW, KEEP: G_KEEP }, sleb64, uleb }) || [];
     switch (name) {
       case 'alloc': {   // (bytes) -> address, 8-aligned; grows memory, or reruns on JavaScript when it can't
         locals = [I32];   // 1: result
@@ -2719,7 +2725,7 @@
       }
       case 'log64': case 'log32': case 'log8': {   // (address): remember what's there before it changes
         get(0); i32(0); op(0x28, 2, HELD, 0x6b); i32(0); op(0x28, 2, HELD_LEN, 0x49, 0x04, EMPTY, 0x0f, 0x0b);
-        gget(G_LOG); i32(0); op(0x28, 2, LOG_TO, 0x4f, 0x04, EMPTY); gget(G_LOG); call(IMP.full); gset(G_LOG); lost(); op(0x0b);
+        gget(G_LOG); i32(0); op(0x28, 2, LOG_TO, 0x4f, 0x04, EMPTY); gget(G_LOG); gget(G_NEW); call(IMP.full); gset(G_LOG); lost(); op(0x0b);
         gget(G_LOG); get(0); op(0x36, 2, 0);
         gget(G_LOG); i32({ log64: 0, log32: 1, log8: 2 }[name]); op(0x36, 2, 4);
         gget(G_LOG); get(0);
@@ -2733,7 +2739,7 @@
         get(0); op(0x28, 2, 8); set(2); get(0); op(0x28, 2, 0); get(1); op(0x6c); tee(3); op(0x45, 0x04, EMPTY, 0x0f, 0x0b);
         get(3); i32(15); op(0x6a); i32(-16); op(0x71); set(4);
         i32(0); op(0x28, 2, LOG_TO); gget(G_LOG); op(0x6b); get(4); i32(32); op(0x6a); op(0x49, 0x04, EMPTY);
-        i32(0); get(4); i32(32); op(0x6a); op(0x36, 2, LOG_NEED); gget(G_LOG); call(IMP.full); gset(G_LOG); lost(); op(0x0b);
+        i32(0); get(4); i32(32); op(0x6a); op(0x36, 2, LOG_NEED); gget(G_LOG); gget(G_NEW); call(IMP.full); gset(G_LOG); lost(); op(0x0b);
         const mark = () => { gget(G_LOG); get(2); op(0x36, 2, 0); gget(G_LOG); i32(BLOCK); op(0x36, 2, 4); gget(G_LOG); get(3); op(0x36, 2, 8); gget(G_LOG); i32(16); op(0x6a); gset(G_LOG); };
         mark(); gget(G_LOG); get(2); get(3); op(0xfc, 10, 0, 0); gget(G_LOG); get(4); op(0x6a); gset(G_LOG); mark();
         i32(0); get(2); op(0x36, 2, HELD); i32(0); get(3); op(0x36, 2, HELD_LEN);
@@ -3089,6 +3095,7 @@ const $geti = (I, o) => I[2 * o + 1] * 4294967296 + (I[2 * o] >>> 0);
 const $seti = (I, o, v) => { I[2 * o] = v; I[2 * o + 1] = Math.floor(v / 4294967296); };
 const $BAIL = { bail: true };   // an int left the range JavaScript keeps exact: rerun on JS
 const $fl = (f) => (...a) => { try { return f(...a); } catch (e) { if (e !== $FAIL) throw e; $wa.bad = 1; return 0; } };
+const $far = (v) => typeof v === 'bigint' ? Infinity : v;   // an int that's too large for WebAssembly, which hands the call over when it sees this
 // What a module can import. (src/shrink.js leaves out what a program's module doesn't.)
 const $imp = { fail: () => { throw $FAIL; }, bail: () => { throw $BAIL; }, fmod: (a, b) => a % b, round: Math.round, sin: Math.sin, cos: Math.cos, tan: Math.tan,
     atan2: Math.atan2, pow: Math.pow, exp: Math.exp, log: Math.log, now: $b.now, random: Math.random,
@@ -3097,10 +3104,10 @@ const $imp = { fail: () => { throw $FAIL; }, bail: () => { throw $BAIL; }, fmod:
     seq: (a, b) => a === b ? 1 : 0, scmp: (a, b) => a < b ? -1 : a > b ? 1 : 0,
     s_trim: (s) => s.trim(), s_lower: (s) => s.toLowerCase(), s_upper: (s) => s.toUpperCase(), s_replace: $b.replace,
     s_starts: (s, p) => s.startsWith(p) ? 1 : 0, s_ends: (s, p) => s.endsWith(p) ? 1 : 0, s_repeat: $b.repeat, s_char: $b.char,
-    s_code: $fl($b.code), s_find: $fl($b.find), s_toint: $fl($b.to_int), s_tofloat: $fl($b.to_float),
+    s_code: $fl($b.code), s_find: $fl($b.find), s_toint: $fl((s) => $far($b.to_int(s))), s_tofloat: $fl($b.to_float),
     s_slice: (s, a, b) => { try { return $b.slice(s, a, b); } catch (e) { if (e !== $FAIL) throw e; return null; } },
     bad: () => { const b = $wa.bad; $wa.bad = 0; return b; },
-    m_new: () => $b.dict(), m_getn: (x, k) => { if (x.has(k)) return x.get(k); $wa.bad = 1; return 0; },
+    m_new: () => $b.dict(), m_getn: (x, k) => { if (x.has(k)) return $far(x.get(k)); $wa.bad = 1; return 0; },
     m_getb: (x, k) => { if (x.has(k)) return x.get(k) ? 1 : 0; $wa.bad = 1; return 0; }, m_gets: (x, k) => x.has(k) ? x.get(k) : null,
     m_setn: (x, k, v) => $set(x, k, v), m_setb: (x, k, v) => $set(x, k, v !== 0), m_sets: (x, k, v) => $set(x, k, v),
     m_has: (x, k) => x.has(k) ? 1 : 0, m_del: (x, k) => $b.remove(x, k), m_len: (x) => x.size,
@@ -3109,18 +3116,10 @@ const $imp = { fail: () => { throw $FAIL; }, bail: () => { throw $BAIL; }, fmod:
       if (n >= 3000 && !z) $wa.radix(p >> 2, n, k);                     // comparing takes longer than counting digits from about here
       else if (z & 1) { const z = f.filter((x) => x === 0); f.sort(); f.set(z, f.indexOf(0)); }   // 0.0 and -0.0 are equal, so they keep their order
       else f.sort(); },
-    full: (end) => $wa.full(end),
+    full: (end, made) => $wa.full(end >>> 0, made >>> 0),
     x_str: (x) => $wa.made(String(x)), x_showf: (x) => $wa.made($showf(x)), x_lower: (p) => $wa.made($wa.str(p).toLowerCase()), x_upper: (p) => $wa.made($wa.str(p).toUpperCase()),
-    x_replace: (p, a, b) => $wa.made($b.replace($wa.str(p), $wa.str(a), $wa.str(b))), x_repeat: (p, n) => $wa.made($b.repeat($wa.str(p), n)), x_char: (n) => $wa.made($b.char(n)),
-    x_toint: $fl((p) => $b.to_int($wa.str(p))), x_tofloat: $fl((p) => $b.to_float($wa.str(p))),
-    x_split: (p, sep) => {
-      const a = $wa.str(p).split($wa.str(sep)), n = a.length, h = $wa.x.alloc(16), d = $wa.x.alloc(8 * n);
-      for (let i = 0; i < n; i++) { const q = $wa.made(a[i]); $wa.view(); $wa.F[d / 8 + i] = q; }
-      $wa.view(); const I = $wa.I; I[h / 4] = n; I[h / 4 + 1] = n; I[h / 4 + 2] = d; return h; },
-    x_join: (p, sep) => { $wa.view(); const n = $wa.I[p / 4], d = $wa.I[p / 4 + 2] / 8, a = []; for (let i = 0; i < n; i++) { $wa.view(); a.push($wa.str($wa.F[d + i])); } return $wa.made(a.join($wa.str(sep))); },
-    x_sort: (d, n) => {
-      const a = [], o = d / 8; for (let i = 0; i < n; i++) { $wa.view(); const p = $wa.F[o + i]; a.push([$wa.str(p), p]); }
-      a.sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0)); $wa.view(); a.forEach((x, i) => { $wa.F[o + i] = x[1]; }); },
+    x_replace: (p, a, b) => $wa.made($b.replace($wa.str(p), $wa.str(a), $wa.str(b))), x_char: (n) => $wa.made($b.char(n)),
+    x_toint: $fl((p) => $far($b.to_int($wa.str(p)))), x_tofloat: $fl((p) => $b.to_float($wa.str(p))),
     tx_enter: () => $enter(), tx_ok: () => $ok(), tx_undo: (mk) => $undo(mk) };
 const $chars = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));   // see wasmChars
 const $wasmInit = async (bytes, strs, base) => {
@@ -3180,27 +3179,28 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
   // The undo log is full. Undoing only needs the oldest entry for each place written since the innermost
   // failure context began, so drop the others. If most were repeats, from one stretch of memory, record
   // the rest of that stretch too: then nothing in it needs logging again. Keep at least half the log free.
-  seen: new Int32Array(0),
-  full(end) {
-    this.view(); let I = this.I, F = this.F; const at = I[${LOG_AT / 4}], to = I[${LOG_TO / 4}], from = at + I[${LOG_MARK / 4}];
+  // What was made since then needs no undoing: a context inside it noted that, one that has ended.
+  seen: new Uint32Array(0),
+  full(end, made) {
+    this.view(); let I = this.I, F = this.F; const at = I[${LOG_AT / 4}] >>> 0, to = I[${LOG_TO / 4}] >>> 0, from = at + I[${LOG_MARK / 4}];
     let size = 1024; while (size < (end - from) / 8) size *= 2;
-    if (this.seen.length < size) this.seen = new Int32Array(size); else this.seen.fill(0, 0, size);
+    if (this.seen.length < size) this.seen = new Uint32Array(size); else this.seen.fill(0, 0, size);
     const seen = this.seen, find = (a) => { let h = Math.imul(a, 0x9E3779B1) >>> 7 & size - 1; while (seen[h] !== 0 && seen[h] !== a) h = h + 1 & size - 1; return h; };
-    let q = from, lo = 2 ** 31, hi = 0, part = false; const need = I[${LOG_NEED / 4}], blocks = new Map(); I[${LOG_NEED / 4}] = 0;
+    let q = from, lo = 2 ** 32, hi = 0, part = false; const need = I[${LOG_NEED / 4}], blocks = new Map(); I[${LOG_NEED / 4}] = 0;
     for (let p = from; p < end; p += 16) {
-      const a = I[p / 4];
+      const a = I[p / 4] >>> 0;
       if (I[p / 4 + 1] === ${BLOCK}) {   // kept whole, unless the same array was recorded before
         const n = I[p / 4 + 2], all = (n + 15 & ~15) + 32;
-        if (!(blocks.get(a) >= n)) { blocks.set(a, n); if (q !== p) this.U.copyWithin(q, p, p + all); q += all; }
+        if (a < made && !(blocks.get(a) >= n)) { blocks.set(a, n); if (q !== p) this.U.copyWithin(q, p, p + all); q += all; }
         p += all - 16; continue;
       }
       const h = find(a);
-      if (seen[h] === a) continue;
+      if (seen[h] === a || a >= made) continue;
       seen[h] = a; if (a < lo) lo = a; if (a > hi) hi = a; if (I[p / 4 + 1] !== 0) part = true;
       if (q !== p) for (let k = 0; k < 4; k++) I[q / 4 + k] = I[p / 4 + k];
       q += 16;
     }
-    lo &= ~7; hi = (hi & ~7) + 8;
+    lo -= lo % 8; hi += 8 - hi % 8;
     const kept = (q - from) / 16, words = (hi - lo) / 8;
     let more = kept * 2 < (end - from) / 16 && words < 8 * kept ? words : 0;   // (if the log lies in that stretch, it's too small for this and moves out of it below)
     // (not if there's a block of a text that grows in it: how much of that is in use may not always be put back, see text.js)
@@ -3209,8 +3209,14 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
     if (room > ${LOG_MAX} && more) { more = 0; room = to - at; while (q - at + need > room / 2) room *= 2; }
     if (room > ${LOG_MAX}) throw $BAIL;
     if (room > to - at) {
-      const n = this.x.alloc(room); this.view(); I = this.I;
+      const n = this.x.alloc(room) >>> 0; this.view(); I = this.I;
       this.U.copyWithin(n, at, q); I[${LOG_AT / 4}] = n; I[${LOG_TO / 4}] = n + room; q += n - at;
+      // Contexts further out may have notes about memory that a loop's rounds gave back since. The log lies there now, so let those write to themselves instead
+      const here = (a, size) => a + size > n && a < n + room;
+      for (let p = n; p < q; p += 16) {
+        const a = I[p / 4] >>> 0, size = I[p / 4 + 2];
+        if (I[p / 4 + 1] === ${BLOCK}) { const all = (size + 15 & ~15) + 32; if (here(a, size)) I[p / 4] = I[(p + all) / 4 - 4] = p + 16; p += all - 16; } else if (here(a, 8)) I[p / 4] = p + 8;
+      }
     }
     if (more) {   // (undoing runs backwards, so an older entry for part of a word still has the last say)
       for (let a = lo; a < hi; a += 8) if (part || seen[find(a)] !== a) { I[q / 4] = a; I[q / 4 + 1] = 0; I[q / 4 + 2] = I[a / 4]; I[q / 4 + 3] = I[a / 4 + 1]; q += 16; }
