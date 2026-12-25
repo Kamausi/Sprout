@@ -92,6 +92,38 @@ function program() {
       at += L.filter((l) => /^\[/.test(l)).length + 1;
     }
   }
+  // Loops that never end, for some of the eight or all of them: the program has to say so, as it does with one after the other
+  const NEVER = {
+    'all of them': 'var x = float(i) + 2.0; var k = 0; while x > 0.5 { x = x * 0.5 + 1.0; k += 1 }; t += float(k)',
+    'one in eight': 'var x = float(i) - 1.5; var k = 0; while x < 1000.0 { x = x * 1.5; k += 1 }; t += float(k)', 'three in eight': 'var x = float(i) - 3.5; var k = 0; while x < 1000.0 { x = x * 1.5; k += 1 }; t += float(k)',
+    'four in eight': 'var x = float(i) - 4.5; var k = 0; while x < 1000.0 { x = x * 1.5; k += 1 }; t += float(k)', 'five in eight': 'var x = float(i) - 5.5; var k = 0; while x < 1000.0 { x = x * 1.5; k += 1 }; t += float(k)',
+    'a loop in a loop': 'var x = float(i); var y = 1.0; var k = 0; while x > 0.0 { y = x; var j = 0; while y < 100.0 { y = y * 1.5 - 1.0; j += 1 }; x = x - 1.0; k += 1 }; t += float(k) + y',
+    'only the last ones': 'var x = 6.5 - float(i); while x < 1000.0 { x = x * 1.5 }; t += x', 'the last four': 'var x = 4.5 - float(i); while x < 1000.0 { x = x * 1.5 }; t += x', 'the last six': 'var x = 2.5 - float(i); while x < 1000.0 { x = x * 1.5 }; t += x', 'it stands still only after a while': 'var x = float(i) * 0.5; var y = 1e9 + 1.0; while y > 0.5 { y = if y > 2000.0 { y - 1e6 } else { 0.0 - x + x + 1.0 } }; t += y',
+    'without a counter': 'var x = float(i) - 4.5; while x < 1000.0 { x = x * 1.5 }; t += x', 'nothing changes at all': 'var x = float(i) - 5.5; var y = 0.0; while x < 0.0 { y = y + 1.0 }; t += y', 'it ends up as no number': 'var x = float(i) - 5.5; while x < 3.0 || x != x { x = x * 1e300 * 1e300 * 0.0 }; t += x', 'half of them end up as no number': 'var x = float(i) - 1.5; while x < 3.0 || x != x { x = x * 1e300 * 1e300 * 0.0 }; t += x', 'none of them: one stands still, another goes on': 'var x = float(i); var y = 0.0; while 100.0 + x > y { x = x * 1.0; y = y + 0.5 }; t += x + y',
+    'a loop in a loop, 64 rounds every time': 'var z = 0.0; while z < 5.0 { z = z + 1.0 }; var x = float(i) - 9.5 + z; while x < 1000.0 { var y = 0.0; while y < 64.0 { y = y + 1.0 }; x = x * 1.5 + y * 0.0 }; t += x',
+    'it turns in a circle, and only then ends': 'var x = float(i); var y = 1.0; while y < 100.0 { x = 0.0 - x; y = y + 0.25 }; t += x * y',
+    'none of them, without a counter': 'let a = float(i); var x = a; while abs(x * x - a) > 0.000001 * a { x = 0.5 * (x + a / x) }; t += x', 'none of them': 'var x = float(i) + 0.5; var k = 0; while x < 1e300 { x = x * 1.01; k += 1 }; t += float(k)',
+  };
+  for (const [name, body] of Object.entries(NEVER)) {
+    const src = `fn f(n: int) -> float { var t = 0.0; for i in 1..n { ${body} }; t }\nprint(f(41))`, c = S.compile(src, {}), said = []; if (c.errors.length) { bad++; console.log(`not a program (${name}): ${c.errors[0].message}`); continue; }
+    for (const o of [{ wasm: false }, {}, { wasm: 'always' }]) { const L = []; let stop = ''; try { await S.run(src, { ...o, out: (x) => L.push(x) }); } catch (e) { stop = e.message; } said.push(L.join('\n').trim() + '|' + stop); }
+    if (!c.wasm || !c.wasm.wide) { bad++; console.log(`${name}: not several at a time in WebAssembly, that tests something else`); }
+    if (process.env.NATIVE !== '0') {
+      const rep = S.nativeReport(c.ast); if (!/^lanes\.body\d+:/m.test(rep.ir)) { bad++; console.log(`${name}: not eight at a time natively, that tests something else`); }
+      buildNative(S, rep, exe, {}); const x = cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000 }); said.push(x.stdout.trim() + '|' + x.stderr.trim());
+    }
+    if (said.some((x) => x !== said[0]) || /^none|only then/.test(name) !== !/never ends/.test(said[0])) { bad++; console.log(`WRONG (${name}): JavaScript, mixed, WebAssembly and native say\n  ${said.join('\n  ')}`); }
+  }
+  // Whole numbers that are multiplied in such a loop: past 2^53, and past 64 bits
+  for (const [name, body] of Object.entries({
+    'multiplied in there': 'var x = 1.0 + float(i); var k = i; while x < 1e6 { x = x * 1.5; k *= 3 }; t += x + float(k % 1000)', 'multiplied by another': 'var x = 1.0 + float(i); var k = 1; while x < 1e6 { x = x * 1.5; k *= m }; t += x + float(k % 1000)',
+    'too large': 'var x = 1.0 + float(i); var k = i; while x < 1e30 { x = x * 1.5; k *= 3 }; t += x + float(k % 1000)', 'not that large': 'var x = 1.0 + float(i); var k = i; while x < 1e3 { x = x * 1.5; k *= 3 }; t += x + float(k % 1000)',
+  })) {
+    const src = `fn f(n: int, m: int) -> float { var t = 0.0; for i in 1..n { ${body} }; t }\nprint(f(41, 3))`, c = S.compile(src, {}), said = []; if (c.errors.length) { bad++; console.log(`not a program (${name}): ${c.errors[0].message}`); continue; }
+    for (const o of [{ wasm: false }, {}, { wasm: 'always' }]) { const L = []; let stop = ''; try { await S.run(src, { ...o, out: (x) => L.push(x) }); } catch (e) { stop = e.message; } said.push(L.join('\n').trim() + '|' + stop); }
+    if (process.env.NATIVE !== '0') { const rep = S.nativeReport(c.ast); buildNative(S, rep, exe, {}); const x = cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000 }); said.push(x.stdout.trim() + '|' + x.stderr.trim()); }
+    if (said.some((x) => x !== said[0]) || (name === 'too large') !== /overflow/.test(said[0])) { bad++; console.log(`WRONG (${name}): JavaScript, mixed, WebAssembly and native say\n  ${said.join('\n  ')}`); }
+  }
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(`lanes: ${N} programs, ${fns} functions, ${wide} loops run 8 rounds at a time natively and ${wasm} in WebAssembly (${stops} programs stopped by an overflow, ${dropped} functions didn't compile), ${bad} wrong`);
   process.exit(bad ? 1 : 0);

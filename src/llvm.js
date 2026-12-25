@@ -90,7 +90,7 @@
     // a / b or a % b, for whole numbers. What's known about them saves checks, and there are quicker ways than a processor's
     // 64-bit divide with a sign: LLVM finds them for a fixed number on the right, given that the left isn't below 0, and small.
     function divide(e, a, b) {
-      const rem = e.op === '%', c = e.r.kind === 'Num' && e.r.value !== 0 ? Number(e.r.value) : null, [lo, hi] = R.of(e.l), [from, to] = c === null ? R.of(e.r) : [c, c], W = 2 ** 32;
+      const rem = e.op === '%', right = R.of(e.r), c = e.r.kind === 'Num' && e.r.value !== 0 ? Number(e.r.value) : right[0] === right[1] && right[0] > 0 && right[0] < 2 ** 53 ? right[0] : null, [lo, hi] = R.of(e.l), [from, to] = c === null ? right : [c, c], W = 2 ** 32; if (c !== null && e.r.kind !== 'Num') b = String(c);      // (it can only ever be one number)
       const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; };
       if (from <= 0 && to >= 0 && !surely(e)) { const ok = L('div.ok'), bad = L('div.zero'); emit(`br i1 ${ins(`icmp eq i64 ${b}, 0`)}, label %${bad}, label %${ok}`); label(bad); failHere(e); label(ok); }
       // the smallest int divided by -1 doesn't fit (and would crash the CPU's divide)
@@ -105,8 +105,9 @@
       if (lo < 0 || from < 0) return ins(`${rem ? 'srem' : exact.has(e) ? 'sdiv exact' : 'sdiv'} i64 ${a}, ${b}`);
       if (rem && hi < from) return a;
       const k = V.log2(c + 1);
-      if (rem && c > 1 && k > 0 && c < 2 ** 53 && Math.floor(hi / 2 ** k) < c) {      // a = h * 2^k + l, so h + l has the same remainder; and that's less than two times c
-        const x = ins(`add nuw nsw i64 ${ins(`and i64 ${a}, ${c}`)}, ${ins(`lshr i64 ${a}, ${k}`)}`);
+      const fold = (y) => ins(`add nuw nsw i64 ${ins(`and i64 ${y}, ${c}`)}, ${ins(`lshr i64 ${y}, ${k}`)}`), once = Math.floor(hi / 2 ** k) < c;      // y = h * 2^k + l, so h + l has the same remainder
+      if (rem && c > 1 && k > 0 && c < 2 ** 53 && (once || k >= 22)) {      // and that's less than two times c; if not, then once more it is
+        const x = once ? fold(a) : fold(fold(a));
         return ins(`select i1 ${ins(`icmp ult i64 ${x}, ${c}`)}, i64 ${x}, i64 ${ins(`sub i64 ${x}, ${c}`)}`);
       }
       const how = rem ? 'urem' : 'udiv'; if (hi >= W || to >= W) return ins(`${how} i64 ${a}, ${b}`);
@@ -182,7 +183,7 @@
           const moving = plan.finish(w);
           if (logs && logged.length) {
             const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, D = (v) => ins(`sitofp i64 ${v} to double`), mul = (a, b) => ins(`fmul double ${a}, ${b}`);
-            const d = t(), dz = t(), inn = t(); emit(`${d} = load i64, ptr @sprout_tx_depth`); emit(`${dz} = icmp eq i64 ${d}, 0`); emit(`${inn} = load i64, ptr @sprout_tx_inner`);
+            const d = t(), dz = t(), inn = t(); emit(`${d} = ${depth()}`); emit(`${dz} = icmp eq i64 ${d}, 0`); emit(`${inn} = load i64, ptr @sprout_tx_inner`);
             let free = 'true'; for (const rec of logged) { const f = cmp('sge', field(arrOf(rec), '%VAF', 5, 'i64'), inn); free = free === 'true' ? f : ins(`and i1 ${free}, ${f}`); }
             free = ins(`or i1 ${dz}, ${free}`);
             if (whole) {                // or remembering all of them first costs little next to what the loop does: a plain copy, 8 numbers for the price of a round
@@ -239,7 +240,7 @@
 
     // ---------------- per-function state
     let F;
-    const newF = (ret, fails, main) => ({ entry: [], body: [], ret, fails, loops: [], live: [], had: [], failTo: [], failArenas: [], arenas: [], region: 0, open: [], fn: null, term: false, counted: main ? null : [] });
+    const newF = (ret, fails, main) => ({ entry: [], body: [], ret, fails, loops: [], live: [], had: [], failTo: [], failArenas: [], arenas: [], region: 0, open: [], heads: new Map(), headOf: new Map(), fn: null, term: false, counted: main ? null : [] });
     // Programs with an `arena` block anywhere (modules included) store counted values through
     // arena-aware runtime calls; programs without one compile exactly as before.
     const usesArena = (function find(n, seen) {
@@ -258,7 +259,7 @@
       if (s === undefined) return s;
       let m = /^%\S+ = load [^,]+, ptr (\S+)$/.exec(s) || /^store [^,]+, ptr (\S+)$/.exec(s);
       if (!m) return s;
-      if (m[1] === '@sprout_tx_depth' || m[1] === '@sprout_tx_inner') return s + ', !tbaa !903';
+      if (m[1].startsWith('@sprout_tx_depth') || m[1] === '@sprout_tx_inner') return s + ', !tbaa !903';
       if (lenPtrs.has(m[1]) && s[0] === '%') return s + ', !tbaa !901, !range !911';   // a length is never negative: i < len means i + 1 can't overflow
       if (hdrPtrs.has(m[1])) return s + ', !tbaa !901';
       if (eltPtrs.has(m[1])) return s + ', !tbaa !902' + (eltScope.get(m[1]) || '');
@@ -373,6 +374,15 @@
       for (const sv of r.saved) if (sv.n || sv.c) letGo(sv.sh, sv.n ? HELD : sv.c);
       if (r.mark) txOk();
     }
+    // How many failure contexts are open. A function that nobody calls while one is has nothing to note down but in its own; which those are is
+    // known once all code is written (`outside`), so until then this says whose code it's in.
+    const callsMade = [], whose = [], depth = () => {
+      if (F.region || !F.fn) return 'load i64, ptr @sprout_tx_depth'; const rec = F.fn.rec; if (!whose.includes(rec)) whose.push(rec); return `load i64, ptr @sprout_tx_depth.${whose.indexOf(rec)}`;
+    };
+    function outside(text) {
+      const within = new Set(); for (let size = -1; size !== within.size;) { size = within.size; for (const { from, to, open } of callsMade) if (open || within.has(from)) within.add(to); }
+      return text.replace(/load i64, ptr @sprout_tx_depth\.(\d+), !tbaa !903/g, (w, k) => (within.has(whose[k]) ? 'load i64, ptr @sprout_tx_depth, !tbaa !903' : 'add i64 0, 0'));
+    }
     // Log a write for rollback. The depth test is inline, so code outside any failure context
     // pays one predictable branch instead of a call.
     function txLog(kind, p, i, cflag = 0) {
@@ -387,7 +397,7 @@
     // born: p knows when it was made. It's a list (%VAF), bytes (%VBF) or a map (%MAP)
     function remember(born, p, log) {
       const d = t(), c = t(), lg = L('log'), go = L('st');
-      emit(`${d} = load i64, ptr @sprout_tx_depth`); emit(`${c} = icmp ne i64 ${d}, 0`);
+      emit(`${d} = ${depth()}`); emit(`${c} = icmp ne i64 ${d}, 0`);
       if (born) {
         // an array born inside the innermost open context needs no undo: test its clock inline
         // (all loads and one branch: nothing here depends on the index, so in a loop it's worked out once)
@@ -421,10 +431,12 @@
 
     // ---------------- bytes + arrays: %VB = {i64 len, ptr data}; %VA = {i64 len, i64 cap, ptr data}
     const field = (p, ty2, idx, ft) => { const g = hdr(t()), r = t(); if (idx === 0) lenPtrs.add(g); emit(`${g} = getelementptr ${ty2}, ptr ${p}, i32 0, i32 ${idx}`); emit(`${r} = load ${ft}, ptr ${g}`); return r; };
-    const blen = (b) => field(b, '%VB', 0, 'i64');
-    const bdata = (b) => field(b, '%VB', 1, 'ptr');
-    const alen = (a) => field(a, '%VA', 0, 'i64');
-    const adata = (a) => field(a, '%VA', 2, 'ptr');
+    // (F.heads: the parameters whose length and place are known since the function began, see fnText. F.headOf: the same for what was read out of one)
+    const headed = (p, what, read) => { const h = F.headOf.get(p); return h ? h[what] : read(); };
+    const blen = (b) => headed(b, 'len', () => field(b, '%VB', 0, 'i64'));
+    const bdata = (b) => headed(b, 'data', () => field(b, '%VB', 1, 'ptr'));
+    const alen = (a) => headed(a, 'len', () => field(a, '%VA', 0, 'i64'));
+    const adata = (a) => headed(a, 'data', () => field(a, '%VA', 2, 'ptr'));
     // An array or bytes argument always points at a live header (the caller holds it), so LLVM may read
     // its length, data pointer and birth stamp once, before a loop, instead of on every access.
     const headAttr = (tp) => tp && tp.k === 'arr' ? ' nonnull align 8 dereferenceable(56)' : tp && tp.k === 'bytes' ? ' nonnull align 8 dereferenceable(40)' : '';
@@ -682,7 +694,7 @@
       const parts = [], add = (x) => { if (!x || typeof x !== 'object') return; if (Array.isArray(x)) x.forEach(add); else if (x.kind) parts.push(x); else for (const k in x) if (!SKIP.has(k)) add(x[k]); };
       for (const k in e) if (!SKIP.has(k)) add(e[k]);
       let risky = false;
-      for (let i = parts.length - 1; i >= 0; i--) { if (risky && parts[i].ty && cnt(parts[i].ty)) holds.add(parts[i]); if (!onlyComputes(parts[i])) risky = true; }
+      for (let i = parts.length - 1; i >= 0; i--) { if (risky && parts[i].ty && cnt(parts[i].ty)) holds.add(parts[i]); if (!onlyLooks(parts[i])) risky = true; }
     }
     function held(v, type) { const h = countedSlot(type); call('void', '@sprout_set', `ptr ${h}, ptr ${v}, i8 ${cc(type)}, i1 0`); return v; }
     function exprRaw(e) {
@@ -703,7 +715,7 @@
           if (e.constInt) return { v: e.constInt, t: 'i64' };
           if (!e.rec || e.rec.kind) no(`'${e.name}' can't be used as a value natively`, e);
           const type = ty(e.rec.type, e); if (flat(e.rec.type) && (e.rec.global || isRef(e.rec))) return { v: getRaw(varAt(e.rec, e), e.rec.type), t: type };
-          const r = t(); emit(`${r} = load ${type}, ptr ${slot(e.rec, type)}`); return { v: r, t: type };
+          const r = t(); emit(`${r} = load ${type}, ptr ${slot(e.rec, type)}`); if (F.heads.has(e.rec)) F.headOf.set(r, F.heads.get(e.rec)); return { v: r, t: type };
         }
         case 'Unary': {
           const a = expr(e.e);
@@ -820,6 +832,24 @@
       return no(`${e.kind === 'Lambda' ? 'closures' : e.kind === 'Sync' || e.kind === 'Race' || e.kind === 'Spawn' ? 'concurrency' : e.kind} isn't native yet`, e);
     }
 
+    // The low half of a whole number: 32 bits, all that a bit operation looks at. What only goes into those is worked out in 32 bits too: a
+    // variable's low half is read out of its place (when nobody wants the rest, LLVM keeps no more of it than that), and the low half of a
+    // sum hangs on nothing but the low halves of what's in it. A sum that may be too large for 64 bits is worked out in full, to notice.
+    const BITS = { '&': 'and', '|': 'or', '^': 'xor', '<<': 'shl', '>>': 'ashr' };
+    function low(e) {
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, sure = () => !!quick || vouched.has(e) || (!!fast && fast.nsw.has(e));
+      if (e.kind === 'Num' && e.ty && e.ty.k === 'int') return String(BigInt.asIntN(32, BigInt(e.raw || e.value)));
+      if (e.kind === 'Ident' && e.rec && !e.rec.kind && !e.constInt && !e.constPI && e.rec.type && e.rec.type.k === 'int') return ins(`load i32, ptr ${slot(e.rec, 'i64')}`);
+      if (e.kind === 'Unary' && e.op === '-' && e.ty && e.ty.k === 'int' && (e.e.kind === 'Num' || sure() || fits(R.of(e)))) return ins(`sub i32 0, ${low(e.e)}`);
+      if (e.kind === 'Bin' && e.l.ty && e.l.ty.k === 'int' && e.r.ty && e.r.ty.k === 'int') {
+        const bits = BITS[e.op], sum = { '+': 'add', '-': 'sub', '*': 'mul' }[e.op];
+        if (bits || (sum && (sure() || fits(R.bin(e.op, e.l, e.r))))) {      // (how far to shift counts mod 32, as on the other backends)
+          const x = low(e.l), y = low(e.r); return ins(`${bits || sum} i32 ${x}, ${e.op === '<<' || e.op === '>>' ? ins(`and i32 ${y}, 31`) : y}`);
+        }
+      }
+      const x = expr(e); if (x.t !== 'i64') no('bits of something that is no whole number', e); return ins(`trunc i64 ${x.v} to i32`);
+    }
+
     function bin(e) {
       if (e.op === '&&' || e.op === '||') {
         if (quick && easy(e.r)) { const a = expr(e.l), b = expr(e.r), r = t(); emit(`${r} = select i1 ${a.v}, i1 ${e.op === '&&' ? `${b.v}, i1 false` : `true, i1 ${b.v}`}`); return { v: r, t: 'i1' }; }
@@ -860,6 +890,7 @@
         const a = expr(e.l), b = expr(e.r); const c = call('i1', '@sprout_bytes_eq', `ptr ${a.v}, ptr ${b.v}`);
         if (e.op === '==') return { v: c, t: 'i1' }; const r = t(); emit(`${r} = xor i1 ${c}, 1`); return { v: r, t: 'i1' };
       }
+      if (BITS[e.op]) { const r = t(), x = low(e); emit(`${r} = sext i32 ${x} to i64`); return { v: r, t: 'i64' }; }
       let a = expr(e.l), b = expr(e.r);
       const isF = a.t === 'double' || b.t === 'double';
       if (a.t !== b.t && [a.t, b.t].some((x) => x !== 'i64' && x !== 'double')) no(`'${e.op}' on two different types of value`, e);
@@ -868,12 +899,6 @@
       const cmp = { '==': ['eq', 'oeq'], '!=': ['ne', 'une'], '<': ['slt', 'olt'], '<=': ['sle', 'ole'], '>': ['sgt', 'ogt'], '>=': ['sge', 'oge'] }[e.op];
       if (cmp) { emit(isF ? `${r} = fcmp ${cmp[1]} double ${a.v}, ${b.v}` : `${r} = icmp ${cmp[0]} ${a.t} ${a.v}, ${b.v}`); return { v: r, t: 'i1' }; }
       if ((e.op === '/' || e.op === '%') && !isF) return { v: divide(e, a.v, b.v), t: 'i64' };
-      const bits = { '&': 'and', '|': 'or', '^': 'xor', '<<': 'shl', '>>': 'ashr' }[e.op];
-      if (bits) {   // 32-bit, with the shift distance taken mod 32: the same as the JS and WebAssembly backends
-        const x = t(), y = t(), z = t(); let by = y; emit(`${x} = trunc i64 ${a.v} to i32`); emit(`${y} = trunc i64 ${b.v} to i32`);
-        if (e.op === '<<' || e.op === '>>') { by = t(); emit(`${by} = and i32 ${y}, 31`); }
-        emit(`${z} = ${bits} i32 ${x}, ${by}`); emit(`${r} = sext i32 ${z} to i64`); return { v: r, t: 'i64' };
-      }
       const op = { '+': ['add', 'fadd'], '-': ['sub', 'fsub'], '*': ['mul', 'fmul'], '/': [null, 'fdiv'], '%': [null, 'frem'] }[e.op];
       if (!op) no(`operator '${e.op}' isn't native yet`, e);
       if (!isF && a.t === 'i64' && op[0]) return { v: intOp(e.op, a.v, b.v, e.line, e, R.bin(e.op, e.l, e.r)), t: 'i64' };
@@ -1012,12 +1037,11 @@
         // (a flat struct is written where it is, by a function that doesn't know where that is: all of it is remembered here)
         if (a.kind === 'Ref') { const o = placeAt(a.e, !rest.every(onlyComputes), h.hold, !!f && !freesNothing(rec.fn)); return () => { const p = o.at(); if (f) o.log(p, 0, f.slots); return `ptr ${p}`; }; }
         const x = expr(a); let v = x.v;
-        if (later[i] && !f) v = fresh(clone(v, a.ty), a.ty);
-        // a later argument could replace what this one borrows from: hold a reference to it
-        else if (cnt(a.ty) && rest.some(b => V.mayMutate(b) && !onlyComputes(b))) { retainV(x.v, a.ty); fresh(x.v, a.ty); }
+        if (later[i] && !f) v = fresh(clone(v, a.ty), a.ty);      // (what a later argument could let go of is held already, see markHolds)
         const arg = `${want} ${conv(v, x.t, want, a)}`; return () => arg;
       }).map((f) => f());
       const rt = ty(sig.ret, e);
+      callsMade.push({ from: F.fn && F.fn.rec, to: rec, open: F.region > 0 });
       const down = F.self && F.self.rec === rec && F.self.by && F.self.by.get(e);   // the function's own call: how far it goes down (see fnDef)
       const r = call(rt, `@${nameOf(rec, 'sprout.')}${down ? `.d${down}` : ''}`, args.join(', ')); h.drop();
       if ((sig.effects || []).includes('fails')) {
@@ -1462,6 +1486,21 @@
     const LANES = 8, VMATH = { sqrt: 'llvm.sqrt', abs: 'llvm.fabs' };
     const planLanes = V.planLanes, breaks = V.laneBreaks;
     // Emit the wide loop: takes rounds from `iv` while at least LANES are left, leaving `iv` at the first round not done.
+    // Whether a product fits is quickly seen for one, but not for eight at once: a loop that has some where nothing shows it (see `tests` below) is
+    // quicker one round after the other.
+    function sideBySide(s) {
+      const plan = planLanes(s, { fn: F.fn }), int = (e) => !!e.ty && e.ty.k === 'int'; if (!plan) return null;
+      const dear = (n) => {
+        const p = V.planFits(n, R, 2n ** 63n - 1n), ok = new Set(p && p.tests.every((x) => !x.rec.global) ? p.fits : []); let hit = false;
+        V.laneWalk(n, (x) => { if (!ok.has(x) && ((x.kind === 'Bin' && x.op === '*' && int(x) && !fits(R.bin('*', x.l, x.r))) || (x.kind === 'Assign' && x.op === '*=' && int(x.target) && !fits(R.bin('*', x.target, x.value))))) hit = true; }); return hit;
+      };
+      const all = (b, inner) => (b.kind === 'If' ? [{ kind: 'ExprStmt', expr: b }] : b.stmts).some((n) => {
+        if (n.kind === 'While' || n.kind === 'For') return (n.kind === 'While' && dear({ kind: 'ExprStmt', expr: n.cond })) || all(n.body, true);
+        if (n.kind === 'ExprStmt') { const e = n.expr; return (inner && dear({ kind: 'ExprStmt', expr: e.cond })) || all(e.then, inner) || (!!e.else && all(e.else, inner)); }
+        return inner && n.kind !== 'Break' && dear(n);
+      });
+      return all({ stmts: plan.start }, false) ? null : plan;
+    }
     function wideLoop(s, plan, iv, hi, lim, end) {
       const W = LANES, vt = (t0) => `<${W} x ${t0}>`, I1 = vt('i1'), slots = new Map(), home = new Map();
       const lit = (t0, c) => `<${Array(W).fill(`${t0} ${c}`).join(', ')}>`, ALL = lit('i1', 'true');
@@ -1478,11 +1517,23 @@
       const same = plan.same;
 
       const toD = (x) => { if (x.t === 'double') return x; const r = t(); emit(`${r} = sitofp ${vt('i64')} ${x.v} to ${vt('double')}`); return { v: r, t: 'double' }; };
-      const iop = (o, a, b, m) => {
+      const fine = new Set(), MOST = 2n ** 63n - 1n;      // sums that were shown to fit, see `tests`
+      const note = (f, m) => { checks = true; emit(`store ${I1} ${op2('or', I1, vload(I1, bad), andM(f, m))}, ptr ${bad}`); };
+      const iop = (o, a, b, m, node, range) => {
+        if (fine.has(node) || (range && fits(range))) return op2({ '+': 'add', '-': 'sub', '*': 'mul' }[o], vt('i64'), a, b);       // (no `nsw`: in rounds that don't take part there can be any number)
         const p2 = t(), r = t(), f = t(), q = `{ ${vt('i64')}, ${I1} }`; checks = true;
         const name = `@llvm.${{ '+': 'sadd', '-': 'ssub', '*': 'smul' }[o]}.with.overflow.v${W}i64`; laneFns.add(`declare ${q} ${name}(${vt('i64')}, ${vt('i64')})`);
         emit(`${p2} = call ${q} ${name}(${vt('i64')} ${a}, ${vt('i64')} ${b})`); emit(`${r} = extractvalue ${q} ${p2}, 0`); emit(`${f} = extractvalue ${q} ${p2}, 1`);
-        emit(`store ${I1} ${op2('or', I1, vload(I1, bad), andM(f, m))}, ptr ${bad}`); return r;
+        note(f, m); return r;
+      };
+      // Are the numbers this statement works with so small that all its sums fit? One look at each of them does, then
+      const tests = (n, m) => {
+        const p2 = V.planFits(n, R, MOST); if (!p2 || !p2.tests.every((x) => slots.has(x.rec) || !x.rec.global)) return;
+        for (const { rec, most, up } of p2.tests) {
+          const v = ve({ kind: 'Ident', name: rec.name, rec, ty: rec.type }, m).v, x = up ? v : op2('add', vt('i64'), v, lit('i64', most));
+          note(op2('icmp ugt', vt('i64'), x, lit('i64', up ? most : 2n * most)), m);
+        }
+        for (const x of p2.fits) fine.add(x);
       };
       const fop = { '+': 'fadd', '-': 'fsub', '*': 'fmul', '/': 'fdiv' };
       const slotOf = (rec, blockId) => { if (!slots.has(rec)) { slots.set(rec, { p: alloca(vt(ty(rec.type))), t: ty(rec.type) }); home.set(rec, blockId); } return slots.get(rec); };
@@ -1492,7 +1543,7 @@
           case 'Num': case 'Bool': { const x = exprRaw(e); return { v: lit(x.t, x.v), t: x.t }; }
           case 'Ident': { const sl = slots.get(e.rec); if (sl) return { v: vload(vt(sl.t), sl.p), t: sl.t }; const x = exprRaw(e); return { v: splat(x.t, x.v), t: x.t }; }
           case 'Unary': { if (e.op === '-' && e.e.kind === 'Num') { const x = exprRaw(e); return { v: splat(x.t, x.v), t: x.t }; } const a = ve(e.e, m); if (e.op === '!') return { v: notM(a.v), t: 'i1' }; const r = t(); emit(`${r} = fneg ${vt('double')} ${a.v}`); return { v: r, t: 'double' }; }
-          case 'Call': { const a = toD(ve(e.args[0], m)); if (e.callee.name === 'float') return a; const f = `@${VMATH[e.callee.name]}.v${W}f64`, V8 = vt('double'), r = t(); laneFns.add(`declare ${V8} ${f}(${V8})`); emit(`${r} = call ${V8} ${f}(${V8} ${a.v})`); return { v: r, t: 'double' }; }
+          case 'Call': { if (e.args.length === 2) { const a = ve(e.args[0], m).v, b = ve(e.args[1], m).v, c = op2(`icmp ${e.callee.name === 'min' ? 'slt' : 'sgt'}`, vt('i64'), a, b), r = t(); emit(`${r} = select ${I1} ${c}, ${vt('i64')} ${a}, ${vt('i64')} ${b}`); return { v: r, t: 'i64' }; } const a = toD(ve(e.args[0], m)); if (e.callee.name === 'float') return a; const f = `@${VMATH[e.callee.name]}.v${W}f64`, V8 = vt('double'), r = t(); laneFns.add(`declare ${V8} ${f}(${V8})`); emit(`${r} = call ${V8} ${f}(${V8} ${a.v})`); return { v: r, t: 'double' }; }
           case 'If': { const c = ve(e.cond, m).v, a = ve(only(e.then), andM(m, c)), b = ve(only(e.else), andM(m, notM(c))), same = a.t === b.t, x = same ? a : toD(a), y = same ? b : toD(b), r = t(); emit(`${r} = select ${I1} ${c}, ${vt(x.t)} ${x.v}, ${vt(y.t)} ${y.v}`); return { v: r, t: x.t }; }
         }
         let a = ve(e.l, m), b = ve(e.r, e.op === '&&' ? andM(m, a.v) : e.op === '||' ? andM(m, notM(a.v)) : m);   // what the right side does matters only where it would run
@@ -1500,7 +1551,14 @@
         const isF = a.t === 'double' || b.t === 'double'; if (isF) { a = toD(a); b = toD(b); }
         const cmp = { '==': ['eq', 'oeq'], '!=': ['ne', 'une'], '<': ['slt', 'olt'], '<=': ['sle', 'ole'], '>': ['sgt', 'ogt'], '>=': ['sge', 'oge'] }[e.op];
         if (cmp) return { v: op2(isF ? `fcmp ${cmp[1]}` : `icmp ${cmp[0]}`, vt(a.t), a.v, b.v), t: 'i1' };
-        return isF ? { v: op2(fop[e.op], vt('double'), a.v, b.v), t: 'double' } : { v: iop(e.op, a.v, b.v, m), t: 'i64' };
+        if (isF) return { v: op2(fop[e.op], vt('double'), a.v, b.v), t: 'double' };
+        const bits = { '&': 'and', '|': 'or', '^': 'xor', '<<': 'shl', '>>': 'ashr' }[e.op];
+        if (bits) {      // on 32 bits, as everywhere
+          const I32 = vt('i32'), cut = (v) => { const r = t(); emit(`${r} = trunc ${vt('i64')} ${v} to ${I32}`); return r; }, x = cut(a.v); let y = cut(b.v); if (bits === 'shl' || bits === 'ashr') y = op2('and', I32, y, lit('i32', 31));
+          const z = op2(bits, I32, x, y), r = t(); emit(`${r} = sext ${I32} ${z} to ${vt('i64')}`); return { v: r, t: 'i64' };
+        }
+        if (e.op === '/' || e.op === '%') { const up = R.of(e.l)[0] >= 0; return { v: op2(e.op === '/' ? (up ? 'udiv' : 'sdiv') : up ? 'urem' : 'srem', vt('i64'), a.v, b.v), t: 'i64' }; }      // by a fixed number: LLVM knows the quick ways
+        return { v: iop(e.op, a.v, b.v, m, e, R.bin(e.op, e.l, e.r)), t: 'i64' };
       }
       let blockIds = 0; const around = [];      // the blocks being written, from the outside in
       // Lanes that don't take part keep their value, if it matters where they go on (see laneWants).
@@ -1513,23 +1571,36 @@
       function vb(b, m, lp) { const id = ++blockIds; around.push({ id, wants: plan.wants.get(b) }); for (const n of b.stmts) { vs(n, m, lp, id); if (lp && breaks(n)) m = andM(m, notM(vload(I1, lp.brk))); } around.pop(); return m; }
       function vs(n, m, lp, id) {
         switch (n.kind) {
-          case 'Let': { const x = ve(n.value, m); slotOf(n.rec, id); store(n.rec, x, m, id); return; }
+          case 'Let': { tests(n, m); const x = ve(n.value, m); slotOf(n.rec, id); home.set(n.rec, id); store(n.rec, x, m, id); return; }      // (a function's variables are made anew wherever its code stands)
           case 'Assign': {
-            const sl = slots.get(n.target.rec); let x = ve(n.value, m);
+            const sl = slots.get(n.target.rec); if (!(lp && lp.free === n)) tests(n, m); let x = ve(n.value, m);
             if (n.op !== '=') { const cur = { v: vload(vt(sl.t), sl.p), t: sl.t };
               x = sl.t === 'double' ? { v: op2(fop[n.op[0]], vt('double'), cur.v, toD(x).v), t: 'double' }
-                : lp && lp.free === n ? { v: op2('add nsw', vt('i64'), cur.v, x.v), t: 'i64' } : { v: iop(n.op[0], cur.v, x.v, m), t: 'i64' }; }
+                : lp && lp.free === n ? { v: op2('add nsw', vt('i64'), cur.v, x.v), t: 'i64' } : { v: iop(n.op[0], cur.v, x.v, m, n, R.bin(n.op[0], n.target, n.value)), t: 'i64' }; }
             store(n.target.rec, x, m, id); return;
           }
           case 'Break': emit(`store ${I1} ${op2('or', I1, vload(I1, lp.brk), m)}, ptr ${lp.brk}`); return;
-          case 'ExprStmt': { const e = n.expr, c = ve(e.cond, m).v; vb(e.then, andM(m, c), lp); if (e.else) { const m2 = andM(m, notM(c)); if (e.else.kind === 'If') vs({ kind: 'ExprStmt', expr: e.else }, m2, lp, id); else vb(e.else, m2, lp); } return; }
+          case 'ExprStmt': { const e = n.expr; tests({ kind: 'ExprStmt', expr: e.cond }, m); const c = ve(e.cond, m).v; vb(e.then, andM(m, c), lp); if (e.else) { const m2 = andM(m, notM(c)); if (e.else.kind === 'If') vs({ kind: 'ExprStmt', expr: e.else }, m2, lp, id); else vb(e.else, m2, lp); } return; }
           case 'While': case 'For': {
             const act = alloca(I1), brk = alloca(I1), head = L('wide.head'), body = L('wide.body'), out = L('wide.end'), l2 = { brk, free: null }; let iv2, top;
             emit(`store ${I1} ${m}, ptr ${act}`); emit(`store ${I1} zeroinitializer, ptr ${brk}`);
             if (n.kind === 'For') { const lo = ve(n.iter.lo, m), h = ve(n.iter.hi, m); top = h.v; iv2 = slotOf(n.rec, -1); emit(`store ${vt('i64')} ${lo.v}, ptr ${iv2.p}`); }
             else l2.free = V.laneFreeStep(n);
+            // A lane that never ends: whatever could end it is as it was 64 rounds ago. Then the ordinary loop does this group, and says so.
+            const deciding = n.kind === 'While' ? V.stuckVars(n) : null, turn = deciding && alloca('i64');
+            const was = deciding && deciding.map((r) => { const sl = slots.get(r), old = alloca(vt(sl.t)); emit(`store ${vt(sl.t)} ${vload(vt(sl.t), sl.p)}, ptr ${old}`); return { ...sl, old }; }); if (deciding) emit(`store i64 0, ptr ${turn}`);
             emit(`br label %${head}`); label(head);
+            if (deciding) {
+              const r1 = op2('add', 'i64', vload('i64', turn), '1'), look = L('wide.look'), on = L('wide.on'), ever = L('wide.ever'); emit(`store i64 ${r1}, ptr ${turn}`);
+              emit(`br i1 ${op2('icmp eq', 'i64', op2('and', 'i64', r1, '63'), '0')}, label %${look}, label %${on}`); label(look); let same = vload(I1, act);
+              for (const c of was) {
+                const v = vload(vt(c.t), c.p), o = vload(vt(c.t), c.old), whole = (x) => { if (c.t !== 'double') return x; const r = t(); emit(`${r} = bitcast ${vt('double')} ${x} to ${vt('i64')}`); return r; };
+                same = op2('and', I1, same, op2('icmp eq', vt(c.t === 'double' ? 'i64' : c.t), whole(v), whole(o))); emit(`store ${vt(c.t)} ${v}, ptr ${c.old}`);
+              }
+              emit(`br i1 ${any(same)}, label %${ever}, label %${on}`); label(ever); emit(`store i64 -1152921504606846976, ptr ${budget}`); emit(`br label %${out}`); label(on);
+            }
             const a = vload(I1, act);
+            if (n.kind !== 'For') tests({ kind: 'ExprStmt', expr: n.cond }, a);
             const c = n.kind === 'For' ? op2('icmp slt', vt('i64'), vload(vt('i64'), iv2.p), top) : ve(n.cond, a).v;
             const on = op2('and', I1, a, c), bits = t(), some = t(); emit(`${bits} = bitcast ${I1} ${on} to i${W}`); emit(`${some} = icmp ne i${W} ${bits}, 0`);
             let go = some;
@@ -1537,7 +1608,8 @@
               const pc = t(), left = t(), rich = t(), z = t(); uneven = true; laneFns.add(`declare i${W} @llvm.ctpop.i${W}(i${W})`);
               emit(`${pc} = call i${W} @llvm.ctpop.i${W}(i${W} ${bits})`); emit(`${z} = zext i${W} ${pc} to i64`);
               emit(`${left} = add i64 ${vload('i64', budget)}, ${z}`); const l3 = op2('add', 'i64', left, '-3'); emit(`${rich} = icmp sge i64 ${l3}, 0`);
-              const kept = t(); emit(`${kept} = select i1 ${rich}, i64 ${l3}, i64 -1152921504606846976`); emit(`store i64 ${kept}, ptr ${budget}`);   // used up stays used up: a later inner loop can't earn it back go = op2('and', 'i1', some, rich);
+              const kept = t(); emit(`${kept} = select i1 ${rich}, i64 ${l3}, i64 -1152921504606846976`); emit(`store i64 ${kept}, ptr ${budget}`);   // used up stays used up: a later inner loop can't earn it back
+              go = op2('and', 'i1', some, rich);
             }
             const stopAt = F.body.length; emit(`br i1 ${go}, label %${body}, label %${out}`);
             label(body); const e2 = vb(n.body, on, l2);
@@ -1553,8 +1625,8 @@
       }
       const head = L('lanes.head'), body = L('lanes.body'), few = L('lanes.few'), giveUp = L('lanes.stop'), done = L('lanes.done'), each = L('lanes.each'), one = L('lanes.one'), next = L('lanes.next'), step = L('lanes.step');
       emit(`br label %${head}`); label(head);
-      const a = vload('i64', iv), h = vload('i64', hi), last = t(), fits = t(), lo2 = t(), both = t();
-      emit(`${last} = add i64 ${a}, ${W}`); emit(`${lo2} = icmp slt i64 ${a}, ${last}`); emit(`${fits} = icmp sle i64 ${last}, ${h}`); emit(`${both} = and i1 ${lo2}, ${fits}`);
+      const a = vload('i64', iv), h = vload('i64', hi), last = t(), enough = t(), lo2 = t(), both = t();
+      emit(`${last} = add i64 ${a}, ${W}`); emit(`${lo2} = icmp slt i64 ${a}, ${last}`); emit(`${enough} = icmp sle i64 ${last}, ${h}`); emit(`${both} = and i1 ${lo2}, ${enough}`);
       emit(`br i1 ${both}, label %${body}, label %${few}`); label(few); emit(`store i64 ${h}, ptr ${lim}`); emit(`br label %${done}`); label(body);
       emit(`store ${I1} zeroinitializer, ptr ${bad}`);
       const base = splat('i64', a), pv = op2('add nsw', vt('i64'), base, `<${Array.from({ length: W }, (_, i) => `i64 ${i}`).join(', ')}>`);
@@ -1761,7 +1833,7 @@
       for (const { e, last, up } of limits) and(ins(`icmp ${up ? 'sle' : 'sge'} i64 ${last ? ins(up ? `sub i64 ${hi}, 1` : `add i64 ${lo}, 1`) : up ? hi : lo}, ${expr(e).v}`));
       emit(`br i1 ${ok}, label %${may}, label %${done}`); label(may);
       // writes that may have to be undone: remember the whole list first, if this is a good part of it
-      const inside = ins(`icmp ne i64 ${ins('load i64, ptr @sprout_tx_depth')}, 0`), older = ins(`icmp slt i64 ${field(arr, '%VAF', 5, 'i64')}, ${ins('load i64, ptr @sprout_tx_inner')}`);
+      const inside = ins(`icmp ne i64 ${ins(depth())}, 0`), older = ins(`icmp slt i64 ${field(arr, '%VAF', 5, 'i64')}, ${ins('load i64, ptr @sprout_tx_inner')}`);
       emit(`br i1 ${ins(`and i1 ${inside}, ${older}`)}, label %${undo}, label %${go}, !prof !910`); label(undo);
       emit(`br i1 ${ins(`icmp sge i64 ${ins(`shl i64 ${ins(`sub i64 ${hi}, ${lo}`)}, 2`)}, ${len}`)}, label %${keep}, label %${done}`); label(keep);
       call('void', '@sprout_arr_whole', `ptr ${arr}`); emit(`br label %${go}`); label(go);
@@ -1840,7 +1912,7 @@
       const lo = expr(s.iter.lo).v, hi = expr(s.iter.hi).v; emit(`br i1 ${ins(`icmp slt i64 ${lo}, ${hi}`)}, label %${some}, label %${done}`); label(some);
       // writes that may have to be undone: remember the whole list first, if this is a good part of it
       if (wrote.size) {
-        const inside = ins(`icmp ne i64 ${ins('load i64, ptr @sprout_tx_depth')}, 0`), inner = ins('load i64, ptr @sprout_tx_inner');
+        const inside = ins(`icmp ne i64 ${ins(depth())}, 0`), inner = ins('load i64, ptr @sprout_tx_inner');
         for (const [rec, n] of wrote) {
           const undo = L('small.undo'), keep = L('small.keep'), next = L('small.next'), a = at.get(rec), older = ins(`icmp slt i64 ${field(a, '%VAF', 5, 'i64')}, ${inner}`);
           emit(`br i1 ${ins(`and i1 ${inside}, ${older}`)}, label %${undo}, label %${next}, !prof !910`); label(undo);
@@ -2062,7 +2134,7 @@
         size++; if (['For', 'While', 'If', 'Break', 'Continue', 'Return'].includes(n.kind) || (n.kind === 'Call' && !n.callee.builtin)) plain = false;
         if (n.kind === 'Index') reads++; if (n.kind === 'Assign') { if (n.target.kind === 'Index') { writes++; if (n.op === '=') reads--; } }
       });
-      return plain && writes > 0 && reads > 0 && size < 150 && !planLanes(s);
+      return plain && writes > 0 && reads > 0 && size < 150 && !sideBySide(s);
     }
     // A stretch of rounds at a time with plain sums (see stretch.js). Where that doesn't work, the loop as written does the rounds, up to
     // `lim`, and then comes back to the label `again`, if any are left. After a stretch that went well, the next starts at `good`.
@@ -2117,7 +2189,7 @@
       const range = s.iter.kind === 'Range', ik = range ? 'range' : s.iter.ty.k;
       const head = L('for.head'), body = L('for.body'), next = L('for.next'), end = L('for.end');
       const moves = ik === 'arr' && V.resizes(s.body);         // the body can make the list longer or shorter: its length is asked for again every round
-      const wide = range && !s.edge && planLanes(s), every = !wide && !moves && !s.edge && V.planEvery(s), find = !wide && !moves && !s.edge && (range || ik === 'arr') && V.planFind(s), ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, top = find && ins(`load i64, ptr ${hi}`);
+      const wide = range && !s.edge && sideBySide(s), every = !wide && !moves && !s.edge && V.planEvery(s), find = !wide && !moves && !s.edge && (range || ik === 'arr') && V.planFind(s), ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, top = find && ins(`load i64, ptr ${hi}`);
       const take = (a) => {             // the loop's variable, in round a
         const et = ty(s.rec.type, s); const vs = slot(s.rec, isRef(s.rec) ? 'ptr' : et); s.rec.arenaLevel = F.arenas.length;
         if (range) emit(`store i64 ${a}, ptr ${vs}`);
@@ -2313,6 +2385,7 @@
     // An expression that only computes: running it can't resize, replace or free anything.
     const computesMemo = new Map();
     const onlyComputes = (n) => { if (!computesMemo.has(n)) computesMemo.set(n, computes(n)); return computesMemo.get(n); };
+    const onlyLooks = (n) => onlyComputes(n.kind === 'Ref' ? n.e : n);      // (`&place` hands a place on: what's done with it is the business of who gets it)
     const SKIP = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'stuck']);
     const calm = (c) => { const r = c.kind === 'Ident' ? c.rec : c.modRec; return !c.builtin && !!r && r.kind === 'fn' && !!r.fn && freesNothing(r.fn); };
     const computes = (n) => { let ok = true; walkNodes(n, (x) => { if (!COMPUTES.has(x.kind) && !(x.kind === 'Call' && x.callee.builtin && Object.hasOwn(V.BUILTINS, x.callee.name) && (V.BUILTINS[x.callee.name][2] || []).includes('pure')) && !(x.kind === 'Call' && calm(x.callee))) ok = false; }); return ok; };
@@ -2496,6 +2569,9 @@
         if (cnt(p.type) && !lent(p.rec)) F.body.push(`  call void @sprout_retain(ptr %arg.${p.name}, i8 ${cc(p.type)})`, `  store ptr %arg.${p.name}, ptr ${sl}`);   // the slot is still null
         else F.body.push(`  store ${pt} %arg.${p.name}, ptr ${sl}`);
       });
+      // How long a list is and where it keeps its elements is read once, if nothing in here makes one longer or shorter, calls included. (As far
+      // as clang knows, a call could change anything.) Bytes never change either.
+      if (!quick) { const steady = !V.resizes(f.body); for (const { p } of ps) { const a = `%arg.${p.name}`; if (p.type.k === 'bytes') F.heads.set(p.rec, { len: blen(a), data: bdata(a) }); else if (steady && p.type.k === 'arr') F.heads.set(p.rec, { len: alen(a), data: adata(a) }); } }
       for (const c of f.requires || []) checkClause(c, 'requires', f.name);
       // A parameter aliases the caller's struct; copy it if this body could change that struct.
       ps.forEach(({ p }) => {
@@ -2625,7 +2701,7 @@ end:
       '!901 = !{!904, !904, i64 0}', '!902 = !{!905, !905, i64 0}', '!903 = !{!906, !906, i64 0}'];
     // C expects a bool argument to fill its register; without `zeroext` the bits above the first are whatever was there
     const abi = (d) => (/^declare .*@llvm\./.test(d) ? d : d.replace(/\(.*\)/, (ps) => ps.replace(/\bi1\b(?! zeroext)/g, 'i1 zeroext')));
-    const ir = ['; generated by the Sprout compiler', ...rt.map(abi), ...globals, ...boxes.text(), "", ...[...decls].map(abi), ...laneFns, '', ...fns, '', ...tbaa, ...scopeMeta, ''].join('\n');
+    const ir = ['; generated by the Sprout compiler', ...rt.map(abi), ...globals, ...boxes.text(), "", ...[...decls].map(abi), ...laneFns, '', ...fns.map(outside), '', ...tbaa, ...scopeMeta, ''].join('\n');
     return { ir, libs: [...libs] };
   }
   const fmtF = (x) => { const s = x.toExponential(16); return s.replace(/e\+?/, 'e'); };
@@ -4207,7 +4283,8 @@ static void sprout_write_out(const char *s, FILE *f){
 char *sprout_text(VB *b){
   const unsigned char *p = b->data; int64_t n = 0, i = 0; unsigned char any = 0; for (; i < b->len; i++) any |= p[i];
   if (any < 0x80) { sprout_str *r = sprout_raw(b->len); sprout_copy(r->d, (const char *)p, b->len); r->u16 = b->len; return r->d; }
-  sprout_str *r = sprout_raw(b->len * 3); unsigned char *o = (unsigned char *)r->d; i = 0;
+  sprout_str *r = sprout_raw(b->len * 3); unsigned char *o = (unsigned char *)r->d;
+  i = b->len > 2 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF ? 3 : 0;      /* some files start with a mark that says they're UTF-8: that's no letter */
   while (i < b->len) {
     unsigned c = p[i]; int need = 0; unsigned cp = 0, lo = 0x80, hi = 0xBF;
     if (c < 0x80) { o[n++] = c; i++; continue; }

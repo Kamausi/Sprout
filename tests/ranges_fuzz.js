@@ -71,6 +71,17 @@ const why = (m) => String(m).replace(/^! /, '').replace(/\n[^]*/, '').trim();
 (async () => {
   let bad = 0, calls = 0, stops = 0, values = 0, known = 0, all = 0, invalid = 0, exact = 0; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ranges-'));
   const wrong = (at, what, src) => { if (bad++ < 5) console.log(`WRONG, seed ${at}: ${what}\n${bad < 3 ? src : ''}`); };
+  {      // what's left after dividing by 2 ** k - 1: worked out by folding, once or twice, as far as that's enough for numbers of any size
+    const by = Array.from({ length: 52 }, (_, i) => 2n ** BigInt(i + 1) - 1n), TOP = 2n ** 63n - 1n, small = (n) => (n <= 2n ** 53n - 1n ? Number(n) : n);
+    const list = [...new Set([0n, 1n, TOP, TOP - 1n, 2n ** 62n + 98765n, 2n ** 53n - 1n, 2n ** 40n + 12345n, ...by.flatMap((c) => [c - 1n, c, c + 1n, 2n * c - 1n, 2n * c, c * c, c * c - 1n, c * (c + 1n) - 1n, (TOP / c) * c, (TOP / c) * c - 1n])])].filter((n) => n >= 0n && n <= TOP);
+    const src = `${by.map((c, i) => `fn r${i}(a: int) -> int { max(a, 0) % ${c} }`).join('\n')}\nfn all(a: int) -> int { var h = 0; ${by.map((_, i) => `h = (h * 31 + r${i}(a) % 1000003) % 1000003`).join('; ')}; h }\n`;
+    const want = (n) => by.reduce((h, c) => (h * 31n + (n % c) % 1000003n) % 1000003n, 0n), S1 = await S.load(src, { wasm: 'always' });
+    for (const n of list) by.forEach((c, i) => { const x = S1.fns[`r${i}`](small(n)); if (BigInt(x) !== n % c) wrong('none', `${n} % ${c} is ${n % c}, not ${x} on WebAssembly`, ''); });
+    if (process.env.NATIVE !== '0') {
+      const n = S.compile(`${src}let l = split(text(read_file("calls") or new_bytes(0)), " ")\nfor w in l { try { print(all(to_int(w))) } else { print("no number") } }\n`, {}), exe = path.join(dir, 'p'); buildNative(S, S.nativeReport(n.ast), exe); fs.writeFileSync(path.join(dir, 'calls'), list.join(' '));
+      const got = cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000, cwd: dir }).stdout.trim().split('\n'); list.forEach((x, i) => { if (got[i] !== String(want(x))) wrong('none', `what's left of ${x} is wrong natively: ${got[i]}, not ${want(x)}`, ''); });
+    }
+  }
   for (let i = 0; i < N; i++) {
     const at = seed, text = program(), src = plain(text), c = S.compile(src, { wasm: 'always' });
     if (process.env.SHOW) console.log(src);
@@ -100,5 +111,5 @@ const why = (m) => String(m).replace(/^! /, '').replace(/\n[^]*/, '').trim();
   }
   fs.rmSync(dir, { recursive: true });
   console.log(`${N} programs: ${values} values looked at, ${known} of ${all} ranges have two ends (${exact} within 2^31), ${stops} of ${calls} calls stop, ${invalid} not programs, ${bad} wrong`);
-  process.exitCode = bad || invalid || known < all / 3 || stops > calls / 2 || !stops ? 1 : 0;
+  process.exitCode = bad || invalid || (N && (known < all / 3 || stops > calls / 2 || !stops)) ? 1 : 0;
 })();

@@ -78,6 +78,7 @@ const $idx = (a, i) => {
 // Arrays and bytes the checker has typed, with an int index: one shape each, so V8 inlines them.
 // (An int past 2^53 is a BigInt and compares false with any length: still out of bounds.)
 const $ia = (a, i) => { if (i >= 0 && i < a.length) return a[i]; throw $FAIL; };
+const $low8 = (v) => typeof v === 'number' ? v : Number(BigInt.asUintN(8, v));   // what goes into bytes: they keep the lowest 8 bits themselves, but take no BigInt
 // Maps the checker has typed, with a string key: a direct lookup, and the write is only logged when it can be undone.
 const $im = (m, k) => { const v = m.get(k); if (v === undefined && !m.has(k)) throw $FAIL; return v; };
 const $sm = (m, k, v) => { if ($D !== 0) $set(m, k, v); else m.set(k, v); };
@@ -90,7 +91,7 @@ const $set = (a, i, v) => {
     a.set(i, v); return; }
   if (!(Number.isInteger(i) && i >= 0 && i < a.length)) throw $FAIL;
   if ($logs(a)) $lg(a, i);
-  a[i] = v; };
+  a[i] = typeof v === 'bigint' && a instanceof Uint8Array ? $low8(v) : v; };
 // A removal that's undone puts the key back where it was, and a JavaScript Map only adds at the end. So a map
 // that had a removal to undo gets numbers for its keys, in order (m.$o: how far 'it' has got): $order sorts by
 // them. Loops over the map (m.$w) hold their place: 'cur' is the last key they gave, 'at' its number.
@@ -219,7 +220,9 @@ const $b64 = (s) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const $cancelled = (t) => { for (; t; t = t.p) if (t.c) return true; return false; };
 const $b = {
   print: (...a) => { $out(a.join(' ')); },
-  wrap_add: (a, b) => $Iw(BigInt(a) + BigInt(b)), wrap_sub: (a, b) => $Iw(BigInt(a) - BigInt(b)), wrap_mul: (a, b) => $Iw(BigInt(a) * BigInt(b)),
+  wrap_add: (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a + b; if (r <= $MS && r >= -$MS) return r; } return $Iw(BigInt(a) + BigInt(b)); },
+  wrap_sub: (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a - b; if (r <= $MS && r >= -$MS) return r; } return $Iw(BigInt(a) - BigInt(b)); },
+  wrap_mul: (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a * b; if (r <= $MS && r >= -$MS) return r; } return $Iw(BigInt(a) * BigInt(b)); },
   len: (x) => x instanceof Map ? x.size : x.length,
   str: (x) => typeof x === 'string' ? x : $show(x),
   int: (x, l) => typeof x === 'string' ? $ints(x, l) : $int(typeof x === 'boolean' ? +x : x, l),
@@ -276,7 +279,7 @@ const $b = {
   to_float: (s) => { const t = s.trim(); if (!/^[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$|^[-+]?(inf|nan)$/.test(t)) throw $FAIL;
     return /inf/.test(t) ? (t[0] === '-' ? -Infinity : Infinity) : /nan/.test(t) ? NaN : Number(t); },
   new_bytes: (n) => $new(new Uint8Array(Math.max(0, n))),
-  bytes_from: (xs) => $new(Uint8Array.from(xs)),
+  bytes_from: (xs) => { const n = xs.length, b = new Uint8Array(n); for (let i = 0; i < n; i++) b[i] = $low8(xs[i]); return $new(b); },
   concat: (a, b) => { if (a instanceof Uint8Array) { const r = new Uint8Array(a.length + b.length); r.set(a); r.set(b, a.length); return $new(r); } return typeof a === 'string' ? a + b : $new(a.concat(b)); },
   array: (n, v) => {
     n = Math.max(0, Number(n));
@@ -595,7 +598,9 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             if (!readOnly(s.value)) emit(V.mustHold ? `${held(t, '$ia')}(${a}, ${i});` : `if (!(${i} < ${a}.length)) throw $FAIL;`);   // the value's code may have popped it
           }
           emit(`if ($D && ${a}.$tx !== $TX) $lg(${a}, ${i});`);
-          emit(`${a}[${i}] = ${v};`);
+          // bytes: a number past 2^53 is a BigInt, which they don't take
+          const small = (e) => (e.kind === 'Num' && Math.abs(e.value) <= Number.MAX_SAFE_INTEGER) || (e.kind === 'Bin' && ['&', '|', '^', '<<', '>>'].includes(e.op)) || (e.kind === 'Index' && !!e.obj.ty && e.obj.ty.k === 'bytes');
+          emit(`${a}[${i}] = ${t.obj.ty.k === 'bytes' && !(s.op === '=' && small(s.value)) ? `$low8(${v})` : v};`);
         } else if (mapped(t)) emit(`$sm(${a}, ${i}, ${rhs(`$im(${a}, ${i})`)});`);
         else emit(`$set(${a}, ${i}, ${rhs(`$idx(${a}, ${i})`)});`);
       } else {

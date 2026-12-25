@@ -2,7 +2,7 @@
 
 Written 25 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 421 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 433 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -20,7 +20,25 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 | sort | 51 | 84 | 419 | 86 (Rust) |
 | words | 34 | 81 | 135 | 115 (C++) |
 
-## Newest: the README
+## Newest: whole numbers side by side
+
+- **A loop whose rounds each go on until their number is done** (halve it or triple it and add one, until it's 1; how many digits; a small interpreter) does eight
+  rounds side by side natively, also through a function call (`planLanes` in `src/lanes.js`, `wideLoop` in `src/llvm.js`, `tests/chains_fuzz.js`). A round that's done waits for
+  the others, so it keeps count of whether that pays, and goes on one by one if it doesn't. `collatz` 402 to 158 ms, where C takes 344.
+- **Where only the low 32 bits of a sum matter, 32 bits are worked out**, and turning bits round is one instruction (`low` and `turned` in both backends,
+  `examples/turning_bits.sp`, `tests/low_fuzz.js`). `wrap_add` and its sisters work in WebAssembly too. `hash` 41 to 37 ms natively, as C, and 109 to 78 on the web.
+- **Less asking natively:** a function that nobody calls inside a `try` doesn't ask whether its writes must be noted, how long a list parameter is and where it lies is read once per
+  call, and what's handed over in front of a `&struct` isn't counted twice. `queens`, `machine` and `records` are level with C or a little ahead now.
+
+Bugs found on the way, all fixed. The first four had been in `main`:
+
+- **A loop that never ends wasn't noticed when several rounds ran side by side:** natively it went on for ever, and in the browser too if half of them were stuck.
+- **On the web, a result that lies beyond 2 GB of memory came back wrong**, without a word. `HIGH=1 node tests/stress.js TESTER` puts everything there.
+- Writing a number beyond 2^53 into bytes stopped programs in JavaScript (`examples/bytes_keep_low_bits.sp`).
+- Natively, `text(bytes)` kept the mark that some files start with to say that they're UTF-8; JavaScript leaves it out (`examples/bytes_that_are_no_text.sp`).
+- While this was built: loops with large products were slower side by side than one by one, so those stay as they were.
+
+## Before that: the README
 
 Blake asked for a full overhaul. [README.md](README.md) is new from top to bottom, short enough for a phone. [docs/guide.md](docs/guide.md) is new too: the
 language in ten minutes, and every built-in function. `tests/readme.js` runs all the code in them and in the rest of `docs/`, compares what's printed with the
@@ -28,7 +46,7 @@ comments beside it, checks what `sprout check` and `sprout verify` are said to a
 by `tools/readme_numbers.py` from the benchmarks' results: run it after them, and never change those numbers by hand. `.gitattributes` makes GitHub colour `.sp`
 files (as Nim, which fits best) and leaves the built playground out when it works out what this repository is written in: it said HTML.
 
-## Before that: other kinds of programs
+## Earlier still: other kinds of programs
 
 Seven programs say little about the eighth, so Blake asked for two things ("Do both"): faster native `words` and `sort`, and finding the
 kinds of programs where other languages are still ahead. Sixteen more were written in Sprout, C, Rust and JavaScript (`benchmarks/kinds/`, run
@@ -182,14 +200,18 @@ round keeps every version until the block ends.
 
 ## Next, in order
 
-1. **Where C or Rust is still ahead natively** (the table above): `collatz`, `hash`, `queens`, and `machine` and `records` by a little. For `collatz`, eight rounds side by side
-   took a bit more than a third of C's time in a C trial, and a version of `planLanes` that does that for whole numbers, through a function call too, is being
-   built and tested. `machine` gains from the same work: dividing by a number the compiler finds out through a list. For `hash`, whole numbers of 32 bits:
-   the compiler would have to see that only the low 32 bits of a variable matter. Knowing more about how large numbers get wouldn't help: with every
-   overflow check and every look at a list's length taken out by hand, `hash`, `flips`, `queens` and `heap` weren't any faster. Loops where each round needs
-   the one before (adding up as it goes, counting into a list) aren't done in stretches. A function marked `<fails>` still makes its caller keep notes for
-   undoing: `planTry` could do for a whole function what it does for a `try`. (What `src/ranges.js` leaves out: what conditions say, as in `while row != n`,
-   and numbers between 2^53 and 2^63.)
+1. **Eighteen more kinds of programs.** The 23 in the repository are level with C or ahead of it natively now, so others were tried: checksums, base64, FFT, solving
+   equations, knapsack, sets that merge, a hash table by hand, sudoku, spectral norm, shortest paths between all places, blur, counting pieces of DNA, big numbers, merge sort,
+   sparse matrices, compression, permutations and splitting text into words. (They aren't in the repository yet: they should go into `benchmarks/kinds/`, with a Rust version each, so that the
+   README says where Sprout is behind.) Natively, C is ahead on about ten of them: 1.1 to 1.6 times, and 2.4 to 2.6 on sudoku and DNA. In the browser, plain JavaScript was up to 23 times faster on
+   the worst (FFT), because of three things:
+   - *A `try` around changes to a list from outside* makes a note for every write in WebAssembly. A list that's remembered whole needs no more notes. Built and being tested; it
+     brings FFT, equations and permutations from 10 to 23 times plain JavaScript's time to about its own.
+   - *Bytes* keep a function on JavaScript (base64, checksums, compression: 3 to 18 times). They get a place in WebAssembly's memory: built, with a tester of its own, being tested.
+   - *A function's own lists and bytes* need no notes at all.
+
+   Natively, most of what's left is the notes for undoing too: remember a list whole sooner, make a note without a call, and test the places a whole function
+   needs before it's called, as `planTry` does for a `try`.
 2. **On the web:** `slice` and `concat` of lists keep a function on JavaScript, and sorting floats goes through JavaScript. So do enums that hold themselves
    when a function gets them from outside, or gives them back there. Code outside functions never runs as WebAssembly at all, so a long loop there is as slow
    as in plain JavaScript.

@@ -60,8 +60,9 @@ const $live = (D, x) => {
   // longer uses stops keeping its memory.
   //@any{
   let kept = [], limit = 0;
+  const places = (t, v) => { for (const [o] of refs(t)) v[o] >>>= 0; return v; };      // (an address beyond 2 GB is below 0 when it comes from WebAssembly)
   class Kept {
-    constructor(t, v) { Object.defineProperties(this, { $t: { value: t }, $v: { value: v } }); if (refs(t).length) { kept.push(new WeakRef(this)); if (kept.length > 4096 && kept.length > kept.live * 2) sweep(); } }
+    constructor(t, v) { Object.defineProperties(this, { $t: { value: t }, $v: { value: places(t, v) } }); if (refs(t).length) { kept.push(new WeakRef(this)); if (kept.length > 4096 && kept.length > kept.live * 2) sweep(); } }
     read() { $wa.view(); return out(this.$t, this.$v, 0, new Map()); }     // a plain JavaScript copy
   }
   kept.live = 0;
@@ -71,14 +72,14 @@ const $live = (D, x) => {
     get stride() { return this.$t.of.n; }                                // numbers per element in view()
     // The numbers themselves, not a copy: valid until the next call, so ask again each frame.
     view() {
-      $wa.view(); const p = this.$v[0] / 4, n = $wa.I[p], at = $wa.I[p + 2], e = this.$t.of;
+      $wa.view(); const p = this.$v[0] / 4, n = $wa.I[p], at = $wa.I[p + 2] >>> 0, e = this.$t.of;
       if (e.k === 'str') throw new TypeError('view() needs a list of numbers, not of str. Use at(i) or read()'); //@str
       if (e.k !== 'int' && ints(e).length) throw new TypeError(\`view() needs a list of numbers, or of structs of floats: \${e.show} has ints in it. Use at(i) or read()\`);
       return e.k === 'bool' ? new Uint8Array($wa.buf, at, n) : e.k === 'int' ? new BigInt64Array($wa.buf, at, n) : new Float64Array($wa.buf, at, n * e.n);
     }
     at(i) {
       const n = this.length; if (!Number.isInteger(i) || i < 0 || i >= n) return undefined;
-      const e = this.$t.of, d = $wa.I[this.$v[0] / 4 + 2];
+      const e = this.$t.of, d = $wa.I[this.$v[0] / 4 + 2] >>> 0;
       return wrap(e, e.k === 'bool' ? [$wa.U[d + i]] : slots(e, d / 8 + i * e.n), 0);
     }
   }
@@ -107,7 +108,7 @@ const $live = (D, x) => {
     if (t.k === 'enum') { const [name, fs] = t.cases[S[at]], o = { $s: $nm(t.name), $v: name }; for (const [n, f, a] of fs) o[n] = out(f, S, at + a, seen); return o; } //@enum
   //@list{
     const p = S[at]; let a = seen.get(p); if (a) return a;
-    const n = $wa.I[p / 4], d = $wa.I[p / 4 + 2], e = t.of; a = new Array(n); seen.set(p, a);
+    const n = $wa.I[p / 4], d = $wa.I[p / 4 + 2] >>> 0, e = t.of; a = new Array(n); seen.set(p, a);
     if (e.k === 'bool') for (let i = 0; i < n; i++) a[i] = $wa.U[d + i] !== 0;
     else if (e.k === 'int') for (let i = 0; i < n; i++) a[i] = $geti($wa.I, d / 8 + i);
     else if (ints(e).length) for (let i = 0; i < n; i++) a[i] = out(e, slots(e, d / 8 + i * e.n), 0, seen);
@@ -138,7 +139,7 @@ const $live = (D, x) => {
     const e = t.of, flat = ArrayBuffer.isView(v) && v.length !== undefined;   // a Float32Array and the like, too
     if (!flat && !Array.isArray(v)) bad(t, v, what);
     const had = seen.get(v); if (had) { if (had.t !== t) bad(t, v, what); s.push(had.p); return; }
-    const n = v.length, step = size(e), p = x.alloc(16), d = x.alloc(n * step);
+    const n = v.length, step = size(e), p = x.alloc(16) >>> 0, d = x.alloc(n * step) >>> 0;
     seen.set(v, { p, t }); $wa.view(); $wa.I[p / 4] = n; $wa.I[p / 4 + 1] = n; $wa.I[p / 4 + 2] = d; s.push(p);
     if (e.k === 'float' && flat) { $wa.F.set(v, d / 8); return; }
     if (e.k === 'int') { for (let i = 0; i < n; i++) { if (!Number.isSafeInteger(v[i])) bad(e, v[i], what); $wa.F[d / 8 + i] = v[i]; } x.chk(d, n); return; }
@@ -163,28 +164,28 @@ const $live = (D, x) => {
       met.add(p);
       if (t.k === 'str') { //@str
         if (p < $wa.base) return; //@str
-        const q = x.tflat(p); $wa.view(); const n = $wa.I[p / 4], part = $wa.I[p / 4 + 1] === -3; //@str
-        if (part) { const c = x.tnew(n); $wa.view(); $wa.U.copyWithin(c + 8, q + 8, q + 8 + 2 * n); alone.set(p, c); block(c, 8 + 2 * n); } //@str
+        const q = x.tflat(p) >>> 0; $wa.view(); const n = $wa.I[p / 4], part = $wa.I[p / 4 + 1] === -3; //@str
+        if (part) { const c = x.tnew(n) >>> 0; $wa.view(); $wa.U.copyWithin(c + 8, q + 8, q + 8 + 2 * n); alone.set(p, c); block(c, 8 + 2 * n); } //@str
         else if (q === p) block(p, 8 + 2 * n); else { block(p, 16); block(q - 8, 16 + 2 * n); inBlock.push(p, q - 8); } //@str
         I = $wa.I; F = $wa.F; return; //@str
       } //@str
-      block(p, 16); block(I[p / 4 + 2], I[p / 4 + 1] * size(t.of)); todo.push(p, t);
+      block(p, 16); block(I[p / 4 + 2] >>> 0, I[p / 4 + 1] * size(t.of)); todo.push(p, t);
     };
     for (const w of kept) { const k = w.deref(); if (k) { roots.push(k); for (const [o, t] of refs(k.$t)) reach(k.$v[o], t); } }
     const lists = [];
     while (todo.length) {
-      const t = todo.pop(), p = todo.pop(), e = t.of, r = refs(e), n = I[p / 4], d = I[p / 4 + 2] / 8; lists.push(p, t);
+      const t = todo.pop(), p = todo.pop(), e = t.of, r = refs(e), n = I[p / 4], d = (I[p / 4 + 2] >>> 0) / 8; lists.push(p, t);
       if (r.length) for (let i = 0; i < n; i++) for (const [o, a] of r) reach(F[d + i * e.n + o], a);
     }
     const order = [...blocks.keys()].sort((a, b) => a - b), to = new Map(); let h = $wa.base;
-    for (const a of order) { to.set(a, h); h = (h + blocks.get(a) + 7) & ~7; }
+    for (const a of order) { to.set(a, h); h = (h + blocks.get(a) + 7 & ~7) >>> 0; }
     for (const [p, c] of alone) to.set(p, to.get(c)); //@str
     for (let i = 0; i < inBlock.length; i += 2) { const p = inBlock[i], a = inBlock[i + 1]; I[p / 4 + 2] = to.get(a) + 8; I[a / 4 + 2] = I[a / 4 + 3] = (blocks.get(a) - 16) / 2; } //@str      // (each block keeps the longest text in it, and no room)
     const now = (p) => p < $wa.base ? p : to.get(p);   // (0 is no list; the program's own strings stay where they are)
     for (let q = 0; q < lists.length; q += 2) {   // new addresses first, while everything is still where it was
-      const p = lists[q], e = lists[q + 1].of, r = refs(e), n = I[p / 4], d = I[p / 4 + 2] / 8;
+      const p = lists[q], e = lists[q + 1].of, r = refs(e), n = I[p / 4], d = (I[p / 4 + 2] >>> 0) / 8;
       if (r.length) for (let i = 0; i < n; i++) for (const [o] of r) F[d + i * e.n + o] = now(F[d + i * e.n + o]);
-      I[p / 4 + 2] = to.get(I[p / 4 + 2]);
+      I[p / 4 + 2] = to.get(I[p / 4 + 2] >>> 0);
     }
     for (const a of order) if (to.get(a) !== a) $wa.U.copyWithin(to.get(a), a, a + blocks.get(a));
     for (const k of roots) for (const [o] of refs(k.$t)) k.$v[o] = now(k.$v[o]);
@@ -203,7 +204,7 @@ const $live = (D, x) => {
       if (a.length !== ps.length) throw new TypeError(\`\${f.name} takes \${ps.length} value\${ps.length === 1 ? '' : 's'}, not \${a.length}\`);
       f.ps.forEach((p, i) => { if (p[2] && !(a[i] instanceof Kept)) throw new TypeError(\`\${f.name} changes '\${p[0]}', so it takes a kept \${ps[i].show}\`); }); //@any
       for (const i of changed) for (const j of changed) if (i < j && a[i] === a[j]) throw new TypeError(\`\${f.name} changes '\${f.ps[i][0]}' and '\${f.ps[j][0]}', so they can't be the same \${ps[i].show}\`); //@any
-      if (x.top() > limit) collect(); //@list
+      if (x.top() >>> 0 > limit) collect(); //@list
       x.enter(x.top()); //@list                               // a fresh undo log
       x.enter($wa.base); //@nolist                            // (nothing outlives a call)
       const s = [], seen = new Map(); for (let i = 0; i < a.length; i++) into(ps[i], a[i], s, seen, names[i]);
@@ -222,13 +223,13 @@ const $live = (D, x) => {
       if (!many) r = [r];
       $wa.view(); //@list
       let at = ret.n; //@any
-      f.ps.forEach((p, i) => { if (p[2]) { const v = a[i].$v; for (let k = 0; k < v.length; k++) v[k] = r[at + k]; at += v.length; } }); //@any
+      f.ps.forEach((p, i) => { if (p[2]) { const v = a[i].$v; for (let k = 0; k < v.length; k++) v[k] = r[at + k]; places(a[i].$t, v); at += v.length; } }); //@any
       return wrap(ret, r, 0);
     };
   }
   for (const [name, why] of D.skipped) fns[name] = () => { throw new Error(\`\${name} can't keep its data in WebAssembly: \${why}\`); };
   return { fns, FAIL: $FAIL, skipped: D.skipped,
-    collect, get memory() { return { used: x.top() - $wa.base, size: $wa.mem.buffer.byteLength }; } //@list
+    collect, get memory() { return { used: (x.top() >>> 0) - $wa.base, size: $wa.mem.buffer.byteLength }; } //@list
     collect: () => 0, get memory() { return { used: 0, size: $wa.mem.buffer.byteLength }; } //@nolist
   };
 };`;

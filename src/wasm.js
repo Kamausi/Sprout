@@ -53,7 +53,8 @@
   ];
   const IMP = Object.fromEntries(IMPORTS.map((x, i) => [x[0], i]));
   const MATH1 = { sqrt: 0x9f, abs: 0x99, floor: 0x9c };
-  const CALLS = new Set(['sqrt', 'abs', 'floor', 'round', 'sin', 'cos', 'tan', 'atan2', 'pow', 'exp', 'log', 'min', 'max', 'int', 'float', 'now', 'random']);
+  const WRAP = { wrap_add: '+', wrap_sub: '-', wrap_mul: '*' };
+  const CALLS = new Set(['sqrt', 'abs', 'floor', 'round', 'sin', 'cos', 'tan', 'atan2', 'pow', 'exp', 'log', 'min', 'max', 'int', 'float', 'now', 'random', 'wrap_add', 'wrap_sub', 'wrap_mul']);
   // string and map builtins: [argument kinds ('s' str, 'n' number, 'm' map), result ('s', 'n' int, 'f' float, 'b' bool, '' none), import, fails]
   const SCALLS = {
     trim: ['s', 's', 's_trim'], lower: ['s', 's', 's_lower'], upper: ['s', 's', 's_upper'], replace: ['sss', 's', 's_replace'],
@@ -392,7 +393,7 @@
     }
     return { bytes, imports, skipped, fns: list.map(f => f.name),
       only: (names) => pack([...shims, ...glue].filter(([nm]) => names.has(nm))),   // a smaller one: these exports and no others
-      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: anyText ? inMemory.size : 0, memory: list.filter((f) => inMemory.has(f)).map((f) => f.name), pairs: env.pairs || 0, rows: env.rows || 0, wide: env.wide || 0, stretches: env.stretches || 0, fast: env.fast || 0, nests: env.nests || 0, small: env.small ? env.small.size : 0 };
+      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: anyText ? inMemory.size : 0, memory: list.filter((f) => inMemory.has(f)).map((f) => f.name), pairs: env.pairs || 0, rows: env.rows || 0, wide: env.wide || 0, stretches: env.stretches || 0, fast: env.fast || 0, turns: env.turns ? env.turns.size : 0, nests: env.nests || 0, small: env.small ? env.small.size : 0 };
   }
 
   // Is this top-level name ever assigned? (A `let` can't be, but check anyway: a constant must stay one.)
@@ -798,6 +799,35 @@
     function exact(e) {   // an int, exact in 64 bits, but maybe past 2^53
       if (!unchecked(e)) { expr(e); return; }
       exact(e.l); exact(e.r); op({ '+': 0x7c, '-': 0x7d, '*': 0x7e }[e.op]);
+    }
+
+    // The low half of a whole number (an i32): all that a bit operation looks at. What only goes into those is worked out in 32 bits too: the
+    // low half of a sum hangs on nothing but the low halves of what's in it, however large it gets, as long as the program itself could
+    // still work it out (64 bits hold it).
+    const BITS = { '&': 0x71, '|': 0x72, '^': 0x73, '<<': 0x74, '>>': 0x75 };
+    function low(e) {
+      if (e.kind === 'Num' && !e.isFloat) { op(0x41, ...sleb(e.value | 0)); return; }
+      if (e.kind === 'Bin' && intBin(e, [e.op])) {
+        const r = turned(e), bits = BITS[e.op]; if (r) { low(r.x); low(r.by); op(r.right ? 0x78 : 0x77); (env.turns = env.turns || new Set()).add(e); return; }
+        if (e.op === '&' && e.l.kind === 'Bin' && e.l.op === '>>' && !oldAt.has(e.l) && e.l.r.kind === 'Num' && e.r.kind === 'Num' && inWord(e.l.r.value) && e.r.value === 2 ** (32 - e.l.r.value) - 1) { low(e.l.l); low(e.l.r); op(0x76); return; }      // (without its sign)
+        if (bits || unchecked(e) || (nest && nest.nsw.has(e))) { low(e.l); low(e.r); op(bits || { '+': 0x6a, '-': 0x6b, '*': 0x6c }[e.op]); return; }
+      }
+      if (e.kind === 'Call' && e.callee.builtin && WRAP[e.callee.name]) { low(e.args[0]); low(e.args[1]); op({ '+': 0x6a, '-': 0x6b, '*': 0x6c }[WRAP[e.callee.name]]); return; }
+      expr(e); op(0xa7);
+    }
+    const inWord = (n) => n > 0 && n < 32;
+    // `(x << k) | ((x >> (32 - k)) & ((1 << k) - 1))`: 32 bits turned round, which a processor does at once. Also the other way round, with the
+    // parts in any order, or with numbers in place of k. -> { x, by, right } or null
+    function turned(e) {
+      if (!['|', '^', '+'].includes(e.op)) return null;
+      const is = (x, o) => x.kind === 'Bin' && x.op === o && !oldAt.has(x), num = (x, n) => x.kind === 'Num' && x.value === n;
+      const same = (a, b) => a.kind === b.kind && !oldAt.has(a) && !oldAt.has(b) && (a.kind === 'Num' ? a.value === b.value : a.kind === 'Ident' ? !!a.rec && a.rec === b.rec : a.kind === 'Field' ? !a.modRec && a.name === b.name && same(a.obj, b.obj) : is(a, '-') && b.op === '-' && num(a.l, 32) && num(b.l, 32) && same(a.r, b.r));
+      const [a, b] = is(e.l, '<<') ? [e.l, e.r] : [e.r, e.l]; if (!is(a, '<<') || !is(b, '&')) return null;
+      const [c, m] = is(b.l, '>>') ? [b.l, b.r] : [b.r, b.l]; if (!is(c, '>>') || !['Ident', 'Field'].includes(a.l.kind) || !same(a.l, c.l)) return null;
+      const up = a.r, down = c.r, all = (n) => (n.kind === 'Num' && num(m, 2 ** n.value - 1)) || (is(m, '-') && num(m.r, 1) && is(m.l, '<<') && num(m.l.l, 1) && same(m.l.r, n));      // the mask: as many ones as x goes up
+      if (!all(up)) return null; const less = (x, y) => is(x, '-') && num(x.l, 32) && same(x.r, y) && y.kind !== 'Bin';
+      if (up.kind === 'Num' && down.kind === 'Num') return inWord(up.value) && up.value + down.value === 32 ? { x: a.l, by: up, right: false } : null;
+      return less(down, up) ? { x: a.l, by: up, right: false } : less(up, down) ? { x: a.l, by: down, right: true } : null;
     }
 
     // ---- places: {locals: [...], leaves} or {base, off, leaves} for memory, where base.resolve()
@@ -1345,8 +1375,7 @@
       }
       const cmp = { '<': [0x53, 0x63], '>': [0x55, 0x64], '<=': [0x57, 0x65], '>=': [0x59, 0x66] }[o];
       if (cmp) { if (ints) { exact(e.l); exact(e.r); op(cmp[0]); } else { as(e.l, F64); as(e.r, F64); op(cmp[1]); } return; }
-      const bits = { '&': 0x71, '|': 0x72, '^': 0x73, '<<': 0x74, '>>': 0x75 }[o];
-      if (bits) { expr(e.l); op(0xa7); expr(e.r); op(0xa7, bits, 0xac); return; }   // JavaScript's 32-bit ops
+      if (BITS[o]) { low(e); op(0xac); return; }
       if (t === I64) {
         if (e.idiv) return divide(e, o === '%');
         const tested = nest && nest.nsw.has(node);   // its whole range was tested before the loop
@@ -1462,6 +1491,10 @@
         }
         if (n === 'int') { if (T.tys(args[0].ty)[0] === I64) expr(args[0]); else { as(args[0], F64); op(0x9d); toSafeInt(); } return; }
         if (n === 'float') { as(args[0], F64); return; }
+        if (WRAP[n]) {      // 64 bits hold what's left of it, as natively; past 2^53 it's JavaScript's turn
+          const o = WRAP[n], fits = size(env.R.of(e)) < SAFE, m = step(o, most(args[0]), most(args[1])); expr(args[0]); expr(args[1]); op({ '+': 0x7c, '-': 0x7d, '*': 0x7e }[o]);
+          if (!fits && !(m < SAFE)) { checkSafe(); f.wasmInfo.wraps = true; } return;
+        }
         if ((n === 'min' || n === 'max') && t === I64) {
           const a = newLocal(I64), b = newLocal(I64);
           expr(args[0]); tee(a); expr(args[1]); tee(b); get(a); get(b); op(n === 'min' ? 0x53 : 0x55, 0x1b); return;
@@ -2423,6 +2456,10 @@
             const stop = () => { get(bad); sd(ANY); leave(); }, before1 = checks;      // a made-up number: stop, rather than loop on it
             if (m && !masks) { any(m); op(0x45); leave(); }
             test(); if (checks) stop(); checks = false;
+            // A loop with others in it counts its own 64 rounds: with one count for all, its turn might never come.
+            let tick = ctx.tick; if (masks) V.laneWalk(n.body, (x) => { if ((x.kind === 'While' || x.kind === 'For') && tick === ctx.tick) tick = newLocal(I32); }); if (tick !== ctx.tick) { op(0x41, 0); set(tick); }
+            // A lane that never ends: whatever could end it is as it was 64 rounds ago. Then the ordinary loop does this group, and says so.
+            const deciding = masks && !isFor ? V.stuckVars(n) : null, was = deciding && deciding.map((r) => { const l = tmps(); hs.forEach((h) => { get(slots.get(r).l[h]); set(l[h]); }); return { r, l }; });
             // Lanes that may stop at different times: every 64 rounds, count how many are busy. The count sits in a
             // loop around the hot one, because V8 makes much worse code for a loop that has it inside.
             if (masks) { op(0x03, EMPTY); labels.push(null); } op(0x03, EMPTY); labels.push(null); const r0 = [...reads], w0 = [...writes]; reads.clear(); writes.clear();
@@ -2433,9 +2470,14 @@
             const at = code.length; test(); if (checks) { const rest = code.splice(at); stop(); for (const x of rest) code.push(x); } checks = checks || before1;
             backEdge(false);
             if (masks) {
-              get(ctx.tick); op(0x41, 1, 0x6a); tee(ctx.tick); op(0x41, ...sleb(63), 0x71, 0x0d, 0); end();
+              get(tick); op(0x41, 1, 0x6a); tee(tick); op(0x41, ...sleb(63), 0x71, 0x0d, 0); end();
               hs.forEach((h, i) => { get(act[h]); sd(196); op(0x69); if (i) op(0x6a); });
               op(0x41, 4, 0x6b, 0x41, 6, 0x74); get(ctx.credit); op(0x6a); set(ctx.credit);
+              if (deciding) {
+                op(0x41, ...sleb(-(2 ** 30))); get(ctx.credit);
+                hs.forEach((h, i) => { get(act[h]); for (const { r, l } of was) { get(slots.get(r).l[h]); get(l[h]); sd(214); sd(AND); get(slots.get(r).l[h]); set(l[h]); } if (i) sd(OR); });
+                sd(ANY); op(0x1b); set(ctx.credit);
+              }
               // V8 works out a value that never changes where it's used, even inside a loop. So these seem to change here
               // (the credit isn't negative if the loop goes on, so what's added is nothing).
               const pins = [...reads].filter((l) => !writes.has(l)); if (pins.length) { const z = tmp(); get(ctx.credit); op(0x41, 31, 0x75); sd(17); set(z); pins.forEach((l) => { get(l); get(z); sd(OR); set(l); }); pool.push(z); }
@@ -2443,7 +2485,7 @@
               op(0x41, ...sleb(-(2 ** 30))); set(ctx.credit); end();
             } else { op(0x0c, 0); end(); }
             end();
-            free(act); free(brk); free(top); r0.forEach((l) => reads.add(l)); w0.forEach((l) => writes.add(l)); return;
+            free(act); free(brk); free(top); if (was) was.forEach((x) => free(x.l)); r0.forEach((l) => reads.add(l)); w0.forEach((l) => writes.add(l)); return;
           }
         }
       }
@@ -3219,8 +3261,9 @@
     });
     const enter = f.wasmEntry ? 'true' : 'false';
     // Copying arrays in and out can cost more than the call saves (reading one row of a big grid, many
-    // times), so a function that takes arrays keeps count and leaves such calls to JavaScript.
-    const metered = f.wasmEntry && !f.wasmAlways && (deep || arrays.length > 0);
+    // times), so a function that takes arrays keeps count and leaves such calls to JavaScript. So does one
+    // that wraps round: a hash of 64 bits is past 2^53 nearly every time.
+    const metered = f.wasmEntry && !f.wasmAlways && (deep || arrays.length > 0 || !!f.wasmInfo.wraps);
     const t = (k) => metered ? `const t${k} = tm ? $b.now() : 0; ` : '';
     // A function that changes maps runs inside a JavaScript transaction of its own, so a call that
     // bails out (and reruns on JavaScript) or fails leaves the maps as they were.
@@ -3349,7 +3392,8 @@
 
   // JavaScript glue: instantiate once at program start, using the JS backend's own Math.
   const WASM_RUNTIME = `
-// An int in memory takes 8 bytes, as two halves here. o counts 8-byte slots.
+// An int in memory takes 8 bytes, as two halves here. o counts 8-byte slots. (An address beyond 2 GB is below 0 when it comes from
+// WebAssembly, or out of I: \`>>> 0\` puts that right.)
 const $geti = (I, o) => I[2 * o + 1] * 4294967296 + (I[2 * o] >>> 0);
 const $seti = (I, o, v) => { I[2 * o] = v; I[2 * o + 1] = Math.floor(v / 4294967296); };
 const $BAIL = { bail: true };   // an int left the range JavaScript keeps exact: rerun on JS
@@ -3370,9 +3414,9 @@ const $imp = { fail: () => { throw $FAIL; }, bail: () => { throw $BAIL; }, fmod:
     m_getb: (x, k) => { if (x.has(k)) return x.get(k) ? 1 : 0; $wa.bad = 1; return 0; }, m_gets: (x, k) => x.has(k) ? x.get(k) : null,
     m_setn: (x, k, v) => $set(x, k, v), m_setb: (x, k, v) => $set(x, k, v !== 0), m_sets: (x, k, v) => $set(x, k, v),
     m_has: (x, k) => x.has(k) ? 1 : 0, m_del: (x, k) => $b.remove(x, k), m_len: (x) => x.size,
-    sort: (p, n, k) => { $wa.view(); if (k === 2) { $wa.U.subarray(p, p + n).sort(); return; }
-      const f = k ? $wa.F.subarray(p / 8, p / 8 + n) : new BigInt64Array($wa.mem.buffer, p, n), z = k && $wa.zeros(p >> 2, n);
-      if (n >= 3000 && !z) $wa.radix(p >> 2, n, k);                     // comparing takes longer than counting digits from about here
+    sort: (p, n, k) => { $wa.view(); p >>>= 0; if (k === 2) { $wa.U.subarray(p, p + n).sort(); return; }
+      const f = k ? $wa.F.subarray(p / 8, p / 8 + n) : new BigInt64Array($wa.mem.buffer, p, n), z = k && $wa.zeros(p >>> 2, n);
+      if (n >= 3000 && !z) $wa.radix(p >>> 2, n, k);                     // comparing takes longer than counting digits from about here
       else if (z & 1) { const z = f.filter((x) => x === 0); f.sort(); f.set(z, f.indexOf(0)); }   // 0.0 and -0.0 are equal, so they keep their order
       else f.sort(); },
     full: (end, made) => $wa.full(end >>> 0, made >>> 0),
@@ -3391,11 +3435,11 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
   // Text in memory (see text.js). words: how a list of it looks there.
   words: { deep: true, n: 1, put: (o, v) => { if (typeof v !== 'string') return false; const p = $wa.text(v); if (p < 0) return false; $wa.F[o] = p; return true; }, get: (F, o) => $wa.str(F[o]) },
   letters: null, units() { const b = this.mem.buffer; if (b !== this.letters?.buffer) this.letters = new Uint16Array(b); return this.letters; },
-  write(p, s) { const W = this.units(), n = s.length, o = p / 2 + 4; for (let i = 0; i < n; i++) W[o + i] = s.charCodeAt(i); return p; },
+  write(p, s) { p >>>= 0; const W = this.units(), n = s.length, o = p / 2 + 4; for (let i = 0; i < n; i++) W[o + i] = s.charCodeAt(i); return p; },
   text(s) { const p = this.h, end = p + 8 + 2 * s.length; if (end > 2e9) return -1; this.h = end + 15 & ~15; this.room(this.h); this.I[p / 4] = s.length; this.I[p / 4 + 1] = 0; return this.write(p, s); },   // before a call
   made(s) { return this.write(this.x.tnew(s.length), s); },   // during one
   str(p) {
-    let W = this.units(); const n = W[p / 2] + 65536 * W[p / 2 + 1]; if (W[p / 2 + 3] > 32767) { p = this.x.tflat(p); W = this.units(); }
+    p >>>= 0; let W = this.units(); const n = W[p / 2] + 65536 * W[p / 2 + 1]; if (W[p / 2 + 3] > 32767) { p = this.x.tflat(p) >>> 0; W = this.units(); }
     const o = p / 2 + 4, end = o + n; let s = '';
     if (end - o < 24) { for (let i = o; i < end; i++) s += String.fromCharCode(W[i]); return s; }
     for (let i = o; i < end; i += 8192) s += String.fromCharCode.apply(null, W.subarray(i, Math.min(end, i + 8192)));
@@ -3500,21 +3544,21 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
     return (end + 15) & ~15;
   },
   copyBack(a, p, L) {
-    const I = this.I, F = this.F, n = I[p / 4], o = I[p / 4 + 2] / 8;
+    const I = this.I, F = this.F, n = I[p / 4], d = I[p / 4 + 2] >>> 0, o = d / 8;
     if ($D) { if ($logs(a)) $save(a); if (L.set) for (const x of a) $saves(x); }   // structs are written in place
     const keep = Math.min(n, a.length);
     if (L.set) { for (let i = 0; i < keep; i++) L.set(a[i], F, o + i * L.n); for (let i = keep; i < n; i++) a[i] = L.get(F, o + i * L.n); }
     else if (L.get) for (let i = 0; i < n; i++) a[i] = L.get(F, o + i * L.n);
-    else if (L.bool) { const U = this.U, d = I[p / 4 + 2]; for (let i = 0; i < n; i++) a[i] = U[d + i] !== 0; }
+    else if (L.bool) { const U = this.U; for (let i = 0; i < n; i++) a[i] = U[d + i] !== 0; }
     else if (L.int) for (let i = 0; i < n; i++) a[i] = $geti(I, o + i);
     else for (let i = 0; i < n; i++) a[i] = F[o + i];
     a.length = n;
   },
-  arrOut(p, args, L) { for (const [q, a] of args) if (q === p) return a; return this.build(p, new Array(this.I[p / 4]), L); },
+  arrOut(p, args, L) { p >>>= 0; for (const [q, a] of args) if (q === p) return a; return this.build(p, new Array(this.I[p / 4]), L); },
   build(p, a, L) {
-    const I = this.I, F = this.F, n = I[p / 4], o = I[p / 4 + 2] / 8;
+    const I = this.I, F = this.F, n = I[p / 4], d = I[p / 4 + 2] >>> 0, o = d / 8;
     if (L.get) for (let i = 0; i < n; i++) a[i] = L.get(F, o + i * L.n);
-    else if (L.bool) { const U = this.U, d = I[p / 4 + 2]; for (let i = 0; i < n; i++) a[i] = U[d + i] !== 0; }
+    else if (L.bool) { const U = this.U; for (let i = 0; i < n; i++) a[i] = U[d + i] !== 0; }
     else if (L.int) for (let i = 0; i < n; i++) a[i] = $geti(I, o + i);
     else for (let i = 0; i < n; i++) a[i] = F[o + i];
     return $new(a);
@@ -3535,7 +3579,7 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
     return p;
   },
   back(changed) { const l = this.list; for (let i = 0; i < l.length; i += 3) this.from.set(l[i + 1], l[i]); if (changed) for (let i = 0; i < l.length; i += 3) this.copyBack(l[i], l[i + 1], l[i + 2]); },
-  get(p, L) { let a = this.from.get(p); if (a === undefined) { a = new Array(this.I[p / 4]); this.from.set(p, a); this.build(p, a, L); } return a; } };`;
+  get(p, L) { p >>>= 0; let a = this.from.get(p); if (a === undefined) { a = new Array(this.I[p / 4]); this.from.set(p, a); this.build(p, a, L); } return a; } };`;
   const toB64 = (u8) => { let s = ''; for (const b of u8) s += String.fromCharCode(b); return btoa(s); };
   // The same bytes for a file on the web, as a character each: a plain one where there is one, or the letter
   // 256 further on, which is the same number once it's put in a byte. Unlike base64 it leaves repeats where

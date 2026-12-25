@@ -271,28 +271,17 @@
   };
   // calm: the condition is of a kind that could fail, but it can't here. half: it's `a && b` or `a || b`, and where `a` settles it, that has jumped
   // elsewhere already.
-  V.planPick = function (e, R, limit, calm, half) {
-    if (e.bind || (e.condFails && !calm) || !(V.pickAny || chance(e.cond, R) || (elements(e.cond) && R.justNow(e)))) return null;
+  // Works out for the statements that `f(side)` hands it whether their sums fit if no variable is above some number: { tests: [{ rec, most, up }], fits }.
+  // tests: |rec| <= most, rec <= most if it's never below 0 (up); fits: the sums that fit then. Null: that's not known, or it's hardly ever so.
+  function bounds(R, limit, known, few, calls, f, most = 2) {
     const NO = {}, checks = [], fits = [], NONE = new Set(); let size = 0;
-    // Sums that the condition has worked out, with the variables as they still are: those fit. `is`: what's known to have come out
-    const did = [], ran = (c, is) => {
-      if (c.kind === 'Bin' && (c.op === '&&' || c.op === '||')) { const on = c.op === '&&'; ran(c.l, is === on ? on : null); if (is === on) ran(c.r, on); return; }
-      if (c.kind === 'Bin') { did.push(c); ran(c.l, null); ran(c.r, null); } else if (c.kind === 'Unary') ran(c.e, c.op === '!' && is !== null ? !is : null);
-      else if (c.kind === 'Index') { ran(c.obj, null); ran(c.idx, null); } else if (c.kind === 'Or' && c.l.kind === 'Index' && c.l.obj.kind === 'Ident' && sure(c.l.idx)) ran(c.l.idx, null);
-    }, sure = (x) => x.kind === 'Num' || x.kind === 'Ident' || (x.kind === 'Bin' && ['+', '-', '*'].includes(x.op) && sure(x.l) && sure(x.r));
-    if (half) { ran(e.cond.l, e.cond.op === '&&'); ran(e.cond.r, null); } else ran(e.cond, null);
-    const leaf = (a, b) => a.kind === b.kind && (a.kind === 'Ident' ? !!a.rec && a.rec === b.rec && !a.rec.global : a.kind === 'Num' && a.value === b.value);
-    const known = (n, env) => {
-      const s = n.kind === 'Assign' ? { op: n.op[0], l: n.target, r: n.value } : n; if (s.kind === 'Unary' || [s.l, s.r].some((x) => x.kind === 'Ident' && env.has(x.rec))) return false;
-      return did.some((d) => d.op === s.op && ((leaf(d.l, s.l) && leaf(d.r, s.r)) || (s.op !== '-' && leaf(d.l, s.r) && leaf(d.r, s.l))));
-    };
     // What an expression can be at most when no variable is above b: { at(b), vars }
     const plain = (x) => ({ at: () => x, vars: NONE }), zero = plain(0n);
     const two = (a, b, f) => ({ at: (m) => f(a.at(m), b.at(m)), vars: new Set([...a.vars, ...b.vars]) });
     const check = (node, r, f, env) => { if (r[0] === -Infinity || r[1] === Infinity) { if (known(node, env)) fits.push(node); else checks.push({ node, ...f }); } return f; };
     const sum = (op, a, b) => two(a, b, op === '*' ? (x, y) => x * y : (x, y) => x + y);
     const val = (x, env) => {
-      const k = x && x.ty && x.ty.k; if (++size > FEW || !['int', 'float', 'bool'].includes(k)) throw NO;
+      const k = x && x.ty && x.ty.k; if (++size > few || !['int', 'float', 'bool'].includes(k)) throw NO;
       switch (x.kind) {
         case 'Bool': return zero;
         case 'Num': if (k !== 'int') return zero; if (typeof x.value !== 'number') throw NO; return plain(BIG(x.value));
@@ -305,6 +294,7 @@
           if (x.r.kind !== 'Num' || !(Number(x.r.value) > 0)) throw NO;      // could fail
           const c = BigInt(x.r.value); return x.op === '/' ? { at: (m) => a.at(m) / c, vars: a.vars } : plain(c - 1n);
         }
+        case 'Call': if (!calls || !x.callee.builtin || !['float', 'sqrt', 'abs', 'min', 'max'].includes(x.callee.name)) throw NO; { const a = x.args.map((y) => val(y, env)); return k === 'int' && a.length === 2 ? two(a[0], a[1], larger) : k === 'int' ? a[0] : zero; }
         case 'If': if (x.bind || x.condFails || !x.else) throw NO; val(x.cond, env); return two(val(only(x.then), env), val(only(x.else), env), larger);
       }
       throw NO;
@@ -331,13 +321,31 @@
       }
       return env;
     };
-    try { side(e.then, null); side(e.else, null); } catch (x) { if (x !== NO) throw x; return null; }
+    try { f(side); } catch (x) { if (x !== NO) throw x; return null; }
     if (!checks.length) return { tests: [], fits };
-    const vars = new Set(checks.flatMap((c) => [...c.vars])); if (!vars.size || vars.size > 2) return null;
+    const vars = new Set(checks.flatMap((c) => [...c.vars])); if (!vars.size || vars.size > most) return null;
     let lo = 0n, hi = limit; while (lo < hi) { const m = (lo + hi + 1n) / 2n; if (checks.every((c) => c.at(m) <= limit)) lo = m; else hi = m - 1n; }
     if (lo < LEAST) return null;
     return { tests: [...vars].map((rec) => ({ rec, most: lo, up: (R.all.get(rec) || [-Infinity])[0] >= 0 })), fits: [...fits, ...checks.map((c) => c.node)] };
+  }
+  V.planPick = function (e, R, limit, calm, half) {
+    if (e.bind || (e.condFails && !calm) || !(V.pickAny || chance(e.cond, R) || (elements(e.cond) && R.justNow(e)))) return null;
+    // Sums that the condition has worked out, with the variables as they still are: those fit. `is`: what's known to have come out
+    const did = [], ran = (c, is) => {
+      if (c.kind === 'Bin' && (c.op === '&&' || c.op === '||')) { const on = c.op === '&&'; ran(c.l, is === on ? on : null); if (is === on) ran(c.r, on); return; }
+      if (c.kind === 'Bin') { did.push(c); ran(c.l, null); ran(c.r, null); } else if (c.kind === 'Unary') ran(c.e, c.op === '!' && is !== null ? !is : null);
+      else if (c.kind === 'Index') { ran(c.obj, null); ran(c.idx, null); } else if (c.kind === 'Or' && c.l.kind === 'Index' && c.l.obj.kind === 'Ident' && sure(c.l.idx)) ran(c.l.idx, null);
+    }, sure = (x) => x.kind === 'Num' || x.kind === 'Ident' || (x.kind === 'Bin' && ['+', '-', '*'].includes(x.op) && sure(x.l) && sure(x.r));
+    if (half) { ran(e.cond.l, e.cond.op === '&&'); ran(e.cond.r, null); } else ran(e.cond, null);
+    const leaf = (a, b) => a.kind === b.kind && (a.kind === 'Ident' ? !!a.rec && a.rec === b.rec && !a.rec.global : a.kind === 'Num' && a.value === b.value);
+    const known = (n, env) => {
+      const s = n.kind === 'Assign' ? { op: n.op[0], l: n.target, r: n.value } : n; if (s.kind === 'Unary' || [s.l, s.r].some((x) => x.kind === 'Ident' && env.has(x.rec))) return false;
+      return did.some((d) => d.op === s.op && ((leaf(d.l, s.l) && leaf(d.r, s.r)) || (s.op !== '-' && leaf(d.l, s.r) && leaf(d.r, s.l))));
+    };
+    return bounds(R, limit, known, FEW, false, (side) => { side(e.then, null); side(e.else, null); });
   };
+  // The same for one statement that gives a variable a value, or for a condition
+  V.planFits = (n, R, limit) => bounds(R, limit, () => false, 60, true, (side) => side({ stmts: [n] }, null), 4);
   // The same `if` for WebAssembly, where numbers stay below 2^53: what's worked out on both sides is exact in 64 bits anyway, and only what's
   // taken needs a look. What each variable is given on either side (null: it stays as it is), or rec: null for an `if` with a value.
   // `fine`: can this be worked out for nothing? calm: as for planPick
