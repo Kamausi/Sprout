@@ -7,7 +7,7 @@ const fs = require('fs'), real = fs.readFileSync, AT = {};
 fs.readFileSync = (p, ...a) => {   // the same compiler, but its WebAssembly module shows these functions and where memory in use ends
   let s = real(p, ...a); if (!/src.wasm\.js$/.test(String(p))) return s; s.replace(/\b(LOG_\w+|HELD_LEN) = (\d+)/g, (_, k, v) => { AT[k] = +v; });
   for (const [from, to] of [["['tnew', 'tflat']", 'Object.keys(V.wasmText.TYPES)'], ["[[...str('mem'), 0x02, 0],", "[[...str('mem'), 0x02, 0], ...['heap', 'depth', 'log', 'failed', 'made', 'keep'].map((k, i) => [...str(k), 0x03, i]),"],
-    ["shims = list.map((f, i) => [f.wasmName, base + n + i]);", "shims = [...list.map((f, i) => [f.wasmName, base + n + i]), ...list.map((f, i) => ['in_' + f.name, base + i])];"]]) {
+    ["shims = list.map((f, i) => [f.wasmName, base + n + i]).filter(([nm]) => nm);", "shims = [...list.map((f, i) => [f.wasmName, base + n + i]).filter(([nm]) => nm), ...list.map((f, i) => ['in_' + f.name, base + i])];"]]) {
     if (s.split(from).length !== 2) throw new Error('texts.js: not found once in wasm.js: ' + from); s = s.replace(from, to);
   }
   return s;
