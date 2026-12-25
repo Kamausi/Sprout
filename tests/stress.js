@@ -8,7 +8,7 @@
 //   other keys in its way. For testers of maps: HASH=1 node tests/stress.js maps_fuzz 40 7
 //   NOTES=1, instead of that: JavaScript and native programs look through their notes for undoing after nearly every one, and remember lists whole
 //   after a few; WebAssembly has room for two notes at first, so that they move to where a loop's rounds had their memory
-//   TIDY=1, instead of that: a loop in WebAssembly cleans up its memory in every round that took some (src/tidy.js)
+//   TIDY=1, instead of that: a loop in WebAssembly cleans up its memory in every round that took some (src/tidy.js); with more than 64 KB to move, only when that has grown by a 64th
 //   TOP=1, instead of that: natively, whatever the code outside functions calls stands there itself (see tests/outside.js)
 'use strict';
 const fs = require('fs'), path = require('path'), real = fs.readFileSync;
@@ -16,7 +16,7 @@ const loops = [['INLINE_ROUNDS = 1 << 14, CHUNK_ROUNDS = 1 << 16', process.env.A
   ['WARM_BYTES = 6e6', 'WARM_BYTES = 3e3'], ['< 4096)) return null', '< 1)) return null'], ["size > 60 ? 'any' : null", "'any'"], ['SPLIT_ROUNDS = 256', 'SPLIT_ROUNDS = 1'],
   ...(process.env.ANY ? [["s.kind === 'For' || climb(s) ? 'ahead' :", '']] : [])];
 const moved = { calls: 0 }; if (process.env.TOP) globalThis.sproutOutside = (prog) => require('./outside.js')(prog, moved);
-const swaps = process.env.TIDY ? { 'tidy.js': [['V.TIDY_LEAST = 2 ** 24', 'V.TIDY_LEAST = 0']] } : process.env.NOTES ? { 'jsgen.js': require('./notes.js').often, 'llvm.js': require('./notes_native.js').often, 'wasm.js': [['LOG_END = LOG0 + 16 * 65536', 'LOG_END = LOG0 + 16 * 2']] } : process.env.TOP ? { 'llvm.js': [['V.nativeReport = nativeReport;', 'V.nativeReport = (prog) => nativeReport(globalThis.sproutOutside(prog));']] } : process.env.HASH ? { 'text.js': [['i32(0x7fffffff); op(0x71); return [];', 'i32(3); op(0x71); return [];'], ['get(4); i32(0x7fffffff); op(0x71);', 'get(4); i32(3); op(0x71);']], 'llvm.js': [['return s->h = h | 1;', 'return s->h = (h & 0x300000006ULL) | 1;']] } : { 'wasm.js': loops, 'rows.js': [['ROWS_ROUNDS: 1 << 15', 'ROWS_ROUNDS: 1']] };
+const swaps = process.env.TIDY ? { 'tidy.js': [['V.TIDY_LEAST = 2 ** 24', 'V.TIDY_LEAST = 0'], ['if LEAST == 0 { return HEAP }', 'return n < 65536 ? HEAP : HEAP + n / 64']] } : process.env.NOTES ? { 'jsgen.js': require('./notes.js').often, 'llvm.js': require('./notes_native.js').often, 'wasm.js': [['LOG_END = LOG0 + 16 * 65536', 'LOG_END = LOG0 + 16 * 2']] } : process.env.TOP ? { 'llvm.js': [['V.nativeReport = nativeReport;', 'V.nativeReport = (prog) => nativeReport(globalThis.sproutOutside(prog));']] } : process.env.HASH ? { 'text.js': [['i32(0x7fffffff); op(0x71); return [];', 'i32(3); op(0x71); return [];'], ['get(4); i32(0x7fffffff); op(0x71);', 'get(4); i32(3); op(0x71);']], 'llvm.js': [['return s->h = h | 1;', 'return s->h = (h & 0x300000006ULL) | 1;']] } : { 'wasm.js': loops, 'rows.js': [['ROWS_ROUNDS: 1 << 15', 'ROWS_ROUNDS: 1']] };
 const left = new Set(Object.keys(swaps));
 fs.readFileSync = (p, ...a) => {
   let s = real(p, ...a); const name = path.basename(String(p)); if (!Object.hasOwn(swaps, name) || path.basename(path.dirname(String(p))) !== 'src' || typeof s !== 'string') return s;
