@@ -1,5 +1,6 @@
 // Bit operations look at the low 32 bits of a whole number and at nothing else, so what only goes into them is worked out in 32 bits (`low` in
 // wasm.js and llvm.js), 32 bits turned round are one instruction (`turned`), and a shift whose copies of the sign are masked away needs none.
+// Variables that always fit in 32 bits, and are used where that's enough, are kept in 32 bits in WebAssembly (`wordVars` in wasm.js).
 // Every backend must give the same answers as JavaScript, which works with whole numbers of any size, and stop where it does.
 //   node tests/low_fuzz.js [programs] [seed]        (each program holds 8 functions, each called 14 times; count 0: only the cases)
 // NATIVE=0 leaves native out; SPROUT=folder tests the compiler in another folder; ONLY=text picks cases by name.
@@ -7,11 +8,15 @@ const fs = require('fs'), os = require('os'), path = require('path'), cp = requi
 const S = require(path.join(home, 'src/load.js')), { buildNative } = require(path.join(home, 'src/native.js'));
 const N = +(process.argv[2] || 40); let seed = +(process.argv[3] || 1);
 const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; }, pick = (a) => a[rnd(a.length)];
-// One function for each thing that has to hold: [what it gives for a, b, c and k, in how many places of its own WebAssembly sees that 32 bits are turned round (default: none)].
+// One function for each thing that has to hold: [what it gives for a, b, c and k, in how many places of its own WebAssembly sees that 32 bits are turned round (default: none),
+// and how many of its variables are kept in 32 bits there (default: not looked at)].
 const HEAD = `struct P { x: int, y: int }
 struct Q { p: P, n: int }
 fn turn(x: int, k: int) -> int { ((x >> k) & ((1 << (32 - k)) - 1)) | (x << (32 - k)) }
 fn left(x: int, k: int) -> int { (x << k) | ((x >> (32 - k)) & ((1 << k) - 1)) }
+fn bits(x: int) -> int { var n = x & 65535; var r = 0; while n != 0 { n = n & (n - 1); r += 1 }; r }
+fn mixed(h: int, x: int) -> int { let m = (h ^ x) & -1; let n = m >> 3; (m << 5) ^ n }
+fn odd(x: int) -> int <fails> { let y = x & 255; if (y & 1) == 0 { fail }; y ^ 3 }
 `;
 const CASES = {
   'to the right, by a variable': ['((a >> k) & ((1 << (32 - k)) - 1)) | (a << (32 - k))', 1],
@@ -85,6 +90,41 @@ const CASES = {
   'a random number, step by step': ['var s = (a & 2147483647) + 1; for i in 0..(k & 15) { s = s ^ (s << 13); s = s ^ ((s >> 17) & 32767); s = s ^ (s << 5) }; s'],
   'in a condition that goes on': ['var n = a & 1048575; var r = 0; while n != 0 { n = n & (n - 1); r += 1 }; r'],
   'after something was undone': ['var x = a & 255; let r = try { x = (x + b) ^ c; if (x & 1) == 1 { fail }; x } else { x * 1000 }; r + x'],
+  // variables in 32 bits
+  'kept in 32 bits': ['var x = a & -1; x = x ^ (x << 5); x = x ^ (b & 255); x', 0, 1],
+  'below 0, and then as all of it': ['let x = a ^ b; let y = (x >> 3) ^ x; y * 1000003 + (y & 7)', 0, 2],
+  'right at the limits': ['let x = (a & 1) * 4294967295 - 2147483648; let y = (b & 1) * -4294967295 + 2147483647; (x ^ y) + (x & 3) + (y & 3) + (if x > y { 1 } else { 0 }) + (if x == y { 2 } else { 0 })', 0, 2],
+  'one beyond the limit': ['let x = (a & 1) * 4294967296 - 2147483648; let y = (b & 1) * -4294967296 + 2147483647; (x ^ y) + (x & 3) + (y & 3) + (if x > y { 1 } else { 0 }) + (if x == y { 2 } else { 0 })', 0, 0],
+  'only ever as all of it': ['let x = a & -1; x * 3 + x / 7 + x % 11', 0, 0],
+  'compared with others in 32 bits': ['let x = a & -1; let y = b & -1; let z = c & 255; (if x < y { 1 } else { 0 }) + (if x <= z { 2 } else { 0 }) + (if y > z { 4 } else { 0 }) + (if y >= x { 8 } else { 0 }) + (if x == y { 16 } else { 0 }) + (if x != z { 32 } else { 0 }) + (if x < -5 { 64 } else { 0 })', 0, 3],
+  'compared with larger ones': ['let x = a & -1; let y = (x ^ 5) & 255; (if x < c { 1 } else { 0 }) + (if x == b { 2 } else { 0 }) + (if x > -4294967296 { 4 } else { 0 }) + (if x >= 4294967296 { 8 } else { 0 }) + (if y != a { 16 } else { 0 }) + ((x ^ y) & 7) + ((x << 3) & 56) + ((x >> 9) & 7)', 0, 2],
+  'sums that fit, compared': ['let x = a & 65535; let y = b & 65535; (if x + y < 65536 { 1 } else { 0 }) + (if x - y < 0 { 2 } else { 0 }) + (if x * 3 > y * 5 { 4 } else { 0 }) + (if x + 1 == y { 8 } else { 0 })', 0, 2],
+  'sums that do not fit, compared': ['let x = a & 2147483647; let y = b & 2147483647; (if x + y < 65536 { 1 } else { 0 }) + (if -x - y < 5 { 2 } else { 0 }) + (if x * 3 > y { 4 } else { 0 }) + ((x ^ y) & 1016) + ((x | y) & 7) + ((x & y) & 96) + ((x ^ y ^ 5) & 384) + ((x << 1 ^ y >> 2) & 3072)', 0, 2],
+  'products': ['let x = a & 65535; let y = b & 65535; let z = c & 32767; ((x * y) & 255) + (if x * z > y { 1 } else { 0 }) + ((x ^ y ^ z) & 7) + x * y', 0, 3],
+  'a place in a list, also below 0': ['let xs = [a, b, c, 7, 8]; let i = (a & 15) - 6; let j = i ^ 1; ((xs[i] or 9) ^ (xs[j] or 5)) & 1048575', 0, 2],
+  'a place far outside a list': ['let xs = [a, b, c, 7, 8]; let i = a & -1; let j = b | -2147483648; ((xs[i] or 9) ^ (xs[j] or 5)) & 1048575', 0, 2],
+  'where in a list something goes': ['let xs = [a, b, c, 7, 8]; let i = (a & 7) - 1; try { xs[i] = i } else { }; try { xs[i ^ 2] += i ^ b } else { }; ((xs[0] or 1) ^ (xs[1] or 2) ^ (xs[2] or 3) ^ (xs[3] or 4) ^ (xs[4] or 5)) & -1', 0, 1],
+  'put in a list, and back': ['let xs = [1, 2, 3]; let x = a ^ c; try { xs[1] = x; xs[2] = x + 1 } else { }; let y = (xs[1] or 0) & -1; (xs[2] or 0) - y + (x ^ y) + ((x >> 3) & 77)', 0, 2],
+  'in a struct': ['let x = a ^ b; let p = P { x: x, y: x & 15 }; let y = p.x & 1023; p.x + p.y * 3 + (y ^ x)', 0, 2],
+  'handed on, and given back': ['let x = a ^ b; let y = turn(x, 7) & 65535; bits(y) * 65536 + (mixed(x, y) & 65535) + mixed(a, x)'],
+  'functions in place of their calls': ['var h = a & -1; for i in 0..(k & 7) { h = mixed(h, b >> i) }; h'],
+  'a float, and a text': ['let x = a ^ b; let y = x & 255; floor(float(x) * 0.5) * 7 + len(str(x)) + floor(float(y) * 0.25) + ((x ^ y) & 3)', 0, 2],
+  'divided, and what is left': ['let x = a & -1; let y = (b & 1023) + 1; x / 16 + x % 1000 + (x / y or 1) + (x % y or 2) + ((x ^ y) & 7) + ((x & y) << 3) + ((x | y) & 56) + ((x >> 5) ^ 9)', 0, 2],
+  'counted up': ['var i = 0; var h = a & -1; while i < 40 { h = h ^ (i << (h & 7)); i += 3 }; h + i'],
+  'changed by nothing much': ['var x = a & 255; var y = b & -1; x += c & 0; y -= c % 1; x *= 1; y = y ^ x; y += 0; x = (x ^ y) & 1023; x -= c & 0; x ^ y', 0, 2],
+  'counted down': ['var i = 40; var h = a & -1; while i > 0 { h = h ^ (i << (h & 7)); i -= 3 }; h + i'],
+  'one of two': ['let x = a & -1; let y = b & 255; let z = if (x & 4) == 4 { x ^ 1 } else { y }; let w = if a < b { z } else { x }; (z ^ w) + (z & 3)'],
+  'one of two, both worked out': ['var x = a & 255; for i in 0..(k & 15) { if (x & 1) == 1 { x = (x >> 1) ^ 140 } else { x = x >> 1 } }; x', 0, 1],
+  'in place of a failure': ['let xs = [a, b, c]; let x = (xs[k & 3] or 9) & 1023; let y = odd(a) or (b & 255); let z = (odd(b) or odd(c)) or 77; (x ^ y) + (y << 3) + (z ^ x) + (z & 15)'],
+  'undone': ['var x = a & 255; var y = b & 255; try { x = x ^ y; y = y ^ 85; if ((x ^ c) & 1) == 1 { fail }; x = x ^ 512 } else { y = y ^ 1024 }; (x ^ y) * 4096 + (x & y)'],
+  'undone in a condition': ['var x = a & 255; if let y = try { x = x ^ 7; odd(b) } else { x = x ^ 11; odd(c) or -1 } { x = x ^ (y & 1023) }; x * 3 + (x & 9)'],
+  'undone, one in the other': ['var x = a & 255; var r = 0; for i in 0..5 { try { x = (x ^ (b >> i)) & 1023; try { x = x ^ 1; if (x & 6) == 2 { fail } } else { r += x & 3 }; if (x & 9) == 9 { fail } } else { x = x ^ i; r += 100 } }; r * 1024 + (x ^ 5)'],
+  'left with return, break and continue': ['var x = a & -1; var n = 0; for i in 0..20 { x = x ^ (x << 1) ^ i; if (x & 7) == 3 { continue }; if (x & 31) == 9 { break }; if (x & 1023) == 77 { return x }; n += x & 15 }; n * 4 + (x & 3)'],
+  'in loops in loops': ['var h = a & -1; var t = 0; for i in 0..(k & 7) + 2 { let r = (h >> i) & 255; for j in 0..5 { h = h ^ (r << j); t = (t + (h & 255)) & 65535 }; h = h ^ t }; h + t'],
+  'sums over a list': ['let xs = [a, b, c, -1, k, 5, 6, 7, 8, 9, 10, 11]; var h = 0; var m = 0; for x in xs { h = h ^ x; m = m | (x & 4095) }; for i in 0..len(xs) { h = h ^ ((xs[i] or 0) >> 3) }; h + m', 0, 2],
+  'letters': ['let s = str(a) + ":" + str(b); var h = 5381; for i in 0..len(s) { let c = code(s[i]) or 0; h = ((h << 5) ^ h ^ c) & -1 }; h'],
+  'bytes': ['let u = bytes_of(str(a) + ":" + str(b)); var h = 5381; for c in u { let d = c ^ 32; h = ((h << 5) ^ h ^ d) & -1 }; let i = (k & 31) - 3; h ^ (u[i] or 77) ^ (u[i + 1] or 5)'],
+  'into bytes': ['let u = new_bytes(9); let x = a & -1; for i in 0..4 { try { u[i] = x >> (i * 8); u[8 - i] = x + i } else { } }; var t = 0; for c in u { t = (t * 31 + c) % 1000003 }; t'],
   'set by a function': ['var p = P { x: a & -1, y: 3 }; p.x = turn(p.x, k) + 1; p.y = (p.x + p.y) & 1023; p.x ^ p.y'],
 };
 // ---- random ones
@@ -121,14 +161,14 @@ const LARGE = () => pick([0, 1, -1, rnd(100), rnd(2147483647), -rnd(2147483647),
 const ARGS = (j) => [j === 13 ? HUGE() : LARGE(), j === 12 ? HUGE() : LARGE(), j === 11 ? HUGE() : LARGE(), j < 8 ? [0, 1, 7, 16, 31, 32, 33, -1][j] : pick([rnd(32), rnd(32), rnd(70), -rnd(40)])];
 const why = (m) => String(m).replace(/^! /, '').replace(/\n[^]*/, '').trim();
 (async () => {
-  let bad = 0, calls = 0, stops = 0, dropped = 0, turns = 0, bails = 0, programs = 0; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'low-')), exe = path.join(dir, 'p');
+  const HAS = S.compile(`${HEAD}fn f(a: int) -> int { a }`, { wasm: 'always' }).wasm.words; let bad = 0, calls = 0, stops = 0, dropped = 0, turns = 0, words = 0, bails = 0, programs = 0; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'low-')), exe = path.join(dir, 'p');
   const wrong = (what, src) => { if (bad++ < 5) { fs.writeFileSync(`/tmp/low_bad${bad}.sp`, src); console.log(`WRONG: ${what}   (/tmp/low_bad${bad}.sp)`); } };
   async function check(list, what) {       // [[name, body, how many turns], ...]
     const good = list.filter(([n, b]) => { const e = S.compile(`${HEAD}fn f(a: int, b: int, c: int, k: int) -> int { ${b} }`, { wasm: false }).errors; if (e.length) { dropped++; if (n || process.env.WHY) console.log(`not a program (${n}): ${e[0].message}\n${b}`); } return !e.length; }); programs++;
     const src = HEAD + good.map(([n, b], i) => `fn f${i}(a: int, b: int, c: int, k: int) -> int { ${b} }\n`).join(''), c = S.compile(src, { wasm: 'always' });
     if (c.wasm.error || !c.wasm.bytes) return wrong(`${what}: WebAssembly: ${c.wasm.error || JSON.stringify(c.wasm.skipped)}`, src);
     good.forEach(([n], i) => { if (!c.wasm.fns.includes(`f${i}`)) wrong(`${n || what}: f${i} isn't in WebAssembly: ${JSON.stringify(c.wasm.skipped.find((x) => x.name === `f${i}`) || '')}`, src); });
-    for (const [n, b, t = 0] of good) if (n) { const w = S.compile(`${HEAD}fn f(a: int, b: int, c: int, k: int) -> int { ${b} }`, { wasm: 'always' }).wasm, own = w.turns - 2; if (own !== t) wrong(`${n}: 32 bits are turned round in ${own} places, not in ${t}`, b); turns += own; }      // (two are in HEAD)
+    for (const [n, b, t = 0, kept] of good) if (n) { const w = S.compile(`${HEAD}fn f(a: int, b: int, c: int, k: int) -> int { ${b} }`, { wasm: 'always' }).wasm, own = w.turns - 2; if (own !== t) wrong(`${n}: 32 bits are turned round in ${own} places, not in ${t}`, b); turns += own; words += w.words - HAS; if (kept !== undefined && w.words - HAS !== kept) wrong(`${n}: ${w.words - HAS} variables are kept in 32 bits, not ${kept}`, b); }      // (two are in HEAD)
     const js = await S.load(src, { wasm: false }), wa = await S.load(src, { wasm: 'always' }), fine = [], stopped = [];
     for (const [i, [n]] of good.entries()) for (let j = 0; j < 14; j++) {
       const args = ARGS(j), run = (m) => { try { return String(m.fns[`f${i}`](...args)); } catch (e) { return '! ' + e.message; } }, a = run(js), b = run(wa); calls++; if (a[0] === '!') stops++; (a[0] === '!' ? stopped : fine).push([i, args, a]);
@@ -141,9 +181,9 @@ const why = (m) => String(m).replace(/^! /, '').replace(/\n[^]*/, '').trim();
     const got = run(fine).split('\n'); fine.forEach(([i, args, w], z) => { if (got[z] !== w) wrong(`${good[i][0] || what}: f${i}(${args}) is ${w} on JavaScript, ${got[z]} natively`, test); });
     for (const q of stopped) { const x = run([q]); if (why(x) !== why(q[2])) wrong(`${good[q[0]][0] || what}: f${q[0]}(${q[1]}) is ${why(q[2])} on JavaScript, ${x} natively`, test); }
   }
-  const all = Object.entries(CASES).filter(([n]) => !process.env.ONLY || n.includes(process.env.ONLY)).map(([n, [b, t]]) => [n, b, t]);
+  const all = Object.entries(CASES).filter(([n]) => !process.env.ONLY || n.includes(process.env.ONLY)).map(([n, [b, t, w]]) => [n, b, t, process.env.WORD ? undefined : w]);
   for (let i = 0; i < all.length; i += 16) await check(all.slice(i, i + 16), 'cases');
   for (let p = 0; p < N; p++) await check(Array.from({ length: 8 }, () => ['', body()]), `program ${p}, seed ${process.argv[3] || 1}`);
   fs.rmSync(dir, { recursive: true, force: true });
-  console.log(`low: ${all.length} cases and ${N} programs, ${calls} calls (${stops} stop), ${turns} turns in the cases, ${dropped} not programs, ${bad} wrong`); process.exit(bad || (all.length && dropped > N * 4) ? 1 : 0);
+  console.log(`low: ${all.length} cases and ${N} programs, ${calls} calls (${stops} stop), ${turns} turns and ${words} variables in 32 bits in the cases, ${dropped} not programs, ${bad} wrong`); process.exit(bad || (all.length && dropped > N * 4) ? 1 : 0);
 })();

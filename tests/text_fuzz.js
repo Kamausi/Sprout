@@ -135,8 +135,8 @@ const CASES = {
   'sorted by units': ['', 'let xs = ["\\u{FF61}", "😀", "z", "\\u{D83D}", "\\u{DE00}a", "é", "힣", "\\u{E000}", "😀a", "Z", "\\u{DE00}", ""]; sort(xs); str(xs)'],
 };
 // These don't have their text in WebAssembly's memory: numbers that are too large, maps in structs or handed on, variables outside functions,
-// the text of a whole list, arenas, bytes
-const ELSEWHERE = ['many big numbers', 'a value that changes the map', 'made in a try, changed there, and gone before it fails', 'counted under another key', 'the key is another one when it is looked for again', 'pieces from an arena, in a list that stays', 'letters that begin like half a character', 'sorted by units'];
+// the text of a whole list, arenas
+const ELSEWHERE = ['many big numbers', 'a value that changes the map', 'made in a try, changed there, and gone before it fails', 'counted under another key', 'the key is another one when it is looked for again', 'pieces from an arena, in a list that stays', 'sorted by units'];
 const TOO_LARGE = ['a number in text that is too large'];      // and these are worked out again as JavaScript
 const cases = Object.entries(CASES), CASED = [...cases.map(([, [head, body]], i) => `${head}\nfn case${i}(n: int) -> str { ${body} }`), ...cases.map((x, i) => `print("${i}: " + case${i}(3))`)].join('\n');
 (async () => {

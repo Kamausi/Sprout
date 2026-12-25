@@ -2,7 +2,7 @@
 
 Written 25 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 433 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 441 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -20,7 +20,48 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 | sort | 52 | 85 | 466 | 89 (Rust) |
 | words | 31 | 81 | 133 | 118 (C++) |
 
-## Newest: whole numbers side by side
+## Newest: raw bytes, and functions that can fail
+
+Eighteen more kinds of programs were written, to find where other languages are still ahead: checksums, base64, FFT, equations, a sudoku and so on. They're in
+`benchmarks/kinds/` now, with the sixteen from before, so the chart in the README says where Sprout is behind. At first plain JavaScript was up to 20 times as fast
+as our web version on some of them. Milliseconds before this batch and after it (only those that changed much):
+
+| Program | Native before | now | C | Web before | now | Plain JavaScript |
+|---|---:|---:|---:|---:|---:|---:|
+| base64 | 138 | 98 | 103 | 3,952 | 226 | 271 |
+| fft | 212 | 155 | 132 | 5,169 | 303 | 260 |
+| lu | 49 | 52 | 49 | 2,111 | 169 | 310 |
+| lz | 263 | 236 | 200 | 1,372 | 346 | 512 |
+| tokens | 108 | 108 | 87 | 655 | 212 | 348 |
+| crc | 255 | 253 | 255 | 844 | 341 | 293 |
+| union | 118 | 67 | 78 | 475 | 203 | 349 |
+| blur | 31 | 26 | 23 | 118 | 63 | 140 |
+| sparse | 169 | 158 | 151 | 414 | 231 | 339 |
+| sudoku | 1,017 | 618 | 428 | 1,125 | 897 | 1,014 |
+
+- **Bytes live in WebAssembly's own memory** (`bytesCall` and `views` in `src/wasm.js`, the functions for them in `src/text.js`, `tests/bytes_fuzz.js`). A function with
+  bytes in it used to stay on JavaScript. A slice of bytes is only a header that says where to look, and still shows the same bytes, also after a trip outside.
+- **On the web a list that's written to again and again is remembered whole**, and needs no more notes for undoing until another `try` begins (`NOTED` and `logall` in
+  `src/wasm.js`, `tests/notes_web.js`). A `try` around a loop over a list from outside made a note for every single write.
+- **Lists and bytes that only one function can see need no notes at all**, and neither do lists that a function was handed if nobody looks at them after a failure
+  (`src/undo.js`).
+- **A function that calls itself has a copy that can't fail** (`planFirm` in `src/fastloops.js`, `tests/firm_fuzz.js`), natively and on the web: one test at the start for
+  every place that it needs, however deep it goes. That's what a sudoku solver spends its time on.
+- **On the web, whole numbers that always fit in 32 bits are kept in 32 bits** where that's cheaper (`wordVars` in `src/wasm.js`; `WORD=1 node tests/stress.js TESTER` does it
+  to every variable that it can be done to).
+
+Four bugs found on the way, all of them in `main` until now:
+
+- **A check was left out that was needed.** In `xs[len(xs) - 1] = { ...pop(xs)... }` the index is worked out before the list gets shorter, but the compiler judged it by the
+  length afterwards. Natively and on the web the number was then written outside the list, where JavaScript rightly failed. The same for `f(&xs[...], ...)` and for a loop's
+  first bound (`touches` in `src/places.js`, `examples/worked_out_first.sp`, `tests/places_fuzz.js`).
+- In JavaScript, `for i in a..{ ...; b }` ran the block before it worked out `a` (`tests/order_fuzz.js` has such loops, and blocks as parts of expressions, now).
+- Natively, `read_f32` and `read_f64` took a place just before the start of the bytes for one inside, and read memory that isn't the program's
+  (`examples/float_out_of_bytes.sp`).
+- A module called like a function of the program, with a function called `first` in it, didn't build natively. What the compiler adds to a name begins with a `$` now, which
+  no name in a program can have (`tests/names.js`).
+
+## Before that: whole numbers side by side
 
 - **A loop whose rounds each go on until their number is done** (halve it or triple it and add one, until it's 1; how many digits; a small interpreter) does eight
   rounds side by side natively, also through a function call (`planLanes` in `src/lanes.js`, `wideLoop` in `src/llvm.js`, `tests/chains_fuzz.js`). A round that's done waits for
@@ -38,7 +79,7 @@ Bugs found on the way, all fixed. The first four had been in `main`:
 - Natively, `text(bytes)` kept the mark that some files start with to say that they're UTF-8; JavaScript leaves it out (`examples/bytes_that_are_no_text.sp`).
 - While this was built: loops with large products were slower side by side than one by one, so those stay as they were.
 
-## Before that: the README
+## Before that, too: the README
 
 Blake asked for a full overhaul. [README.md](README.md) is new from top to bottom, short enough for a phone. [docs/guide.md](docs/guide.md) is new too: the
 language in ten minutes, and every built-in function. `tests/readme.js` runs all the code in them and in the rest of `docs/`, compares what's printed with the
@@ -50,27 +91,45 @@ files (as Nim, which fits best) and leaves the built playground out when it work
 
 Seven programs say little about the eighth, so Blake asked for two things ("Do both"): faster native `words` and `sort`, and finding the
 kinds of programs where other languages are still ahead. Sixteen more were written in Sprout, C, Rust and JavaScript (`benchmarks/kinds/`, run
-by `python3 benchmarks/kinds/run.py`). At first native Sprout was behind the faster of C and Rust on all sixteen. Now, in milliseconds, best of
-11 runs taking turns:
+by `python3 benchmarks/kinds/run.py`). At first native Sprout was behind the faster of C and Rust on all sixteen. Now, with the eighteen that came later, in
+milliseconds, best of 11 runs taking turns:
 
 | Program | Native | C | Rust | Web | Plain JavaScript |
 |---|---:|---:|---:|---:|---:|
-| life | 23 | 139 | 158 | 77 | 379 |
-| collatz | 158 | 355 | 350 | 482 | 3313 |
-| ssort | 32 | 106 | 69 | 81 | 232 |
-| matmul | 18 | 42 | 40 | 54 | 242 |
-| trees | 84 | 168 | 156 | 84 | 205 |
-| edit | 59 | 150 | 96 | 186 | 335 |
-| search | 120 | 184 | 181 | 159 | 361 |
-| heap | 40 | 49 | 49 | 100 | 130 |
-| rays | 23 | 30 | 28 | 68 | 92 |
-| machine | 48 | 54 | 58 | 181 | 243 |
-| table | 45 | 58 | 49 | 177 | 282 |
-| flips | 194 | 204 | 229 | 301 | 354 |
-| fsort | 80 | 334 | 80 | 228 | 250 |
-| hash | 38 | 37 | 39 | 82 | 113 |
-| records | 49 | 47 | 74 | 143 | 371 |
-| queens | 12 | 12 | 11 | 43 | 44 |
+| life | 22 | 133 | 155 | 75 | 361 |
+| matmul | 17 | 38 | 40 | 50 | 215 |
+| collatz | 158 | 350 | 348 | 446 | 3163 |
+| ssort | 30 | 98 | 61 | 70 | 213 |
+| trees | 79 | 155 | 154 | 78 | 164 |
+| edit | 58 | 148 | 97 | 177 | 330 |
+| search | 118 | 184 | 184 | 164 | 348 |
+| probe | 76 | 96 | 92 | 177 | 329 |
+| heap | 39 | 47 | 48 | 90 | 124 |
+| rays | 23 | 29 | 27 | 62 | 81 |
+| table | 42 | 57 | 47 | 163 | 260 |
+| machine | 47 | 52 | 55 | 169 | 228 |
+| union | 65 | 72 | 77 | 187 | 312 |
+| flips | 188 | 203 | 227 | 297 | 355 |
+| bignum | 27 | 29 | 29 | 54 | 172 |
+| fsort | 71 | 321 | 75 | 211 | 239 |
+| blur | 23 | 24 | 23 | 61 | 135 |
+| base64 | 97 | 99 | 139 | 224 | 266 |
+| crc | 252 | 254 | 254 | 341 | 290 |
+| records | 45 | 45 | 67 | 140 | 327 |
+| hash | 37 | 37 | 38 | 78 | 110 |
+| spectral | 101 | 101 | 101 | 196 | 195 |
+| sparse | 150 | 148 | 159 | 233 | 335 |
+| queens | 11 | 11 | 11 | 40 | 41 |
+| lu | 48 | 47 | 45 | 167 | 303 |
+| fft | 144 | 134 | 129 | 313 | 275 |
+| lz | 235 | 196 | 228 | 329 | 511 |
+| merge | 101 | 82 | 80 | 136 | 440 |
+| tokens | 108 | 86 | 83 | 209 | 334 |
+| perm | 17 | 12 | 38 | 134 | 111 |
+| knap | 26 | 18 | 79 | 72 | 121 |
+| sudoku | 617 | 422 | 555 | 895 | 1007 |
+| floyd | 58 | 73 | 28 | 171 | 308 |
+| kmer | 50 | 19 | 34 | 99 | 284 |
 
 What that took. Every rule below was broken on purpose, one at a time, to see that a tester notices:
 
@@ -200,18 +259,17 @@ round keeps every version until the block ends.
 
 ## Next, in order
 
-1. **Eighteen more kinds of programs.** The 23 in the repository are level with C or ahead of it natively now, so others were tried: checksums, base64, FFT, solving
-   equations, knapsack, sets that merge, a hash table by hand, sudoku, spectral norm, shortest paths between all places, blur, counting pieces of DNA, big numbers, merge sort,
-   sparse matrices, compression, permutations and splitting text into words. (They aren't in the repository yet: they should go into `benchmarks/kinds/`, with a Rust version each, so that the
-   README says where Sprout is behind.) Natively, C is ahead on about ten of them: 1.1 to 1.6 times, and 2.4 to 2.6 on sudoku and DNA. In the browser, plain JavaScript was up to 23 times faster on
-   the worst (FFT), because of three things:
-   - *A `try` around changes to a list from outside* makes a note for every write in WebAssembly. A list that's remembered whole needs no more notes. Built and being tested; it
-     brings FFT, equations and permutations from 10 to 23 times plain JavaScript's time to about its own.
-   - *Bytes* keep a function on JavaScript (base64, checksums, compression: 3 to 18 times). They get a place in WebAssembly's memory: built, with a tester of its own, being tested.
-   - *A function's own lists and bytes* need no notes at all.
-
-   Natively, most of what's left is the notes for undoing too: remember a list whole sooner, make a note without a call, and test the places a whole function
-   needs before it's called, as `planTry` does for a `try`.
+1. **The kinds of programs where C or Rust is still ahead** (the table above; the chart in the README). What each of them waits for, as far as it's known:
+   - `kmer` (counting pieces of a long text): every piece is made into a text of its own before the map is asked. Look it up where it stands, and make the text only if it's a new
+     key.
+   - `floyd`: ahead of C, but Rust, whose version copies the row it adds to first, takes half as long. Our inner loop doesn't run in long stretches (`planStretch`), because it
+     reads from another place of the list that it writes to. The two rows are the same one or don't touch at all, so a look at how far apart they are, before the loop, would do.
+   - `knap`, `perm`, `merge`, `lz`, `tokens`: checks of sums and places that the compiler can't rule out in loops that go backwards or in uneven steps; `merge` copies
+     whole structs through memory.
+   - `sudoku`: what's left are the notes for undoing. Natively a note is still made by a call.
+   - `fft` and `lu` take 1.1 times the faster one's time natively.
+   - On the web: `fft`, `crc` and `perm` take about 1.2 times plain JavaScript's time. A variable of which only the low half counts, but that doesn't always fit in 32 bits
+     (`crc`), could be kept in 32 bits too.
 2. **On the web:** `slice` and `concat` of lists keep a function on JavaScript, and sorting floats goes through JavaScript. So do enums that hold themselves
    when a function gets them from outside, or gives them back there. Code outside functions never runs as WebAssembly at all, so a long loop there is as slow
    as in plain JavaScript.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sixteen more kinds of programs in Sprout, C, Rust and JavaScript: where is Sprout ahead, and where isn't it yet?
+"""Thirty-four more kinds of programs in Sprout, C, Rust and JavaScript: where is Sprout ahead, and where isn't it yet?
 
 Every program prints one number, and a time only counts if all of them print the same. Times are for the whole command, starting up
 included: the best of ROUNDS runs, taking turns. Writes benchmarks/kinds/results.json; benchmarks/report.py puts it in docs/benchmarks.md.

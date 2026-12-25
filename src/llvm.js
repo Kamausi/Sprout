@@ -338,7 +338,9 @@
     const facts = new Map(), about = (f) => {
       if (!facts.has(f)) { const sure = V.places(prog, f, true).sure; facts.set(f, { sure: (e) => sure.has(e), at: new Set([...sure].filter((e) => e.kind === 'Index').map((e) => e.idx)), maps: true, memory: (r) => !!r.global || (!!r.inout && !flat(r.type)), boxed: (e) => !flat(e.ty || (e.rec && e.rec.type)) }); }
       return facts.get(f);
-    }, deeds = V.callDeeds(about), surely = (e) => about(F.fn).sure(e);
+    }, allDeeds = V.callDeeds(about), surely = (e) => about(F.fn).sure(e);
+    // In the copy of a function that can't fail, its calls to that copy can't either (V.planFirm)
+    const firmly = (e) => !!F.firm && F.firm.calls.has(e), cant = (e) => ({ ...allDeeds(e), fails: false, dirty: false }), deeds = (e) => (firmly(e) ? cant(e) : allDeeds(e));
     // A variable that needs no reference of its own (lent.js): what it stands for is somebody else's
     const lentOf = V.lentVars({ counted: (type) => !!cnt(type), structs: structDefs, enums: enumDefs }), lent = (rec) => !!F.borrowed && F.borrowed.has(rec);
     // a variable gets its value where it's declared
@@ -521,7 +523,7 @@
     // the bounds check and the address: any code run after this may move the elements
     function elemAt(objNode, idxNode, o, i) {
       const k = objNode.ty.k;
-      if (k === 'bytes') { checkBounds(i.v, blen(o.v), idxNode); const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${bdata(o.v)}, i64 ${i.v}`); return { p, kind: 'bytes', vb: o.v }; }
+      if (k === 'bytes') { if (!there(idxNode)) checkBounds(i.v, blen(o.v), idxNode); const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${bdata(o.v)}, i64 ${i.v}`); return { p, kind: 'bytes', vb: o.v }; }
       if (k === 'arr' && boolArr(objNode.ty)) { inBounds(i.v, o.v, idxNode, objNode); const p = flagPtr(objNode, o.v, i.v); return { p, kind: 'bools', arr: o.v, i: i.v, bits: packed(objNode) }; }
       if (k === 'arr') { inBounds(i.v, o.v, idxNode, objNode); return { p: cellPtr(objNode, o.v, i.v), kind: 'arr', elt: ty(objNode.ty.of, objNode), arr: o.v, i: i.v }; }
       return no(`indexing ${V.showType(objNode.ty)} isn't native yet`, objNode);
@@ -1042,9 +1044,9 @@
       }).map((f) => f());
       const rt = ty(sig.ret, e);
       callsMade.push({ from: F.fn && F.fn.rec, to: rec, open: F.region > 0 });
-      const down = F.self && F.self.rec === rec && F.self.by && F.self.by.get(e);   // the function's own call: how far it goes down (see fnDef)
-      const r = call(rt, `@${nameOf(rec, 'sprout.')}${down ? `.d${down}` : ''}`, args.join(', ')); h.drop();
-      if ((sig.effects || []).includes('fails')) {
+      const down = F.self && F.self.rec === rec && F.self.by && (!F.firm || firmly(e)) && F.self.by.get(e);   // the function's own call: how far it goes down (see fnDef)
+      const firm = firmly(e), r = call(rt, `@${nameOf(rec, 'sprout.')}${firm ? '$firm' : ''}${down ? `$d${down}` : ''}`, args.join(', ')); h.drop();
+      if ((sig.effects || []).includes('fails') && !firm) {
         const f = t(), bad = L('call.fail'), ok = L('call.ok');
         emit(`${f} = load i1, ptr @sprout_.failed`); emit(`br i1 ${f}, label %${bad}, label %${ok}`);
         label(bad); failHere(e); label(ok);
@@ -1288,8 +1290,8 @@
         case 'ptr_cell': return { v: call('ptr', '@sprout_ptr_cell', `ptr ${A(0).v}`), t: 'ptr', own: true };
         case 'ptr_bytes': return { v: call('ptr', '@sprout_bytes_from_ptr', `ptr ${A(0).v}, i64 ${A(1).v}`), t: 'ptr', own: true };
         case 'read_f32': case 'read_f64': {
-          const b = A(0), i = A(1); const w = name === 'read_f32' ? 4 : 8; const end = t(); emit(`${end} = add i64 ${i.v}, ${w}`);
-          const ok = t(); emit(`${ok} = icmp ule i64 ${end}, ${blen(b.v)}`);
+          const b = A(0), i = A(1); const w = name === 'read_f32' ? 4 : 8, last = t(); emit(`${last} = sub i64 ${blen(b.v)}, ${w}`);      // the last place where one can begin: below 0 if there's no room for any
+          const from = t(), to = t(), ok = t(); emit(`${from} = icmp sge i64 ${i.v}, 0`); emit(`${to} = icmp sle i64 ${i.v}, ${last}`); emit(`${ok} = and i1 ${from}, ${to}`);
           const good = L('rf.ok'), bad = L('rf.bad'); emit(`br i1 ${ok}, label %${good}, label %${bad}`);
           label(bad); failHere(e); label(good);
           const p = t(); emit(`${p} = getelementptr i8, ptr ${bdata(b.v)}, i64 ${i.v}`);
@@ -2482,7 +2484,8 @@
         if (ep.kind === 'bytes') {
           let cur = null; if (s.op !== '=') { const x = t(); cur = t(); emit(`${x} = load i8, ptr ${ep.p}`); emit(`${cur} = zext i8 ${x} to i64`); }
           const v = value(cur, 'i64'); const tr = t(); emit(`${tr} = trunc i64 ${v} to i8`);
-          remember('%VBF', ep.vb, () => call('void', '@sprout_tx_log', `i32 1, ptr ${ep.p}, i64 ${asInt(ep.vb)}, i8 0`)); emit(`store i8 ${tr}, ptr ${ep.p}`); return;
+          if (!noLog(tg.obj)) remember('%VBF', ep.vb, () => call('void', '@sprout_tx_log', `i32 1, ptr ${ep.p}, i64 ${asInt(ep.vb)}, i8 0`));
+          emit(`store i8 ${tr}, ptr ${ep.p}`); return;
         }
         if (ep.bits) {                 // (an `=`: planPacked allows nothing else)
           const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, m = ins(`shl i8 1, ${bitAt(ep.i)}`), x = ins(`load i8, ptr ${ep.p}`), v = value(null, 'i1');
@@ -2531,38 +2534,56 @@
       freeing.set(f, ok); return ok;
     }
     function fnDef(f) {
+      const sure = (e) => about(f).sure(e), firm = V.planFirm(f, { sure, within: V.places(prog, f, true).within, risks: (there, calls) => V.risks(f.body, { ...about(f), sure: (e) => sure(e) || there(e), calls: (e) => (calls.has(e) ? cant(e) : allDeeds(e)) }) });
+      if (!firm) { define(f, null); return; }
+      const before = new Set(names.keys()); fns.push(fnText(f, null, null, firm).join('\n')); for (const [rec, name] of names) if (name[0] === '%' && !before.has(rec)) names.delete(rec);
+      define(f, firm);
+    }
+    // firm: this is the copy that can't fail (V.planFirm)
+    function define(f, firm) {
       const self = V.selfCalls(f);
-      if (!self) { fns.push(fnText(f, null).join('\n')); return; }
+      if (!self) { fns.push(fnText(f, null, firm).join('\n')); return; }
       // A small function that calls itself: copies of it, inlined into it, stand in for its calls, so there are fewer calls for the
       // same work. (LLVM doesn't inline a function into itself.) Where there's no room for another copy, `first` goes before the call.
-      const me = `@${nameOf(f.rec, 'sprout.')}`, before = new Set(names.keys()), first = self.first && fnText({ ...f, of: f, body: self.first }, { rec: f.rec, quick: true });
+      // (What's added to its name begins with a `$`, which no name in a program can have: a module can be called like this function.)
+      const me = `@${nameOf(f.rec, 'sprout.')}${firm ? '$firm' : ''}`, before = new Set(names.keys()), first = self.first && fnText({ ...f, of: f, body: self.first }, { rec: f.rec, quick: true }, firm);
       for (const [rec, name] of names) if (name[0] === '%' && !before.has(rec)) names.delete(rec);   // the function itself has its own slots
-      const text = fnText(f, { rec: f.rec, by: self.steps }), lines = text.length, end = first ? `${me}.first` : me;
-      const head = (x, own) => x.replace(`${me}(`, `${own}(`).replace(/ \{$/, own === me ? ' {' : ' alwaysinline {');
-      const copy = (own, to) => { fns.push(text.map((x, i) => (i === 0 ? head(x, own) : x.includes(me) ? x.split(`${me}(`).join(`${to(0)}(`).replace(/(@\S+)\.d(\d+)\(/g, (w, n, d) => (n === me ? `${to(+d)}(` : w)) : x)).join('\n')); };
+      const text = fnText(f, { rec: f.rec, by: self.steps }, firm), lines = text.length, end = first ? `${me}$first` : me;
+      const head = (x, own) => x.replace(`${me}(`, () => `${own}(`).replace(/ \{$/, own === me ? ' {' : ' alwaysinline {');
+      const copy = (own, to) => { fns.push(text.map((x, i) => (i === 0 ? head(x, own) : x.includes(me) ? x.split(`${me}(`).join(`${to(0)}(`).replace(/(@\S+)\$d(\d+)\(/g, (w, n, d) => (n === me ? `${to(+d)}(` : w)) : x)).join('\n')); };
       if (first) fns.push(first.map((x, i) => (i === 0 ? head(x, end) : x)).join('\n'));
       if (self.steps && lines < 110) {   // fewer copies where each does more than a few sums
-        const busy = text.some((x) => / call /.test(x) && !/@llvm\.|@sprout_overflow\(|@sprout_no_int\(/.test(x) && !x.includes(`${me}(`) && !x.includes(`${me}.d`));
+        const busy = text.some((x) => / call /.test(x) && !/@llvm\.|@sprout_overflow\(|@sprout_no_int\(/.test(x) && !x.includes(`${me}(`) && !x.includes(`${me}$d`));
         const most = V.countDown([...self.steps.values()], (busy ? 2000 : 6000) / (lines + (first ? first.length : 0))), todo = [most], seen = new Set(todo);
         if (most > 0) {
-          for (const k of todo) copy(k === most ? me : `${me}.r${k}`, (d) => { if (d > k) return end; if (!seen.has(k - d)) { seen.add(k - d); todo.push(k - d); } return `${me}.r${k - d}`; });
+          for (const k of todo) copy(k === most ? me : `${me}$r${k}`, (d) => { if (d > k) return end; if (!seen.has(k - d)) { seen.add(k - d); todo.push(k - d); } return `${me}$r${k - d}`; });
           return;
         }
       }
       const levels = self.calls.length > 3 ? 0 : lines < 70 ? 3 : lines < 160 ? 2 : lines < 320 ? 1 : 0;
-      for (let k = 0; k <= levels; k++) copy(k ? `${me}.r${k}` : me, () => (k < levels ? `${me}.r${k + 1}` : end));
+      for (let k = 0; k <= levels; k++) copy(k ? `${me}$r${k}` : me, () => (k < levels ? `${me}$r${k + 1}` : end));
     }
     // self: for a function that calls itself. { rec, by: how far each call goes down, quick: this is only `first` }
-    function fnText(f, self) {
+    // firm: this is the copy that can't fail. ask: this is the other one, that first asks whether that copy can run
+    function fnText(f, self, firm, ask) {
+      const had = firm ? firm.known.flatMap(({ n }) => [n, n.idx]).filter((x) => !vouched.has(x)) : []; for (const x of had) vouched.add(x);
+      try { return textOf(f, self, firm, ask); } finally { for (const x of had) vouched.delete(x); }
+    }
+    function textOf(f, self, firm, ask) {
       V.planPacked(f);
       if (f.effects.includes('suspends')) no(`<suspends> functions aren't native yet`, f);
       const ret = ty(f.sig.ret, f);
-      F = newF(ret, f.effects.includes('fails')); F.self = self; F.fn = f.of || f;
+      F = newF(ret, f.effects.includes('fails')); F.self = self; F.fn = f.of || f; F.firm = firm || null;
       F.exitL = 'fn.exit'; F.retType = f.sig.ret;
       if (ret !== 'void') { F.retSlot = '%ret.slot'; F.entry.push(`  %ret.slot = alloca ${ret}`, `  store ${ret} ${zero(ret)}, ptr %ret.slot`); }
       const ps = f.params.map(p => ({ p, pt: (ty(p.type, p), isRef(p.rec) ? 'ptr' : ty(p.type, p)) }));
       // Parameters hold their own reference for the call (inout ones too: the box stays alive), unless the caller's is enough.
       const quick = !!self && !!self.quick; F.lent = lentOf(F.fn); F.borrowed = new Set(F.lent.keys());
+      const argOf = ({ p, pt }) => `${pt} %arg.${p.name}`;
+      if (ask) {
+        const at = (rec) => `%arg.${f.params.find((p) => p.rec === rec).name}`, test = tester(at), yes = L('firm'), no = L('whole'); test.w.start = at; ask.known.forEach(test.inside);
+        emit(`br i1 ${test.all()}, label %${yes}, label %${no}`); label(yes); const r = call(ret, `@${nameOf(f.rec, 'sprout.')}$firm`, ps.map(argOf).join(', ')); emit(ret === 'void' ? 'ret void' : `ret ${ret} ${r}`); label(no);
+      }
       if (quick) for (const { p } of ps) if (cnt(p.type)) F.borrowed.add(p.rec);      // (`first` is over once it makes the call)
       ps.forEach(({ p, pt }) => {
         const sl = slot(p.rec, pt);
@@ -2602,7 +2623,7 @@
       for (const { s: sl, c } of F.counted) { if (c === HELD) { letGo(sl, c); continue; } const v = t(); emit(`${v} = load ptr, ptr ${sl}`); release(v, c, slotTypes.get(sl)); }
       if (ret === 'void') emit('ret void'); else { const r = t(); emit(`${r} = load ${ret}, ptr %ret.slot`); emit(`ret ${ret} ${r}`); }
       // internal: only this program calls it, so clang can see what it's called with. (`run(10)`: then n is 10, and a loop up to n ten rounds)
-      const head = `define internal ${ret} @${nameOf(f.rec, 'sprout.')}(${ps.map(({ p, pt }) => `${pt}${isRef(p.rec) ? ` nonnull align 8 dereferenceable(${8 * slotsOf(p.type)})` : headAttr(p.type)} %arg.${p.name}`).join(', ')}) {`;
+      const head = `define internal ${ret} @${nameOf(f.rec, 'sprout.')}${firm ? '$firm' : ''}(${ps.map(({ p, pt }) => `${pt}${isRef(p.rec) ? ` nonnull align 8 dereferenceable(${8 * slotsOf(p.type)})` : headAttr(p.type)} %arg.${p.name}`).join(', ')}) {`;
       return [head, 'entry:', ...F.entry, ...F.body, '}'];
     }
 

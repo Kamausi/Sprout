@@ -1,0 +1,2 @@
+const n = 1000000, k = 8, parts = []; let s = 7; for (let i = 0; i < n; i++) { s = s * 16807 % 2147483647; parts.push('ACGT'[s % 1000 * (s % 997) % 4]); } const dna = parts.join(''), counts = new Map();
+for (let i = 0; i + k <= n; i++) { const p = dna.slice(i, i + k); counts.set(p, (counts.get(p) || 0) + 1); } let best = 0; for (const c of counts.values()) best = Math.max(best, c); console.log(best * 100000 + counts.size);

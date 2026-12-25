@@ -125,6 +125,17 @@ fn growsInside(xs: [int], c: int) -> int { let n = len(xs); let v = V { x: if c 
 fn shrinksInside(xs: [int], ys: [int]) -> int { try { let v = V { x: xs[1], y: pop(xs) }; v.x + ys[2] } else { -3 } }
 fn failedCond(xs: [int], ys: [int], i: int, j: int) -> int { if i >= 0 { if ys[j] > 0 || i >= len(xs) { -5 } else { xs[i] or 7 } } else { -2 } }
 
+var everybodys = V { x: 9, y: 0 }
+fn cut(xs: [int]) -> int { let a = pop(xs) or 0; let b = pop(xs) or 0; a + b }
+fn placeThenPop(xs: [int]) -> int { if len(xs) < 3 { return -2 }; try { xs[len(xs) - 1] = (pop(xs) or 0) + (pop(xs) or 0); 1 } else { -3 } }
+fn addThenPop(xs: [int]) -> int { if len(xs) < 3 { return -2 }; try { xs[len(xs) - 1] += (pop(xs) or 0) + (pop(xs) or 0); 1 } else { -3 } }
+fn placeThenPush(xs: [int], ys: [int]) -> int { if len(xs) < 5 || len(ys) < 1 { return -2 }; if len(ys) > 2 { return -2 }; try { xs[len(ys) - 4] = { push(ys, 1); push(ys, 1); push(ys, 1); 5 }; 1 } else { -3 } }
+fn placeThenCall(xs: [int], ys: [int]) -> int { if len(xs) < 2 { return -2 }; try { xs[len(ys)] = { let n = cut(ys); if len(ys) > 1 { return -4 }; n }; 1 } else { -3 } }
+fn fieldThenPop(ps: [V]) -> int { if len(ps) < 3 { return -2 }; try { ps[len(ps) - 1].x = { let a = pop(ps); let b = pop(ps); a.x + b.x }; 1 } else { -3 } }
+fn handedThenPop(ps: [V]) -> int { if len(ps) < 3 { return -2 }; try { more(&ps[len(ps) - 1], { let a = pop(ps); let b = pop(ps); a.x + b.x }) } else { -3 } }
+fn placeThenReference(xs: [int], v: inout V) -> int { try { xs[everybodys.x] = { v.x = 0; if everybodys.x < 0 || everybodys.x >= len(xs) { return -4 }; 5 }; 1 } else { -3 } }
+fn boundThenPush(xs: [int], ys: [int]) -> int { if len(xs) < 1 || len(ys) < 1 { return -2 }; var r = 0; for i in len(ys) - 4..{ push(ys, 1); push(ys, 1); push(ys, 1); len(xs) } { r = r * 10 + (xs[i] or 7) }; r }
+
 let ys = [0, 0, 0, 0]
 secondRound([1, 2, 3], ys); print(ys)
 print(division(ys, 0), ys, builtin(ys, []), ys, callFails(ys, 0), ys)
@@ -145,6 +156,12 @@ let zs = [1, 2, 3, 2]
 inLoop([1, 2, 1, 1], zs, 4); print(zs)
 print(field(), text(0), text(5), global())
 print(changedGlobal([1, 2]), changedStruct([1, 2]), laterPop([4, 5]), otherList([4, 5]), goesOn([1, 2]), stops([1, 2]), growsInside([1, 2], 2), growsInside([1, 2], 5), shrinksInside([1, 2], []), failedCond([1, 2], [0], 5, 9))
+let l1 = [1, 2, 3]
+let l2 = [1, 2]
+let l5 = [1, 2, 3, 4, 5]
+let vs = [V { x: 1, y: 1 }, V { x: 2, y: 2 }, V { x: 3, y: 3 }]
+print(placeThenPop(l1), l1, addThenPop(l1), l1, placeThenPush(l5, l2), l5, l2, placeThenCall(l2, l1), l2, l1)
+print(fieldThenPop(vs), vs, handedThenPop(vs), vs, boundThenPush([5, 6], [1]), placeThenReference(l5, &everybodys), everybodys, l5)
 `; }
 
 // The same for the test in front of a `try` (planTry in fastloops.js): one for each of its rules
@@ -187,6 +204,80 @@ print(byText(b, d, "abc"), b, d, byText([1], d, "\\u{1}\\u{0}\\u{0}"), d)
 print(below(b, 1), b, below(b, 0), b, below(b, 3), b)
 print(gives(a, 0, 2), a, gives(a, 0, 3), a, leaves(a, 1, 2), a, leaves(a, 1, 3), a)
 print(stopsEarly(fresh(), 5), stopsEarly([1, 2], 5), flags(5, 1, 2), flags(5, 1, 5), never(fresh(), 0), never(fresh(), 1), never(fresh(), 2))
+`; }
+
+// The same for calls that write to the lists they're handed (undo.js: `into`): a failure has to put them back only if somebody looks at them again
+function handed() { return `
+struct V { x: int, y: int }
+struct Q { xs: [int] }
+struct W { ps: [V] }
+fn no(z: int) -> int <fails> { if z == 0 { fail }; z }
+fn put(xs: [int], z: int) <fails> { xs[0] = 5; if z == 0 { fail } }
+fn putIs(xs: [int], z: int) -> int <fails> { xs[0] = 5; no(z) }
+fn both(xs: [int], ys: [int], z: int) <fails> { xs[0] = 5; ys[0] = 6; if z == 0 { fail } }
+fn either(xs: [int], ys: [int], c: bool, z: int) <fails> { var l = xs; if c { l = ys }; l[0] = 7; if z == 0 { fail } }
+fn orField(xs: [int], q: Q, c: bool, z: int) <fails> { var l = xs; if c { l = q.xs }; l[0] = 7; if z == 0 { fail } }
+fn orInner(xs: [int], all: [[int]], c: bool, z: int) <fails> { var l = xs; if c { l = all[0] }; l[0] = 7; if z == 0 { fail } }
+fn further(xs: [int], ys: [int], z: int) <fails> { put(ys, 1); put(xs, z) }
+fn longer(xs: [int], z: int) <fails> { push(xs, 9); if z == 0 { fail } }
+fn shorter(xs: [int], z: int) <fails> { let a = pop(xs); if a > z { fail } }
+fn sorted(xs: [int], z: int) <fails> { sort(xs); if z == 0 { fail } }
+fn rounds(xs: [int], ys: [int]) <fails> { for i in 0..3 { let a = ys[i]; xs[i] = a + 10 } }
+fn every(ps: [V], z: int) <fails> { for &p in ps { p.x = 5 }; if z == 0 { fail } }
+fn everyOf(w: W, z: int) <fails> { for &p in w.ps { p.x = 5 }; if z == 0 { fail } }
+fn wide(v: inout V) { v.x = 9 }
+fn inPlace(ps: [V], z: int) <fails> { ps[0].x = 5; wide(&ps[1]); if z == 0 { fail } }
+fn inside(qs: [Q], z: int) <fails> { qs[0].xs[0] = 5; if z == 0 { fail } }
+fn makes(z: int) -> [int] <fails> { let a = [1, 2]; a[0] = 5; if z == 0 { fail }; a }
+fn stores(all: [[int]], z: int) <fails> { let a = [1]; push(all, a); a[0] = 5; if z == 0 { fail } }
+fn deep(xs: [int], n: int) -> int <fails> { if n == 0 { fail }; xs[n] = n + 10; deep(xs, n - 1) }
+fn quiet(xs: [int]) { try { xs[0] = 8 } else { } }
+fn same(xs: [int]) -> [int] { xs }
+
+fn readAfter(z: int) -> int { let a = [1, 2]; try { put(a, z) } else { }; a[0] or -1 }
+fn notRead(z: int) -> int { let a = [1, 2]; try { put(a, z); a[0] } else { -1 } }
+fn readInElse(z: int) -> int { let a = [1, 2]; var r = 0; try { put(a, z); r = 3 } else { r = a[0] or -1 }; r }
+fn oneRead(z: int) -> int { let a = [1]; let b = [2]; try { both(a, b, z) } else { }; b[0] or -1 }
+fn otherRead(z: int) -> int { let a = [1]; let b = [2]; try { both(a, b, z) } else { }; a[0] or -1 }
+fn eitherOne(c: bool, z: int) -> int { let a = [1]; let b = [2]; try { either(a, b, c, z) } else { }; (a[0] or -1) * 10 + (b[0] or -1) }
+fn lostOne(c: bool, z: int) -> int { let a = [1]; let b = [2]; try { either(a, b, c, z) } else { }; b[0] or -1 }
+fn notHanded(z: int) -> int { let a = [1]; let q = Q { xs: [2] }; try { orField(a, q, true, z) } else { }; q.xs[0] or -1 }
+fn notHanded2(all: [[int]], z: int) -> int { let a = [1]; try { orInner(a, all, true, z) } else { -1 }; try { all[0][0] } else { -2 } }
+fn itsField(q: inout Q, z: int) -> int { try { put(q.xs, z) } else { }; q.xs[0] or -1 }
+fn itsElement(all: [[int]], z: int) -> int { try { put(all[0], z) } else { }; try { all[0][0] } else { -2 } }
+fn itsParameter(xs: [int], z: int) { try { put(xs, z) } else { } }
+fn passedOn(z: int) -> int { let a = [1]; let b = [2]; try { further(a, b, z) } else { }; (a[0] or -1) * 10 + (b[0] or -1) }
+fn changesLength(z: int) -> int { let a = [3, 1]; try { longer(a, z) } else { }; let n = len(a); try { shorter(a, z * 9) } else { }; n * 100 + len(a) * 10 + (a[len(a) - 1] or 7) }
+fn inOrder(z: int) -> int { let a = [3, 1]; try { sorted(a, z) } else { }; a[0] or -1 }
+fn secondRound(n: int) -> [int] { let a = [1, 2, 3]; let b = array(n, 4); try { rounds(a, b) } else { }; a }
+fn structs(z: int) -> int { let ps = [V { x: 1, y: 2 }, V { x: 3, y: 4 }]; try { every(ps, z) } else { }; let a = ps[0].x or -1; try { inPlace(ps, z) } else { }; a * 100 + (ps[0].x or -1) * 10 + (ps[1].x or -1) }
+fn structsHere(z: int) -> int { let ps = [V { x: 1, y: 2 }, V { x: 3, y: 4 }]; try { for &p in ps { p.x = 5 }; no(z) } else { 0 }; let a = ps[0].x or -1; try { ps[1].x = 6; wide(&ps[0]); no(z) } else { 0 }; a * 100 + (ps[0].x or -1) * 10 + (ps[1].x or -1) }
+fn structsOf(w: inout W, z: int) -> int { try { everyOf(w, z) } else { }; try { for &p in w.ps { p.y = 7 }; no(z) } else { 0 }; (w.ps[0].x or -1) * 10 + (w.ps[0].y or -1) }
+fn within(z: int) -> int { let b = [1]; let qs = [Q { xs: b }]; try { inside(qs, z) } else { }; b[0] or -1 }
+fn within2(z: int) -> int { let b = [1]; let qs = [Q { xs: b }]; try { qs[0].xs[0] = 5; no(z) } else { 0 }; b[0] or -1 }
+fn made(z: int) -> int { let a = makes(z) or [3]; a[0] or -1 }
+fn stored(all: [[int]], z: int) -> int { try { stores(all, z) } else { }; len(all) }
+fn itself(n: int) -> [int] { let a = array(n, 1); let r = deep(a, n - 1) or 0; a }
+fn asCondition(z: int) -> int { let a = [1, 2]; if putIs(a, z) > 0 { (a[0] or 0) * 10 + (a[1] or 0) } else { a[0] or -1 } }
+fn withOr(z: int) -> int { let a = [1, 2]; let r = putIs(a, z) or 7; r * 10 + (a[0] or 0) }
+fn everyRound(z: int) -> int { let a = [1, 2]; var r = 0; for i in 0..3 { let b = [3, 4]; r = r * 10 + (a[0] or 0); try { both(a, b, if i == z { 0 } else { 1 }); r += b[0] } else { }; r += b[0] or 0 }; r }
+fn twoNames(z: int) -> int { let a = [1, 2]; let b = a; try { put(b, z) } else { }; a[0] or -1 }
+fn itsResult(z: int) -> int { let a = [1, 2]; let b = same(a); try { put(b, z) } else { }; a[0] or -1 }
+fn caught(z: int) -> int { let a = [1, 2]; try { quiet(a); no(z) } else { 0 }; a[0] or -1 }
+fn once(xs: [int], ys: [int], z: int) -> int { try { both(xs, ys, z); 1 } else { 0 } }
+
+let all = [[1, 2], [3]]
+var q = Q { xs: [4, 5] }
+var w = W { ps: [V { x: 1, y: 2 }, V { x: 3, y: 4 }] }
+let xs = [1, 2]
+for z in 0..2 {
+  print(z, readAfter(z), notRead(z), readInElse(z), oneRead(z), otherRead(z), eitherOne(true, z), eitherOne(false, z), lostOne(true, z), lostOne(false, z))
+  print(notHanded(z), notHanded2(all, z), all, itsField(&q, z), q, itsElement(all, z), all)
+  itsParameter(xs, z)
+  print(xs, passedOn(z), changesLength(z), inOrder(z), secondRound(z + 2), structs(z), structsHere(z), structsOf(&w, z), w)
+  print(within(z), within2(z), made(z), stored(all, z), all, itself(z + 3), asCondition(z), withOr(z), everyRound(z), twoNames(z), itsResult(z), caught(z))
+  print(once(xs, xs, z), xs, once(xs, [7], z), xs)
+}
 `; }
 
 // ---- random programs ----
@@ -240,7 +331,7 @@ function main() {
       () => `if len(${l}) < 40 { push(${l}, ${val()} % 50) }`, () => `if let x = pop(${l}) { ${sum('x')} }`, () => `t += pop(${l})`, () => `if ${cond()} { ${leave()} }`, () => `if ${v()} >= len(${l}) { ${leave()} }`, () => `if len(${l}) == 0 { ${leave()} }`,
       ...Array(2).fill(() => {       // lists that grow and shrink in the middle of an expression
         const odd = () => pick([() => `pop(${l})`, () => `(pop(${l}) or ${num()})`, ...Array(2).fill(() => `(if ${cond(0)} { push(${l}, ${num()}); ${v()} } else { ${rnd(3) ? `push(${l}, ${num()}); ` : ''}${num()} })`), val])(), a = name('s'), b = name('i'), e = [odd(), odd()];
-        const s = `let ${b} = len(${l})\nif ${b} > 40 { return t }\n${pick([`let ${a} = G { w: ${e[0]}, h: ${e[1]} }; t += ${a}.w`, `let ${a} = G { h: ${e[0]}, w: ${e[1]} }; t += ${a}.w`, `let ${a} = [${e[0]}, ${e[1]}]; t += ${a}[1]`, `let ${a} = max(${e[0]}, ${e[1]}); t += ${a}`])}`; ints.push(b); return `${s}\n${uses(l, pick([b, `${b} + 1`, `${b} + 1`, `${b} - 1`, `${b} - 2`]))}`; }),
+        const s = `let ${b} = len(${l})\nif ${b} > 40 { return t }\n${pick([`let ${a} = G { w: ${e[0]}, h: ${e[1]} }; t += ${a}.w`, `let ${a} = G { h: ${e[0]}, w: ${e[1]} }; t += ${a}.w`, `let ${a} = [${e[0]}, ${e[1]}]; t += ${a}[1]`, ...Array(2).fill(`let ${a} = ${b}; ${l}[${pick([`len(${l}) - 1`, `len(${l}) - 1`, `len(${xs()}) - 2`, `${a} - 1`, ix(l)])}] ${pick(['=', '=', '+='])} ${e[0]} + ${e[1]}`), `let ${a} = max(${e[0]}, ${e[1]}); t += ${a}`])}`; ints.push(b); return `${s}\n${uses(l, pick([b, `${b} + 1`, `${b} + 1`, `${b} - 1`, `${b} - 2`]))}`; }),
       () => (before.length ? sum(`(${call()} or 7)`) : 't += 4'), () => (before.length ? sum(call()) : 't += 5'), () => `${pick(structs)}.${pick(['w', 'h'])} ${pick(['=', '+='])} ${pick(['1', 'n', v()])}`, () => { const a = name('s'), e = pick([`G { w: ${v()}, h: ${num()} }`, pick(structs)]); structs.push(a); return `var ${a} = ${e}`; },
       ...(!wild ? [] : [() => pick([`keep = ${l}`, `box.xs = ${l}`, `push(all, ${l})`, `cur = ${v()}`, `cur += 1`, `poke(${l})`, `print(${l}[${ix(l)}])`]), () => `t += slice(${l}, ${num()}, ${pick([v(), `len(${l})`])})[0]`, () => `t += cur; if cur >= 0 && cur < len(${l}) { ${uses(l, 'cur')} }`]), () => `t += ${v()} ${pick(['/', '%'])} ${pick([v(), `len(${l})`])}`,
       () => (rnd(3) ? sum(`${l}[${ix(l)}]`) : `sort(${l})`), ...deep, ...deep])();
@@ -265,8 +356,8 @@ function main() {
   (async () => {
     const native = process.env.NATIVE !== '0', memory = !!process.env.VALGRIND, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'places-')), exe = path.join(dir, 'p'), show = (l) => l.join('\n').trim();
     let bad = 0, skipped = 0, fine = 0, failed = 0, onWasm = 0, off = 0, long = 0, tests = 0; const planTry = S.planTry; S.planTry = (e, o) => { const p = planTry(e, o); if (p && !S.mustHold) tests++; return p; };
-    for (let k = -2; k < N; k++) {
-      let src = k === -2 ? tested() : k < 0 ? fixed() : program(); const tells = (e) => !!e && !/declared but never used/.test(e.message);
+    for (let k = -3; k < N; k++) {
+      let src = k === -3 ? handed() : k === -2 ? tested() : k < 0 ? fixed() : program(); const tells = (e) => !!e && !/declared but never used/.test(e.message);
       // leave out the functions that don't compile (and whatever calls them)
       for (let more = true; more;) { more = false; const c = S.compile(src, { wasm: false }), e = c.errors.filter(tells)[0]; if (!e) break; const at = src.split('\n').slice(0, e.line).join('\n').match(/fn (f\d|go\d_\d)\((?![\s\S]*\nfn )/); if (!at) { console.log(`not a program: ${e.message} (line ${e.line})`); if (process.env.SHOW) console.log(src); src = null; break; }
         const f = at[1].slice(0, at[1][0] === 'f' ? 2 : 9), gone = f[0] === 'f' ? f : f; if (process.env.SHOW) console.log(`${gone}: ${e.message}: ${src.split('\n')[e.line - 1]}`);

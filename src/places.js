@@ -159,12 +159,15 @@
       let ok = true; walk(e, (n) => { if (!['Num', 'Ident', 'Field', 'Bin', 'Unary', 'Index', 'Call', 'Bool', 'Str', 'Array'].includes(n.kind) || (n.kind === 'Call' && !(n.callee.builtin && effects(n.callee).includes('pure')))) ok = false; });
       stills.set(e, ok); return ok;
     };
-    // could working out e change one of the variables in `about`?
+    // could working out e change one of the variables in `about`, or how long a list is whose length `about` asks for?
     const touches = (e, about) => {
-      if (still(e)) return false; const of = new Set(); walk(about, (n) => { if (n.kind === 'Ident' && n.rec) of.add(n.rec); });
+      if (still(e)) return false; const of = new Set(); let long = false; walk(about, (n) => { if (n.kind === 'Ident' && n.rec) of.add(n.rec); if (n.kind === 'Call' && n.callee.builtin && n.callee.name === 'len') long = true; });
       let hit = false; walk(e, (n) => {
-        if (n.kind === 'Assign' || n.kind === 'Ref') { const r = root(n.kind === 'Assign' ? n.target : n.e); if (r && (of.has(r) || r.inout || r.byRef)) hit = true; }
-        if (n.kind === 'Call') { const g = ownFn(n.callee), d = g && doesTo(g); if (d) for (const r of of) if (r.global && (d.odd || d.globals.has(r))) hit = true; }
+        if (n.kind === 'Assign' || n.kind === 'Ref') { const r = root(n.kind === 'Assign' ? n.target : n.e); if (r && (of.has(r) || ((r.inout || r.byRef) && [...of].some((x) => x.global || x.inout || x.byRef)))) hit = true; }      // (what a reference leads to isn't a variable of this function)
+        if (n.kind === 'Call') {
+          const g = ownFn(n.callee), d = g && doesTo(g); if (d) for (const r of of) if (r.global && (d.odd || d.globals.has(r))) hit = true;
+          if (long && (d ? d.longer || d.shorter : n.callee.name === 'push' || n.callee.name === 'pop')) hit = true;
+        }
       }); return hit;
     };
     const cons = (up, e) => { const x = R.of(e)[up ? 1 : 0]; return Math.abs(x) < FAR ? [num(x)] : []; };
@@ -249,6 +252,7 @@
     }
 
     // ---- going through the code ----
+    const again = !!fn && (fn.effects || []).includes('fails') && !!V.selfCalls(fn);      // (V.planFirm asks about these)
     let page = { marked, near }, tries = 0; const loops = [], heads = new Map();
     const mark = (e, ok) => { page.marked.set(e, ok && page.marked.get(e) !== false); };
     const apart = (f) => { const was = page, mine = page = { marked: new Map(), near: new Map() }; try { f(); } finally { page = was; } return mine; };      // what f marks doesn't count, unless it's kept
@@ -274,7 +278,7 @@
       const p = isList(e.obj) ? pathOf(e.obj) : null; if (p === null || !still(e.idx)) { mark(e, false); return; }
       const len = one('#' + p), most = ends(s, e.idx, true), low = ends(s, e.idx, false);
       const ok = most.some((m) => holds(s, m, len, -1)) && low.some((m) => holds(s, num(0), m, 0)); mark(e, ok);
-      if (!ok && e.obj.kind === 'Ident' && (loops.length || tries)) page.near.set(e, { s: copy(s), most, low });
+      if (!ok && e.obj.kind === 'Ident' && (loops.length || tries || again)) page.near.set(e, { s: copy(s), most, low });
       const m = sum(e.idx); if (m) { learn(s, num(0), m, 0); learn(s, m, len, -1); }
     }
     // A place that something is written to, or that's handed over with &. What leads to it (the last list on the way, and the index into
@@ -439,8 +443,8 @@
         if (!loose.length) { out = out.map((x) => ({ ...x, m: plus(x.m, new Map([[k, c]])) })); continue; }
         if (loose.length > 1) return [];
         const rest = atoms.slice(); rest.splice(rest.indexOf(loose[0]), 1); const by = rest.reduce((x, a) => times(x, one(a)), num(c)), pos = rest.filter((a) => terms[atomTerm(a)].low < 0).map(one);
-        const ways = [], it = atomTerm(loose[0]), put = (t, d) => { if (ways.length < 3 && Math.abs(d) < FAR && terms[t].atoms.every(steady)) ways.push(plus(terms[t].sum, num(d))); };
-        if ((c > 0) === up) for (const [t, d] of above(s, it)) put(t, d);                      // it's at most t + d
+        let plain = false; const ways = [], it = atomTerm(loose[0]), put = (t, d) => { if ((ways.length < 3 || (t === ONE && !plain)) && Math.abs(d) < FAR && terms[t].atoms.every(steady)) { ways.push(plus(terms[t].sum, num(d))); if (t === ONE) plain = true; } };
+        if ((c > 0) === up) for (const [t, d] of above(s, it)) put(t, d);                      // it's at most t + d (three of them, and a plain number if there is one)
         else for (const t of new Set([ONE, ...[...s.steps.keys()].map((k) => k >> 16)])) put(t, -gap(s, t, it));      // t <= it + g: it's at least t - g
         out = out.flatMap((x) => ways.map((w) => ({ m: plus(x.m, times(w, by)), pos: [...x.pos, ...pos] }))).slice(0, 4);
       }

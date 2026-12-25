@@ -1,0 +1,3 @@
+function times(starts, cols, vals, x, out) { for (let r = 0; r < out.length; r++) { let sum = 0; for (let k = starts[r]; k < starts[r + 1]; k++) sum += vals[k] * x[cols[k]]; out[r] = sum; } }
+const n = 200000, each = 20, starts = new Int32Array(n + 1), cols = new Int32Array(n * each), vals = new Float64Array(n * each); let x = new Float64Array(n).fill(1), y = new Float64Array(n), s = 7, m = 0;
+for (let r = 0; r < n; r++) { for (let k = 0; k < each; k++) { s = s * 16807 % 2147483647; cols[m] = s % n; vals[m++] = (s % 100) / 1000; } starts[r + 1] = m; } for (let q = 0; q < 10; q++) { times(starts, cols, vals, x, y); const t = x; x = y; y = t; } let sum = 0; for (const v of x) sum += v; console.log(Math.round(sum * 1000));

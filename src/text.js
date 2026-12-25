@@ -319,6 +319,75 @@ fn tsort(d, n) {
   while p < end { f64[p] = float(u32[q, 8]); q += 16; p += 8 }
   HEAP = had
 }
+// Bytes: { length, whose they are, where they begin, NOTED } (see wasm.js), and room for n of them: each 0 if clear is 1.
+// Memory that had to be added for them holds zeros already
+fn bnew(n, clear) -> i32 {
+  let had = pages() << 16, p = alloc(n + 16), at = p + 16, end = at + n
+  u32[p] = n; u32[p, 4] = p; u32[p, 8] = at; u32[p, 12] = 0
+  if clear == 0 { return p }
+  if had != 0 && had < end { end = had }
+  if end <= at { return p }
+  if end - at > 128 { fill(at, 0, end - at); return p }
+  while at < end { i64[at] = 0; at += 8 }
+  return p
+}
+fn bcat(a, b) -> i32 {
+  let n = u32[a], m = u32[b]
+  if n + m > 0x40000000 { bail(); trap }
+  let p = bnew(n + m, 0)
+  tcopy(tcopy(p + 16, u32[a, 8], n), u32[b, 8], m)
+  return p
+}
+// From a list of ints: the lowest 8 bits of each
+fn bfrom(l) -> i32 {
+  let n = u32[l], from = u32[l, 8], p = bnew(n, 0), to = p + 16, end = to + n
+  while to < end { u8[to] = low(i64[from]); to += 1; from += 8 }
+  return p
+}
+// The bytes of a text, as UTF-8. Half of a pair, without the other half, counts as U+FFFD
+fn bof(t) -> i32 {
+  let size = u32[t], from = tflat(t) + 8, end = from + 2 * size, at = from
+  while at < end {
+    if (i64[at] & 0xff80ff80ff80ff80) == 0 { at += 8; continue }      // four letters of one byte each
+    let c = u16[at]; at += 2
+    if c > 127 { size += c > 2047 ? 2 : 1 }
+    if (c & 0xfc00) == 0xd800 && at < end && (u16[at] & 0xfc00) == 0xdc00 { at += 2 }
+  }
+  if size > 0x40000000 { bail(); trap }
+  let p = bnew(size, 0), to = p + 16
+  at = from
+  while at < end {
+    let x = i64[at]
+    if end - at >= 8 && (x & 0xff80ff80ff80ff80) == 0 { x = (x | x >> 8) & 0xffff0000ffff; u32[to] = low(x | x >> 16); to += 4; at += 8; continue }
+    let c = low(x) & 0xffff; at += 2
+    if c < 128 { u8[to] = c; to += 1; continue }
+    if c < 2048 { u8[to] = c >> 6 | 0xc0; u8[to, 1] = c & 63 | 0x80; to += 2; continue }
+    if (c & 0xf800) == 0xd800 {
+      let d = at < end ? u16[at] : 0
+      if c < 0xdc00 && (d & 0xfc00) == 0xdc00 {
+        c = (c << 10) + d - 0x35fdc00; at += 2
+        u8[to] = c >> 18 | 0xf0; u8[to, 1] = c >> 12 & 63 | 0x80; u8[to, 2] = c >> 6 & 63 | 0x80; u8[to, 3] = c & 63 | 0x80; to += 4; continue
+      }
+      c = 0xfffd
+    }
+    u8[to] = c >> 12 | 0xe0; u8[to, 1] = c >> 6 & 63 | 0x80; u8[to, 2] = c & 63 | 0x80; to += 3
+  }
+  return p
+}
+// The text these bytes are, if each is a letter by itself (below 128). Else 0: JavaScript reads those
+fn btext(b) -> i32 {
+  let n = u32[b], from = u32[b, 8], end = from + n, at = from, seen: i64 = 0
+  while at < end {
+    let x = i64[at]
+    if end - at < 8 { x = x << wide(64 - 8 * (end - at)) }
+    seen = seen | x; at += 8
+  }
+  if (seen & 0x8080808080808080) != 0 || n > LONGEST { return 0 }
+  let t = tnew(n), to = t + 8
+  at = from
+  while at < end { let x = wide(u32[at]); x = (x | x << 16) & 0xffff0000ffff; i64[to] = (x | x << 8) & 0xff00ff00ff00ff; to += 8; at += 4 }
+  return t
+}
 `.replace(/\\`/g, '`');
   const KNOWN = { ...TYPES, alloc: [[I32], [I32]], newarr: [[I32, I32], [I32]], bail: [[], []] }, longer = V.low(LONGER, KNOWN, { JOIN, SHORT, LONGEST, NONE, ASK });
   for (const n of longer.names) TYPES[n] = KNOWN[n];

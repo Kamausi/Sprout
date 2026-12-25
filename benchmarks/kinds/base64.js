@@ -1,0 +1,5 @@
+const L = Buffer.from('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'), back = new Uint8Array(256); for (let i = 0; i < 64; i++) back[L[i]] = i;
+function encode(b) { const n = b.length, out = new Uint8Array(Math.floor((n + 2) / 3) * 4); let o = 0; for (let i = 0; i + 2 < n; i += 3, o += 4) { const v = b[i] << 16 | b[i + 1] << 8 | b[i + 2]; out[o] = L[v >> 18]; out[o + 1] = L[v >> 12 & 63]; out[o + 2] = L[v >> 6 & 63]; out[o + 3] = L[v & 63]; } return out; }
+function decode(b) { const n = b.length, out = new Uint8Array(Math.floor(n / 4) * 3); let o = 0; for (let i = 0; i + 3 < n; i += 4, o += 3) { const v = back[b[i]] << 18 | back[b[i + 1]] << 12 | back[b[i + 2]] << 6 | back[b[i + 3]]; out[o] = v >> 16; out[o + 1] = v >> 8; out[o + 2] = v; } return out; }
+const n = 1500000; let b = new Uint8Array(n), s = 7, sum = 0; for (let i = 0; i < n; i++) { s = s * 16807 % 2147483647; b[i] = s % 256; }
+for (let r = 0; r < 40; r++) { b = decode(encode(b)); sum += b[r]; } for (const x of b) sum += x; console.log(sum);

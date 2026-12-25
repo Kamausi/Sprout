@@ -31,17 +31,25 @@ const forms = {
   'what a match gives': (w, u) => `enum E9${u} { A9${u}(q9: int, z9: str), N9${u} }\nfn f9${u}(e9: E9${u}) -> int { match e9 { A9${u}(${w}, b9) => ${w} * 2 + len(b9), N9${u} => 1 } }\nprint(f9${u}(E9${u}.A9${u}(4, "x")))`,
   'a key': (w, u) => `fn f9${u}(q9: int) -> int { var m9: map[int] = dict(); m9["${w}"] = q9; m9["${w}"] = (m9["${w}"] or 0) + 2; (m9["${w}"] or 0) + (m9["a"] or 7) + len(m9) }\nvar m9${u}: map[int] = dict()\nm9${u}["${w}"] = 1\nprint(f9${u}(4), m9${u}, has(m9${u}, "${w}"), has(m9${u}, "toString"), keys(m9${u}))`,
 };
+// What the compiler adds to a function's name when it makes copies of it, as names of functions in a module that's called like that function
+const added = 'first firm whole quick d1 d2 r1 r2 r3 r9 1 a1'.split(' ').filter((w) => !/^\d/.test(w)), twin = (by) => added.map((w, i) => `fn ${w}(n: int) -> int { if n < 0 { return ${i} }; n * ${i + by} }`).join('\n');
+const modules = { play9: twin(2), fib9: twin(30), other9: `import play9\nimport fib9\nfn all(n: int) -> int { ${added.map((w) => `play9.${w}(n) + fib9.${w}(n)`).join(' + ')} }` };
+const twins = `import other9
+fn play9(xs: [int], n: int) -> bool <fails> { if n == 0 { return false }; for i in 0..9 { let x = xs[i]; if x == n { xs[i] = 0; if play9(xs, n - 1) { return true }; xs[i] = x + 1 } }; false }
+fn fib9(n: int) -> int { if n < 2 { return n }; fib9(n - 1) + fib9(n - 2) }
+let xs = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+print(play9(xs, 5) or true, fib9(20), other9.all(1), xs)`;
 const errors = (src) => S.compile(src, { wasm: false }).errors.filter((e) => !/never used/.test(e.message));
-const run = async (src, wasm) => { const L = []; try { await S.run(src, { wasm, out: (s) => L.push(s) }); } catch (e) { L.push('stopped: ' + (e && e.message || e)); } return L.join('\n').trim(); };
+const run = async (src, wasm, modules) => { const L = []; try { await S.run(src, { wasm, modules, out: (s) => L.push(s) }); } catch (e) { L.push('stopped: ' + (e && e.message || e)); } return L.join('\n').trim(); };
 const differ = (a, b, x, y) => { const p = a.split('\n'), q = b.split('\n'), i = p.findIndex((l, k) => l !== q[k]); return `${x} printed ${(p[i] || '').slice(0, 90)}, ${y} ${(q[i] || '').slice(0, 90)}`; };
 
-async function wrong(src) {        // what goes wrong with this program, or null
-  let c; try { c = S.compile(src, { wasm: 'always' }); } catch (e) { return 'the compiler broke down: ' + e.message; }
+async function wrong(src, modules) {        // what goes wrong with this program, or null
+  let c; try { c = S.compile(src, { wasm: 'always', modules }); } catch (e) { return 'the compiler broke down: ' + e.message; }
   if (c.wasm.error) return 'WebAssembly: ' + c.wasm.error;
-  const js = await run(src, false), web = await run(src, 'always');
+  const js = await run(src, false, modules), web = await run(src, 'always', modules);
   if (/stopped: /.test(js)) return js.slice(js.indexOf('stopped: ')); if (js !== web) return differ(js, web, 'JavaScript', 'WebAssembly');
   if (!NATIVE) return null;
-  const rep = S.nativeReport(S.compile(src, { wasm: false }).ast), exe = path.join(TMP, 'p'); if (!rep.ok) return 'not native: ' + rep.reason;
+  const rep = S.nativeReport(S.compile(src, { wasm: false, modules }).ast), exe = path.join(TMP, 'p'); if (!rep.ok) return 'not native: ' + rep.reason;
   try { buildNative(S, rep, exe, {}); } catch (e) { return 'native: ' + e.message.split('\n')[0].replace(/^.*error: /, ''); }
   const nat = execFileSync(exe).toString().trim(); return nat === js ? null : differ(js, nat, 'JavaScript', 'native');
 }
@@ -60,6 +68,7 @@ async function wrong(src) {        // what goes wrong with this program, or null
       const h = list.length >> 1; await part(list.slice(0, h)); await part(list.slice(h));
     })(all);
   }
+  { const e = await wrong(twins, modules); if (e) { bad++; console.log(`functions in a module that's called like a function here: ${e}`); } }
   fs.rmSync(TMP, { recursive: true, force: true });
   console.log(`names: ${words.length} names in ${Object.keys(forms).length} kinds of place, ${tried} programs, ${bad} wrong (${refused} names the language doesn't take there)`);
   process.exit(bad ? 1 : 0);

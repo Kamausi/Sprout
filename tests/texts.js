@@ -34,6 +34,8 @@ const put = (s) => {
   for (let i = p + 8 + 2 * s.length; i < x.heap.value; i += 2) v.setUint16(i, plain ? 97 + rnd(4) : rnd(65536), true);
   return p;
 };
+// and bytes: { length, whose they are, where they begin, NOTED }
+const putBytes = (u) => { const p = x.alloc(16 + u.length), v = view(); [u.length, p, p + 16, 0].forEach((n, i) => v.setInt32(p + 4 * i, n, true)); for (let i = 0; p + 16 + i < x.heap.value; i++) v.setUint8(p + 16 + i, i < u.length ? u[i] : rnd(plain ? 128 : 256)); return p; };
 const read = (p) => { const f = x.tflat(p), v = view(), n = v.getInt32(p, true); let s = ''; for (let i = 0; i < n; i++) s += String.fromCharCode(v.getUint16(f + 8 + 2 * i, true)); return s; };
 const lines = (p) => { const v = view(), n = v.getInt32(p, true), d = v.getInt32(p + 8, true), a = []; for (let i = 0; i < n; i++) a.push(v.getFloat64(d + 8 * i, true)); return a.map(read); };       // a list of texts
 const list = (ps) => { const d = x.alloc(8 * ps.length), p = x.alloc(16), v = view(); v.setInt32(p, ps.length, true); v.setInt32(p + 4, ps.length, true); v.setInt32(p + 8, d, true); ps.forEach((q, i) => v.setFloat64(d + 8 * i, q, true)); return p; };
@@ -43,14 +45,17 @@ const word = (n) => { let s = ''; const kind = rnd(7); while (s.length < n) s +=
 function near(left, args, f, want, what) {
   tried++; plain = rnd(2); if (size() !== was) start();
   const all = view(); for (let i = size() - 256; i < size(); i += 4) all.setInt32(i, rnd(2147483647), true);   // (whatever: nobody may count on it)
-  if (rnd(2)) x.heap.value = size() - left - args.reduce((n, s) => n + (typeof s === 'string' ? 8 + 2 * s.length + 7 & ~7 : 0), 0);
-  const ps = args.map((s) => (typeof s === 'string' ? put(s) : s)), from = x.heap.value = size() - left, before = new Uint8Array(x.mem.buffer.slice(from - 2048, from)); let r;
+  if (rnd(2)) x.heap.value = size() - left - args.reduce((n, s) => n + (typeof s === 'string' ? 8 + 2 * s.length + 7 & ~7 : s instanceof Uint8Array ? 16 + s.length + 7 & ~7 : 0), 0);
+  const ps = args.map((s) => (typeof s === 'string' ? put(s) : s instanceof Uint8Array ? putBytes(s) : s)), from = x.heap.value = size() - left, before = new Uint8Array(x.mem.buffer.slice(from - 2048, from)); let r;
   const wrong = (m) => say(`${what} with ${left} bytes left: ${m}`);
   try { r = f(...ps); } catch (e) { wrong(e.message); start(); return; }
   const now = new Uint8Array(x.mem.buffer, from - 2048, 2048), hash = new Set(ps.filter((p, j) => typeof args[j] === 'string').flatMap((p) => [4, 5, 6, 7].map((k) => p + k))), end = x.heap.value;
   for (let i = 0; i < 2048; i++) if (now[i] !== before[i] && !hash.has(i + from - 2048)) { wrong(`changed what was there, ${2048 - i} bytes before the end`); break; }
   if (end % 8 || end < from || end + 16 > size()) wrong(`leaves memory's end at ${end} of ${size()}`);
-  if (Array.isArray(want)) {
+  if (want instanceof Uint8Array) {
+    const v = view(), head = [0, 4, 8, 12].map((k) => v.getInt32(r + k, true)), got = new Uint8Array(x.mem.buffer, head[2], head[0]), i = want.findIndex((b, i) => b !== got[i]);
+    if (r < from || r % 8 || head[0] !== want.length || head[1] !== r || head[2] !== r + 16 || head[3] !== 0 || r + 16 + want.length > end) wrong(`bytes that say ${head} at ${r}, not ${want.length} of them`); else if (i >= 0) wrong(`byte ${i} of ${want.length} is ${got[i]}, not ${want[i]}`);
+  } else if (Array.isArray(want)) {
     const got = lines(r), v = view(), i = want.findIndex((s, i) => s !== got[i]); if (got.length !== want.length) wrong(`a list of ${got.length}, not ${want.length}`); else if (i >= 0) wrong(`${show(got[i])}, not ${show(want[i])}, at place ${i} of ${want.length}`);
     for (let i = 0, d = v.getInt32(r + 8, true); i < got.length; i++) { const q = v.getFloat64(d + 8 * i, true); if (q % 8 || q < 8 || (q >= from && q + 8 > end) || (v.getInt32(q + 4, true) >= 0 && q >= from && q + 8 + 2 * got[i].length > end)) { wrong(`the text at place ${i} isn't where a text can be`); break; } }
     for (let i = 0, d = v.getInt32(r + 8, true), n = got.length; i < n; i++) if (got[i].length > 255 || rnd(16) === 0) { const q = view().getFloat64(d + 8 * i, true), h = x.thash(q); if (h !== x.thash(put(got[i]))) { wrong(`the hash of the text at place ${i} isn't that of the same text made in one go`); break; } }
@@ -69,6 +74,14 @@ function short() {
 const lefts = [16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 160], some = [16, pick(lefts), pick(lefts)];
 const ints = [0, 1, 5, 9, 10, 11, 42, 99, 100, 101, 999, 1000, 1001, 9999, 10000, 10001, 10010, 99999, 100000, 99999999, 100000000, 123456789012, 9007199254740991, -1, -9, -10, -99, -100, -9999, -10000, -10001, -9007199254740991];
 const int = () => (rnd(2) ? 1 : -1) * Math.floor(rnd(2147483647) * (rnd(3) ? 1 : 4194303) / 10 ** rnd(10));
+// bytes: new ones, two joined, those of a text, and the text they are
+const some8 = (n, high) => Uint8Array.from({ length: n }, () => (high && !rnd(9) ? 128 + rnd(128) : rnd(128)));
+for (const n of [...Array(41).keys(), 100, 127, 128, 129, 130, 143, 144, 145, 200, 1000, 70000]) for (const left of lefts) near(left, [], () => x.bnew(n, 1), new Uint8Array(n), `${n} new bytes`);
+for (let a = 0; a <= 20; a++) for (let b = 0; b <= 20; b++) { const p = some8(a, 1), q = some8(b, 1); near(pick(lefts), [p, q], (i, j) => x.bcat(i, j), Uint8Array.from([...p, ...q]), `${a} bytes + ${b}`); }
+for (let a = 0; a <= 40; a++) for (const left of some) {
+  const s = word(a), b = some8(a, a % 3), high = b.some((c) => c > 127); near(left, [s], (p) => x.bof(p), Uint8Array.from(Buffer.from(s)), `the bytes of ${show(s)}`);
+  near(left, [b], (p) => x.btext(p), high ? 0 : String.fromCharCode(...b), `the text that ${a} bytes are`);
+}
 // two joined, and a text and an int
 for (let a = 0; a <= 40; a++) for (let b = 0; b <= 40; b++) { const s = word(a), t = word(b); for (const left of a < 20 && b < 20 ? lefts : some) near(left, [s, t], (p, q) => x.tcat(p, q), s + t, `${show(s)} + ${show(t)}`); }
 for (const [a, b] of [[100, 100], [127, 128], [128, 128], [255, 1], [0, 300], [300, 0], [1000, 3], [16, 239], [16, 240]]) { const s = word(a), t = word(b); for (const left of lefts) near(left, [s, t], (p, q) => x.tcat(p, q), s + t, `${a} letters + ${b}`); }

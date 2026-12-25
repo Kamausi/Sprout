@@ -31,7 +31,7 @@ w('Two questions: is Sprout fast, and does it stop bugs the others let through? 
 w('is measured by scripts in [`benchmarks/`](../benchmarks) and can be rerun:\n')
 w('```')
 w('python3 benchmarks/run.py         # speed: 7 programs x 9 implementations')
-w('python3 benchmarks/kinds/run.py   # speed: 16 more kinds of programs, against C, Rust and JavaScript')
+w('python3 benchmarks/kinds/run.py   # speed: 34 more kinds of programs, against C, Rust and JavaScript')
 w('python3 benchmarks/bugs/run.py    # the same 4 bugs in 7 languages')
 w('python3 benchmarks/more/run.py    # both again, in the other popular languages')
 w('python3 benchmarks/bugs/more/run.py')
@@ -160,30 +160,48 @@ w('language, and libraries for desktop windows. `python3 benchmarks/blood.py` ru
 # ---- other kinds of programs
 kd = json.load(open(os.path.join(B, 'kinds', 'results.json'))); KR = kd['results']
 KDESC = {
+    'base64': '1.5 million bytes written as letters and read back, 40 times',
+    'bignum': 'the factorial of 8,000, nine digits at a time',
+    'blur': 'a picture of a million points blurred ten times, across and down',
     'collatz': 'the longest chain of "halve it, or triple it and add one" below two million',
+    'crc': 'a checksum (CRC-32) of a hundred million bytes, with a table',
     'edit': 'how many changes turn one word of 6,000 letters into another',
+    'fft': 'a Fourier transform of 262,144 numbers, there and back, five times',
     'flips': 'turning round the front of every order of ten numbers (fannkuch)',
+    'floyd': 'the shortest ways between all of 500 places',
     'fsort': 'two million floats, sorted by the language\'s own sort',
     'hash': 'SHA-256 of eight million bytes, written out',
     'heap': 'the shortest ways through a grid, with a heap kept in two lists',
+    'kmer': 'which eight letters in a row are the most common in a million, counted in a map',
+    'knap': 'what to pack: 400 things, room for 100,000 (knapsack)',
     'life': 'the game of life, 512 by 512, 100 rounds',
+    'lu': 'four times 500 equations with 500 unknowns',
+    'lz': 'two million bytes packed by what came before, and unpacked, eight times',
     'machine': 'a small machine that runs a program of its own, 30 million steps',
     'matmul': 'two matrices of 500 by 500 floats multiplied',
+    'merge': '600,000 records sorted by hand (merge sort)',
+    'perm': 'every order of ten numbers, one after the other',
+    'probe': 'four million numbers counted in a hash table made by hand',
     'queens': 'eleven queens on a board, tried and undone',
     'rays': 'rays against spheres, with small structs handed around',
     'records': 'a list of 100,000 small records that move, 200 rounds',
     'search': 'a search tree of 200,000 numbers kept in a list, a million look-ups',
+    'sparse': 'a matrix with 20 numbers in each of 200,000 rows, times a list, ten times',
+    'spectral': 'the spectral norm of a matrix that\'s worked out as it goes',
     'ssort': '300,000 short texts, sorted by the language\'s own sort',
+    'sudoku': 'a hard sudoku solved by trying, 300 times',
     'table': 'a text of 300,000 lines taken apart and added up in a map',
+    'tokens': 'four million letters of sums read piece by piece, and worked out',
     'trees': 'binary trees, made and thrown away',
+    'union': 'a million things joined into groups, two million times',
 }
 def places(k):   # where that column is ahead of C and Rust, about even, or behind
     f, e, b = [], [], []
     for p, v in KR.items(): x = v[k] / min(v['C'], v['Rust']); (f if x < 0.95 else e if x <= 1.05 else b).append(f"{p} ({x:.1f}×)" if x > 1.05 else p)
     return f, e, b
-w('### Sixteen other kinds of programs\n')
+w(f'### {len(KR)} other kinds of programs\n')
 w('Seven programs say little about the eighth, so these were written to look for places where Sprout is behind: trees, grids, tables')
-w(f"of text, small records. Best of {kd['rounds']} runs taking turns, in milliseconds, Node's start included in the last two columns. C is built with")
+w(f"of text, small records, checksums, equations, puzzles. Best of {kd['rounds']} runs taking turns, in milliseconds, Node's start included in the last two columns. C is built with")
 w('`clang -O3`, Rust with `opt-level=3`, both for this processor.\n')
 w('| program | what it does | Sprout, native | C | Rust | Sprout, web | JavaScript |'); w('|---|---|---:|---:|---:|---:|---:|')
 for p, v in KR.items():

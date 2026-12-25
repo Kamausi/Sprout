@@ -1,0 +1,3 @@
+const cell = (i, j) => 1 / (((i + j) * (i + j + 1) / 2 | 0) + i + 1);
+function times(v, out, turned) { const n = v.length; for (let i = 0; i < n; i++) { let sum = 0; if (turned) for (let j = 0; j < n; j++) sum += cell(j, i) * v[j]; else for (let j = 0; j < n; j++) sum += cell(i, j) * v[j]; out[i] = sum; } }
+const n = 2000, u = new Float64Array(n).fill(1), v = new Float64Array(n), t = new Float64Array(n); for (let q = 0; q < 5; q++) { times(u, t, false); times(t, v, true); times(v, t, false); times(t, u, true); } let a = 0, b = 0; for (let i = 0; i < n; i++) { a += u[i] * v[i]; b += v[i] * v[i]; } console.log(Math.round(Math.sqrt(a / b) * 1e9));

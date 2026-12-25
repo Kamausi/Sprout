@@ -285,5 +285,23 @@
     if (!known.length || known.length > 40) return null;
     const all = new Set(known.map((k) => k.n)), now = o.risks(e, e.body, (n) => all.has(n)); return now.mem || now.maps ? null : { known };
   }
-  Object.assign(V, { planFast, planTry, readOnly, PURE_KINDS });
+  // A function that calls itself, and can only fail because a place isn't in one of the lists it was handed. A test at its start says that all of
+  // them are there, and then a copy of it runs that can't fail, so there's nothing to undo either. That copy calls itself without another test: every
+  // such call hands on the same lists and the same numbers, as far as the test looks at them, and nothing in there makes a list longer or shorter.
+  // o: risks(there, calls), for the function's body, if these places are there and these calls can't fail; sure(n); within(n, steady, owner)
+  // Returns { known: what the test is about, as for planTry, calls: its calls to the copy }, or null.
+  function planFirm(f, o) {
+    const self = (f.effects || []).includes('fails') ? V.selfCalls(f) : null; if (!self || V.resizes(f.body)) return null;
+    let size = 0; const calls = new Set(), to = (c) => (c.callee.kind === 'Field' ? c.callee.modRec : c.callee.rec);
+    for (const b of [f.body, self.first]) walk(b, (n) => { size++; if (n.kind === 'Call' && !n.callee.builtin && to(n) === f.rec) calls.add(n); }); if (size > 1000) return null;
+    const same = new Set(f.params.filter((p, i) => !p.inout && [...calls].every((c) => c.args[i].kind === 'Ident' && c.args[i].rec === p.rec)).map((p) => p.rec));
+    const steady = (rec, len, before) => !before && same.has(rec) && rec.type.k === (len ? 'arr' : 'int'), once = (g) => { let v = null; return (w) => (v === null ? (v = g(w)) : v); }, known = [];
+    walk(f.body, (n) => {
+      if (n.kind !== 'Index' || n.obj.kind !== 'Ident' || !n.obj.ty || n.obj.ty.k !== 'arr' || o.sure(n) || !steady(n.obj.rec, true)) return;
+      const r = o.within(n, steady, null); if (r) known.push({ n, lo: once(r.lo), hi: once(r.hi) });
+    });
+    if (!known.length || known.length > 40) return null;
+    const there = new Set(known.map((k) => k.n)); return o.risks((n) => there.has(n), calls).fails ? null : { known, calls };
+  }
+  Object.assign(V, { planFast, planTry, planFirm, readOnly, PURE_KINDS });
 })(globalThis.Sprout = globalThis.Sprout || {});

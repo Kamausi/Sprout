@@ -527,7 +527,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         case 'For': {
           const held = s.byRef && replaced(s.rec.type);
           if (s.iter.kind === 'Range') {
-            const lo = expr(s.iter.lo), hi = expr(s.iter.hi), h = fresh('h');
+            const [lo, hi] = each([s.iter.lo, s.iter.hi], (e) => expr(e)), h = fresh('h');
             const v = declare(s.rec), at = s.iter.lo, near = (s.rec.counter = small(at)) || (at.kind === 'Unary' && at.op === '-' && small(at.e)), n = near ? null : fresh('n');     // beyond 2^53, where ints are BigInts, `++` would stand still
             emit(near ? `for (let ${v} = ${lo}, ${h} = ${hi}; ${v} < ${h}; ${v}++) {` : `for (let ${v} = ${lo}, ${h} = ${hi}, ${n} = typeof ${v} === 'number' && typeof ${h} === 'number'; ${v} < ${h}; ${n} ? ${v}++ : ${v} = $iadd(${v}, 1)) {`);
           } else {

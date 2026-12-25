@@ -1,0 +1,5 @@
+no such place [1, 2, 3] no such place [1, 2, 3]
+no such place [P{x: 1}, P{x: 2}, P{x: 3}] no such place [P{x: 1}, P{x: 2}, P{x: 3}]
+no such place [1]
+[0, 1, 2] [1, 7]
+[exit 0]

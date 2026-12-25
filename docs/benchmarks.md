@@ -5,7 +5,7 @@ is measured by scripts in [`benchmarks/`](../benchmarks) and can be rerun:
 
 ```
 python3 benchmarks/run.py         # speed: 7 programs x 9 implementations
-python3 benchmarks/kinds/run.py   # speed: 16 more kinds of programs, against C, Rust and JavaScript
+python3 benchmarks/kinds/run.py   # speed: 34 more kinds of programs, against C, Rust and JavaScript
 python3 benchmarks/bugs/run.py    # the same 4 bugs in 7 languages
 python3 benchmarks/more/run.py    # both again, in the other popular languages
 python3 benchmarks/bugs/more/run.py
@@ -140,34 +140,52 @@ division with a message and a line number, and the endless loop hangs. Its contr
 It has things Sprout doesn't: ownership checks with no reference counting, property tests and model checking in the
 language, and libraries for desktop windows. `python3 benchmarks/blood.py` runs this comparison.
 
-### Sixteen other kinds of programs
+### 34 other kinds of programs
 
 Seven programs say little about the eighth, so these were written to look for places where Sprout is behind: trees, grids, tables
-of text, small records. Best of 11 runs taking turns, in milliseconds, Node's start included in the last two columns. C is built with
+of text, small records, checksums, equations, puzzles. Best of 11 runs taking turns, in milliseconds, Node's start included in the last two columns. C is built with
 `clang -O3`, Rust with `opt-level=3`, both for this processor.
 
 | program | what it does | Sprout, native | C | Rust | Sprout, web | JavaScript |
 |---|---|---:|---:|---:|---:|---:|
-| collatz | the longest chain of "halve it, or triple it and add one" below two million | **158** | 355 | 350 | **482** | 3313 |
-| edit | how many changes turn one word of 6,000 letters into another | **59** | 150 | 96 | **186** | 335 |
-| flips | turning round the front of every order of ten numbers (fannkuch) | **194** | 204 | 229 | **301** | 354 |
-| fsort | two million floats, sorted by the language's own sort | **80** | 334 | **80** | **228** | 250 |
-| hash | SHA-256 of eight million bytes, written out | **38** | **37** | **39** | **82** | 113 |
-| heap | the shortest ways through a grid, with a heap kept in two lists | **40** | 49 | 49 | **100** | 130 |
-| life | the game of life, 512 by 512, 100 rounds | **23** | 139 | 158 | **77** | 379 |
-| machine | a small machine that runs a program of its own, 30 million steps | **48** | 54 | 58 | **181** | 243 |
-| matmul | two matrices of 500 by 500 floats multiplied | **18** | 42 | 40 | **54** | 242 |
-| queens | eleven queens on a board, tried and undone | 12 | 12 | **11** | **43** | **44** |
-| rays | rays against spheres, with small structs handed around | **23** | 30 | 28 | **68** | 92 |
-| records | a list of 100,000 small records that move, 200 rounds | **49** | **47** | 74 | **143** | 371 |
-| search | a search tree of 200,000 numbers kept in a list, a million look-ups | **120** | 184 | 181 | **159** | 361 |
-| ssort | 300,000 short texts, sorted by the language's own sort | **32** | 106 | 69 | **81** | 232 |
-| table | a text of 300,000 lines taken apart and added up in a map | **45** | 58 | 49 | **177** | 282 |
-| trees | binary trees, made and thrown away | **84** | 168 | 156 | **84** | 205 |
+| base64 | 1.5 million bytes written as letters and read back, 40 times | **97** | **99** | 139 | **224** | 266 |
+| bignum | the factorial of 8,000, nine digits at a time | **27** | 29 | 29 | **54** | 172 |
+| blur | a picture of a million points blurred ten times, across and down | **23** | 24 | **23** | **61** | 135 |
+| collatz | the longest chain of "halve it, or triple it and add one" below two million | **158** | 350 | 348 | **446** | 3163 |
+| crc | a checksum (CRC-32) of a hundred million bytes, with a table | **252** | **254** | **254** | 341 | **290** |
+| edit | how many changes turn one word of 6,000 letters into another | **58** | 148 | 97 | **177** | 330 |
+| fft | a Fourier transform of 262,144 numbers, there and back, five times | 144 | **134** | **129** | 313 | **275** |
+| flips | turning round the front of every order of ten numbers (fannkuch) | **188** | 203 | 227 | **297** | 355 |
+| floyd | the shortest ways between all of 500 places | 58 | 73 | **28** | **171** | 308 |
+| fsort | two million floats, sorted by the language's own sort | **71** | 321 | 75 | **211** | 239 |
+| hash | SHA-256 of eight million bytes, written out | **37** | **37** | **38** | **78** | 110 |
+| heap | the shortest ways through a grid, with a heap kept in two lists | **39** | 47 | 48 | **90** | 124 |
+| kmer | which eight letters in a row are the most common in a million, counted in a map | 50 | **19** | 34 | **99** | 284 |
+| knap | what to pack: 400 things, room for 100,000 (knapsack) | 26 | **18** | 79 | **72** | 121 |
+| life | the game of life, 512 by 512, 100 rounds | **22** | 133 | 155 | **75** | 361 |
+| lu | four times 500 equations with 500 unknowns | 48 | 47 | **45** | **167** | 303 |
+| lz | two million bytes packed by what came before, and unpacked, eight times | 235 | **196** | 228 | **329** | 511 |
+| machine | a small machine that runs a program of its own, 30 million steps | **47** | 52 | 55 | **169** | 228 |
+| matmul | two matrices of 500 by 500 floats multiplied | **17** | 38 | 40 | **50** | 215 |
+| merge | 600,000 records sorted by hand (merge sort) | 101 | **82** | **80** | **136** | 440 |
+| perm | every order of ten numbers, one after the other | 17 | **12** | 38 | 134 | **111** |
+| probe | four million numbers counted in a hash table made by hand | **76** | 96 | 92 | **177** | 329 |
+| queens | eleven queens on a board, tried and undone | **11** | **11** | **11** | **40** | **41** |
+| rays | rays against spheres, with small structs handed around | **23** | 29 | 27 | **62** | 81 |
+| records | a list of 100,000 small records that move, 200 rounds | **45** | **45** | 67 | **140** | 327 |
+| search | a search tree of 200,000 numbers kept in a list, a million look-ups | **118** | 184 | 184 | **164** | 348 |
+| sparse | a matrix with 20 numbers in each of 200,000 rows, times a list, ten times | **150** | **148** | 159 | **233** | 335 |
+| spectral | the spectral norm of a matrix that's worked out as it goes | **101** | **101** | **101** | **196** | **195** |
+| ssort | 300,000 short texts, sorted by the language's own sort | **30** | 98 | 61 | **70** | 213 |
+| sudoku | a hard sudoku solved by trying, 300 times | 617 | **422** | 555 | **895** | 1007 |
+| table | a text of 300,000 lines taken apart and added up in a map | **42** | 57 | 47 | **163** | 260 |
+| tokens | four million letters of sums read piece by piece, and worked out | 108 | **86** | **83** | **209** | 334 |
+| trees | binary trees, made and thrown away | **79** | 155 | 154 | **78** | 164 |
+| union | a million things joined into groups, two million times | **65** | 72 | 77 | **187** | 312 |
 
 Bold: the fastest of the native ones, and of the two that run in Node, or within 5% of it.
 
-Native Sprout is ahead of both C and Rust on 11 of the 16 (collatz, edit, heap, life, machine, matmul, rays, search, ssort, table, trees), even with the faster of the two on flips, fsort, hash, records, and **behind on 1**: queens (1.1×), as a share of the faster one's time. On the web it's ahead of plain JavaScript on 15.
+Native Sprout is ahead of both C and Rust on 16 of the 34 (bignum, collatz, edit, flips, fsort, heap, life, machine, matmul, probe, rays, search, ssort, table, trees, union), even with the faster of the two on base64, blur, crc, hash, queens, records, sparse, spectral, and **behind on 10**: fft (1.1×), floyd (2.0×), kmer (2.7×), knap (1.5×), lu (1.1×), lz (1.2×), merge (1.3×), perm (1.3×), sudoku (1.5×), tokens (1.3×), as a share of the faster one's time. On the web it's ahead of plain JavaScript on 29 and behind on crc, fft, perm.
 
 The C programs do what C programs usually do: `qsort` with a function that compares, `malloc` for each piece of a tree. Written with more
 care some would be faster, and so would the others.
@@ -306,7 +324,7 @@ Verse is compared separately, from its documentation: [verse.md](verse.md).
 ## Next
 
 - `fib` in the browser: the compiled languages take less time natively than Node takes to start.
-- The kinds of programs where C or Rust is still ahead: queens.
+- The kinds of programs where C or Rust is still ahead: fft, floyd, kmer, knap, lu, lz, merge, perm, sudoku, tokens.
 - `[bool]` in the plain JS backend is an ordinary array, the largest gap to hand-written JavaScript.
 - The JS backend's remaining gap: exact-int helpers in hot loops could be dropped where the prover
   shows an int stays within 2^53.

@@ -1,0 +1,5 @@
+function fft(re, im, cs, sn, way) { const n = re.length; for (let i = 1, j = 0; i < n; i++) { let bit = n / 2; while (j & bit) { j ^= bit; bit /= 2; } j ^= bit; if (i < j) { let a = re[i]; re[i] = re[j]; re[j] = a; a = im[i]; im[i] = im[j]; im[j] = a; } }
+  for (let size = 2; size <= n; size *= 2) { const half = size / 2, step = n / size; for (let at = 0; at < n; at += size) for (let k = 0; k < half; k++) { const c = cs[k * step], s = sn[k * step] * way, p = at + k, q = p + half, x = re[q] * c - im[q] * s, y = re[q] * s + im[q] * c; re[q] = re[p] - x; im[q] = im[p] - y; re[p] += x; im[p] += y; } } }
+const n = 262144, re = new Float64Array(n), im = new Float64Array(n), cs = new Float64Array(n / 2), sn = new Float64Array(n / 2); let s = 7;
+for (let i = 0; i < n; i++) { s = s * 16807 % 2147483647; re[i] = (s % 1000) / 1000; } for (let i = 0; i < n / 2; i++) { const a = -2 * Math.PI * i / n; cs[i] = Math.cos(a); sn[i] = Math.sin(a); }
+for (let r = 0; r < 5; r++) { fft(re, im, cs, sn, 1); fft(re, im, cs, sn, -1); for (let i = 0; i < n; i++) { re[i] /= n; im[i] /= n; } } let sum = 0; for (const x of re) sum += x; console.log(Math.round(sum * 1000));

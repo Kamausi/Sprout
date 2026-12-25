@@ -1,0 +1,3 @@
+function across(a, b, w, h) { for (let y = 0; y < h; y++) for (let x = 2; x < w - 2; x++) { const i = y * w + x; b[i] = a[i - 2] * 0.0625 + a[i - 1] * 0.25 + a[i] * 0.375 + a[i + 1] * 0.25 + a[i + 2] * 0.0625; } }
+function down(a, b, w, h) { for (let y = 2; y < h - 2; y++) for (let x = 0; x < w; x++) { const i = y * w + x; b[i] = a[i - 2 * w] * 0.0625 + a[i - w] * 0.25 + a[i] * 0.375 + a[i + w] * 0.25 + a[i + 2 * w] * 0.0625; } }
+const w = 1000, h = 1000, a = new Float64Array(w * h), b = new Float64Array(w * h); let s = 7; for (let i = 0; i < w * h; i++) { s = s * 16807 % 2147483647; a[i] = s % 256; } for (let r = 0; r < 10; r++) { across(a, b, w, h); down(b, a, w, h); } let sum = 0; for (const x of a) sum += x; console.log(Math.round(sum));

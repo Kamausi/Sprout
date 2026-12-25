@@ -1,0 +1,2 @@
+const n = 500, d = new Array(n * n); let s = 7; for (let i = 0; i < n * n; i++) { s = s * 16807 % 2147483647; d[i] = s % 5 === 0 ? 1 + s % 1000 : 1000000; } for (let i = 0; i < n; i++) d[i * n + i] = 0;
+for (let k = 0; k < n; k++) for (let i = 0; i < n; i++) { const a = d[i * n + k]; for (let j = 0; j < n; j++) { const x = a + d[k * n + j]; if (x < d[i * n + j]) d[i * n + j] = x; } } let sum = 0; for (const x of d) sum += x; console.log(sum);

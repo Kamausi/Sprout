@@ -35,6 +35,7 @@
     const fns = [], out = [];
     for (const f of prog.body) {
       if (f.kind !== 'Fn') continue;
+      const raw = prog.wasm.bytes && f.wasmName && prog.wasm.typesOf(f).anyBytes(f); if (raw) { out.push([f.name, 'it takes or returns bytes']); continue; }
       if (prog.wasm.bytes && f.wasmName) fns.push({ name: f.name, w: f.wasmName, ps: f.params.map((p) => [p.name, id(p.type, prog.wasm.typesOf(f)), p.inout ? 1 : 0]), ret: id(f.sig.ret, prog.wasm.typesOf(f)), fails: f.sig.effects.includes('fails') ? 1 : 0, maps: f.wasmInfo.maps ? 1 : 0 });
       else { const s = [...skipped.values()].find((s) => s.name === f.name); out.push([f.name, s ? s.reason : f.wasmName === null ? V.holdsItself : 'it isn\'t typed']); }
     }
@@ -140,7 +141,7 @@ const $live = (D, x) => {
     if (!flat && !Array.isArray(v)) bad(t, v, what);
     const had = seen.get(v); if (had) { if (had.t !== t) bad(t, v, what); s.push(had.p); return; }
     const n = v.length, step = size(e), p = x.alloc(16) >>> 0, d = x.alloc(n * step) >>> 0;
-    seen.set(v, { p, t }); $wa.view(); $wa.I[p / 4] = n; $wa.I[p / 4 + 1] = n; $wa.I[p / 4 + 2] = d; s.push(p);
+    seen.set(v, { p, t }); $wa.view(); $wa.I[p / 4] = n; $wa.I[p / 4 + 1] = n; $wa.I[p / 4 + 2] = d; $wa.I[p / 4 + 3] = 0; s.push(p);
     if (e.k === 'float' && flat) { $wa.F.set(v, d / 8); return; }
     if (e.k === 'int') { for (let i = 0; i < n; i++) { if (!Number.isSafeInteger(v[i])) bad(e, v[i], what); $wa.F[d / 8 + i] = v[i]; } x.chk(d, n); return; }
     const one = [], whole = new Set(ints(e));

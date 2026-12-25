@@ -33,16 +33,17 @@ const change = (d) => pick([
 ])();
 const F = 6;
 const int = (d) => (d <= 0 ? pick([String(rnd(9)), 'p.n', 'len(a)']) : pick([() => `ci${rnd(F)}()`, () => `ci${rnd(F)}()`, () => `a[${ix(d - 1)}]`, () => `(${int(d - 1)} + ${int(d - 1)})`, () => `len(${str(d - 1)})`, () => `g[${ix(d - 1)}][${ix(d - 1)}]`,
-  () => `ps[${ix(d - 1)}].n`, () => `len(${arr(d - 1)})`, () => `takes(${str(d - 1)}, ${int(d - 1)}, ${arr(d - 1)})`, () => `(if ${str(d - 1)} == ${str(d - 1)} { 1 } else { 2 })`, () => `mi["k"]`])());
+  () => `{ ${change()}; ${int(d - 1)} }`, () => `ps[${ix(d - 1)}].n`, () => `len(${arr(d - 1)})`, () => `takes(${str(d - 1)}, ${int(d - 1)}, ${arr(d - 1)})`, () => `(if ${str(d - 1)} == ${str(d - 1)} { 1 } else { 2 })`, () => `mi["k"]`])());
 const ix = (d) => (d > 0 && rnd(3) === 0 ? `(ci${rnd(F)}() % 2)` : small());
 const str = (d) => (d <= 0 ? pick(['s', 'p.name', '"lit"', 'w[0]', 'm["k0"]']) : pick([() => `cs${rnd(F)}()`, () => `cs${rnd(F)}()`, () => `(${str(d - 1)} + ${str(d - 1)})`, () => `w[${ix(d - 1)}]`, () => `ps[${ix(d - 1)}].name`, () => `str(${int(d - 1)})`, () => `join(${str(d - 1)}, ${str(d - 1)}, ${int(d - 1)})`,
-  () => `m["k" + str(${rnd(2)})]`, () => 's', () => `replace(${str(d - 1)}, "s", ${str(d - 1)})`])());
-const arr = (d) => (d <= 0 ? pick(['a', 'g[0]', 'p.xs']) : pick([() => 'a', () => `g[${ix(d - 1)}]`, () => `ps[${ix(d - 1)}].xs`, () => `[${int(d - 1)}, ${int(d - 1)}]`, () => `ca${rnd(F)}()`])());
+  () => `{ ${change()}; ${str(d - 1)} }`, () => `m["k" + str(${rnd(2)})]`, () => 's', () => `replace(${str(d - 1)}, "s", ${str(d - 1)})`])());
+const arr = (d) => (d <= 0 ? pick(['a', 'g[0]', 'p.xs']) : pick([() => 'a', () => `g[${ix(d - 1)}]`, () => `ps[${ix(d - 1)}].xs`, () => `[${int(d - 1)}, ${int(d - 1)}]`, () => `{ ${change()}; ${arr(d - 1)} }`, () => `ca${rnd(F)}()`])());
 const act = () => pick([
   () => `a[${ix(2)}] ${pick(['=', '+=', '-='])} ${int(2)}`, () => `g[${ix(2)}][${ix(2)}] ${pick(['=', '+='])} ${int(2)}`, () => `g[${ix(2)}] = ${arr(2)}`, () => `w[${ix(2)}] ${pick(['=', '+='])} ${str(2)}`, () => `s ${pick(['=', '+='])} ${str(2)}`, () => `s = s + ${str(2)} + ${str(1)}`,
   () => `m["k" + str(${ix(1)})] ${pick(['=', '+='])} ${str(2)}`, () => `mi["k"] ${pick(['=', '+='])} ${int(2)}`, () => `p.name ${pick(['=', '+='])} ${str(2)}`, () => `p.n ${pick(['=', '+='])} ${int(2)}`, () => `p.xs[${ix(1)}] ${pick(['=', '+='])} ${int(2)}`,
   () => `ps[${ix(1)}].name ${pick(['=', '+='])} ${str(2)}`, () => `ps[${ix(1)}].xs = ${arr(2)}`, () => `print([${str(2)}, ${str(2)}, ${str(2)}])`, () => `print(${str(2)}, ${arr(2)}, ${int(2)})`, () => `push(g, ${arr(2)})`, () => `push(w, ${str(2)})`,
   () => `let q = P { xs: ${arr(2)}, name: ${str(2)}, n: ${int(2)} }; print(q.xs, q.name, q.n)`, () => `var l = ${str(1)}; l += ${str(2)}; print(l)`,
+  ...Array(3).fill(() => `for i in ${pick([() => 'len(a) - 1', () => 'len(g) - 1', () => 'len(s)', () => 'p.n', () => `a[${ix(1)}]`, () => int(2)])()}..${pick([() => `{ ${change()}; ${int(1)} + ${rnd(9)} }`, () => int(2)])()} { if i > 9 { break }; print(i) }`),
 ])();
 function program() {
   const parts = [HEAD], C = () => Array.from({ length: 1 + rnd(2) }, change).join('; ');

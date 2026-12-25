@@ -7,7 +7,7 @@
   const recOf = (c) => (!c || c.builtin ? null : c.kind === 'Ident' ? c.rec : c.modRec);
   const ownFn = (e) => { const r = recOf(e.callee); return r && r.kind === 'fn' && r.fn && r.fn.body ? r.fn : null; };
   const effects = (c) => (Object.hasOwn(V.BUILTINS, c.name) ? V.BUILTINS[c.name][2] || [] : null);
-  const isList = (t) => !!t && t.k === 'arr', plain = (t) => !!t && ['int', 'float', 'bool', 'str', 'bytes', 'void'].includes(t.k);
+  const isList = (t) => !!t && (t.k === 'arr' || t.k === 'bytes'), plain = (t) => !!t && ['int', 'float', 'bool', 'str', 'void'].includes(t.k);
   // Code that may run at another moment than where it stands
   const ODD = new Set(['Lambda', 'Fn', 'Arena', 'Unsafe', 'Sync', 'Race', 'Rush', 'Branch', 'Spawn', 'Comptime']);
   // a function, and every function it can get to
@@ -15,9 +15,12 @@
 
   // ---- lists that only one function can see ----
   // A list made by a function, that's never stored anywhere, nor handed to a function that keeps it: only the function's own
-  // variables lead to it. Variables that may stand for the same list are one group.
-  const NEW = new Set(['array', 'split', 'keys', 'values', 'concat', 'slice']);      // these give back a new list
-  const facts = new WeakMap();          // function -> { kept: which parameters it keeps (or gives back), own: variable -> its group }
+  // variables lead to it. Variables that may stand for the same list are one group. Bytes count as a list, and a slice of them is
+  // the same bytes.
+  const NEW = new Set(['array', 'split', 'keys', 'values', 'concat', 'slice', 'new_bytes', 'bytes_of', 'bytes_from', 'f32_bytes', 'f64_bytes', 'read_file']);      // these give back a new list, or new bytes
+  // function -> { kept: which parameters it keeps (or gives back), own: variable -> its group, from: for a variable whose list the function made, or was
+  // handed: the numbers of the parameters it may be }
+  const facts = new WeakMap();
   function look(fn, kept) {              // kept(g, i): does function g keep its parameter i?
     const up = new Map(), group = (r) => { let x = r; while (up.has(x) && up.get(x) !== x) x = up.get(x); return x; };
     const gone = new Set(), other = new Set(), back = new Set();
@@ -47,6 +50,7 @@
         case 'Match': ex(e.subj, LOOK); for (const a of e.arms) { for (const r of (a.pat && a.pat.recs) || []) if (mine(r)) other.add(r); block(a.body, dest); } return;
         case 'Call': {
           const c = e.callee, g = ownFn(e);
+          if (c.builtin && c.name === 'slice' && !(e.args[0].ty && e.args[0].ty.k === 'arr')) { ex(e.args[0], dest); e.args.slice(1).forEach((a) => ex(a, LOOK)); return; }
           if (c.builtin) { e.args.forEach((a, i) => ex(a, i && (c.name === 'push' || c.name === 'array') ? KEPT : LOOK)); if (!NEW.has(c.name)) unknown(dest); return; }
           e.args.forEach((a, i) => ex(a, g && !kept(g, i) ? LOOK : KEPT)); unknown(dest); return;
         }
@@ -72,11 +76,12 @@
       }
       everything(n);
     }
-    const params = fn.params.map((p) => p.rec); for (const r of params) if (mine(r)) other.add(r);
+    const params = fn.params.map((p) => p.rec), given = params.filter(mine);
     block(fn.body, BACK);
-    const bad = new Set([...gone, ...other].map(group)), lost = new Set([...gone, ...back].map(group)), own = new Map();
+    const strange = new Set([...other].map(group)), bad = new Set([...gone, ...other, ...given].map(group)), lost = new Set([...gone, ...back].map(group)), own = new Map(), from = new Map();
     for (const r of up.keys()) if (!bad.has(group(r))) own.set(r, group(r));
-    return { kept: new Set(params.map((r, i) => i).filter((i) => (up.has(params[i]) ? lost.has(group(params[i])) : !params[i] || !plain(params[i].type)))), own };
+    for (const r of up.keys()) if (!strange.has(group(r))) from.set(r, params.flatMap((q, i) => (given.includes(q) && group(q) === group(r) ? [i] : [])));
+    return { kept: new Set(params.map((r, i) => i).filter((i) => (up.has(params[i]) ? lost.has(group(params[i])) : !params[i] || !plain(params[i].type)))), own, from };
   }
   // Functions call each other, and themselves: start with none that keeps anything, and go on until nothing changes
   function learn(fn) {
@@ -133,30 +138,38 @@
   // ---- what a failure has to put back ----
   // Only what was written before something could still fail: `xs[i] = v` on its own fails before it writes anything.
   // o:  sure(e)    this index, division or pop can't fail
-  //     calls(e)   a call of one of the program's functions: { writes, maps, fails, dirty }. dirty: it can fail after it wrote something
+  //     calls(e)   a call of one of the program's functions: { writes, maps, fails, dirty, into }. into: the numbers of the parameters that are lists it
+  //                writes to, writes: it writes to something else. dirty: it can fail after it wrote something
   //     maps       changing a map counts as writing memory (otherwise it's reported apart)
   //     memory(r)  a variable that lives in memory
   //     boxed(e)   this struct lives in memory, even where it's a variable's: writing a field, or handing it to an inout parameter, writes memory
   //     lost(r)    a list variable: whatever is written to its list can stay
+  //     into(r)    a list variable, when it's asked what calling the function does: the numbers of the parameters its list may be, if it can't be any other
+  //                that was there before
   //     given(r)   an inout parameter, when it's asked what calling the function does: whoever calls it knows what it handed over
-  // Returns what was written when something can fail: { mem: memory, maps, locals: variables, given }, whether it can fail at all (fails), and
-  // whether it writes memory or changes maps at all (writes, changes).
+  // Returns what was written when something can fail: { mem: memory, maps, locals: variables, given, spoilt: a parameter's list }, whether it can fail
+  // at all (fails), and whether it writes memory, parameters' lists or changes maps at all (writes, into, changes).
   function risks(node, o) {
-    const r = { mem: false, maps: false, given: false, locals: new Set(), fails: false, writes: false, changes: false };
+    const r = { mem: false, maps: false, given: false, spoilt: false, locals: new Set(), fails: false, writes: false, changes: false, into: new Set() };
     let given = false, handled = 0; const locals = new Set();
-    const failPoint = () => { if (handled) return; r.fails = true; if (r.writes) r.mem = true; if (r.changes) r.maps = true; if (given) r.given = true; for (const x of locals) r.locals.add(x); };
+    const failPoint = () => { if (handled) return; r.fails = true; if (r.writes) r.mem = true; if (r.changes) r.maps = true; if (given) r.given = true; if (r.into.size) r.spoilt = true; for (const x of locals) r.locals.add(x); };
     const write = () => { r.writes = true; }, change = () => { if (o.maps) write(); else r.changes = true; };
     const root = (e) => (e.kind === 'Ident' ? e.rec : e.kind === 'Field' ? root(e.obj) : null);
     const inMemory = (e) => (e.kind === 'Ident' ? !!e.rec && (!!e.rec.byRef || !!(o.memory && o.memory(e.rec))) : e.kind === 'Field' ? inMemory(e.obj) || !!(o.boxed && o.boxed(e.obj)) : true);
-    const canStay = (e) => !!o.lost && e.kind === 'Ident' && !!e.rec && o.lost(e.rec);
+    const changed = (l) => {      // something in the list l is written to, or its length changes
+      const rec = l && l.kind === 'Ident' ? l.rec : null; if (rec && o.lost && o.lost(rec)) return;
+      const p = rec && o.into && o.into(rec); if (p) for (const i of p) r.into.add(i); else write();
+    };
+    const lists = new Map();            // the variable of a `for &x in xs` -> xs
     const wrote = (t, inside) => {      // inside: the struct at t is changed where it is
-      if (t.kind === 'Index' && canStay(t.obj)) return;
+      let b = t; while (b.kind === 'Field' && !b.modRec) b = b.obj;      // (a struct in a list, or a field of one, is a part of that list)
+      if (b.kind === 'Index') { changed(b.obj); return; } if (b.kind === 'Ident' && lists.has(b.rec)) { changed(lists.get(b.rec)); return; }
       if (o.given && t.kind !== 'Index' && root(t) && o.given(root(t))) given = true; else if (inMemory(t) || (inside && o.boxed && o.boxed(t))) write(); else locals.add(root(t));
     };
     const inner = (f) => { handled++; try { f(); } finally { handled--; } };
     const body = (b) => { if (b.kind === 'Block') b.stmts.forEach(st); else ex(b); };
     // what a loop's body wrote may be there when the next round fails
-    const twice = (f) => { const had = [r.writes, r.changes, given, locals.size]; f(); if (r.writes !== had[0] || r.changes !== had[1] || given !== had[2] || locals.size !== had[3]) f(); };
+    const twice = (f) => { const is = () => [r.writes, r.changes, given, locals.size, r.into.size].join(), had = is(); f(); if (is() !== had) f(); };
     function ex(e) {
       if (!e || typeof e !== 'object') return;
       if (Array.isArray(e)) { e.forEach(ex); return; }
@@ -171,12 +184,12 @@
           if (c.builtin) {
             const fx = effects(c) || ['fails', 'mut'];
             if (fx.includes('fails') && !o.sure(e)) failPoint();
-            if (c.name === 'remove') change(); else if (fx.includes('mut') && !canStay(e.args[0])) write();
+            if (c.name === 'remove') change(); else if (fx.includes('mut')) changed(e.args[0]);
             return;
           }
           const g = o.calls(e); if (g.fails || e.checks) failPoint();
           for (const a of e.args) if (a.kind === 'Ref') wrote(a.e, true);
-          if (g.writes) write(); if (g.maps) change(); if (g.fails && g.dirty) failPoint();
+          for (const i of g.into) changed(e.args[i]); if (g.writes) write(); if (g.maps) change(); if (g.fails && g.dirty) failPoint();
           return;
         }
         case 'If':
@@ -217,6 +230,7 @@
         case 'For':
           if (s.iter.kind === 'Range') { ex(s.iter.lo); ex(s.iter.hi); } else ex(s.iter);
           if (o.maps && s.iter.ty && s.iter.ty.k === 'map') write();   // the map knows it's being walked
+          if (s.byRef && s.rec) lists.set(s.rec, s.iter);
           twice(() => body(s.body)); return;
       }
       write(); failPoint();
@@ -225,18 +239,19 @@
     go(node); return r;
   }
   // What calling a function does, seen from outside: gives calls(e) for `risks`. about(fn): what `risks` wants to know about that function's code.
-  // Nobody outside sees what a function writes to lists of its own.
+  // Nobody outside sees what a function writes to lists that it made itself.
   function callDeeds(about) {
-    const done = new Map(), ALL = { writes: true, maps: true, fails: true, dirty: true };
+    const done = new Map(), ALL = { writes: true, maps: true, fails: true, dirty: true, into: [] };
     const of = (fn) => {
       if (done.has(fn)) return done.get(fn);
-      const all = reached(fn, (f) => done.has(f)), now = new Map(all.map((f) => [f, { writes: false, maps: false, fails: false, dirty: false }]));
+      const all = reached(fn, (f) => done.has(f)), now = new Map(all.map((f) => [f, { writes: false, maps: false, fails: false, dirty: false, into: new Set() }]));
       const calls = (e) => { const g = ownFn(e); return (g && (done.get(g) || now.get(g))) || ALL; };
       for (let more = true; more;) {
         more = false;
         for (const f of all) {
-          const own = ownLists(f), r = risks(f.body, { ...about(f), calls, lost: (x) => own.has(x), given: (x) => !!x.inout }), was = now.get(f), is = { writes: r.writes, maps: r.changes, fails: r.fails, dirty: r.mem || r.maps || r.given };
-          if (Object.keys(is).some((k) => is[k] !== was[k])) { more = true; now.set(f, is); }
+          const { own, from } = learn(f), r = risks(f.body, { ...about(f), calls, lost: (x) => own.has(x), into: (x) => from.get(x), given: (x) => !!x.inout }), was = now.get(f);
+          const is = { writes: r.writes, maps: r.changes, fails: r.fails, dirty: r.mem || r.maps || r.given || r.spoilt, into: r.into };
+          if (is.into.size !== was.into.size || ['writes', 'maps', 'fails', 'dirty'].some((k) => is[k] !== was[k])) { more = true; now.set(f, is); }
         }
       }
       for (const f of all) done.set(f, now.get(f)); return done.get(fn);

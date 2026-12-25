@@ -9,7 +9,10 @@ main, kinds, more, blood = load('results.json'), load('kinds/results.json')['res
 # what a program does, in a few words, since nobody knows what `ssort` is
 WHAT = dict(fib='recursion (fib)', sieve='prime numbers', mandelbrot='Mandelbrot', nbody='planets (n-body)', quicksort='quicksort', sort='sorting numbers', words='counting words',
             collatz='Collatz chains', edit='edit distance', flips='flips (fannkuch)', fsort='sorting floats', hash='SHA-256', heap='shortest paths', life='game of life', machine='an interpreter',
-            matmul='multiplying matrices', queens='eleven queens', rays='rays and spheres', records='moving records', search='search tree', ssort='sorting texts', table='adding up a table', trees='binary trees')
+            matmul='multiplying matrices', queens='eleven queens', rays='rays and spheres', records='moving records', search='search tree', ssort='sorting texts', table='adding up a table', trees='binary trees',
+            base64='base64', bignum='big numbers', blur='blurring a picture', crc='CRC checksums', fft='Fourier transform', floyd='all shortest paths', kmer='pieces of DNA', knap='knapsack',
+            lu='solving equations', lz='compression', merge='merge sort', perm='permutations', probe='hash table by hand', sparse='sparse matrices', spectral='spectral norm', sudoku='sudoku', tokens='reading formulas',
+            union='joining groups')
 all_ = {}
 for p, v in main['results'].items(): all_[p] = {'sprout': v['Sprout native']['ms'], 'web': v['Sprout mixed (Wasm)']['ms'], 'c': v['C']['ms'], 'rust': v['Rust']['ms'], 'js': v['JavaScript (Node)']['ms']}
 for p, v in kinds.items(): all_[p] = {'sprout': v['Sprout native'], 'web': v['Sprout web'], 'c': v['C'], 'rust': v['Rust'], 'js': v['JavaScript']}
@@ -17,11 +20,13 @@ rows = sorted(((WHAT[p], v['c'] / v['sprout'], v['c'] / v['rust']) for p, v in a
 times = lambda x: f'{x:.0f}×' if x >= 9.95 else f'{x:.1f}×'
 
 # ---- the chart: how many times as fast as C. The scale doubles with every step, so twice as fast and half as fast are equally far from C ----
-W, ROW, BAR, TOP, LEFT = 400, 21, 11, 88, 127      # narrow, so that it can be read on a phone
+W, ROW, BAR, TOP, LEFT = 400, 18, 10, 88, 127      # narrow, so that it can be read on a phone
 best, least = max(max(a, b) for _, a, b in rows), min(min(a, b) for _, a, b in rows); SPAN = max(3.3, math.log2(best) + 0.05); H = TOP + ROW * len(rows) + 30
 low = min(0, math.log2(least)) / SPAN; ZERO = max(161, math.ceil((LEFT + 12 - (W - 46) * low) / (1 - low)))      # where C's line stands: far enough to the right for the slowest one
 STEP = (W - 46 - ZERO) / SPAN; X = lambda r: ZERO + STEP * math.log2(r)
-assert X(least) > LEFT + 6 and STEP > 40, 'something is so slow that its bar runs into the names'
+assert X(least) > LEFT + 6 and STEP > 36, 'something is so slow that its bar runs into the names'
+about = lambda s: sum(4 if c in 'fijlrt ()-' else 11 if c in 'mwMW' else 9 if c.isupper() else 7.2 for c in s)      # how wide a name is, nearly
+assert all(about(r[0]) < LEFT - 3 for r in rows), 'a name is too long for the chart: ' + max((r[0] for r in rows), key=about)
 def chart(ink, dim, grid, green, gray, ground):
     o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="How many times as fast as C native Sprout is, on {len(rows)} programs">',
          f'<style>text{{font:13px system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:{ink}}}.d{{fill:{dim};font-size:12px}}.v{{font-variant-numeric:tabular-nums;font-weight:600}}</style>',
@@ -57,12 +62,12 @@ others = [k for k in main['results']['fib'] if not k.startswith('Sprout')]; lang
 fastest = [p for p, v in main['results'].items() if v['Sprout native']['ms'] < min([v[k]['ms'] for k in others] + [m[p]['ms'] for m in more.values() if p in m and m[p].get('ms') is not None])]
 def ahead(kind, one): return [p for p, v in blood[kind].items() if one(v['sprout']) < one(v['blood'])]
 nat, web = ahead('native', lambda x: x), ahead('web', lambda x: x['best']); seven = len(main['results'])
-long = [f'{WHAT[p]} ({x:.1f}×)' if i else f'{WHAT[p]} (it takes {x:.1f} times as long)' for i, (x, p) in enumerate(b[2])]
+long = [f'{WHAT[p]} ({x:.1f}×)' if i else f'{WHAT[p]} (it takes {x:.1f} times as long)' for i, (x, p) in enumerate(b[2])]; more_behind = len(long) > 6; many = len(long); long = long[:4] if more_behind else long      # (all of them, or the worst)
 # (one line each: broken lines could begin with a number and a dot, which Markdown takes for a list)
 speed = '\n'.join([
     f"- **Native Sprout is faster than C on {len(c[0])} of {n} programs**{level(c)}, and faster than Rust on {len(r[0])}{level(r)}. It checks every place in a list and every sum on the way, which C doesn't.",
-    *([f"- **It's still behind** the faster of the two on {listed(long)}. That's what gets worked on next."] if long else []),
-    f"- **In a browser or Node**, with nothing installed, the same programs are faster than hand-written JavaScript on {len(j[0])} of {n}{level(j)}, up to {max(speeds):.0f} times as fast." + (f' Behind on {listed([WHAT[p] for _, p in j[2]])}.' if j[2] else ''),
+    *([f"- **It's still behind** the faster of the two on " + (f'{many}, most of all on ' if more_behind else '') + f"{listed(long)}. That's what gets worked on next."] if long else []),
+    f"- **In a browser or Node**, with nothing installed, the same programs are faster than hand-written JavaScript on {len(j[0])} of {n}{level(j)}, up to {max(speeds):.0f} times as fast." + (f" Behind on {listed([f'{WHAT[p]} ({x:.1f}×)' for x, p in j[2]])}." if j[2] else ''),
     f"- **Among {len(langs) + 1} languages** timed on the {word(seven)} main programs, C++, Go, Java, C#, Swift, Julia, JavaScript and Python among them, native Sprout is the fastest on "
         + ('all of them.' if len(fastest) == seven else f'{word(len(fastest))}.')
         + (" It's ahead of Blood, a new language with the same aims, on all of them too, natively and on the web." if len(nat) == len(web) == seven else f" Against Blood, a new language with the same aims, it's ahead on {word(len(nat))} natively and on {word(len(web))} on the web."),

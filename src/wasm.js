@@ -11,10 +11,13 @@
 //    When JavaScript calls in, the wrapper copies its array arguments in, and copies them back if
 //    the function changed them. If the call fails or bails out, nothing is copied back, which is
 //    exactly Sprout's rollback.
+//  - Bytes are {length, whose they are, where they begin}, with the bytes behind it. A slice has such a header of its own, and shows
+//    the bytes of the one it was cut out of.
 //  - An array inside a struct or another array is a pointer. One that JavaScript shares between two
 //    places is copied once, so it is still shared inside, and comes back as the same array.
 //  - Failure handled inside WebAssembly ('or', 'if', 'try') rolls back too: locals are restored
-//    from copies, and memory writes go to an undo log while a failure context is live.
+//    from copies, and memory writes go to an undo log while a failure context is live: one by one, or
+//    a whole array at once, which then needs no more notes until another context begins (NOTED).
 //  - A function whose failure is handled by compiled code ("soft") sets G_FAIL and returns zeros; each
 //    call to it checks the flag. Any other failure is thrown to JavaScript.
 //
@@ -49,7 +52,7 @@
     ['tx_enter', [], F64], ['tx_ok', [], null], ['tx_undo', [F64], null],
     // the same for text in memory (see text.js), where compiled code doesn't do it itself: 0 for a failure
     ['x_str', [F64], I32], ['x_showf', [F64], I32], ['x_lower', [I32], I32], ['x_upper', [I32], I32], ['x_replace', [I32, I32, I32], I32],
-    ['x_char', [F64], I32], ['x_toint', [I32], F64], ['x_tofloat', [I32], F64],
+    ['x_char', [F64], I32], ['x_toint', [I32], F64], ['x_tofloat', [I32], F64], ['x_text', [I32, I32], I32],
   ];
   const IMP = Object.fromEntries(IMPORTS.map((x, i) => [x[0], i]));
   const MATH1 = { sqrt: 0x9f, abs: 0x99, floor: 0x9c };
@@ -82,7 +85,11 @@
   const LOG_NEED = 36, BLOCK = 3;
   // G_NEW: where the heap ended when the innermost failure context that writes memory began (0 outside one).
   // A call only ever adds memory, so whatever lies past it is new: undoing needn't put it back.
-  const G_HEAP = 0, G_D = 1, G_LOG = 2, G_FAIL = 3, G_NEW = 4, G_KEEP = 5, FIXED_GLOBALS = 6;   // then one for each loop that looks for a place in a list
+  // A list's header is { length, room, where its elements are, NOTED }. When all of a list is remembered, NOTED is how many times that has
+  // happened to any list by then (G_CLOCK), and otherwise less than 0: how many notes there are about it. G_SINCE: G_CLOCK + 1 as it was when
+  // the innermost failure context began. So a list with NOTED >= G_SINCE has been remembered since then, and what's written to it needs no note.
+  const G_HEAP = 0, G_D = 1, G_LOG = 2, G_FAIL = 3, G_NEW = 4, G_KEEP = 5, G_SINCE = 6, G_CLOCK = 7, FIXED_GLOBALS = 8;   // then one for each loop that looks for a place in a list
+  const NOTED = 12, NOTES_LEAST = 8, NOTES_WORTH = 5, NOTES_MOST = 2 ** 26, WHOLE_MOST = 2 ** 25;      // so many notes about a list, and one for every 2^NOTES_WORTH bytes in it: then it's remembered whole
 
   // A call in emitted code, and a block of type k (TYPE + k), before functions and types have their final numbers: `pack` leaves
   // out those nobody uses.
@@ -108,8 +115,8 @@
   const sc = (t) => !!t && SCALAR[t.k] !== undefined;
   // a string, or a map whose values are numbers, bools or strings: a JavaScript value inside WebAssembly
   const isRef = (t) => !!t && (t.k === 'str' || (t.k === 'map' && !!t.of && (sc(t.of) || t.of.k === 'str')));
-  const LEAF = { ...SCALAR, arr: I32, str: I32, box: I32 };   // what a struct flattens to: an array in one is a pointer, and so is an enum that holds itself
-  const ADDRESS = new Set(['arr', 'str', 'box']);
+  const LEAF = { ...SCALAR, arr: I32, str: I32, box: I32, bytes: I32 };   // what a struct flattens to: an array in one is a pointer, and so is an enum that holds itself
+  const ADDRESS = new Set(['arr', 'str', 'box', 'bytes']), isBytes = (t) => !!t && t.k === 'bytes';
   const wt = (t) => t && SCALAR[t.k] !== undefined ? SCALAR[t.k] : null;
   const vt = (t) => !t ? null : (t.k === 'int' || t.k === 'float') ? F64 : t.k === 'bool' ? I32 : null; // kept for callers
 
@@ -127,7 +134,7 @@
     // A struct's fields flattened to scalars: [{path: ['p', 'x'], k: 'float'}, ...]
     // An enum: its case number ('#'), then every case's fields one after another ('#1' = case 1).
     const fieldLeaves = (f, out, seen, pre) => {
-      if (sc(f.type) || isText(f.type)) { out.push({ path: [...pre, f.name], k: f.type.k }); return true; }
+      if (sc(f.type) || isText(f.type) || isBytes(f.type)) { out.push({ path: [...pre, f.name], k: f.type.k }); return true; }
       if (f.type && f.type.k === 'arr' && holds(f.type.of, seen)) { out.push({ path: [...pre, f.name], k: 'arr', t: f.type }); return true; }
       if (f.type && (f.type.k === 'struct' || f.type.k === 'enum')) {
         const sub = leaves(f.type.name, seen);
@@ -137,7 +144,7 @@
       }
       return false;
     };
-    const holds = (t, seen) => !!t && (sc(t) || isText(t) || (t.k === 'arr' ? holds(t.of, seen) : (t.k === 'struct' || t.k === 'enum') && !!leaves(t.name, seen)));   // can an array hold these?
+    const holds = (t, seen) => !!t && (sc(t) || isText(t) || isBytes(t) || (t.k === 'arr' ? holds(t.of, seen) : (t.k === 'struct' || t.k === 'enum') && !!leaves(t.name, seen)));   // can an array hold these?
     const leaves = (name, seen = new Set()) => {
       if (cache.has(name)) return cache.get(name);
       if (boxed.has(name)) return [{ path: [], k: 'box', t: { k: 'enum', name } }];
@@ -178,15 +185,16 @@
       const c = { fields, all, size: at }; boxes.set(key, c); return c;
     };
     const named = (t) => !!t && (t.k === 'struct' || t.k === 'enum') && !!leaves(t.name);
-    const flat = (t) => sc(t) || isText(t) ? [{ path: [], k: t.k }] : named(t) ? leaves(t.name) : isArr(t) ? [{ path: [], k: 'arr', t }] : null;
-    const holdsArr = (t) => (flat(t) || []).some(l => l.k === 'arr');
-    const holdsAddr = (t) => isMap(t) || (flat(t) || []).some(l => ADDRESS.has(l.k)), listInside = (t, seen = new Set()) => !!t && (t.k === 'arr' || (!!edecls.get(t.name) || !!decls.get(t.name)) && !seen.has(t.name) && (seen.add(t.name), (t.k === 'enum' ? edecls.get(t.name).variants.flatMap((v) => v.fields) : decls.get(t.name).fields).some((f) => listInside(f.type, seen)))), holdsBox = (t, seen = new Set()) => !!t && (t.k === 'arr' ? holdsBox(t.of, seen) : isBoxed(t) || ((t.k === 'struct' || t.k === 'enum') && !seen.has(t.name) && (seen.add(t.name), (leaves(t.name) || []).some((l) => l.k === 'box' || (l.k === 'arr' && holdsBox(l.t.of, seen))))));
-    const deep = (t) => isArr(t) ? holdsAddr(t.of) : isText(t) || holdsArr(t) || (named(t) && holdsAddr(t));   // are there arrays below the top, or text?
+    const flat = (t) => sc(t) || isText(t) || isBytes(t) ? [{ path: [], k: t.k }] : named(t) ? leaves(t.name) : isArr(t) ? [{ path: [], k: 'arr', t }] : null;
+    const holdsArr = (t) => (flat(t) || []).some(l => l.k === 'arr' || l.k === 'bytes');
+    const holdsAddr = (t) => isMap(t) || (flat(t) || []).some(l => ADDRESS.has(l.k)), listInside = (t, seen = new Set()) => !!t && (t.k === 'arr' || isBytes(t) || (!!edecls.get(t.name) || !!decls.get(t.name)) && !seen.has(t.name) && (seen.add(t.name), (t.k === 'enum' ? edecls.get(t.name).variants.flatMap((v) => v.fields) : decls.get(t.name).fields).some((f) => listInside(f.type, seen)))), holdsBox = (t, seen = new Set()) => !!t && (t.k === 'arr' ? holdsBox(t.of, seen) : isBoxed(t) || ((t.k === 'struct' || t.k === 'enum') && !seen.has(t.name) && (seen.add(t.name), (leaves(t.name) || []).some((l) => l.k === 'box' || (l.k === 'arr' && holdsBox(l.t.of, seen))))));
+    const holdsBytes = (t, seen = new Set()) => !!t && (isBytes(t) || (t.k === 'arr' ? holdsBytes(t.of, seen) : (t.k === 'struct' || t.k === 'enum') && !seen.has(t.name) && (seen.add(t.name), (t.k === 'enum' ? (edecls.get(t.name) || { variants: [] }).variants.flatMap((v) => v.fields) : (decls.get(t.name) || { fields: [] }).fields).some((f) => holdsBytes(f.type, seen)))));
+    const deep = (t) => isArr(t) ? holdsAddr(t.of) : isText(t) || isBytes(t) || holdsArr(t) || (named(t) && holdsAddr(t));   // are there arrays below the top, or text?
     const isStruct = (t) => !!t && t.k === 'struct' && !!leaves(t.name);
     const isEnum = (t) => !!t && t.k === 'enum' && !!leaves(t.name);
-    const isArr = (t) => !!t && t.k === 'arr' && !!t.of && (sc(t.of) || isText(t.of) || named(t.of) || isArr(t.of));
-    const ok = (t) => sc(t) || named(t) || isArr(t) || (text ? isText(t) : isRef(t));
-    const tys = (t) => !t || t.k === 'void' ? [] : sc(t) ? [wt(t)] : isRef(t) ? [text ? I32 : EXT] : named(t) ? leaves(t.name).map(l => LEAF[l.k]) : isArr(t) ? [I32] : null;
+    const isArr = (t) => !!t && t.k === 'arr' && !!t.of && (sc(t.of) || isText(t.of) || isBytes(t.of) || named(t.of) || isArr(t.of));
+    const ok = (t) => sc(t) || named(t) || isArr(t) || isBytes(t) || (text ? isText(t) : isRef(t));
+    const tys = (t) => !t || t.k === 'void' ? [] : sc(t) ? [wt(t)] : isRef(t) ? [text ? I32 : EXT] : named(t) ? leaves(t.name).map(l => LEAF[l.k]) : isArr(t) || isBytes(t) ? [I32] : null;
     // Does a value of this type hold an enum somewhere (so JavaScript can't read its leaves by path)?
     const hasEnum = (t, seen = new Set()) => !!t && (t.k === 'enum' || (t.k === 'struct' && !seen.has(t.name) && decls.has(t.name) && (seen.add(t.name), decls.get(t.name).fields.some(f => hasEnum(f.type, seen)))));
     // Where case vi's fields start among the enum's leaves, and how many leaves each field has.
@@ -209,7 +217,8 @@
     const within = (t, s, path = '') => t.k !== 'struct' ? [] : t.name === s.name ? [path] : decls.get(t.name).fields.flatMap(f => within(f.type, s, `${path}.${f.name}`));
     const sharers = (t, s, seen = new Set()) => !t ? [] : t.k === 'arr' ? [...(within(t.of, s).length ? [t.of] : []), ...sharers(t.of, s, seen)]
       : (t.k !== 'struct' && t.k !== 'enum') || seen.has(t.name) ? [] : (seen.add(t.name), t.k === 'struct' ? decls.get(t.name).fields.flatMap(f => sharers(f.type, s, seen)) : edecls.get(t.name).variants.flatMap(v => v.fields.flatMap(f => sharers(f.type, s, seen))));
-    return { text: !!text, isText, isMap, isBoxed, holdsBox, listInside, boxCase, holdsAddr, within, sharers, holdsArr, deep, leaves, flat, isStruct, isEnum, named, isArr, ok, tys, fieldRange, decls, edecls, hasEnum, caseRange };
+    const anyBytes = (f) => holdsBytes(f.sig.ret) || f.params.some((p) => holdsBytes(p.type));
+    return { text: !!text, isText, isMap, isBoxed, holdsBox, holdsBytes, anyBytes, listInside, boxCase, holdsAddr, within, sharers, holdsArr, deep, leaves, flat, isStruct, isEnum, named, isArr, ok, tys, fieldRange, decls, edecls, hasEnum, caseRange };
   }
 
   V.holdsItself = 'it takes or gives back an enum that can hold itself, which only functions inside WebAssembly can hand to each other';
@@ -342,7 +351,7 @@
     const n = list.length, base = IMPORTS.length;
     const index = new Map(list.map((f, i) => [f, base + i]));
     const H = {}; // helper functions, after the shims
-    const HELPERS = ['alloc', 'room', 'least', 'tidyfrom', 'tidynext', 'tidymove', 'tidydone', 'grow', 'newarr', 'newzero', 'refill', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'hold', 'top', 'guard', 'sortfit', 'sortback', 'sortrange', 'sorted', 'sortcount', 'sortdeal', 'sortnext', 'sortless', 'sortout', 'sortstarts', 'sortshare', 'sortints', ...Object.keys(V.wasmText.TYPES)];
+    const HELPERS = ['alloc', 'room', 'least', 'tidyfrom', 'tidynext', 'tidymove', 'tidydone', 'grow', 'newarr', 'newzero', 'refill', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'note64', 'note8', 'logall', 'hold', 'top', 'guard', 'sortfit', 'sortback', 'sortrange', 'sorted', 'sortcount', 'sortdeal', 'sortnext', 'sortless', 'sortout', 'sortstarts', 'sortshare', 'sortints', ...Object.keys(V.wasmText.TYPES)];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
     const texts = new Map(); let textEnd = HEAP0;   // the text in the program -> where it lies
@@ -352,12 +361,20 @@
     const env = { TOf, about, deeds: V.callDeeds(about), R: V.ranges(prog), simd: opts.simd !== false && hasSimd(), anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
     const helperTypes = {
       alloc: [[I32], [I32]], room: [[], []], least: [[I32], []], tidyfrom: [[I32], [I32]], tidynext: [[I32], [I32]], tidymove: [[I32, I32], [I32]], tidydone: [[], []], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], newzero: [[I32, I32], [I32]], refill: [[I32, I32, I32], []], log64: [[I32], []], log32: [[I32], []],
-      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], hold: [[I32, I32], [I32]], top: [[], [I32]], guard: [[], []],
+      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], note64: [[I32, I32, I32], []], note8: [[I32, I32, I32], []], logall: [[I32, I32], []], hold: [[I32, I32], [I32]], top: [[], [I32]], guard: [[], []],
       ...V.wasmText.TYPES,
       sortfit: [[I32, I32, I32, I64, I32], [I32]], sortback: [[I32, I32, I64], []], sortrange: [[I32, I32, I32], []], sorted: [[I32, I32], [I32]], sortcount: [[I32, I32, I32, I32, I32, I32], []], sortdeal: [[I32, I32, I32, I32, I32], []],
       sortnext: [[I32, I32, I32, I32, I32, I32, I32], []], sortless: [[I32, I32, I32, I32], []], sortout: [[I32, I32, I32, I32, I32, I64], []], sortstarts: [[I32, I32, I32, I32], []], sortshare: [[I32, I32, I32, I32, I32, I64, I32], []], sortints: [[I32, I32], [I32]],
     };
-    const fbodies = [...list.map(f => body(f, env, { noChunk: !!opts.noChunk, noSimd: opts.simd === false })), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
+    // One that calls itself, and only fails where a place isn't in a list that it was handed: a test, and then a copy that can't fail (V.planFirm)
+    const whole = (f) => {
+      const o = { noChunk: !!opts.noChunk, noSimd: opts.simd === false }, { sure } = about(f), cant = (e) => ({ ...env.deeds(e), fails: false, dirty: false });
+      const plan = V.planFirm(f, { sure, within: V.places(prog, f).within, risks: (there, calls) => V.risks(f.body, { ...about(f), sure: (e) => sure(e) || there(e), calls: (e) => (calls.has(e) ? cant(e) : env.deeds(e)) }) });
+      if (!plan) return body(f, env, o);
+      const s = sigOf(f), copy = { ...plan, index: env.outlinedBase + env.outlined.length, type: typeOf(s.params, s.results) }; env.outlined.push(copy); env.firms = (env.firms || 0) + 1;
+      copy.bytes = body(f, env, { ...o, firm: copy }); return body(f, env, { ...o, ask: copy });
+    };
+    const fbodies = [...list.map(whole), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
     const sigs = [
       ...list.map(f => { const s = sigOf(f); return typeOf(s.params, s.results); }),
       ...list.map(f => { const s = sigOf(f); return typeOf(s.params.map(abi), s.results.map(abi)); }),
@@ -366,7 +383,7 @@
     ];
     const bodies = [...fbodies, ...env.outlined.map(o => o.bytes)];
     const heap0 = textEnd + 15 & ~15, data = [...texts.values()].flatMap(t => t.bytes);
-    const globals = [[I32, 1, 0x41, ...sleb(heap0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, ...sleb(LOG0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 0, 0x0b], ...Array(env.scans).fill([I32, 1, 0x41, ...sleb(V.SCAN_MIXED), 0x0b])];
+    const globals = [[I32, 1, 0x41, ...sleb(heap0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, ...sleb(LOG0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 1, 0x0b], [I32, 1, 0x41, 0, 0x0b], ...Array(env.scans).fill([I32, 1, 0x41, ...sleb(V.SCAN_MIXED), 0x0b])];
     const pages = Math.ceil((heap0 + 65536) / 65536);
     // The module with these functions exported ([name, number]), and with them only what they call and the types they have.
     const pack = (names) => {
@@ -393,7 +410,7 @@
     }
     return { bytes, imports, skipped, fns: list.map(f => f.name),
       only: (names) => pack([...shims, ...glue].filter(([nm]) => names.has(nm))),   // a smaller one: these exports and no others
-      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: anyText ? inMemory.size : 0, memory: list.filter((f) => inMemory.has(f)).map((f) => f.name), pairs: env.pairs || 0, rows: env.rows || 0, wide: env.wide || 0, stretches: env.stretches || 0, fast: env.fast || 0, turns: env.turns ? env.turns.size : 0, nests: env.nests || 0, small: env.small ? env.small.size : 0 };
+      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: anyText ? inMemory.size : 0, memory: list.filter((f) => inMemory.has(f)).map((f) => f.name), pairs: env.pairs || 0, rows: env.rows || 0, wide: env.wide || 0, stretches: env.stretches || 0, fast: env.fast || 0, turns: env.turns ? env.turns.size : 0, firms: env.firms || 0, words: list.reduce((n, f) => n + wordVars(f, env.R).size, 0), nests: env.nests || 0, small: env.small ? env.small.size : 0 };
   }
 
   // Is this top-level name ever assigned? (A `let` can't be, but check anyway: a constant must stay one.)
@@ -452,6 +469,8 @@
       if (e.kind === 'Index') { if (mapVar(e.obj)) { ex(e.idx); return; } if (e.obj.ty && e.obj.ty.k === 'map') { if (!isRef(e.obj.ty)) throw new Skip('a map of values that aren\'t numbers, bools or strings', e); facts.maps = true; } ex(e); return; }
       throw new Skip('a change to something that isn\'t a variable, field or element', e);
     };
+    // an element of a list, or of bytes, that only this function can see: nobody else misses what was in it
+    const alone = V.ownLists(f), itsOwn = (e) => { while (e.kind === 'Field') e = e.obj; return e.kind === 'Index' && e.obj.kind === 'Ident' && alone.has(e.obj.rec); }, changes = (l) => { if (!(l.kind === 'Ident' && alone.has(l.rec))) facts.mutates = true; };
     const rootIsMem = (e) => (e.kind === 'Index' && !(e.obj.ty && e.obj.ty.k === 'map')) || (e.kind === 'Ident' && e.rec.byRef) || (e.kind === 'Field' && rootIsMem(e.obj));
     // Work on strings and maps crosses into JavaScript for every step; arithmetic doesn't. The counts
     // inside loops decide whether a call from JavaScript should enter WebAssembly at all.
@@ -460,6 +479,21 @@
     const inJS = (e) => e.kind === 'Call' ? e.callee.name === 'str' && e.args[0].ty.k === 'float' : e.kind === 'Bin' && e.op === '+' && (e.l.ty.k === 'float' || e.r.ty.k === 'float');
     const made = () => { facts.makes = true; if (loop) facts.makesIn = true; };
     const refOp = () => { facts.refs = true; if (loop) facts.loopRef++; };
+    // A built-in function that makes bytes, or looks into them: true if it's one that can be compiled
+    const bytesFit = (e) => {
+      const n = e.callee.name, a = e.args, first = a[0] && a[0].ty, int = (x) => { if (!x.ty || x.ty.k !== 'int') throw new Skip(`${n}() with a number that isn't an int`, x); };
+      if (n === 'new_bytes') { int(a[0]); made(); }
+      else if (n === 'bytes_from') { typed(a[0], { k: 'arr', of: { k: 'int' } }); const t = a[0].wasmTy || first; if (!T.isArr(t) || t.of.k !== 'int') throw new Skip('bytes_from() of something that isn\'t a list of ints', e); made(); }
+      else if (n === 'f32_bytes' || n === 'f64_bytes') { if (!sc(first) || first.k === 'bool') throw new Skip(`${n}() of something that isn't a number`, e); made(); }
+      else if (n === 'bytes_of') { if (!T.text || !T.isText(first)) throw new Skip('bytes_of() where strings stay on JavaScript', e); made(); }
+      else if (!isBytes(first)) return false;
+      else if (n === 'text') { if (!T.text) throw new Skip('text() where strings stay on JavaScript', e); }
+      else if (n === 'read_f32' || n === 'read_f64') int(a[1]);
+      else if (n === 'slice') { int(a[1]); int(a[2]); made(); }
+      else if (n === 'concat') { if (!isBytes(a[1].ty)) throw new Skip('concat() of bytes and something else', e); made(); }
+      else if (n !== 'len') return false;
+      a.forEach(ex); return true;
+    };
     const ex = (e) => {
       const was = oldExpr(e);
       if (was) {   // worked out once, when the function starts
@@ -497,7 +531,7 @@
           if (e.obj.ty && e.obj.ty.k === 'str' && e.idx.ty && e.idx.ty.k === 'int') { ex(e.obj); ex(e.idx); return; }
           if (mapVar(e.obj) && e.idx.ty && e.idx.ty.k === 'str') { ex(e.idx); return; }
           if (!T.text && isRef(e.obj.ty) && e.obj.ty.k === 'map' && e.idx.ty && e.idx.ty.k === 'str') { ex(e.obj); ex(e.idx); return; }
-          if (!T.isArr(e.obj.ty)) throw new Skip("indexing something that isn't an array of numbers, bools or structs", e);
+          if (!T.isArr(e.obj.ty) && !isBytes(e.obj.ty)) throw new Skip("indexing something that isn't an array of numbers, bools or structs", e);
           if (!e.idx.ty || e.idx.ty.k !== 'int') throw new Skip('an index that isn\'t an int', e);
           ex(e.obj); ex(e.idx); return;
         case 'StructLit':
@@ -522,6 +556,7 @@
           if (c.kind !== 'Ident' && !(c.kind === 'Field' && c.modRec)) throw new Skip('a call through a value', e);
           if (c.builtin) {
             const a = e.args;
+            if (bytesFit(e)) return;
             if (c.name === 'len') { if (mapVar(a[0])) return; if (!T.isArr(a[0].ty) && !(T.text ? T.isText(a[0].ty) : isRef(a[0].ty))) throw new Skip('len() of something that isn\'t an array, string or map', e); ex(a[0]); return; }
             if (c.name === 'str' && a[0] && (sc(a[0].ty) || (a[0].ty && a[0].ty.k === 'str'))) { ex(a[0]); return; }
             if (c.name === 'slice' && a[0] && a[0].ty && a[0].ty.k === 'str') { a.forEach(x => { if (x !== a[0] && (T.text ? !x.ty || x.ty.k !== 'int' : !sc(x.ty))) throw new Skip('slice() bounds that aren\'t numbers', x); ex(x); }); return; }
@@ -552,11 +587,11 @@
             }
             if (c.name === 'push' || c.name === 'pop') {
               if (!T.isArr(a[0].ty)) throw new Skip(`${c.name}() on something that isn't an array of numbers or structs`, e);
-              facts.mutates = true; if (c.name === 'pop') swaps(a[0].ty.of); if (a[1]) typed(a[1], a[0].ty.of); a.forEach(ex); return;
+              changes(a[0]); if (c.name === 'pop') swaps(a[0].ty.of); if (a[1]) typed(a[1], a[0].ty.of); a.forEach(ex); return;
             }
             if (c.name === 'sort') {
               if (!T.isArr(a[0].ty) || !(sc(a[0].ty.of) || T.isText(a[0].ty.of))) throw new Skip("sort() of something that isn't an array of numbers or bools", e);
-              facts.mutates = true; loops(() => ex(a[0])); return;
+              changes(a[0]); loops(() => ex(a[0])); return;
             }
             if (c.name === 'array') {
               if (!T.isArr(e.ty) || !a[0].ty || a[0].ty.k !== 'int') throw new Skip('array() of values that aren\'t numbers, bools or structs', e);
@@ -570,7 +605,7 @@
           const g = cr.fn;
           calls.add(g); holding.forEach(h => h.calls.push(g)); facts.callLoops.push([g, loop, inCtx > 0]);
           e.args.forEach((a, i) => {
-            if (a.kind === 'Ref') { place(a.e); if (rootIsMem(a.e)) facts.mutates = true; }
+            if (a.kind === 'Ref') { place(a.e); if (rootIsMem(a.e) && !itsOwn(a.e)) facts.mutates = true; }
             else { typed(a, g.params[i].type); ex(a); }
           });
           // the same struct reached two ways would be two copies
@@ -608,7 +643,7 @@
           place(t); need(t.ty || t.rec.type, 'the changed value', s);
           if (!T.text && t.kind === 'Index' && isRef(t.obj.ty)) refOp(); else if (loop && sc(t.ty || t.rec.type)) facts.loopNum++;
           if (s.op !== '=' && !sc(t.ty || t.rec.type) && !(s.op === '+=' && T.isText(t.ty || t.rec.type))) throw new Skip(`'${s.op}' on something that isn't a number`, s);
-          if (rootIsMem(t)) facts.mutates = true;
+          if (rootIsMem(t) && !itsOwn(t)) facts.mutates = true;
           if (t.kind !== 'Ident') swaps(t.ty || t.rec.type); else if (t.rec.inout || t.rec.byRef) inner(t.rec.type);   // (`p = v` fills in the struct p already is)
           typed(s.value, t.ty || t.rec.type); ex(s.value); return;
         }
@@ -621,7 +656,7 @@
         case 'For':
           if (s.iter.kind === 'Range') { ex(s.iter.lo); ex(s.iter.hi); loops(() => { spec(s.invariants); blk(s.body); }); return; }
           if (!s.byRef && (mapVar(s.iter) || T.isText(s.iter.ty))) { ex2(s.iter); loops(() => { spec(s.invariants); blk(s.body); }); return; }
-          if (!T.isArr(s.iter.ty)) throw new Skip("'for' over something other than a range or an array of numbers or structs", s);
+          if (!T.isArr(s.iter.ty) && !(isBytes(s.iter.ty) && !s.byRef)) throw new Skip("'for' over something other than a range or an array of numbers or structs", s);
           ex(s.iter);
           if (s.byRef && T.isStruct(s.rec.type)) { const h = { name: s.rec.type.name, line: s.line, swaps: new Set(), calls: [] }; facts.held.push(h); holding.push(h); }
           loops(() => { spec(s.invariants); blk(s.body); });
@@ -689,6 +724,64 @@
     }
   }
   class TooManyLocals extends Error {}
+  // Variables for whole numbers that always fit in 32 bits, and that the program mostly uses where 32 bits are enough: in bit operations, as an index,
+  // compared with others like them. Those are kept in 32 bits, and made wider each time something needs all 64.
+  const words = new WeakMap(), WORD = 2 ** 31, word = (r) => r[0] >= -WORD && r[1] < WORD, BIT_OPS = ['&', '|', '^', '<<', '>>'], EQUAL = ['==', '!='], ORDER = ['<', '>', '<=', '>='];
+  function wordVars(f, R) {
+    if (words.has(f)) return words.get(f);
+    const gain = new Map(), out = new Set(), int = (e) => !!e && !!e.ty && e.ty.k === 'int', small = (e) => int(e) && word(R.of(e)); words.set(f, out);
+    const each = (n, go) => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) each(x, go); return; } if (n.kind) go(n); for (const k in n) if (!NOT_CODE.has(k)) each(n[k], go); };
+    each(f.body, (n) => { const r = (n.kind === 'Let' || (n.kind === 'For' && isBytes(n.iter.ty))) && n.rec; if (r && r.type && r.type.k === 'int' && !r.global && !r.wasmConst && R.all.has(r) && word(R.all.get(r))) gain.set(r, 0); });
+    if (!gain.size) return out;
+    const note = (rec, by) => { if (gain.has(rec)) gain.set(rec, gain.get(rec) + by); };
+    // w: how often this runs, more or less. low: are 32 bits enough here? Gives back whether e comes out as 32 bits
+    const use = (e, w, low) => {
+      if (!e || typeof e !== 'object') return false; if (Array.isArray(e)) { e.forEach((x) => use(x, w, false)); return false; }
+      switch (e.kind) {
+        case 'Ident': if (e.rec) note(e.rec, low ? w : -w); return gain.has(e.rec);
+        case 'Num': return true;
+        case 'Bin': {
+          const two = (l) => { const a = use(e.l, w, l), b = use(e.r, w, l); return l && (a || b); };
+          if (BIT_OPS.includes(e.op)) { two(true); return true; }
+          if (!int(e.l) || !int(e.r)) return two(false);
+          if (['+', '-', '*'].includes(e.op)) return two(low || small(e));
+          if (EQUAL.includes(e.op) || ORDER.includes(e.op)) { two(small(e.l) && small(e.r)); return false; }
+          return two(false);
+        }
+        case 'Index': use(e.obj, w, false); use(e.idx, w, small(e.idx)); return isBytes(e.obj.ty);
+        case 'Call': if (e.callee.builtin && WRAP[e.callee.name]) { use(e.args[0], w, true); use(e.args[1], w, true); return true; } break;
+        case 'Or': { const a = use(e.l, w, low), b = use(e.r, w, low); return a && b; }
+        case 'Block': return e.stmts.reduce((was, s, i) => (s.kind === 'ExprStmt' && i === e.stmts.length - 1 ? use(s.expr, w, low) : use(s, w, false)), false);
+        case 'If': { use(e.cond, w, false); const a = use(e.then, w, low), b = use(e.else, w, low); return a && b; }
+        case 'While': use(e.cond, 8 * w, false); use(e.body, 8 * w, false); return false;
+        case 'For': if (e.iter.kind === 'Range') { use(e.iter.lo, w, false); use(e.iter.hi, w, false); } else use(e.iter, w, false); use(e.body, 8 * w, false); return false;
+        case 'Let': if (use(e.value, w, gain.has(e.rec))) note(e.rec, w); return false;
+        case 'Assign': {
+          const t = e.target, mine = t.kind === 'Ident' && gain.has(t.rec); if (t.kind !== 'Ident') use(t, w, false); if (use(e.value, w, mine) && mine) note(t.rec, w); return false;
+        }
+      }
+      for (const k in e) if (!NOT_CODE.has(k)) use(e[k], w, false); return false;
+    };
+    use(f.body, 1, false); for (const [r, g] of gain) if (g > 0) out.add(r); return out;
+  }
+  // The variables whose bytes a function looks into: variable -> which of its fields, by path ('' for itself)
+  const looks = new WeakMap(), looked = new WeakSet();
+  function looksInto(f) {
+    if (looked.has(f)) return; looked.add(f);
+    const root = (e, path = []) => e.kind === 'Ident' ? e.rec && [e.rec, path.join('.')] : e.kind === 'Field' && !e.modRec ? root(e.obj, [e.name, ...path]) : null;
+    const mark = (rec, path) => { if (!looks.has(rec)) looks.set(rec, new Set()); looks.get(rec).add(path); }, note = (e) => { const at = isBytes(e.ty) && root(e); if (at) mark(at[0], at[1]); };
+    const walk = (n) => {
+      if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { n.forEach(walk); return; }
+      if (n.kind === 'Index') note(n.obj);
+      if (n.kind === 'Call' && n.callee.builtin && ['len', 'read_f32', 'read_f64'].includes(n.callee.name)) note(n.args[0]);
+      const r = n.kind === 'Call' && !n.callee.builtin && crec(n.callee), g = r && r.fn;
+      if (g && g !== f && g.body && smallFn(g)) {      // it may stand here in place of its call, and then its parameters are the caller's own variables (see inPlace)
+        looksInto(g); n.args.forEach((a, i) => { const at = a.kind !== 'Ref' && root(a), of = g.params[i] && looks.get(g.params[i].rec); if (at && of) for (const q of [...of]) mark(at[0], [at[1], q].filter(Boolean).join('.')); });
+      }
+      for (const k in n) if (!NOT_CODE.has(k)) walk(n[k]);
+    };
+    walk(f.requires); walk(f.ensures); walk(f.body);
+  }
   function bodyOnce(f, env, bopts) {
     const { index, H, typeOf, sigOf } = env, T = env.TOf(f);
     V.planPacked(f);
@@ -703,11 +796,23 @@
     // flags there are in a local of its own. Nothing about it ever has to be undone.
     const packed = (e) => e.kind === 'Ident' && !!e.rec && !!e.rec.packed;
     const flagLen = (rec) => { const sl = recSlot(rec); if (sl.flags === undefined) sl.flags = newLocal(I64); return sl.flags; };
-    const recSlot = (rec) => { if (!slot.has(rec)) slot.set(rec, { locals: T.tys(rec.type).map(t => newLocal(t)) }); return slot.get(rec); };
+    const recSlot = (rec) => { if (!slot.has(rec)) slot.set(rec, { locals: isWord(rec) ? [newWord()] : viewed(rec, T.tys(rec.type).map(t => newLocal(t))) }); return slot.get(rec); };
+    // The locals that hold a whole number in 32 bits (wordVars). `get`, `set` and `tee` work with 64 bits for these too, and `low32` takes that back where
+    // only the low half is wanted: 0xac is what makes 64 bits of 32, and no other instruction with a whole number for its answer ends in that byte.
+    const thin = new Set(), newWord = () => { const l = newLocal(I32); thin.add(l); return l; }, isWord = (rec) => wordVars(f, env.R).has(rec) || placed.some((p) => wordVars(p.fn, env.R).has(rec));
+    const low32 = () => { if (code[code.length - 1] === 0xac) code.pop(); else op(0xa7); };
     const op = (...b) => code.push(...b);
     let fails = [], outl = null;
     const local = (o) => (i) => { if (outl) code.push({ o, i }); else op(o, ...uleb(i)); };   // an outlined loop numbers its own
-    const get = local(0x20), set = local(0x21), tee = local(0x22);
+    // Bytes: a variable has the address of { length, whose they are, where they begin, NOTED }. A slice is a window on somebody else's; the
+    // others are their own, and lie right behind this. None of it ever changes but NOTED. So where the program looks into the bytes of a
+    // variable, or of a field of one, two more locals say where they begin and how many there are: whatever gives it a value fills them too.
+    const views = new Map();            // a local with the address of bytes -> { data, len }: those two
+    const get1 = local(0x20), put1 = local(0x21), tee1 = local(0x22), get = (i) => { get1(i); if (thin.has(i)) op(0xac); }, put = (i) => { if (thin.has(i)) low32(); put1(i); }, keepTop = (i) => { if (thin.has(i)) low32(); tee1(i); if (thin.has(i)) op(0xac); };
+    const refill = (i) => { const v = views.get(i); if (v) { get(i); op(0x28, 2, 8); put(v.data); get(i); op(0x35, 2, 0); put(v.len); } };
+    const set = (i) => { put(i); refill(i); }, tee = (i) => { keepTop(i); refill(i); };
+    const viewed = (rec, ls) => { const w = looks.get(rec); if (w) T.flat(rec.type).forEach((l, i) => { if (l.k === 'bytes' && w.has(l.path.join('.'))) views.set(ls[i], { data: newLocal(I32), len: newLocal(I64) }); }); return ls; };
+    looksInto(f); f.params.forEach((p) => viewed(p.rec, slot.get(p.rec).locals));
     const gget = (g) => op(0x23, ...uleb(g)), gset = (g) => op(0x24, ...uleb(g));
     const call = (fi) => op(callTo(fi));
     let labels = [];
@@ -740,12 +845,14 @@
     const pushFrom = (ls) => ls.forEach(get);
 
     const whose = () => (placed.length ? placed[placed.length - 1].fn : f);      // the function whose code is being written out: f, or one that's put in place of its call
-    const vouched = new Set();          // while writing the copy of a try that needs no undo log: the places in it that were tested before it
+    // firm: this is the copy of the function that can't fail. Which of its calls go to that copy too: those can't fail either
+    const firm = bopts.firm || null, firmly = (e) => !!firm && firm.calls.has(e), deeds = (e) => (firmly(e) ? { ...env.deeds(e), fails: false, dirty: false } : env.deeds(e));
+    const vouched = new Set(firm ? firm.known.map((k) => k.n) : []);          // the places in there that were tested before; and while writing the copy of a try that needs no undo log, those that were tested before that
     const surely = (e) => env.about(whose()).sure(e);                             // this index, division or pop can't fail
     // What a failure in `node` has to put back: `owner` is the `try`, `or` or `if` that takes over then
     function risks(owner, node, sure = nest && ((e) => nest.ok.has(e))) {
       const g = whose(), own = V.ownLists(g), lost = V.lostLists(g).get(owner);
-      return V.risks(node, { ...env.about(g), sure: (e) => surely(e) || vouched.has(e) || !!(sure && sure(e)), calls: env.deeds, lost: (r) => !!lost && own.has(r) && lost.has(own.get(r)) });
+      return V.risks(node, { ...env.about(g), sure: (e) => surely(e) || vouched.has(e) || !!(sure && sure(e)), calls: deeds, lost: (r) => !!lost && own.has(r) && lost.has(own.get(r)) });
     }
     // Writes to a list that only this function can see, and that no open `try` of its own has to put back, need no log.
     const open = [], quiet = (rec) => { const g = whose(), at = !!rec && V.ownLists(g).get(rec); return !!at && open.every((c) => c.fn !== g || !c.mem || (!!c.lost && c.lost.has(at))); };
@@ -754,11 +861,12 @@
     const tyOf = (e) => e.wasmTy || (e.kind === 'Call' && !e.callee.builtin && crec(e.callee) && crec(e.callee).fn ? crec(e.callee).fn.sig.ret : e.ty);
     // ---- memory: leaves are 8 bytes; int as i64, float as f64, bool as 0.0 / 1.0, a list's address as f64. The elements of a
     // [bool] are the exception: one byte each (leaf kind 'bit') ----
-    const BIT = [{ k: 'bit', path: [] }];
-    const elemLeaves = (at) => at.of.k === 'bool' ? BIT : T.flat(at.of);
+    const BIT = [{ k: 'bit', path: [] }], BYTE = [{ k: 'byte', path: [] }];
+    const elemLeaves = (at) => isBytes(at) ? BYTE : at.of.k === 'bool' ? BIT : T.flat(at.of);
     const MA = (off) => [3, ...uleb(off)];
     const loadLeaf = (addr, off, k) => {
       if (k === 'bit') { get(addr); op(0x2d, 0, ...uleb(off)); return; }
+      if (k === 'byte') { get(addr); op(0x31, 0, ...uleb(off)); return; }
       if (k === 'int') { get(addr); op(0x29, ...MA(off)); return; }
       get(addr); op(0x2b, ...MA(off));
       if (k === 'bool') op(0x44, ...f64(0), 0x62); else if (ADDRESS.has(k)) op(0xab);
@@ -766,21 +874,24 @@
     const keepNote = (addr) => { get(addr); gget(G_KEEP); op(0x49, 0x04, EMPTY); labels.push(null); get(addr); gset(G_KEEP); end(); };
     const storeLeaf = (addr, off, k, val, log, fresh) => {      // val: a local holding the value; fresh: the memory was taken just now
       if (env.anyText && !fresh && ADDRESS.has(k)) keepNote(addr);
-      if (log) { get(addr); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(addr); if (off) op(0x41, ...sleb(off), 0x6a); call(k === 'bit' ? H.log8 : H.log64); end(); }
-      if (k === 'bit') { get(addr); get(val); op(0x3a, 0, ...uleb(off)); return; }
+      if (log) { get(addr); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(addr); if (off) op(0x41, ...sleb(off), 0x6a); call(k === 'bit' || k === 'byte' ? H.log8 : H.log64); end(); }
+      if (k === 'bit' || k === 'byte') { get(addr); get(val); op(k === 'bit' ? 0x3a : 0x3c, 0, ...uleb(off)); return; }
       get(addr); get(val);
       if (k === 'int') { op(0x37, ...MA(off)); return; }
       if (k === 'bool' || ADDRESS.has(k)) op(0xb8);
       op(0x39, ...MA(off));
     };
-    const arrStride = (t) => t.of.k === 'bool' ? 1 : T.flat(t.of).length * 8;
+    const arrStride = (t) => isBytes(t) || t.of.k === 'bool' ? 1 : T.flat(t.of).length * 8, times = (stride) => { if (stride !== 1) op(0x41, ...sleb(stride), 0x6c); };
+    // An index, in 32 bits if it comes out that way anyway. inside(i, len): is it one of that many? (Without signs: below 0 is far too large.)
+    const idx = (e, tested) => { const w = in32(e), l = newLocal(w ? I32 : I64); if (w) low(e); else if (tested) expr(e); else exact(e); put(l); return l; };
+    const inside = (i, len) => { get(i); if (localType(i) === I32) { len(); op(0x49); } else { len(); op(0xad, 0x54); } }, at32 = (i) => { get(i); if (localType(i) === I64) op(0xa7); };
     // element address of a[i]: fails when i is out of range
     const elemAddr = (arrLocal, idxLocal, stride, a, sure) => {
       if (!sure) {
-        get(idxLocal); get(arrLocal); op(0x28, 2, 0, 0xad, 0x54);   // i <u len
+        inside(idxLocal, () => { get(arrLocal); op(0x28, 2, 0); });
         op(0x45, 0x04, EMPTY); labels.push(null); failNow(); end();
       }
-      get(arrLocal); op(0x28, 2, 8); get(idxLocal); op(0xa7, 0x41, ...sleb(stride), 0x6c, 0x6a); set(a);
+      get(arrLocal); op(0x28, 2, 8); at32(idxLocal); times(stride); op(0x6a); set(a);
     };
     // Ints held in locals and memory are within 2^53, so a few steps of arithmetic can't leave 64 bits: an
     // index or a comparison can use the exact answer as it is, and longer sums need one check at the end.
@@ -813,8 +924,16 @@
         if (bits || unchecked(e) || (nest && nest.nsw.has(e))) { low(e.l); low(e.r); op(bits || { '+': 0x6a, '-': 0x6b, '*': 0x6c }[e.op]); return; }
       }
       if (e.kind === 'Call' && e.callee.builtin && WRAP[e.callee.name]) { low(e.args[0]); low(e.args[1]); op({ '+': 0x6a, '-': 0x6b, '*': 0x6c }[WRAP[e.callee.name]]); return; }
-      expr(e); op(0xa7);
+      if (e.kind === 'Index' && !oldAt.has(e) && e.$local === undefined && (isBytes(e.obj.ty) || (T.isArr(e.obj.ty) && e.obj.ty.of.k === 'int')) && !packed(e.obj)) {
+        const p = place(e); p.base.resolve(); get(p.base.addr); if (p.leaves === BYTE) op(0x2d, 0, 0); else op(0x28, 2, ...uleb(p.off)); return;
+      }
+      if (e.kind === 'Or' && !oldAt.has(e)) { orElse(e, [I32]); return; }
+      expr(e); low32();
     }
+    // Does e come out as 32 bits by itself, or is it one that's kept so? And do they hold all of it?
+    const cheap = (e) => !oldAt.has(e) && (e.kind === 'Num' ? !e.isFloat : e.$local !== undefined ? thin.has(e.$local) : e.kind === 'Ident' ? !!e.rec && !!slot.get(e.rec) && !!slot.get(e.rec).locals && thin.has(slot.get(e.rec).locals[0])
+      : e.kind === 'Bin' ? intBin(e, [e.op]) && (!!BITS[e.op] || (['+', '-', '*'].includes(e.op) && word(env.R.bin(e.op, e.l, e.r)) && cheap(e.l) && cheap(e.r))) : e.kind === 'Index' && isBytes(e.obj.ty));
+    const in32 = (...es) => es.every((e) => cheap(e) && word(env.R.of(e))) && es.some((e) => e.kind !== 'Num');
     const inWord = (n) => n > 0 && n < 32;
     // `(x << k) | ((x >> (32 - k)) & ((1 << k) - 1))`: 32 bits turned round, which a processor does at once. Also the other way round, with the
     // parts in any order, or with numbers in place of k. -> { x, by, right } or null
@@ -833,7 +952,19 @@
     // ---- places: {locals: [...], leaves} or {base, off, leaves} for memory, where base.resolve()
     // emits the element's address into base.addr (bounds-checked for a[i]). Resolving late, right
     // before the access, keeps the address right even if the array moved since. ----
-    function place(e) {
+    // late: before it's looked up, code runs that may give variables something else
+    function place(e, late = false) {
+      if (e.kind === 'Index' && isBytes(e.obj.ty)) {
+        const sure = vouched.has(e) || surely(e), quiet1 = e.obj.kind === 'Ident' && quiet(e.obj.rec), p = !oldAt.has(e.obj) && isPlace(e.obj) && place(e.obj), here = p && p.locals && p.locals.length === 1 ? p.locals[0] : null, w = here === null ? null : views.get(here);
+        const addr = newLocal(I32), copy = (l) => { const c = twin(l); get(l); put(c); return c; };
+        if (!w) { const al = newLocal(I32); expr(e.obj); put(al); const il = idx(e.idx); return { base: { addr, resolve() { elemAddr(al, il, 1, addr, sure); } }, off: 0, leaves: BYTE, quiet: quiet1, list: { head: al, stride: 1, window: true } }; }
+        const own = late || rebinds(e.idx), data = own ? copy(w.data) : w.data, len = own && !sure ? copy(w.len) : w.len, head = own ? copy(here) : here;
+        const il = idx(e.idx);
+        return { base: { addr, resolve() {
+          if (!sure) { inside(il, () => { get(len); op(0xa7); }); op(0x45, 0x04, EMPTY); labels.push(null); failNow(); end(); }
+          get(data); at32(il); op(0x6a); put(addr);
+        } }, off: 0, leaves: BYTE, quiet: quiet1, list: { head, stride: 1, window: true } };
+      }
       if (e.kind === 'Index' && packed(e.obj)) {
         const rec = e.obj.rec, hd = nest && nest.arrays.get(rec), tested = !!nest && nest.ok.has(e), sure = tested || vouched.has(e) || surely(e), il = newLocal(I64), addr = newLocal(I32);
         if (tested) expr(e.idx); else exact(e.idx); set(il);
@@ -846,29 +977,31 @@
         const s = recSlot(e.rec), ls = T.flat(e.rec.type);
         if (s.ref) {
           const r = s.ref, addr = newLocal(I32);
-          return { base: { addr, resolve() { get(r.arr); op(0x28, 2, 8); get(r.idx); op(0x41, ...sleb(r.stride), 0x6c, 0x6a); set(addr); } }, off: 0, leaves: ls };
+          return { base: { addr, resolve() { get(r.arr); op(0x28, 2, 8); get(r.idx); op(0x41, ...sleb(r.stride), 0x6c, 0x6a); set(addr); } }, off: 0, leaves: ls, list: { head: r.arr, stride: r.stride } };
         }
         return { locals: s.locals, leaves: ls };
       }
       if (e.kind === 'Field') {
         const p = place(e.obj), [a, b] = T.fieldRange(e.obj.ty, e.name);
-        return p.locals ? { locals: p.locals.slice(a, b), leaves: p.leaves.slice(a, b) } : { base: p.base, off: p.off + 8 * a, leaves: p.leaves.slice(a, b), quiet: p.quiet };
+        return p.locals ? { locals: p.locals.slice(a, b), leaves: p.leaves.slice(a, b) } : { base: p.base, off: p.off + 8 * a, leaves: p.leaves.slice(a, b), quiet: p.quiet, list: p.list };
       }
       if (e.kind === 'Index') {
         const hd = e.obj.kind === 'Ident' && nest && nest.arrays.get(e.obj.rec), tested = !!nest && nest.ok.has(e), sure = tested || vouched.has(e) || surely(e), still = e.obj.kind === 'Ident' && quiet(e.obj.rec);
         if (hd) {   // the array stays where it is for the whole nest
-          const il = newLocal(I64), addr = newLocal(I32), stride = arrStride(e.obj.ty); if (tested) expr(e.idx); else exact(e.idx); set(il);
+          const addr = newLocal(I32), stride = arrStride(e.obj.ty), il = idx(e.idx, tested);
           return { base: { addr, resolve() {
-            if (!sure) { get(il); get(hd.len); op(0x54, 0x45, 0x04, EMPTY); labels.push(null); failNow(); end(); }
-            get(hd.data); get(il); op(0xa7, 0x41, ...sleb(stride), 0x6c, 0x6a); set(addr);
-          } }, off: 0, leaves: elemLeaves(e.obj.ty), quiet: still };
+            if (!sure) { inside(il, () => { get(hd.len); op(0xa7); }); op(0x45, 0x04, EMPTY); labels.push(null); failNow(); end(); }
+            get(hd.data); at32(il); times(stride); op(0x6a); set(addr);
+          } }, off: 0, leaves: elemLeaves(e.obj.ty), quiet: still, list: { head: slot.get(e.obj.rec).locals[0], stride } };
         }
-        const al = newLocal(I32), il = newLocal(I64), addr = newLocal(I32), stride = arrStride(e.obj.ty);
-        expr(e.obj); set(al); exact(e.idx); set(il);
-        return { base: { addr, resolve() { elemAddr(al, il, stride, addr, sure); } }, off: 0, leaves: elemLeaves(e.obj.ty), quiet: still };
+        const al = newLocal(I32), addr = newLocal(I32), stride = arrStride(e.obj.ty);
+        expr(e.obj); set(al); const il = idx(e.idx);
+        return { base: { addr, resolve() { elemAddr(al, il, stride, addr, sure); } }, off: 0, leaves: elemLeaves(e.obj.ty), quiet: still, list: { head: al, stride } };
       }
       throw new Error('wasm: place ' + e.kind);
     }
+    // Can working this out give one of the function's variables something else?
+    const rebinds = (n) => !!n && typeof n === 'object' && (Array.isArray(n) ? n.some(rebinds) : n.kind === 'Assign' || n.kind === 'Ref' || Object.keys(n).some((k) => !NOT_CODE.has(k) && rebinds(n[k])));
     const readPlace = (p) => {
       if (p.locals) { pushFrom(p.locals); return; }
       if (p.base.resolve) p.base.resolve();
@@ -882,8 +1015,16 @@
         const { addr, il } = p.flag, k = newLocal(I32); get(il); op(0xa7, 0x41, 7, 0x71); set(k);
         get(addr); get(addr); op(0x2d, 0, 0); op(0x41, ...sleb(-2)); get(k); op(0x77, 0x71); get(vals[0]); get(k); op(0x74, 0x72, 0x3a, 0, 0); return;
       }
-      p.leaves.forEach((l, i) => storeLeaf(p.base.addr, p.off + 8 * i, l.k, vals[i], !(nest && nest.noLog) && !p.quiet));
+      const log = !(nest && nest.noLog) && !p.quiet, list = log && p.list;
+      if (list) {      // older than what a failure has to put back, and not remembered whole since? Then a note for each leaf
+        const head = () => { get(list.head); if (list.window) op(0x28, 2, 4); };      // (a slice of bytes: it's whoever they belong to that is remembered)
+        get(p.base.addr); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); head(); op(0x28, 2, NOTED); gget(G_SINCE); op(0x48, 0x04, EMPTY); labels.push(null);
+        p.leaves.forEach((l, i) => { const off = p.off + 8 * i; head(); get(p.base.addr); if (off) op(0x41, ...sleb(off), 0x6a); op(0x41, ...sleb(list.stride)); call(l.k === 'bit' || l.k === 'byte' ? H.note8 : H.note64); }); end(); end();
+      }
+      p.leaves.forEach((l, i) => storeLeaf(p.base.addr, p.off + 8 * i, l.k, vals[i], log && !list));
     };
+    // (header, where its elements are) -> can they be written without a note?
+    const unnoted = (head, data) => { get(data); gget(G_NEW); op(0x4f); get(head); op(0x28, 2, NOTED); gget(G_SINCE); op(0x4e, 0x72); };
     const memPlace = (addr, leaves) => ({ base: { addr }, off: 0, leaves });
     const isPlace = (e) => e.kind === 'Ident' || e.kind === 'Index' || (e.kind === 'Field' && isPlace(e.obj));
     // working this out changes nothing, and can't fail or go beyond the ints that fit
@@ -987,15 +1128,16 @@
         case 'If': return ifx(e, ts);
         case 'Try': return tryx(e, ts);
         case 'Block': return valueBlock(e, ts);
-        case 'Or': {
-          const mark = {};
-          block(ts, 'done');
-          block([], mark);
-          context(e, e.l, mark, () => { as(e.l, ts); }, () => op(0x0c, ...uleb(depthTo('done'))));
-          as(e.r, ts); end(); return;
-        }
+        case 'Or': orElse(e, ts); return;
       }
       throw new Error('wasm: ' + e.kind);
+    }
+    function orElse(e, ts) {      // ts is I32 for a whole number of which only the low half is wanted
+      const mark = {}, side = (x) => { if (ts[0] === I32 && T.tys(tyOf(e))[0] === I64) low(x); else as(x, ts); };
+      block(ts, 'done');
+      block([], mark);
+      context(e, e.l, mark, () => { side(e.l); }, () => op(0x0c, ...uleb(depthTo('done'))));
+      side(e.r); end();
     }
     // A small piece of memory, taken without a call; its address goes into p
     function take(size, p) {
@@ -1018,11 +1160,11 @@
     function context(owner, node, failLabel, run, ok) {
       const r = risks(owner, node), js = r.maps;      // js: it changes a map that JavaScript keeps, so JavaScript's undo log must cover it
       const saved = [...r.locals].filter(rec => rec && slot.has(rec) && slot.get(rec).locals).flatMap(rec => slot.get(rec).locals);
-      const copies = saved.map(l => { const c = newLocal(localType(l)); get(l); set(c); return c; });
+      const copies = saved.map(l => { const c = twin(l); get(l); set(c); return c; });
       let mark = null, jmark = null, marks = null;
       if (r.mem) {
-        mark = newLocal(I32); const om = newLocal(I32), on = newLocal(I32); marks = [om, on];
-        gget(G_NEW); set(on); gget(G_HEAP); gset(G_NEW);
+        mark = newLocal(I32); const om = newLocal(I32), on = newLocal(I32), os = newLocal(I32); marks = [om, on, os];
+        gget(G_NEW); set(on); gget(G_HEAP); gset(G_NEW); gget(G_SINCE); set(os); gget(G_CLOCK); op(0x41, 1, 0x6a); gset(G_SINCE);
         op(0x41, 0, 0x28, 2, LOG_MARK); set(om);
         op(0x41, 0); gget(G_LOG); op(0x41, 0, 0x28, 2, LOG_AT, 0x6b); tee(mark); op(0x36, 2, LOG_MARK);
         op(0x41, 0, 0x41, 0, 0x36, 2, HELD_LEN);
@@ -1040,7 +1182,8 @@
       saved.forEach((l, i) => { get(copies[i]); set(l); });
     }
     const ptypes = f.params.flatMap(p => T.tys(p.type));
-    const localType = (l) => l < paramLocals ? ptypes[l] : locals[l - paramLocals];
+    const kept = (l) => l < paramLocals ? ptypes[l] : locals[l - paramLocals], localType = (l) => (thin.has(l) ? I64 : kept(l));      // how it's kept, and what `get` gives
+    const twin = (l) => (thin.has(l) ? newWord() : newLocal(kept(l)));
 
     // Branch on a condition without materialising &&/|| as values (much faster in loop headers).
     const isAndOr = (e) => e.kind === 'Bin' && (e.op === '&&' || e.op === '||');
@@ -1062,7 +1205,7 @@
     const loopCtx = [];   // for each loop around this code: jsDepth and memDepth outside it, and G_KEEP then if its rounds give memory back
     // `return`, `break` and `continue` out of failure contexts: what they wrote stays
     const leave = (js, mem) => { for (let i = js; i < jsDepth; i++) call(IMP.tx_ok); if (memDepth > mem) memOk(mem); };
-    const outerMarks = [], markBack = (at) => { op(0x41, 0); get(outerMarks[at][0]); op(0x36, 2, LOG_MARK, 0x41, 0, 0x41, 0, 0x36, 2, HELD_LEN); get(outerMarks[at][1]); gset(G_NEW); };   // LOG_MARK and G_NEW as they were with `at` contexts open
+    const outerMarks = [], markBack = (at) => { op(0x41, 0); get(outerMarks[at][0]); op(0x36, 2, LOG_MARK, 0x41, 0, 0x41, 0, 0x36, 2, HELD_LEN); get(outerMarks[at][1]); gset(G_NEW); get(outerMarks[at][2]); gset(G_SINCE); };   // LOG_MARK, G_NEW and G_SINCE as they were with `at` contexts open
     function memOk(at) {   // close the contexts that log writes, down to `at` of them; the outermost one forgets its log
       markBack(at);
       const d = newLocal(I32); gget(G_D); op(0x41, ...sleb(memDepth - at), 0x6b); tee(d); gset(G_D);
@@ -1183,7 +1326,7 @@
     const makes = (n) => {   // could it take memory that's soon no longer needed?
       if (!n || typeof n !== 'object') return false;
       if (Array.isArray(n)) return n.some(makes);
-      if (n.kind === 'Array' || (n.kind === 'Call' && !(n.callee.builtin && ['len', 'has', 'code', 'starts_with', 'ends_with', 'find', 'push', 'pop', 'sort', 'remove'].includes(n.callee.name) && !n.args.some(makes)) && !(n.callee.builtin && CALLS.has(n.callee.name) && !n.args.some(makes)))) return true;
+      if (n.kind === 'Array' || (n.kind === 'Call' && !(n.callee.builtin && ['len', 'has', 'code', 'starts_with', 'ends_with', 'find', 'push', 'pop', 'sort', 'remove', 'read_f32', 'read_f64'].includes(n.callee.name) && !n.args.some(makes)) && !(n.callee.builtin && CALLS.has(n.callee.name) && !n.args.some(makes)))) return true;
       if ((n.kind === 'Bin' && n.op === '+' && T.isText(n.ty)) || (n.kind === 'Index' && T.isText(n.obj.ty)) || (n.kind === 'EnumLit' && n.args.length && T.isBoxed(n.ty))) return true;
       for (const k in n) if (!NOT_CODE.has(k) && makes(n[k])) return true;
       return false;
@@ -1217,8 +1360,8 @@
       if (base === undefined) return;
       const from = newLocal(I32); gget(G_HEAP); get(most); op(0x4b, 0x04, EMPTY); labels.push(null);
       get(base); call(H.tidyfrom); tee(from); get(base); op(0x46, 0x04, EMPTY); labels.push(null);
-      for (const [l, sort] of moves) { get(l); op(0x41, ...sleb(sort)); call(H.tidymove); set(l); }
-      call(H.tidydone); op(0x05); get(from); set(base); keepLeast(keep); gget(G_KEEP); set(keep); op(0x41, ...sleb(-1)); gset(G_KEEP); end();
+      for (const [l, sort] of moves) { get(l); op(0x41, ...sleb(sort)); call(H.tidymove); put(l); }      // (where they will be: only then can anybody look there)
+      call(H.tidydone); moves.forEach(([l]) => refill(l)); op(0x05); get(from); set(base); keepLeast(keep); gget(G_KEEP); set(keep); op(0x41, ...sleb(-1)); gset(G_KEEP); end();
       get(base); call(H.tidynext); set(most); end();
     }
     const keepLeast = (l) => { gget(G_KEEP); get(l); gget(G_KEEP); get(l); op(0x49, 0x1b); gset(G_KEEP); };
@@ -1370,12 +1513,13 @@
         if (lt === I32 && rt === I32) { expr(e.l); expr(e.r); op(o === '==' ? 0x46 : 0x47); return; }
         const d = ints && e.r.kind === 'Num' && e.r.value === 0 && e.l.kind === 'Bin' && e.l.op === '%' && e.l.idiv && e.l.r.kind === 'Num' && !oldAt.has(e.l) ? V.log2(e.l.r.value) : -1;
         if (d > 0) { exact(e.l.l); op(0x42, ...sleb64(e.l.r.value - 1), 0x83, 0x50); if (o === '!=') op(0x45); return; }      // nothing left of 2^d: the lowest bits are 0, whatever the sign
+        if (ints && in32(e.l, e.r)) { low(e.l); low(e.r); op(o === '==' ? 0x46 : 0x47); return; }
         if (ints) { exact(e.l); exact(e.r); op(o === '==' ? 0x51 : 0x52); return; }
         as(e.l, F64); as(e.r, F64); op(o === '==' ? 0x61 : 0x62); return;
       }
       const cmp = { '<': [0x53, 0x63], '>': [0x55, 0x64], '<=': [0x57, 0x65], '>=': [0x59, 0x66] }[o];
-      if (cmp) { if (ints) { exact(e.l); exact(e.r); op(cmp[0]); } else { as(e.l, F64); as(e.r, F64); op(cmp[1]); } return; }
-      if (BITS[o]) { low(e); op(0xac); return; }
+      if (cmp) { if (ints && in32(e.l, e.r)) { low(e.l); low(e.r); op({ '<': 0x48, '>': 0x4a, '<=': 0x4c, '>=': 0x4e }[o]); } else if (ints) { exact(e.l); exact(e.r); op(cmp[0]); } else { as(e.l, F64); as(e.r, F64); op(cmp[1]); } return; }
+      if (BITS[o] || (ints && in32(e))) { low(e); op(0xac); return; }
       if (t === I64) {
         if (e.idiv) return divide(e, o === '%');
         const tested = nest && nest.nsw.has(node);   // its whole range was tested before the loop
@@ -1415,12 +1559,12 @@
     }
     function inPlace(g, args, how = {}) {
       const still = (a) => a.kind === 'Num' || a.kind === 'Bool' || a.kind === 'Ident' || (a.kind === 'Bin' && still(a.l) && still(a.r)) || (a.kind === 'Unary' && still(a.e)) || (a.kind === 'Field' && still(a.obj));
-      const own = new Map(), quiet = args.every(still);
+      const own = new Map(), quiet = args.every(still); looksInto(g);
       args.forEach((a, i) => {
         const pr = g.params[i], ts = T.tys(pr.type), at = a.kind === 'Ident' && !a.$local && !a.constPI && a.rec && !a.rec.wasmConst && slot.get(a.rec);
         // a variable is used where it is, if nothing can change it meanwhile
         if (quiet && at && at.locals && !oldAt.has(a) && T.tys(a.rec.type).join() === ts.join()) { own.set(pr.rec, { locals: at.locals }); return; }
-        const ls = temps(ts); as(a, ts); popTo(ls); own.set(pr.rec, { locals: ls });
+        const ls = viewed(pr.rec, temps(ts)); as(a, ts); popTo(ls); own.set(pr.rec, { locals: ls });
       });
       const had = new Set(slot.keys()), mine = g === f && [...slot], outerNest = nest, ts = T.tys(g.sig.ret), here = { ...how, fn: g, end: {} }, body = how.body || g.body;
       if (mine) slot.clear();
@@ -1431,11 +1575,43 @@
       if (mine) { slot.clear(); mine.forEach(([rec, sl]) => slot.set(rec, sl)); return; }
       for (const rec of [...slot.keys()]) if (!had.has(rec)) slot.delete(rec);
     }
+    // A built-in function that makes bytes, or looks into them; true if it was one
+    function bytesCall(e) {
+      const n = e.callee.name, a = e.args, first = a[0] && a[0].ty, fail = () => { op(0x04, EMPTY); labels.push(null); failNow(); end(); };
+      const into = (x, t) => { const l = newLocal(t); if (t === I64) exact(x); else as(x, t); set(l); return l; }, st = (p, off, v, ins = [0x36, 2]) => { get(p); v(); op(...ins, off); };
+      const fresh = (size) => { const p = newLocal(I32); op(0x41, ...sleb(size), 0x41, 0); call(H.bnew); set(p); return p; };      // (not cleared)
+      if (n === 'new_bytes') {      // below 0: none; too many for memory: JavaScript says so
+        const l = into(a[0], I64); get(l); op(0x42, ...sleb64(2 ** 30), 0x55); bailIf();
+        get(l); op(0x42, 0); get(l); op(0x42, 0, 0x55, 0x1b, 0xa7, 0x41, 1); call(H.bnew); return true;
+      }
+      if (n === 'bytes_from') {
+        if (a[0].kind !== 'Array') { expr(a[0]); call(H.bfrom); return true; }
+        const ls = a[0].items.map((x) => { const l = newLocal(I64); as(x, I64); set(l); return l; }), p = fresh(ls.length); ls.forEach((l, i) => { get(p); get(l); op(0x3c, 0, ...uleb(16 + i)); }); get(p); return true;
+      }
+      if (n === 'f32_bytes' || n === 'f64_bytes') { const l = into(a[0], F64), p = fresh(n === 'f32_bytes' ? 4 : 8); get(p); get(l); if (n === 'f32_bytes') op(0xb6, 0x38, 0, 16); else op(0x39, 0, 16); get(p); return true; }
+      if (n === 'bytes_of') { expr(a[0]); call(H.bof); return true; }
+      if (!isBytes(first)) return false;
+      const at = !oldAt.has(a[0]) && isPlace(a[0]) && place(a[0]), w = at && at.locals ? views.get(at.locals[0]) : null;
+      if (n === 'len') { if (w) get(w.len); else { expr(a[0]); op(0x35, 2, 0); } return true; }
+      if (n === 'text') { const b = into(a[0], I32), t = newLocal(I32); get(b); call(H.btext); tee(t); op(0x45, 0x04, EMPTY); labels.push(null); get(b); op(0x28, 2, 8); get(b); op(0x28, 2, 0); call(IMP.x_text); set(t); end(); get(t); return true; }
+      if (n === 'read_f32' || n === 'read_f64') {
+        const size = n === 'read_f32' ? 4 : 8, b = into(a[0], I32), i = into(a[1], I64);
+        get(i); op(0x42, 0, 0x53); get(i); op(0x42, size, 0x7c); get(b); op(0x35, 2, 0, 0x55, 0x72); fail();
+        get(b); op(0x28, 2, 8); get(i); op(0xa7, 0x6a); if (size === 4) op(0x2a, 0, 0, 0xbb); else op(0x2b, 0, 0); return true;
+      }
+      if (n === 'slice') {      // a window: no byte is copied
+        const b = into(a[0], I32), from = into(a[1], I64), to = into(a[2], I64), p = newLocal(I32);
+        if (!surely(e)) { get(from); get(to); op(0x56); get(to); get(b); op(0x35, 2, 0, 0x56, 0x72); fail(); }      // (compared without signs: below 0 is far too large)
+        take(16, p); st(p, 0, () => { get(to); get(from); op(0x7d, 0xa7); }); st(p, 4, () => { get(b); op(0x28, 2, 4); }); st(p, 8, () => { get(b); op(0x28, 2, 8); get(from); op(0xa7, 0x6a); }); st(p, NOTED, () => op(0x41, 0)); get(p); return true;
+      }
+      if (n === 'concat') { expr(a[0]); expr(a[1]); call(H.bcat); return true; }
+      return false;
+    }
     function callExpr(e, ts) {
       const c = e.callee, t = ts.length === 1 ? ts[0] : null;
       if (c.builtin) {
         const n = c.name, args = e.args;
-        if (refCall(e, ts)) return;
+        if (bytesCall(e) || refCall(e, ts)) return;
         if (n === 'len') { const hd = args[0].kind === 'Ident' && nest && nest.arrays.get(args[0].rec); if (hd) { get(hd.len); return; } if (packed(args[0])) { get(flagLen(args[0].rec)); return; } expr(args[0]); op(0x28, 2, 0, 0xad); return; }
         if (n === 'push') {
           const at = args[0].ty, stride = arrStride(at), leaves = elemLeaves(at);
@@ -1455,14 +1631,9 @@
           return;
         }
         if (n === 'sort') {   // ints here, if they lie close enough together (sortints); the rest in JavaScript, on this memory
-          const at = args[0].ty, stride = arrStride(at), a = newLocal(I32), i = newLocal(I32), end_ = newLocal(I32);
+          const at = args[0].ty, stride = arrStride(at), a = newLocal(I32), i = newLocal(I32);
           expr(args[0]); set(a);
-          get(a); op(0x28, 2, 8); tee(i); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null);   // a failure puts the old order back
-          get(i); get(a); op(0x28, 2, 0, 0x41, ...sleb(stride), 0x6c, 0x6a); set(end_);
-          block([], 'logged'); op(0x03, EMPTY); labels.push(null);
-          get(i); get(end_); op(0x4f, 0x0d, ...uleb(depthTo('logged')));
-          get(i); call(stride === 1 ? H.log8 : H.log64); get(i); op(0x41, ...sleb(stride), 0x6a); set(i); op(0x0c, 0);
-          end(); end(); end();
+          get(a); op(0x28, 2, 8); set(i); unnoted(a, i); op(0x45, 0x04, EMPTY); labels.push(null); get(a); op(0x41, ...sleb(stride)); call(H.logall); end();   // a failure puts the old order back
           const elsewhere = () => { get(a); op(0x28, 2, 8); get(a); op(0x28, 2, 0); if (at.of.k === 'str') { call(H.tsort); return; } op(0x41, { int: 0, float: 1, bool: 2 }[at.of.k]); call(IMP.sort); };
           if (at.of.k !== 'int') { elsewhere(); return; }
           get(a); op(0x28, 2, 8); get(a); op(0x28, 2, 0); call(H.sortints); op(0x45, 0x04, EMPTY); labels.push(null); elsewhere(); end(); return;
@@ -1508,7 +1679,7 @@
         return;
       }
       const g = crec(c).fn, refs = [];
-      if (g === f && self ? placeSelf(e) : canPlace(g) && (inPlace(g, e.args), true)) { const rt = T.tys(g.sig.ret); if (rt.length === 1 && rt[0] === I64 && t === F64) op(0xb9); return; }
+      if (g === f && self ? (!firm || firmly(e)) && placeSelf(e) : canPlace(g) && (inPlace(g, e.args), true)) { const rt = T.tys(g.sig.ret); if (rt.length === 1 && rt[0] === I64 && t === F64) op(0xb9); return; }
       // `&place`: what leads to it is worked out in its turn, but it's looked up when all the others are known, as the place of an
       // assignment is: the function finds what they made of it
       const ready = e.args.some((a, i) => a.kind === 'Ref' && !e.args.slice(i + 1).every(idle)) && e.args.map((a, i) => {
@@ -1522,8 +1693,8 @@
       // two array elements by reference: if they're the same one, JavaScript runs this
       const mems = refs.filter(p => p.base && p.base.addr !== undefined), from = (p, more) => { get(p.base.addr); op(0x41, ...sleb(p.off + more), 0x6a); };
       mems.forEach((p, i) => mems.slice(0, i).forEach(q => { from(p, 0); from(q, 8 * q.leaves.length); op(0x49); from(q, 0); from(p, 8 * p.leaves.length); op(0x49, 0x71); bailIf(); }));
-      call(index.get(g));
-      if (g.wasmInfo.soft) { gget(G_FAIL); op(0x04, EMPTY); labels.push(null); op(0x41, 0); gset(G_FAIL); failNow(); end(); }
+      call(firmly(e) ? firm.index : index.get(g));
+      if (g.wasmInfo.soft && !firmly(e)) { gget(G_FAIL); op(0x04, EMPTY); labels.push(null); op(0x41, 0); gset(G_FAIL); failNow(); end(); }
       // inout structs come back after the result: write them to their places
       for (let i = refs.length - 1; i >= 0; i--) { const v = temps(refs[i].leaves.map(l => LEAF[l.k])); popTo(v); writePlace(refs[i], v); }
       const rt = T.tys(g.sig.ret);
@@ -1631,7 +1802,7 @@
     function stmts(b) { b.stmts.forEach(stmt); }
     function stmt(s) {
       switch (s.kind) {
-        case 'Let': if (s.rec.packed) { newFlags(s); return; } else { const sl = recSlot(s.rec); as(s.value, T.tys(s.rec.type)); popTo(sl.locals); return; }
+        case 'Let': if (s.rec.packed) { newFlags(s); return; } else { const sl = recSlot(s.rec); if (thin.has(sl.locals[0])) { low(s.value); op(0xac); } else as(s.value, T.tys(s.rec.type)); popTo(sl.locals); return; }
         case 'Assign': {
           const tt = s.target.ty || s.target.rec.type;
           if (s.target.kind === 'Index' && s.target.obj.ty && s.target.obj.ty.k === 'map') {
@@ -1649,11 +1820,11 @@
             const i = recSlot(s.target.rec).locals[0];
             get(i); as(s.value, F64); op({ '+=': 0xa0, '-=': 0xa1, '*=': 0xa2, '/=': 0xa3 }[s.op]); set(i); return;
           }
-          const p = place(s.target);
-          const vals = temps(T.tys(tt));
-          if (s.op === '=') as(s.value, T.tys(tt));
+          const p = place(s.target, rebinds(s.value));
+          const slim = !!p.locals && p.locals.length === 1 && thin.has(p.locals[0]), vals = slim ? [newWord()] : temps(T.tys(tt));
+          if (s.op === '=') { if (slim) { low(s.value); op(0xac); } else as(s.value, T.tys(tt)); }
           else {
-            const cur = newLocal(T.tys(tt)[0]);
+            const cur = slim ? newWord() : newLocal(T.tys(tt)[0]);
             readPlace(p); set(cur);
             if (T.tys(tt)[0] === F64) { get(cur); as(s.value, F64); op({ '+=': 0xa0, '-=': 0xa1, '*=': 0xa2, '/=': 0xa3 }[s.op]); }
             else bin({ op: s.op[0], l: { kind: 'Ident', ty: tt, rec: null, $local: cur, range: env.R.of(s.target) }, r: s.value, ty: tt, idiv: s.op === '/=' || s.op === '%=' }, T.tys(tt)[0], s);
@@ -1803,7 +1974,7 @@
       const moving = plan.finish(w);
       if (wrote) {
         if (!plan.covers) { gget(G_NEW); op(0x45); }   // no failure context
-        else { op(0x41, 1); writes.forEach(rec => { get(at(rec).data); gget(G_NEW); op(0x4f, 0x71); }); }   // or everything it writes is new
+        else { op(0x41, 1); writes.forEach(rec => { unnoted(slot.get(rec).locals[0], at(rec).data); op(0x71); }); }   // or everything it writes is new, or remembered whole
         if (whole) {
           whole.forEach(({ lo, hi }, i) => { put(hi(w)); op(0xb9); put(lo(w)); op(0xb9, 0xa1, 0x44, ...f64(0), 0xa5); if (i) op(0xa2); });
           writes.forEach((rec, i) => { get(at(rec).len); op(0xb9, 0x44, ...f64(elemLeaves(rec.type).length), 0xa2); if (i) op(0xa0); });
@@ -1830,7 +2001,7 @@
       env.fast = (env.fast || 0) + 1;
       get(ok); op(0x04, EMPTY); labels.push(null);
       if (whole) {
-        writes.forEach(rec => { get(at(rec).data); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(slot.get(rec).locals[0]); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); end(); });
+        writes.forEach(rec => { unnoted(slot.get(rec).locals[0], at(rec).data); op(0x45, 0x04, EMPTY); labels.push(null); get(slot.get(rec).locals[0]); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); end(); });
       }
       emitWith({ arrays, ok: sure, always: new Set(plan.known.filter((k) => k.always).map((k) => k.n)), nsw: plan.nsw, moving, noLog: true, pairs, rows }, plan.s);
       op(0x05); emitWith({ ...slow, second: true }); end();
@@ -1880,9 +2051,10 @@
       const at = s.iter.ty, stride = arrStride(at), leaves = elemLeaves(at);
       const a = newLocal(I32), i = newLocal(I32), addr = newLocal(I32);
       expr(s.iter); set(a); op(0x41, 0); set(i);
-      const hd = !s.byRef && s.iter.kind === 'Ident' && nest && nest.arrays.get(s.iter.rec);
+      const raw = isBytes(at) ? { data: newLocal(I32), len: newLocal(I64) } : null; if (raw) { get(a); op(0x28, 2, 8); set(raw.data); get(a); op(0x35, 2, 0); set(raw.len); }      // bytes stay where they are, and as many
+      const hd = raw || (!s.byRef && s.iter.kind === 'Ident' && nest && nest.arrays.get(s.iter.rec));
       if (s.byRef) slot.set(s.rec, { ref: { arr: a, idx: i, stride } });
-      const ctx = { a, i, addr, stride, leaves, hd, sl: s.byRef ? null : recSlot(s.rec) }, find = findPlan(s), size = () => { if (hd) { get(hd.len); op(0xa7); } else { get(a); op(0x28, 2, 0); } }; if (find) findStart(ctx, find, i, size);
+      const ctx = { a, i, addr, stride, leaves, hd, ...raw, sl: s.byRef ? null : recSlot(s.rec) }, find = findPlan(s), size = () => { if (hd) { get(hd.len); op(0xa7); } else { get(a); op(0x28, 2, 0); } }; if (find) findStart(ctx, find, i, size);
       const far = !find && !s.byRef && farPlan(s); if (far) farStart(ctx, far, i, size);
       return ctx;
     }
@@ -2154,7 +2326,7 @@
           return;
         }
         if (hop) findTest(ctx, i); else { get(i); if (hd) { get(hd.len); op(0xa7); } else { get(a); op(0x28, 2, 0); } op(0x4f, 0x0d, 1); }
-        if (sl) { if (hd) get(hd.data); else { get(a); op(0x28, 2, 8); } get(i); op(0x41, ...sleb(stride), 0x6c, 0x6a); set(addr); }
+        if (sl) { if (hd) get(hd.data); else { get(a); op(0x28, 2, 8); } get(i); times(stride); op(0x6a); set(addr); }
         if (sl) { readPlace(memPlace(addr, leaves)); popTo(sl.locals); }
         const back = givesBack(s) && roundBack();
         live(s.invariants).forEach(guard);
@@ -2339,7 +2511,7 @@
       out.state = [...changed].filter((i) => i < before && i !== S && keeps(i)).sort(up);
       out.takes = [...used].filter((i) => i < before && i !== S).sort(up);
       out.own = [...used].filter((i) => i >= before || i === S).sort(up);
-      out.state.forEach(get); get(S);
+      out.state.forEach(get1); get(S);
       if (out.takes.length > MAX_SHARED_LOCALS) throw new TooManyLocals();
       out.code = code;
     }
@@ -2542,7 +2714,7 @@
       let c = s.cond; while (c.kind === 'Bin' && c.op === 'and') c = c.l;
       if (c.kind !== 'Bin' || !['<', '<=', '>', '>='].includes(c.op)) return null;
       const here = (e) => e.kind === 'Ident' && e.rec && !e.rec.wasmConst && T.tys(e.rec.type)[0] === I64 && slot.has(e.rec) && !!slot.get(e.rec).locals;
-      const long = (e) => e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args[0].kind === 'Ident' && !!e.args[0].rec && T.isArr(e.args[0].rec.type) && slot.has(e.args[0].rec) && !!slot.get(e.args[0].rec).locals;
+      const long = (e) => e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args[0].kind === 'Ident' && !!e.args[0].rec && (T.isArr(e.args[0].rec.type) || isBytes(e.args[0].rec.type)) && slot.has(e.args[0].rec) && !!slot.get(e.args[0].rec).locals;
       const plain = (e) => tyOf(e).k === 'int' && (known(e) >= 0 || here(e) || long(e));
       if (!plain(c.l) || !plain(c.r)) return null;
       for (const n of s.body.stmts) {
@@ -2561,7 +2733,7 @@
       // return value. Everything else is a temporary, written before it's read within a round, so the
       // outlined copy doesn't hand it back (returning it would keep it alive across the whole loop).
       const keep = new Set([...retLocals, ...Object.values(ctx).filter(x => typeof x === 'number')]);
-      for (const v of slot.values()) { (v.locals || []).forEach(l => keep.add(l)); if (v.flags !== undefined) keep.add(v.flags); if (v.ref) { keep.add(v.ref.arr); keep.add(v.ref.idx); } }
+      for (const v of slot.values()) { (v.locals || []).forEach(l => { keep.add(l); const w = views.get(l); if (w) { keep.add(w.data); keep.add(w.len); } }); if (v.flags !== undefined) keep.add(v.flags); if (v.ref) { keep.add(v.ref.arr); keep.add(v.ref.idx); } }
       const out = { fn: f, index: env.outlinedBase + env.outlined.length, B, S, jsAt, outerFails, before: nlocal, keep: around ? null : keep };
       env.outlined.push(out); mine.push(out);
       block([], 'chunk.done');
@@ -2632,7 +2804,11 @@
     const inoutOut = () => f.params.forEach(p => { if (p.inout) pushFrom(slot.get(p.rec).locals); });
 
     const rt = T.tys(f.sig.ret);
-    block([], 'bail');
+    block([], 'bail'); f.params.forEach((p) => slot.get(p.rec).locals.forEach(refill));
+    if (bopts.ask) {      // can the copy that can't fail run?
+      const lens = new Map(), test = tester((rec) => { if (!lens.has(rec)) { const l = newLocal(I64); get(slot.get(rec).locals[0]); op(0x28, 2, 0, 0xad); set(l); lens.set(rec, l); } return lens.get(rec); });
+      bopts.ask.known.forEach(test.inside); get(test.ok); op(0x04, EMPTY); labels.push(null); f.params.forEach((p) => pushFrom(slot.get(p.rec).locals)); call(bopts.ask.index); op(0x0f); end();
+    }
     atStart();
     if (rt.length) valueBlockBody(f.body, rt); else stmts(f.body);
     atReturn(); inoutOut(); op(0x0f);
@@ -2641,13 +2817,13 @@
     const group = (ts) => { const gs = []; ts.forEach(t => { const g = gs[gs.length - 1]; if (g && g[1] === t) g[0]++; else gs.push([1, t]); }); return vec(gs.map(([c, t]) => [...uleb(c), t])); };
     for (const o of mine) {
       const at = new Map([...o.takes, ...o.own].map((i, k) => [i, k]));
-      o.type = typeOf(o.takes.map(localType), [...o.state.map(localType), I32]);
-      o.bytes = [...group(o.own.map(localType)), ...o.code.flatMap(x => typeof x === 'number' ? [x] : [x.o, ...uleb(at.get(x.i))]), 0x0b];
+      o.type = typeOf(o.takes.map(kept), [...o.state.map(kept), I32]);
+      o.bytes = [...group(o.own.map(kept)), ...o.code.flatMap(x => typeof x === 'number' ? [x] : [x.o, ...uleb(at.get(x.i))]), 0x0b];
     }
     const expand = (cs) => cs.flatMap(x => typeof x === 'number' ? [x]
       : x.call ? [...x.call.takes.flatMap(i => [0x20, ...uleb(i)]), callTo(x.call.index), 0x21, ...uleb(x.call.S), ...x.call.state.slice().reverse().flatMap(l => [0x21, ...uleb(l)])]
       : x.calls ? [0x41, ...sleb(Math.ceil(WARM_BYTES / x.calls.bytes.length))]
-      : [...x.idle.takes.flatMap(i => ZERO[localType(i)]), callTo(x.idle.index), ...Array(x.idle.state.length + 1).fill(0x1a)]);
+      : [...x.idle.takes.flatMap(i => ZERO[kept(i)]), callTo(x.idle.index), ...Array(x.idle.state.length + 1).fill(0x1a)]);
     return [...group(locals), ...expand(code), 0x0b];
   }
 
@@ -2928,7 +3104,7 @@
 
   // What an address leads to, for cleaning up (tidy.js): a number for each sort of piece. root: a variable has it
   function sortOf(leaf, T, env, root = false) {
-    const made = env.tidy || (env.tidy = { at: new Map(), sorts: [] }), name = (t) => t.k === 'arr' ? `[${name(t.of)}]` : `${t.k} ${t.name || ''}`, key = leaf.k === 'str' ? 'str' : name(leaf.t);
+    const made = env.tidy || (env.tidy = { at: new Map(), sorts: [] }), name = (t) => t.k === 'arr' ? `[${name(t.of)}]` : `${t.k} ${t.name || ''}`, key = leaf.t ? name(leaf.t) : leaf.k;
     if (!made.at.has(key)) {
       const s = { k: leaf.k }, parts = (ls) => ls.filter((l) => ADDRESS.has(l.k)).map((l) => ({ off: l.off, sort: sortOf(l, T, env) })); made.at.set(key, made.sorts.length); made.sorts.push(s);
       if (s.k === 'arr') { const ls = leaf.t.of.k === 'bool' ? [] : T.flat(leaf.t.of).map((l, i) => ({ ...l, off: 8 * i })); s.stride = leaf.t.of.k === 'bool' ? 1 : 8 * ls.length; s.parts = parts(ls); }
@@ -2986,7 +3162,7 @@
         locals = [I32];
         i32(16); call(H.alloc); set(2);
         get(2); get(0); op(0x36, 2, 0); get(2); get(0); op(0x36, 2, 4);
-        get(2); get(0); get(1); op(0x6c); call(H.alloc); op(0x36, 2, 8);
+        get(2); get(0); get(1); op(0x6c); call(H.alloc); op(0x36, 2, 8); get(2); i32(0); op(0x36, 2, NOTED);
         get(2); break;
       }
       case 'newzero':   // (len, stride) -> header, with every element 0. Memory that had to be added for it holds zeros already
@@ -3022,6 +3198,12 @@
         get(0); op(0x28, 2, 8); get(2); get(1); op(0x6c); op(0x6a);
         break;
       }
+      case 'note64': case 'note8':      // (header, address, stride): something in this list changes for the first time since the innermost context began, or nearly. Many notes, and all of it is remembered
+        locals = [I32];                  // 3: NOTED, one less from now on
+        get(0); op(0x28, 2, NOTED); tee(3); i32(0); get(3); i32(0); op(0x48, 0x1b); i32(1); op(0x6b); tee(3); i32(-NOTES_MOST); get(3); i32(-NOTES_MOST); op(0x4a, 0x1b); set(3); get(0); get(3); op(0x36, 2, NOTED);
+        get(3); i32(-NOTES_LEAST); op(0x4c, 0x04, EMPTY); get(0); op(0x28, 2, 0); get(2); op(0x6c); tee(2); i32(0); get(3); op(0x6b); i32(NOTES_WORTH); op(0x74, 0x4d); get(2); i32(WHOLE_MOST); op(0x4d, 0x71, 0x04, EMPTY);
+        get(0); get(2); get(0); op(0x28, 2, 0, 0x6e); call(H.logall); op(0x0f, 0x0b, 0x0b);
+        get(1); call(name === 'note8' ? H.log8 : H.log64); break;
       case 'log64': case 'log32': case 'log8': {   // (address): remember what's there before it changes
         get(0); i32(0); op(0x28, 2, HELD, 0x6b); i32(0); op(0x28, 2, HELD_LEN, 0x49, 0x04, EMPTY, 0x0f, 0x0b);
         gget(G_LOG); i32(0); op(0x28, 2, LOG_TO, 0x4f, 0x04, EMPTY); gget(G_LOG); gget(G_NEW); call(IMP.full); gset(G_LOG); lost(); op(0x0b);
@@ -3033,24 +3215,25 @@
         gget(G_LOG); i32(16); op(0x6a); gset(G_LOG);
         break;
       }
-      case 'logall': {  // (header, stride): remember a whole array, as one block. Writes to it then need no log.
+      case 'logall': {  // (header, stride): remember a whole array, as one block. Writes to it then need no log. The block's first entry says which list it is, the last one what NOTED was
         locals = [I32, I32, I32];   // 2: data, 3: bytes, 4: bytes rounded up to whole entries
         get(0); op(0x28, 2, 8); set(2); get(0); op(0x28, 2, 0); get(1); op(0x6c); tee(3); op(0x45, 0x04, EMPTY, 0x0f, 0x0b);
         get(3); i32(15); op(0x6a); i32(-16); op(0x71); set(4);
         i32(0); op(0x28, 2, LOG_TO); gget(G_LOG); op(0x6b); get(4); i32(32); op(0x6a); op(0x49, 0x04, EMPTY);
         i32(0); get(4); i32(32); op(0x6a); op(0x36, 2, LOG_NEED); gget(G_LOG); gget(G_NEW); call(IMP.full); gset(G_LOG); lost(); op(0x0b);
-        const mark = () => { gget(G_LOG); get(2); op(0x36, 2, 0); gget(G_LOG); i32(BLOCK); op(0x36, 2, 4); gget(G_LOG); get(3); op(0x36, 2, 8); gget(G_LOG); i32(16); op(0x6a); gset(G_LOG); };
-        mark(); gget(G_LOG); get(2); get(3); op(0xfc, 10, 0, 0); gget(G_LOG); get(4); op(0x6a); gset(G_LOG); mark();
+        const mark = (more) => { gget(G_LOG); get(2); op(0x36, 2, 0); gget(G_LOG); i32(BLOCK); op(0x36, 2, 4); gget(G_LOG); get(3); op(0x36, 2, 8); gget(G_LOG); more(); op(0x36, 2, 12); gget(G_LOG); i32(16); op(0x6a); gset(G_LOG); };
+        mark(() => get(0)); gget(G_LOG); get(2); get(3); op(0xfc, 10, 0, 0); gget(G_LOG); get(4); op(0x6a); gset(G_LOG); mark(() => { get(0); op(0x28, 2, NOTED); });
+        get(0); gget(G_CLOCK); i32(2 ** 31 - 2); op(0x48, 0x04, I32); gget(G_CLOCK); i32(1); op(0x6a); gset(G_CLOCK); gget(G_CLOCK); op(0x05); i32(0); op(0x0b, 0x36, 2, NOTED);      // (no more numbers left: notes will do)
         i32(0); get(2); op(0x36, 2, HELD); i32(0); get(3); op(0x36, 2, HELD_LEN);
         break;
       }
       case 'least':     // (address): the oldest place that got an address is no newer than this one
         get(0); gget(G_KEEP); op(0x49, 0x04, EMPTY); get(0); gset(G_KEEP); op(0x0b); break;
       case 'hold':      // (header of a list of ints or floats, how many are about to change) -> can they be written without a log? If they're a good part of it, remembers all of it first
-        locals = [I32, I32, I32];   // 2: data, 3: bytes, 4: how far into the stretch that's been recorded
-        get(0); op(0x28, 2, 8); tee(2); gget(G_NEW); op(0x4f, 0x04, EMPTY); i32(1); op(0x0f, 0x0b);
-        get(0); op(0x28, 2, 0); i32(3); op(0x74); set(3); get(2); i32(0); op(0x28, 2, HELD, 0x6b); tee(4); i32(0); op(0x28, 2, HELD_LEN, 0x4d); get(3); i32(0); op(0x28, 2, HELD_LEN); get(4); op(0x6b, 0x4d, 0x71, 0x04, EMPTY); i32(1); op(0x0f, 0x0b);
-        get(1); i32(5); op(0x74); get(3); op(0x49); get(3); i32(2 ** 25); op(0x4b, 0x72, 0x04, EMPTY); i32(0); op(0x0f, 0x0b);
+        locals = [I32];   // 2: bytes
+        get(0); op(0x28, 2, 8); gget(G_NEW); op(0x4f); get(0); op(0x28, 2, NOTED); gget(G_SINCE); op(0x4e, 0x72, 0x04, EMPTY); i32(1); op(0x0f, 0x0b);
+        get(0); op(0x28, 2, 0); i32(3); op(0x74); set(2);
+        get(1); i32(NOTES_WORTH); op(0x74); get(2); op(0x49); get(2); i32(WHOLE_MOST); op(0x4b, 0x72, 0x04, EMPTY); i32(0); op(0x0f, 0x0b);
         get(0); i32(8); call(H.logall); i32(1); break;
       case 'unwind': {  // (mark, counted from the log's start): undo logged writes back to it
         locals = [I32, I32, I32];
@@ -3060,7 +3243,7 @@
         gget(G_LOG); i32(16); op(0x6b); tee(1); gset(G_LOG);
         get(1); op(0x28, 2, 4); i32(BLOCK); op(0x46, 0x04, EMPTY);   // a block: from its second mark back to its first
         get(1); get(1); op(0x28, 2, 8); tee(2); i32(15); op(0x6a); i32(-16); op(0x71, 0x6b); set(3);
-        get(1); op(0x28, 2, 0); get(3); get(2); op(0xfc, 10, 0, 0); get(3); i32(16); op(0x6b); gset(G_LOG); op(0x0c, 1, 0x0b);
+        get(1); op(0x28, 2, 0); get(3); get(2); op(0xfc, 10, 0, 0); get(3); i32(16); op(0x6b); tee(3); gset(G_LOG); get(3); op(0x28, 2, 12); get(1); op(0x28, 2, 12, 0x36, 2, NOTED, 0x0c, 1, 0x0b);
         get(1); op(0x28, 2, 4);
         op(0x04, EMPTY);
         get(1); op(0x28, 2, 4); i32(2); op(0x46, 0x04, EMPTY);
@@ -3172,7 +3355,7 @@
         get(6); gset(G_HEAP); i32(1); break;
       }
       case 'top': gget(G_HEAP); break;            // where the heap ends now
-      case 'guard': i32(1); gset(G_D); gget(G_HEAP); gset(G_NEW); break;     // after `enter`: record writes, so JavaScript can undo a call that fails
+      case 'guard': i32(1); gset(G_D); gget(G_HEAP); gset(G_NEW); gget(G_CLOCK); i32(1); op(0x6a); gset(G_SINCE); break;     // after `enter`: record writes, so JavaScript can undo a call that fails
       case 'chk': {     // (data, count) -> 1 if every float there is a whole number JavaScript keeps exact; they become ints, in place
         locals = [I32, F64];
         get(0); get(1); i32(8); op(0x6c, 0x6a); set(2);
@@ -3207,6 +3390,7 @@
       const a = ps[i], t = p.type;
       if (sc(t)) { checks.push(scalarCheck(a, t.k)); argv.push(a); return; }
       if (T.isText(t)) { checks.push(`typeof ${a} === 'string'`); pre.push(`const p${i} = $wa.text(${a}); if (p${i} < 0) break w;`); argv.push(`p${i}`); return; }
+      if (isBytes(t)) { pre.push(`const p${i} = $wa.blob(${a}); if (p${i} < 0) break w;`); argv.push(`p${i}`); return; }
       if (isRef(t)) { checks.push(t.k === 'str' ? `typeof ${a} === 'string'` : `${a} instanceof Map`); argv.push(a); return; }
       if (T.named(t) && T.hasEnum(t)) {   // holds an enum: flattened by a helper that checks the shape too
         pre.push(`const f${i} = []; if (!${flatFn(t, T)}(${a}, f${i})) break w;`); argv.push(`...f${i}`);
@@ -3214,7 +3398,7 @@
       }
       if (T.isStruct(t)) {
         checks.push(`${a} !== null && typeof ${a} === 'object' && ${a}.$s === ${JSON.stringify(t.name)}`);
-        T.leaves(t.name).forEach((l, j) => { const x = leafExpr(a, l); if (l.k === 'arr') { pre.push(`const p${i}_${j} = $wa.put(${x}, ${layoutJS(l.t.of, T)}); if (p${i}_${j} < 0) break w;`); argv.push(`p${i}_${j}`); return; } if (l.k === 'str') { pre.push(`if (typeof ${x} !== 'string') break w; const p${i}_${j} = $wa.text(${x}); if (p${i}_${j} < 0) break w;`); argv.push(`p${i}_${j}`); return; } pre.push(`if (!(${scalarCheck(x, l.k)})) break w;`); argv.push(l.k === 'bool' ? `(${x} ? 1 : 0)` : x); });
+        T.leaves(t.name).forEach((l, j) => { const x = leafExpr(a, l); if (l.k === 'arr') { pre.push(`const p${i}_${j} = $wa.put(${x}, ${layoutJS(l.t.of, T)}); if (p${i}_${j} < 0) break w;`); argv.push(`p${i}_${j}`); return; } if (l.k === 'bytes') { pre.push(`const p${i}_${j} = $wa.blob(${x}); if (p${i}_${j} < 0) break w;`); argv.push(`p${i}_${j}`); return; } if (l.k === 'str') { pre.push(`if (typeof ${x} !== 'string') break w; const p${i}_${j} = $wa.text(${x}); if (p${i}_${j} < 0) break w;`); argv.push(`p${i}_${j}`); return; } pre.push(`if (!(${scalarCheck(x, l.k)})) break w;`); argv.push(l.k === 'bool' ? `(${x} ? 1 : 0)` : x); });
         return;
       }
       checks.push(`Array.isArray(${a})`);
@@ -3249,6 +3433,7 @@
       if (sc(rt)) ret = rt.k === 'bool' ? `${res(k)} !== 0` : res(k);
       else if (T.isText(rt)) ret = `$wa.str(${res(k)})`;
       else if (isRef(rt)) ret = res(k);
+      else if (isBytes(rt)) ret = `$wa.raw(${res(k)}, ${!f.params.some((p) => p.inout)})`;
       else if (T.named(rt)) ret = buildVal(rt, T, (j) => res(k + j), 0);
       else if (deep) ret = `$wa.get(${res(k)}, ${layoutJS(rt.of, T)})`;
       else ret = `$wa.arrOut(${res(k)}, [${arrays.map(i => `[p${i}, ${ps[i]}]`).join(', ')}], ${layoutJS(rt.of, T)})`;
@@ -3273,7 +3458,7 @@
     const undo = maps ? '$wa.rollback(d0, m0); ' : '';
     return `function ${name}(${ps.join(', ')}) {${metered ? ` const me = $wa.meters[${+f.wasmName.slice(1)}] || $wa.newMeter(${+f.wasmName.slice(1)});` : ''}
   w: if (${['$W', enter, ...(metered ? ['(me.skip === 0 || !me.skip--)'] : []), ...(f.wasmInfo.swaps ? ['$wa.held === 0'] : []), ...checks].join(' && ')}) {
-    ${metered ? 'const tm = (me.n++ & 7) === 0; ' : ''}${t(0)}${deep ? `$wa.start(); ${pre.join(' ')} const h = $wa.h;` : `let h = $wa.base; ${pre.join(' ')}`}
+    ${metered ? 'const tm = (me.n++ & 7) === 0; ' : ''}${t(0)}${deep ? `$wa.start(${[f.wasmInfo.mutates && T.anyBytes(f) ? 'true' : '']}); ${pre.join(' ')} const h = $wa.h;` : `let h = $wa.base; ${pre.join(' ')}`}
     ${t(1)}${tx}try { $W.enter(h); const r = $W.${f.wasmName}(${argv.join(', ')}); ${t(2)}${done}$wa.stats.calls++; ${post.length || ret.includes('$wa') ? '$wa.view(); ' : ''}${post.join(' ')} ${metered ? 'if (tm) $wa.meter(me, t1 - t0 + $b.now() - t2, t2 - t1); ' : ''}${deep ? `const v = ${ret}; $wa.start(); return v;` : `return ${ret};`} }
     catch ($e) { ${undo}${metered ? 'if (tm) $wa.meter(me, $e === $BAIL ? $b.now() - t0 : t1 - t0, $e === $BAIL ? 0 : $b.now() - t1); ' : ''}if ($e !== $BAIL) throw $e; $wa.stats.bails++; }
   }
@@ -3284,6 +3469,7 @@
   function buildVal(t, T, leafAt, j0) {
     if (sc(t)) return t.k === 'bool' ? `${leafAt(j0)} !== 0` : leafAt(j0, t.k);
     if (t.k === 'str') return `$wa.str(${leafAt(j0)})`;
+    if (t.k === 'bytes') return `$wa.raw(${leafAt(j0)})`;
     if (t.k === 'arr') return `$wa.get(${leafAt(j0)}, ${layoutJS(t.of, T)})`;
     if (t.k === 'struct') {
       let j = j0;
@@ -3320,6 +3506,7 @@
         return `if (!(${chk})) return false; o.push(${ft.k === 'bool' ? `${x} ? 1 : 0` : x});`;
       }
       if (ft.k === 'str') return `if (typeof ${x} !== 'string') return false; { const q = $wa.text(${x}); if (q < 0) return false; o.push(q); }`;
+      if (ft.k === 'bytes') return `{ const q = $wa.blob(${x}); if (q < 0) return false; o.push(q); }`;
       if (ft.k === 'arr') return `{ const q = $wa.put(${x}, ${layoutJS(ft.of, T)}); if (q < 0) return false; o.push(q); }`;
       return `if (!${flatFn(ft, T)}(${x}, o)) return false;`;
     };
@@ -3350,6 +3537,7 @@
   function layoutJS(et, T) {
     if (sc(et)) return `$wa.L.${et.k}`;
     if (et.k === 'str') return '$wa.words';
+    if (et.k === 'bytes') return '$wa.raws';
     if (T.holdsAddr(et)) {   // F is read again after each put: copying an inner array in can move it
       T.layouts = T.layouts || new Map(); T.deepKeys = T.deepKeys || new Map();
       const ty = V.showType(et); if (T.deepKeys.has(ty)) return T.deepKeys.get(ty);
@@ -3422,6 +3610,7 @@ const $imp = { fail: () => { throw $FAIL; }, bail: () => { throw $BAIL; }, fmod:
     full: (end, made) => $wa.full(end >>> 0, made >>> 0),
     x_str: (x) => $wa.made(String(x)), x_showf: (x) => $wa.made($showf(x)), x_lower: (p) => $wa.made($wa.str(p).toLowerCase()), x_upper: (p) => $wa.made($wa.str(p).toUpperCase()),
     x_replace: (p, a, b) => $wa.made($b.replace($wa.str(p), $wa.str(a), $wa.str(b))), x_char: (n) => $wa.made($b.char(n)),
+    x_text: (p, n) => { p >>>= 0; $wa.view(); return $wa.made(new TextDecoder().decode($wa.U.subarray(p, p + n))); },
     x_toint: $fl((p) => $far($b.to_int($wa.str(p)))), x_tofloat: $fl((p) => $b.to_float($wa.str(p))),
     tx_enter: () => $enter(), tx_ok: () => $ok(), tx_undo: (mk) => $undo(mk) };
 const $chars = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));   // see wasmChars
@@ -3518,7 +3707,7 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
       const here = (a, size) => a + size > n && a < n + room;
       for (let p = n; p < q; p += 16) {
         const a = I[p / 4] >>> 0, size = I[p / 4 + 2];
-        if (I[p / 4 + 1] === ${BLOCK}) { const all = (size + 15 & ~15) + 32; if (here(a, size)) I[p / 4] = I[(p + all) / 4 - 4] = p + 16; p += all - 16; } else if (here(a, 8)) I[p / 4] = p + 8;
+        if (I[p / 4 + 1] === ${BLOCK}) { const all = (size + 15 & ~15) + 32; if (here(a, size)) I[p / 4] = I[(p + all) / 4 - 4] = p + 16; if (here(I[p / 4 + 3] >>> 0, 16)) I[p / 4 + 3] = p; p += all - 16; } else if (here(a, 8)) I[p / 4] = p + 8;
       }
     }
     if (more) {   // (undoing runs backwards, so an older entry for part of a word still has the last say)
@@ -3537,7 +3726,7 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
     if (end > 2 ** 31) return -1;
     this.room(end);
     const I = this.I, F = this.F, o = data / 8;
-    I[h / 4] = n; I[h / 4 + 1] = n; I[h / 4 + 2] = data;
+    I[h / 4] = n; I[h / 4 + 1] = n; I[h / 4 + 2] = data; I[h / 4 + 3] = 0;
     if (L.put) { for (let i = 0; i < n; i++) if (!L.put(F, o + i * L.n, a[i])) return -1; }
     else if (L.bool) { const U = this.U; for (let i = 0; i < n; i++) { const v = a[i]; if (v === true) U[data + i] = 1; else if (v === false) U[data + i] = 0; else return -1; } }
     else { for (let i = 0; i < n; i++) { const v = a[i]; if (typeof v !== 'number') return -1; F[o + i] = v; } if (L.int && !this.x.chk(data, n)) return -1; }
@@ -3565,7 +3754,31 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
   },
   // Arrays inside structs or other arrays. at: where each array went; from: the array at each place.
   at: new Map(), from: new Map(), list: [], h: 0,
-  start() { this.at.clear(); this.from.clear(); this.list.length = 0; this.h = this.base; },
+  start(whole) { this.at.clear(); this.from.clear(); this.list.length = 0; this.h = this.base; this.whole = whole; this.owners.clear(); },
+  // Bytes: { length, whose they are, where they begin, NOTED }, with the bytes behind it, unless it's a slice of somebody else's. If the call
+  // changes something, a slice comes in with those it belongs to. raws: how a list of bytes looks in memory.
+  raws: { deep: true, n: 1, put: (o, v) => { const p = $wa.blob(v); if (p < 0) return false; $wa.F[o] = p; return true; }, get: (F, o) => $wa.raw(F[o]) },
+  whole: false, owners: new Map(),
+  blob(u) {      // copies bytes in: their place, or -1 if they can't
+    if (!(u instanceof Uint8Array)) return -1;
+    const had = this.at.get(u); if (had !== undefined) return this.list[had + 1];
+    const of = this.whole && u.$of, n = u.length, all = of ? this.blob(of) : 0; if (all < 0 || n > 1e9) return -1;
+    if (this.whole && !of) {      // JavaScript can have two on the same memory that know nothing of each other
+      const b = u.buffer, same = this.owners.get(b), at = u.byteOffset; if (!same) this.owners.set(b, [u]);
+      else if (same.some((x) => x.byteOffset < at + n && at < x.byteOffset + x.length)) return -1; else same.push(u);
+    }
+    const p = this.h, end = p + 16 + (of ? 0 : n); if (end > 2e9) return -1;
+    this.room(end); this.h = (end + 15) & ~15; const I = this.I; I[p / 4] = n; I[p / 4 + 1] = of ? all : p; I[p / 4 + 2] = of ? all + 16 + u.byteOffset - of.byteOffset : p + 16; I[p / 4 + 3] = 0;
+    if (!of) this.U.set(u, p + 16);
+    this.at.set(u, this.list.length); this.list.push(u, p, null); return p;      // (null: bytes, not a list)
+  },
+  rawBack(u, p) { if (this.I[p / 4 + 1] !== p) return; if ($D && $logs(u)) $save(u); u.set(this.U.subarray(p + 16, p + 16 + u.length)); },
+  raw(p, only) {      // copies them out. only: nothing else comes back, so nobody can see what else a slice of new ones belongs to
+    p >>>= 0; let u = this.from.get(p); if (u !== undefined) return u;
+    const I = this.I, n = I[p / 4], of = I[p / 4 + 1] >>> 0, d = I[p / 4 + 2] >>> 0;
+    if (of === p || (only && !this.from.has(of))) u = $new(this.U.slice(d, d + n)); else { const all = this.raw(of); u = all.subarray(d - of - 16, d - of - 16 + n); u.$of = all.$of || all; }
+    this.from.set(p, u); return u;
+  },
   put(a, L) {   // copies an array in, with all it holds; its place, or -1 if it doesn't have the declared shape
     if (!Array.isArray(a)) return -1;
     const had = this.at.get(a); if (had !== undefined) return this.list[had + 2] === L ? this.list[had + 1] : -1;
@@ -3574,11 +3787,11 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
     const n = a.length, end = p + 16 + n * L.n * 8;
     if (end > 2e9) return -1;
     this.room(end); this.h = (end + 15) & ~15;
-    const I = this.I; I[p / 4] = n; I[p / 4 + 1] = n; I[p / 4 + 2] = p + 16;
+    const I = this.I; I[p / 4] = n; I[p / 4 + 1] = n; I[p / 4 + 2] = p + 16; I[p / 4 + 3] = 0;
     for (let i = 0; i < n; i++) if (!L.put(p / 8 + 2 + i * L.n, a[i])) return -1;
     return p;
   },
-  back(changed) { const l = this.list; for (let i = 0; i < l.length; i += 3) this.from.set(l[i + 1], l[i]); if (changed) for (let i = 0; i < l.length; i += 3) this.copyBack(l[i], l[i + 1], l[i + 2]); },
+  back(changed) { const l = this.list; for (let i = 0; i < l.length; i += 3) this.from.set(l[i + 1], l[i]); if (changed) for (let i = 0; i < l.length; i += 3) if (l[i + 2] === null) this.rawBack(l[i], l[i + 1]); else this.copyBack(l[i], l[i + 1], l[i + 2]); },
   get(p, L) { p >>>= 0; let a = this.from.get(p); if (a === undefined) { a = new Array(this.I[p / 4]); this.from.set(p, a); this.build(p, a, L); } return a; } };`;
   const toB64 = (u8) => { let s = ''; for (const b of u8) s += String.fromCharCode(b); return btoa(s); };
   // The same bytes for a file on the web, as a character each: a plain one where there is one, or the letter

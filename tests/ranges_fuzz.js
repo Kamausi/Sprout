@@ -55,7 +55,7 @@ function body(k) {
   const t = lines(5 + rnd(4)), sum = [...vars, ...fixed].map((x) => `h = (h * 31 + ${x} % 1000003) % 1000000007`).join('\n');
   return `${t}\nvar h = 7\n${sum}\n${one(['h', () => `h % ${BY()}`, () => E(2)])}`;
 }
-const FNS = 5, RAW = FNS - 1;      // the last one looks at bytes, which WebAssembly doesn't have
+const FNS = 5, RAW = FNS - 1;      // the last one looks at bytes
 function program() {
   made = 0; const L = [];
   for (let k = 0; k < FNS; k++) L.push(`fn f${k}(a: int, b: int) -> int {\nlet xs = [a, 3, -1, 255, 2147483648, b, 0]\n${k === RAW ? 'let raw = bytes_from([255, 0, 97, 200])\n' : ''}${body(k)}\n}`);
@@ -87,7 +87,7 @@ const why = (m) => String(m).replace(/^! /, '').replace(/\n[^]*/, '').trim();
     if (process.env.SHOW) console.log(src);
     if (c.errors.length) { const e = c.errors[0]; if (invalid++ < 2) console.log(`not a program (seed ${at}): line ${e.line}: ${e.message}\n${src.split('\n')[e.line - 1]}`); continue; }
     if (c.wasm.error || !c.wasm.bytes) { wrong(at, `WebAssembly: ${c.wasm.error || JSON.stringify(c.wasm.skipped)}`, src); continue; }
-    if (c.wasm.fns.length !== RAW + 4) { wrong(at, `not in WebAssembly: ${JSON.stringify(c.wasm.skipped)}`, src); continue; }
+    if (c.wasm.skipped.some((s) => s.name !== 'change')) { wrong(at, `not in WebAssembly: ${JSON.stringify(c.wasm.skipped)}`, src); continue; }
     // every value, against its range
     const seen = S.compile(traced(text), { wasm: false }), R = new Map([...S.ranges(seen.ast).all].map(([rec, r]) => [rec.name, r])); let last = '';
     for (const [n, [lo, hi]] of R) { all++; if (lo > -Infinity && hi < Infinity) known++; if (hi - lo < 2 ** 31) exact++; }
