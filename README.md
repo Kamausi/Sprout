@@ -110,15 +110,15 @@ while page.next() {
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speed-dark.svg">
-    <img src="docs/assets/speed-light.svg" alt="How many times as fast as C native Sprout is on 23 programs: from 8.1× (sorting numbers) to 0.8× (Collatz chains)" width="500">
+    <img src="docs/assets/speed-light.svg" alt="How many times as fast as C native Sprout is on 23 programs: from 8.9× (sorting numbers) to 1.0× (moving records)" width="500">
   </picture>
 </p>
 <!-- /numbers -->
 
 <!-- numbers: speed -->
-- **Native Sprout is faster than C on 18 of 23 programs** and about level on one, and faster than Rust on 18 and about level on three. It checks every place in a list and every sum on the way, which C doesn't.
-- **It's still behind** the faster of the two on Collatz chains (it takes 1.2 times as long), SHA-256 (1.2×), eleven queens (1.2×) and an interpreter (1.1×). That's what gets worked on next.
-- **In a browser or Node**, with nothing installed, the same programs are faster than hand-written JavaScript on 22 of 23 and about level on one, up to 23 times as fast.
+- **Native Sprout is faster than C on 19 of 23 programs** and about level on four, and faster than Rust on 20 and about level on two. It checks every place in a list and every sum on the way, which C doesn't.
+- **It's still behind** the faster of the two on eleven queens (it takes 1.1 times as long). That's what gets worked on next.
+- **In a browser or Node**, with nothing installed, the same programs are faster than hand-written JavaScript on 22 of 23 and about level on one, up to 22 times as fast.
 - **Among 23 languages** timed on the seven main programs, C++, Go, Java, C#, Swift, Julia, JavaScript and Python among them, native Sprout is the fastest on all of them. It's ahead of Blood, a new language with the same aims, on all of them too, natively and on the web.
 <!-- /numbers -->
 
@@ -257,6 +257,9 @@ safely. There's an extension for VS Code. [How to set it up](docs/editors.md).
 
 - **Native programs** can't have functions without types, functions kept in variables, `sync`, `race` and `spawn`, or
   structs that hold a list of themselves (enums can). `sprout run`, `--js` and `--page` do all of it.
+- **Speed:** 18 more kinds of programs aren't in the chart yet. Natively they take from 0.7 to 2.6 times as long as in C;
+  slowest are a sudoku solver and a map whose keys are pieces of a long text. In a browser, programs that work on raw
+  bytes, or that fill lists in functions that can fail, still take up to 19 times as long as hand-written JavaScript.
 - **Proofs** know nothing yet about enums, variables outside functions or single letters of a text. What isn't proven is
   checked as the program runs.
 - **No packages yet:** `sprout add` isn't in this repository.

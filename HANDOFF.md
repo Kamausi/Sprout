@@ -8,17 +8,17 @@ Written 25 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work;
 
 ## Speed today
 
-Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`), Node's start of 21 ms included in the WebAssembly column. *Best other* is the fastest of the 23 other languages. Machines differ, so compare across a row, not with old tables:
+Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`), Node's start of 20 ms included in the WebAssembly column. *Best other* is the fastest of the 23 other languages. Machines differ, so compare across a row, not with old tables:
 
 | Program | Native | WebAssembly | C | Best other |
 |---|---:|---:|---:|---|
-| fib | 4 | 29 | 7 | 5 (Fortran) |
-| sieve | 27 | 57 | 124 | 121 (Fortran) |
-| mandelbrot | 39 | 71 | 129 | 129 (C) |
-| nbody | 63 | 95 | 132 | 115 (Fortran) |
-| quicksort | 123 | 210 | 251 | 251 (C) |
-| sort | 51 | 84 | 419 | 86 (Rust) |
-| words | 34 | 81 | 135 | 115 (C++) |
+| fib | 3 | 28 | 8 | 6 (Fortran) |
+| sieve | 29 | 55 | 119 | 117 (Rust) |
+| mandelbrot | 38 | 77 | 144 | 141 (Rust) |
+| nbody | 66 | 98 | 125 | 112 (Fortran) |
+| quicksort | 130 | 212 | 281 | 281 (C) |
+| sort | 52 | 85 | 466 | 89 (Rust) |
+| words | 31 | 81 | 133 | 118 (C++) |
 
 ## Newest: whole numbers side by side
 
@@ -55,22 +55,22 @@ by `python3 benchmarks/kinds/run.py`). At first native Sprout was behind the fas
 
 | Program | Native | C | Rust | Web | Plain JavaScript |
 |---|---:|---:|---:|---:|---:|
-| life | 24 | 135 | 152 | 78 | 339 |
-| matmul | 17 | 42 | 40 | 58 | 231 |
-| ssort | 32 | 92 | 68 | 84 | 223 |
-| trees | 90 | 177 | 162 | 85 | 219 |
-| edit | 58 | 152 | 92 | 181 | 335 |
-| search | 132 | 163 | 168 | 161 | 364 |
-| flips | 167 | 199 | 198 | 280 | 348 |
-| rays | 23 | 27 | 26 | 67 | 90 |
-| heap | 42 | 46 | 50 | 99 | 127 |
-| table | 47 | 59 | 51 | 178 | 290 |
-| fsort | 79 | 308 | 78 | 223 | 241 |
-| records | 50 | 49 | 65 | 128 | 349 |
-| machine | 56 | 53 | 55 | 178 | 234 |
-| queens | 12 | 11 | 11 | 43 | 44 |
-| hash | 41 | 35 | 39 | 103 | 111 |
-| collatz | 402 | 336 | 341 | 435 | 3244 |
+| life | 23 | 139 | 158 | 77 | 379 |
+| collatz | 158 | 355 | 350 | 482 | 3313 |
+| ssort | 32 | 106 | 69 | 81 | 232 |
+| matmul | 18 | 42 | 40 | 54 | 242 |
+| trees | 84 | 168 | 156 | 84 | 205 |
+| edit | 59 | 150 | 96 | 186 | 335 |
+| search | 120 | 184 | 181 | 159 | 361 |
+| heap | 40 | 49 | 49 | 100 | 130 |
+| rays | 23 | 30 | 28 | 68 | 92 |
+| machine | 48 | 54 | 58 | 181 | 243 |
+| table | 45 | 58 | 49 | 177 | 282 |
+| flips | 194 | 204 | 229 | 301 | 354 |
+| fsort | 80 | 334 | 80 | 228 | 250 |
+| hash | 38 | 37 | 39 | 82 | 113 |
+| records | 49 | 47 | 74 | 143 | 371 |
+| queens | 12 | 12 | 11 | 43 | 44 |
 
 What that took. Every rule below was broken on purpose, one at a time, to see that a tester notices:
 

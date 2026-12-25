@@ -17,10 +17,11 @@ rows = sorted(((WHAT[p], v['c'] / v['sprout'], v['c'] / v['rust']) for p, v in a
 times = lambda x: f'{x:.0f}×' if x >= 9.95 else f'{x:.1f}×'
 
 # ---- the chart: how many times as fast as C. The scale doubles with every step, so twice as fast and half as fast are equally far from C ----
-W, ROW, BAR, TOP, LEFT, ZERO = 400, 21, 11, 88, 127, 161      # narrow, so that it can be read on a phone
-best = max(max(a, b) for _, a, b in rows); STEP = (W - 46 - ZERO) / max(3.3, math.log2(best) + 0.05); H = TOP + ROW * len(rows) + 30
-X = lambda r: ZERO + STEP * math.log2(r)
-assert X(min(min(a, b) for _, a, b in rows)) > LEFT + 6, 'something is so slow that its bar runs into the names'
+W, ROW, BAR, TOP, LEFT = 400, 21, 11, 88, 127      # narrow, so that it can be read on a phone
+best, least = max(max(a, b) for _, a, b in rows), min(min(a, b) for _, a, b in rows); SPAN = max(3.3, math.log2(best) + 0.05); H = TOP + ROW * len(rows) + 30
+low = min(0, math.log2(least)) / SPAN; ZERO = max(161, math.ceil((LEFT + 12 - (W - 46) * low) / (1 - low)))      # where C's line stands: far enough to the right for the slowest one
+STEP = (W - 46 - ZERO) / SPAN; X = lambda r: ZERO + STEP * math.log2(r)
+assert X(least) > LEFT + 6 and STEP > 40, 'something is so slow that its bar runs into the names'
 def chart(ink, dim, grid, green, gray, ground):
     o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="How many times as fast as C native Sprout is, on {len(rows)} programs">',
          f'<style>text{{font:13px system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:{ink}}}.d{{fill:{dim};font-size:12px}}.v{{font-variant-numeric:tabular-nums;font-weight:600}}</style>',
