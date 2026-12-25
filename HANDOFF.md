@@ -20,7 +20,15 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 | sort | 40 | 65 | 367 | 68 (Rust) |
 | words | 26 | 68 | 99 | 92 (C++) |
 
-## Newest: other kinds of programs
+## Newest: the README
+
+Blake asked for a full overhaul. [README.md](README.md) is new from top to bottom, short enough for a phone. [docs/guide.md](docs/guide.md) is new too: the
+language in ten minutes, and every built-in function. `tests/readme.js` runs all the code in them and in the rest of `docs/`, compares what's printed with the
+comments beside it, checks what `sprout check` and `sprout verify` are said to answer, and follows every link. The chart and the sentences about speed are written
+by `tools/readme_numbers.py` from the benchmarks' results: run it after them, and never change those numbers by hand. `.gitattributes` makes GitHub colour `.sp`
+files (as Nim, which fits best) and leaves the built playground out when it works out what this repository is written in: it said HTML.
+
+## Before that: other kinds of programs
 
 Seven programs say little about the eighth, so Blake asked for two things ("Do both"): faster native `words` and `sort`, and finding the
 kinds of programs where other languages are still ahead. Sixteen more were written in Sprout, C, Rust and JavaScript (`benchmarks/kinds/`, run
@@ -133,7 +141,7 @@ What's still slow with text, on purpose or for lack of a better idea: two texts 
 before is still used, need a real copy; putting text in *front* in a loop copies the whole each time; in an `arena`, copying a struct in each
 round keeps every version until the block ends.
 
-## Before that
+## Earlier
 
 - **Everything that was still faster than Sprout on the seven programs** ("Fix them all"), except `fib` in the browser version: Node alone takes
   longer to start than those programs take altogether. Functions that call themselves get copies of themselves in place of calls (`src/calls.js`);

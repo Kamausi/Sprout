@@ -121,6 +121,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/names.js` | what a backend calls things in the code it writes: programs may use any name for their own (20 seconds). `NATIVE=0` and `SPROUT=folder` as above |
 | `tests/prover_fuzz.js` | `verify.js`, `smt.js` or `floatfacts.js` |
 | `tests/library.js`, `tests/std_property.js` | the library |
+| `tests/readme.js` (10 seconds) | the README, `docs/`, what a command says, or a new built-in function. It runs every block marked `nim` (GitHub has no colours for Sprout, and Nim's fit), which must print what its comments say; a block that starts with `$ sprout ...` must hold what that command really says; every link must lead somewhere, and `docs/guide.md` must know every built-in function |
 
 What has worked, and what has gone wrong without it:
 
@@ -133,7 +134,7 @@ What has worked, and what has gone wrong without it:
 
 ## Benchmarks
 
-`python3 benchmarks/run.py` takes about 10 minutes, on a machine that does nothing else, and needs clang, rustc, go, java and python3. Then `python3 benchmarks/report.py` and `python3 tools/readme_numbers.py`. It times whole commands, Node's start included; the web columns are programs written out by `benchmarks/sprout_run.js`, with no compiler in them. `python3 benchmarks/kinds/run.py` times 16 more kinds of programs against C, Rust and JavaScript (3 minutes; name some to time only those, and `11` for eleven rounds). `benchmarks/blood.py` compares with Blood, if it's installed (about a minute). `benchmarks/more/run.py 7` times 17 more languages (about 10 minutes; `--check` only checks their answers; `Julia R 7` times only those two and keeps the rest). Never edit `docs/benchmarks.md` by hand. Timings here swing by 30% or more, so compare with interleaved runs: `tools/time.py` for executables, `tools/time_wasm.js` for WebAssembly.
+`python3 benchmarks/run.py` takes about 10 minutes, on a machine that does nothing else, and needs clang, rustc, go, java and python3. Then `python3 benchmarks/report.py` and `python3 tools/readme_numbers.py`, which writes the README's chart (`docs/assets/speed-*.svg`) and the sentences under it. It times whole commands, Node's start included; the web columns are programs written out by `benchmarks/sprout_run.js`, with no compiler in them. `python3 benchmarks/kinds/run.py` times 16 more kinds of programs against C, Rust and JavaScript (3 minutes; name some to time only those, and `11` for eleven rounds). `benchmarks/blood.py` compares with Blood, if it's installed (about a minute). `benchmarks/more/run.py 7` times 17 more languages (about 10 minutes; `--check` only checks their answers; `Julia R 7` times only those two and keeps the rest). Never edit `docs/benchmarks.md` by hand. Timings here swing by 30% or more, so compare with interleaved runs: `tools/time.py` for executables, `tools/time_wasm.js` for WebAssembly.
 
 ## Shipping
 

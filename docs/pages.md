@@ -3,7 +3,7 @@
 A page is a loop. Each turn describes the whole page; `page.next()` makes the real page match, then waits
 until something happens. What the page remembers is ordinary variables.
 
-```
+```nim
 import page
 
 var count = 0
@@ -36,7 +36,7 @@ what's typed, chosen or focused stays.
 | Drawing | `canvas(width, height, fn() { ... })` with `rect`, `circle`, `line`, `shape`, `write`, and `mouse_x`, `mouse_y`, `mouse_down` |
 | Movement | `t += frame()` keeps the page moving and gives the seconds since the last frame |
 
-```
+```nim
 import page
 
 var x = 0.0
@@ -48,6 +48,46 @@ while page.next() {
   page.canvas(300, 40, fn() { page.circle(x, 20.0, 10.0, "tomato") })
 }
 ```
+
+## Inside a page you already have
+
+`sprout build sky.sp --web` writes a JavaScript module with the program inside it as WebAssembly. What its functions make
+stays in WebAssembly's memory between calls, so nothing is copied each time:
+
+```nim
+struct Star { x: float, y: float, speed: float }
+struct Sky { stars: [Star], time: float }
+
+fn make(count: int) -> Sky {
+  let stars: [Star] = []
+  for i in 0..count { push(stars, Star { x: float(i), y: 0.0, speed: 1.0 }) }
+  Sky { stars: stars, time: 0.0 }
+}
+
+fn step(sky: inout Sky, seconds: float) {
+  for &s in sky.stars { s.y += s.speed * seconds }
+  sky.time += seconds
+}
+```
+
+```js
+import open from './sky.js'
+
+const { fns } = await open()
+const sky = fns.make(1000)             // it stays in WebAssembly
+fns.step(sky, 0.5)                     // changed where it is
+console.log(sky.time)                  // 0.5
+console.log(sky.stars.at(2).x)         // 2
+console.log(sky.stars.view().length)   // 3000
+```
+
+`view()` gives the numbers of a list as they lie in memory, one after the other, ready for WebGPU:
+`device.queue.writeBuffer(buffer, 0, Float32Array.from(sky.stars.view()))`. Ask for it again after each call.
+`read()` gives an ordinary JavaScript copy.
+
+Only functions that are typed all the way can be called like this; `sprout build` says which ones it left out, and why.
+From Node, `await Sprout.open(source)` gives the same. [`examples/web/`](../examples/web) is a whole page made this way: a
+town, its map, a crowd and a small WebGPU renderer (`node examples/web/build.js`).
 
 ## Good to know
 

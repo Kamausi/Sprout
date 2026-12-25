@@ -1,0 +1,4 @@
+# How GitHub shows this repository. It takes .sp files for another language: Nim's colours fit Sprout better.
+*.sp                    linguist-language=Nim linguist-detectable=false
+playground/index.html   linguist-generated
+src/stdlib_bundle.js    linguist-generated

@@ -7,7 +7,7 @@ the build, so a proven program is as fast as one without contracts.
 
 ## The clauses
 
-```
+```nim
 fn clamp(x: int, lo: int, hi: int) -> int
     requires lo <= hi                         # the caller's side
     ensures lo <= result && result <= hi {    # the function's side; `result` is the return value
@@ -30,7 +30,7 @@ Contracts are pure: they can't change anything, call functions that aren't `<pur
 
 ## Specs about arrays
 
-```
+```nim
 fn largest(xs: [int]) -> int requires len(xs) > 0
     ensures forall i in 0..len(xs): xs[i] <= result
     ensures exists i in 0..len(xs): xs[i] == result { ... }
@@ -50,7 +50,7 @@ fn fill(xs: [int], v: int)
 
 ## Floats
 
-```
+```nim
 fn slot(x: float, lo: float, hi: float, slots: int) -> int
     requires -1000.0 <= lo && lo < hi && hi <= 1000.0 && lo <= x && x <= hi
     requires 0 < slots && slots < 1000000
