@@ -2,116 +2,116 @@
  "rounds": 11,
  "results": {
   "collatz": {
-   "Sprout native": 337.64,
-   "Sprout web": 393.75,
-   "C": 276.93,
-   "Rust": 278.43,
-   "JavaScript": 2893.3
+   "Sprout native": 402.29,
+   "Sprout web": 434.94,
+   "C": 336.37,
+   "Rust": 340.96,
+   "JavaScript": 3243.76
   },
   "edit": {
-   "Sprout native": 59.96,
-   "Sprout web": 159.73,
-   "C": 124.89,
-   "Rust": 97.16,
-   "JavaScript": 313.67
+   "Sprout native": 58.05,
+   "Sprout web": 180.59,
+   "C": 152.07,
+   "Rust": 92.47,
+   "JavaScript": 334.87
   },
   "flips": {
-   "Sprout native": 220.46,
-   "Sprout web": 244.6,
-   "C": 169.17,
-   "Rust": 198.17,
-   "JavaScript": 320.75
+   "Sprout native": 167.37,
+   "Sprout web": 280.42,
+   "C": 198.95,
+   "Rust": 198.37,
+   "JavaScript": 348.06
   },
   "fsort": {
-   "Sprout native": 62.52,
-   "Sprout web": 196.21,
-   "C": 297.06,
-   "Rust": 75.27,
-   "JavaScript": 210.93
+   "Sprout native": 78.85,
+   "Sprout web": 222.74,
+   "C": 307.8,
+   "Rust": 78.2,
+   "JavaScript": 241.05
   },
   "hash": {
-   "Sprout native": 33.19,
-   "Sprout web": 93.67,
-   "C": 30.86,
-   "Rust": 30.64,
-   "JavaScript": 97.98
+   "Sprout native": 40.95,
+   "Sprout web": 102.71,
+   "C": 34.57,
+   "Rust": 39.07,
+   "JavaScript": 111.32
   },
   "heap": {
-   "Sprout native": 52.05,
-   "Sprout web": 99.29,
-   "C": 46.49,
-   "Rust": 39.87,
-   "JavaScript": 122.0
+   "Sprout native": 41.92,
+   "Sprout web": 98.62,
+   "C": 46.32,
+   "Rust": 50.31,
+   "JavaScript": 127.49
   },
   "life": {
-   "Sprout native": 21.42,
-   "Sprout web": 61.86,
-   "C": 134.4,
-   "Rust": 124.35,
-   "JavaScript": 294.39
+   "Sprout native": 24.02,
+   "Sprout web": 78.42,
+   "C": 134.94,
+   "Rust": 152.08,
+   "JavaScript": 338.88
   },
   "machine": {
-   "Sprout native": 45.15,
-   "Sprout web": 151.66,
-   "C": 42.47,
-   "Rust": 56.83,
-   "JavaScript": 207.41
+   "Sprout native": 56.07,
+   "Sprout web": 178.5,
+   "C": 52.72,
+   "Rust": 54.92,
+   "JavaScript": 234.1
   },
   "matmul": {
-   "Sprout native": 41.6,
-   "Sprout web": 71.49,
-   "C": 31.3,
-   "Rust": 32.27,
-   "JavaScript": 186.95
+   "Sprout native": 17.02,
+   "Sprout web": 57.84,
+   "C": 41.59,
+   "Rust": 40.33,
+   "JavaScript": 230.73
   },
   "queens": {
-   "Sprout native": 9.97,
-   "Sprout web": 40.62,
-   "C": 11.11,
-   "Rust": 10.36,
-   "JavaScript": 37.86
+   "Sprout native": 12.33,
+   "Sprout web": 42.75,
+   "C": 11.46,
+   "Rust": 10.72,
+   "JavaScript": 43.73
   },
   "rays": {
-   "Sprout native": 18.2,
-   "Sprout web": 55.03,
-   "C": 27.03,
-   "Rust": 22.04,
-   "JavaScript": 71.37
+   "Sprout native": 23.11,
+   "Sprout web": 66.99,
+   "C": 27.26,
+   "Rust": 26.22,
+   "JavaScript": 89.77
   },
   "records": {
-   "Sprout native": 51.75,
-   "Sprout web": 113.05,
-   "C": 54.11,
-   "Rust": 56.53,
-   "JavaScript": 303.08
+   "Sprout native": 50.2,
+   "Sprout web": 127.98,
+   "C": 48.77,
+   "Rust": 64.78,
+   "JavaScript": 348.98
   },
   "search": {
-   "Sprout native": 120.39,
-   "Sprout web": 152.65,
-   "C": 148.11,
-   "Rust": 175.4,
-   "JavaScript": 316.74
+   "Sprout native": 132.2,
+   "Sprout web": 161.12,
+   "C": 163.32,
+   "Rust": 168.31,
+   "JavaScript": 364.36
   },
   "ssort": {
-   "Sprout native": 25.48,
-   "Sprout web": 72.8,
-   "C": 81.27,
-   "Rust": 61.1,
-   "JavaScript": 192.82
+   "Sprout native": 32.21,
+   "Sprout web": 84.16,
+   "C": 91.94,
+   "Rust": 68.1,
+   "JavaScript": 222.85
   },
   "table": {
-   "Sprout native": 37.1,
-   "Sprout web": 174.28,
-   "C": 61.55,
-   "Rust": 49.97,
-   "JavaScript": 279.41
+   "Sprout native": 46.85,
+   "Sprout web": 178.09,
+   "C": 58.55,
+   "Rust": 50.91,
+   "JavaScript": 290.07
   },
   "trees": {
-   "Sprout native": 80.41,
-   "Sprout web": 288.15,
-   "C": 156.19,
-   "Rust": 133.42,
-   "JavaScript": 153.75
+   "Sprout native": 90.3,
+   "Sprout web": 85.46,
+   "C": 176.95,
+   "Rust": 162.38,
+   "JavaScript": 219.15
   }
  }
 }

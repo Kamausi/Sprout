@@ -110,15 +110,15 @@ while page.next() {
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speed-dark.svg">
-    <img src="docs/assets/speed-light.svg" alt="How many times as fast as C native Sprout is on 23 programs: from 9.2× (sorting numbers) to 0.8× (multiplying matrices)" width="500">
+    <img src="docs/assets/speed-light.svg" alt="How many times as fast as C native Sprout is on 23 programs: from 8.1× (sorting numbers) to 0.8× (Collatz chains)" width="500">
   </picture>
 </p>
 <!-- /numbers -->
 
 <!-- numbers: speed -->
-- **Native Sprout is faster than C on 16 of 23 programs** and about level on one, and faster than Rust on 17 and about level on one. It checks every place in a list and every sum on the way, which C doesn't.
-- **It's still behind** the faster of the two on multiplying matrices (1.3 times the time), shortest paths (1.3 times the time), flips (fannkuch) (1.3 times the time), Collatz chains (1.2 times the time), SHA-256 (1.1 times the time) and an interpreter (1.1 times the time). That's what gets worked on next.
-- **In a browser or Node**, with nothing installed, the same programs are faster than hand-written JavaScript on 20 of 23 and about level on one, up to 23 times as fast. Behind on binary trees and eleven queens.
+- **Native Sprout is faster than C on 18 of 23 programs** and about level on one, and faster than Rust on 18 and about level on three. It checks every place in a list and every sum on the way, which C doesn't.
+- **It's still behind** the faster of the two on Collatz chains (it takes 1.2 times as long), SHA-256 (1.2×), eleven queens (1.2×) and an interpreter (1.1×). That's what gets worked on next.
+- **In a browser or Node**, with nothing installed, the same programs are faster than hand-written JavaScript on 22 of 23 and about level on one, up to 23 times as fast.
 - **Among 23 languages** timed on the seven main programs, C++, Go, Java, C#, Swift, Julia, JavaScript and Python among them, native Sprout is the fastest on all of them. It's ahead of Blood, a new language with the same aims, on all of them too, natively and on the web.
 <!-- /numbers -->
 
@@ -130,12 +130,12 @@ written the way C usually is; by hand, with vector instructions, some could be f
 
 The same four mistakes in each language, in release builds ([the test](docs/benchmarks.md#bugs-the-language-stops)):
 
-| | C | Rust | Go, Java | JavaScript | Python | **Sprout** |
+| | **Sprout** | C | Rust | Go, Java | JavaScript | Python |
 |---|---|---|---|---|---|---|
-| a sum too large for 64 bits | wrong answer | wrong answer | wrong answer | slightly wrong | right | **found before it runs** |
-| a place past the end of a list | wrong answer | stops | stops | `undefined` | stops | **doesn't compile** |
-| dividing by zero | crashes | stops | stops | `Infinity` | stops | **doesn't compile** |
-| a loop that never ends | crashes | hangs | hangs | hangs | hangs | **found before it runs** |
+| a sum beyond 64 bits | **found before it runs** | wrong answer | wrong answer | wrong answer | slightly wrong | right |
+| past the end of a list | **doesn't compile** | wrong answer | stops | stops | `undefined` | stops |
+| dividing by zero | **doesn't compile** | crashes | stops | stops | `Infinity` | stops |
+| an endless loop | **found before it runs** | crashes | hangs | hangs | hangs | hangs |
 
 Looking into a list or dividing can go wrong, so Sprout wants to know what should happen then:
 

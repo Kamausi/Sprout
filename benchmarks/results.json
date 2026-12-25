@@ -2,364 +2,364 @@
  "results": {
   "fib": {
    "Sprout native": {
-    "ms": 3.1129869994401815,
+    "ms": 3.619459000219649,
     "ok": true,
     "out": null
    },
    "Sprout mixed (Wasm)": {
-    "ms": 28.692949999822304,
+    "ms": 29.080667999551224,
     "ok": true,
     "out": null
    },
    "Sprout JS": {
-    "ms": 46.03755900006945,
+    "ms": 52.43078900002729,
     "ok": true,
     "out": null
    },
    "Sprout mixed, V8 optimizer forced": {
-    "ms": 25.0008719995094,
+    "ms": 26.57362399986596,
     "ok": true,
     "out": null
    },
    "C": {
-    "ms": 6.830586000432959,
+    "ms": 7.494593000046734,
     "ok": true,
     "out": null
    },
    "Rust": {
-    "ms": 6.857395000224642,
+    "ms": 8.468084000014642,
     "ok": true,
     "out": null
    },
    "Go": {
-    "ms": 10.24338400020497,
+    "ms": 12.792201999218378,
     "ok": true,
     "out": null
    },
    "Java": {
-    "ms": 46.58662700057903,
+    "ms": 48.547759000030055,
     "ok": true,
     "out": null
    },
    "JavaScript (Node)": {
-    "ms": 38.67631499997515,
+    "ms": 46.09323600016069,
     "ok": true,
     "out": null
    },
    "Python": {
-    "ms": 230.5184939996252,
+    "ms": 206.96359700014,
     "ok": true,
     "out": null
    }
   },
   "sieve": {
    "Sprout native": {
-    "ms": 24.587258999417827,
+    "ms": 27.372411999749602,
     "ok": true,
     "out": null
    },
    "Sprout mixed (Wasm)": {
-    "ms": 53.73454199980188,
+    "ms": 56.576103000224975,
     "ok": true,
     "out": null
    },
    "Sprout JS": {
-    "ms": 555.0318280002102,
+    "ms": 741.6016859997399,
     "ok": true,
     "out": null
    },
    "Sprout mixed, V8 optimizer forced": {
-    "ms": 49.079299999903014,
+    "ms": 60.26643599943782,
     "ok": true,
     "out": null
    },
    "C": {
-    "ms": 102.69734500070626,
+    "ms": 124.33848199998465,
     "ok": true,
     "out": null
    },
    "Rust": {
-    "ms": 101.5942449994327,
+    "ms": 122.10304400014138,
     "ok": true,
     "out": null
    },
    "Go": {
-    "ms": 108.05714600064675,
+    "ms": 126.92793400037772,
     "ok": true,
     "out": null
    },
    "Java": {
-    "ms": 155.81211399967287,
+    "ms": 190.30190800003766,
     "ok": true,
     "out": null
    },
    "JavaScript (Node)": {
-    "ms": 164.7450820000813,
+    "ms": 193.5098559997641,
     "ok": true,
     "out": null
    },
    "Python": {
-    "ms": 3252.8870950000055,
+    "ms": 3508.975360000477,
     "ok": true,
     "out": null
    }
   },
   "mandelbrot": {
    "Sprout native": {
-    "ms": 30.545909000466054,
+    "ms": 38.81472100056271,
     "ok": true,
     "out": null
    },
    "Sprout mixed (Wasm)": {
-    "ms": 70.06836300024588,
+    "ms": 70.6123870004376,
     "ok": true,
     "out": null
    },
    "Sprout JS": {
-    "ms": 153.34386799986532,
+    "ms": 178.35375999948155,
     "ok": true,
     "out": null
    },
    "Sprout mixed, V8 optimizer forced": {
-    "ms": 68.35637800031691,
+    "ms": 82.51361200018437,
     "ok": true,
     "out": null
    },
    "C": {
-    "ms": 117.16576800063194,
+    "ms": 129.2675769991547,
     "ok": true,
     "out": null
    },
    "Rust": {
-    "ms": 117.74823199993989,
+    "ms": 132.91264300005423,
     "ok": true,
     "out": null
    },
    "Go": {
-    "ms": 120.78427899996313,
+    "ms": 143.47393799926067,
     "ok": true,
     "out": null
    },
    "Java": {
-    "ms": 172.08134700013034,
+    "ms": 184.09590300052514,
     "ok": true,
     "out": null
    },
    "JavaScript (Node)": {
-    "ms": 148.21333000054437,
+    "ms": 178.89545999969414,
     "ok": true,
     "out": null
    },
    "Python": {
-    "ms": 13624.943725999401,
+    "ms": 12250.390885000343,
     "ok": true,
     "out": null
    }
   },
   "nbody": {
    "Sprout native": {
-    "ms": 55.607758999940415,
+    "ms": 62.66255300033663,
     "ok": true,
     "out": null
    },
    "Sprout mixed (Wasm)": {
-    "ms": 88.32821700070781,
+    "ms": 94.90644699963013,
     "ok": true,
     "out": null
    },
    "Sprout JS": {
-    "ms": 329.146165999191,
+    "ms": 375.0854239997352,
     "ok": true,
     "out": null
    },
    "Sprout mixed, V8 optimizer forced": {
-    "ms": 96.07001000040327,
+    "ms": 102.61689300023136,
     "ok": true,
     "out": null
    },
    "C": {
-    "ms": 103.13937299997633,
+    "ms": 131.71281900031317,
     "ok": true,
     "out": null
    },
    "Rust": {
-    "ms": 118.51768799988349,
+    "ms": 131.33743599973968,
     "ok": true,
     "out": null
    },
    "Go": {
-    "ms": 129.71151300007477,
+    "ms": 138.60961999944266,
     "ok": true,
     "out": null
    },
    "Java": {
-    "ms": 182.03598500076623,
+    "ms": 202.73475900012272,
     "ok": true,
     "out": null
    },
    "JavaScript (Node)": {
-    "ms": 170.1554949995625,
+    "ms": 197.21759399999428,
     "ok": true,
     "out": null
    },
    "Python": {
-    "ms": 7479.44791000009,
+    "ms": 8334.321667999575,
     "ok": true,
     "out": null
    }
   },
   "quicksort": {
    "Sprout native": {
-    "ms": 107.8148679998776,
+    "ms": 123.25317299928429,
     "ok": true,
     "out": null
    },
    "Sprout mixed (Wasm)": {
-    "ms": 170.4087910002272,
+    "ms": 210.22528600042278,
     "ok": true,
     "out": null
    },
    "Sprout JS": {
-    "ms": 722.6456369999141,
+    "ms": 855.5356869992465,
     "ok": true,
     "out": null
    },
    "Sprout mixed, V8 optimizer forced": {
-    "ms": 174.73917299957975,
+    "ms": 211.86446499996237,
     "ok": true,
     "out": null
    },
    "C": {
-    "ms": 235.05130800003826,
+    "ms": 251.19719399936002,
     "ok": true,
     "out": null
    },
    "Rust": {
-    "ms": 272.49765200031106,
+    "ms": 284.43121800046356,
     "ok": true,
     "out": null
    },
    "Go": {
-    "ms": 244.90467499981605,
+    "ms": 305.60307299947453,
     "ok": true,
     "out": null
    },
    "Java": {
-    "ms": 338.6146290004035,
+    "ms": 407.87735499998234,
     "ok": true,
     "out": null
    },
    "JavaScript (Node)": {
-    "ms": 511.56682900000305,
+    "ms": 615.7923359996857,
     "ok": true,
     "out": null
    },
    "Python": {
-    "ms": 8614.783760000137,
+    "ms": 8721.638511999117,
     "ok": true,
     "out": null
    }
   },
   "sort": {
    "Sprout native": {
-    "ms": 39.64496900061931,
+    "ms": 51.480448000802426,
     "ok": true,
     "out": null
    },
    "Sprout mixed (Wasm)": {
-    "ms": 64.86766499983787,
+    "ms": 84.46696499959216,
     "ok": true,
     "out": null
    },
    "Sprout JS": {
-    "ms": 410.6823579995762,
+    "ms": 509.89806999950815,
     "ok": true,
     "out": null
    },
    "Sprout mixed, V8 optimizer forced": {
-    "ms": 63.16645799961407,
+    "ms": 83.83131400023558,
     "ok": true,
     "out": null
    },
    "C": {
-    "ms": 366.5030170004684,
+    "ms": 418.66472600031557,
     "ok": true,
     "out": null
    },
    "Rust": {
-    "ms": 67.96296799984702,
+    "ms": 86.17717499964783,
     "ok": true,
     "out": null
    },
    "Go": {
-    "ms": 248.17587300003652,
+    "ms": 318.8412690005862,
     "ok": true,
     "out": null
    },
    "Java": {
-    "ms": 343.0790900001739,
+    "ms": 368.927986000017,
     "ok": true,
     "out": null
    },
    "JavaScript (Node)": {
-    "ms": 1487.8998679996585,
+    "ms": 1982.8282520002176,
     "ok": true,
     "out": null
    },
    "Python": {
-    "ms": 1755.2977259992986,
+    "ms": 2206.7492969999876,
     "ok": true,
     "out": null
    }
   },
   "words": {
    "Sprout native": {
-    "ms": 26.099878999957582,
+    "ms": 34.30045799996151,
     "ok": true,
     "out": null
    },
    "Sprout mixed (Wasm)": {
-    "ms": 68.42541500009247,
+    "ms": 80.67563500026154,
     "ok": true,
     "out": null
    },
    "Sprout JS": {
-    "ms": 185.77664100030233,
+    "ms": 236.98553800022637,
     "ok": true,
     "out": null
    },
    "Sprout mixed, V8 optimizer forced": {
-    "ms": 67.6321620003364,
+    "ms": 76.93093699981546,
     "ok": true,
     "out": null
    },
    "C": {
-    "ms": 99.08141300002171,
+    "ms": 134.99432200023875,
     "ok": true,
     "out": null
    },
    "Rust": {
-    "ms": 113.2047640003293,
+    "ms": 140.30033699964406,
     "ok": true,
     "out": null
    },
    "Go": {
-    "ms": 104.43713099994056,
+    "ms": 120.70274300003803,
     "ok": true,
     "out": null
    },
    "Java": {
-    "ms": 209.7170870001719,
+    "ms": 252.21388899990416,
     "ok": true,
     "out": null
    },
    "JavaScript (Node)": {
-    "ms": 174.77017600049294,
+    "ms": 202.1003589998145,
     "ok": true,
     "out": null
    },
    "Python": {
-    "ms": 653.8983119999102,
+    "ms": 876.0159100002056,
     "ok": true,
     "out": null
    }
@@ -367,14 +367,14 @@
  },
  "extra": {
   "sieve over bytes, native": {
-   "ms": 106.65133800011972,
+   "ms": 172.3378220003724,
    "ok": true
   }
  },
  "meta": {
   "machine": "x86_64",
   "cpus": 4,
-  "node_startup_ms": 17.173939999338472,
+  "node_startup_ms": 20.803256999897712,
   "versions": {
    "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
    "rustc": "rustc 1.97.0 (2d8144b78 2026-07-07)",
@@ -384,49 +384,49 @@
    "python": "Python 3.13.18"
   },
   "build_ms": {
-   "C fib": 61.75324299965723,
-   "Rust fib": 142.44799999960378,
-   "Go fib": 176.42950800018298,
-   "Sprout native fib": 237.7399589995548,
-   "Sprout mixed fib": 70.6,
-   "Sprout js fib": 17.5,
-   "C sieve": 80.7508930001859,
-   "Rust sieve": 144.4233880001775,
-   "Go sieve": 231.5460769996207,
-   "Sprout native sieve": 248.35194700062857,
+   "C fib": 87.76886400028161,
+   "Rust fib": 5969.158351999795,
+   "Go fib": 175.80641399945307,
+   "Sprout native fib": 295.7919199998287,
+   "Sprout mixed fib": 50.9,
+   "Sprout js fib": 18.3,
+   "C sieve": 105.50228700049047,
+   "Rust sieve": 502.86832400070125,
+   "Go sieve": 278.31316999981937,
+   "Sprout native sieve": 299.3565300002956,
    "Sprout mixed sieve": 79.1,
-   "Sprout js sieve": 23.2,
-   "C mandelbrot": 78.36309199956304,
-   "Rust mandelbrot": 130.6581989992992,
-   "Go mandelbrot": 453.1875620004939,
-   "Sprout native mandelbrot": 263.8280030005262,
-   "Sprout mixed mandelbrot": 86.9,
-   "Sprout js mandelbrot": 26.2,
-   "C nbody": 108.44925200035505,
-   "Rust nbody": 166.17012099959538,
-   "Go nbody": 479.4901889999892,
-   "Sprout native nbody": 493.14980399958586,
-   "Sprout mixed nbody": 192.3,
-   "Sprout js nbody": 33.2,
-   "C quicksort": 91.11379499972827,
-   "Rust quicksort": 172.97925399998348,
-   "Go quicksort": 210.34737799982395,
-   "Sprout native quicksort": 383.0645159996493,
-   "Sprout mixed quicksort": 150.1,
-   "Sprout js quicksort": 22.1,
-   "C sort": 83.11554400006571,
-   "Rust sort": 251.86568000026455,
-   "Go sort": 334.1515749998507,
-   "Sprout native sort": 277.18543999981193,
-   "Sprout mixed sort": 74.0,
-   "Sprout js sort": 21.5,
-   "C words": 122.42976499965152,
-   "Rust words": 324.55450299949007,
-   "Go words": 234.0970040004322,
-   "Sprout native words": 255.97401600043668,
-   "Sprout mixed words": 68.1,
-   "Sprout js words": 23.0,
-   "javac": 856.6447670000343
+   "Sprout js sieve": 22.5,
+   "C mandelbrot": 88.77406999999948,
+   "Rust mandelbrot": 168.9407410003696,
+   "Go mandelbrot": 430.82135599979665,
+   "Sprout native mandelbrot": 311.7235970003094,
+   "Sprout mixed mandelbrot": 81.4,
+   "Sprout js mandelbrot": 19.5,
+   "C nbody": 126.15933000051882,
+   "Rust nbody": 261.1594950003564,
+   "Go nbody": 199.42599500063807,
+   "Sprout native nbody": 577.4296820000018,
+   "Sprout mixed nbody": 187.3,
+   "Sprout js nbody": 34.1,
+   "C quicksort": 116.58112899931439,
+   "Rust quicksort": 248.17132299995137,
+   "Go quicksort": 336.2451639995925,
+   "Sprout native quicksort": 443.74795200019435,
+   "Sprout mixed quicksort": 130.6,
+   "Sprout js quicksort": 29.4,
+   "C sort": 109.00813300031587,
+   "Rust sort": 283.61265400053526,
+   "Go sort": 321.65463300043484,
+   "Sprout native sort": 300.31255900030374,
+   "Sprout mixed sort": 115.9,
+   "Sprout js sort": 29.1,
+   "C words": 124.31011599983322,
+   "Rust words": 557.668718000059,
+   "Go words": 410.7523789998595,
+   "Sprout native words": 282.93287699943903,
+   "Sprout mixed words": 75.8,
+   "Sprout js words": 22.0,
+   "javac": 1009.4308210000236
   }
  }
 }

@@ -8,17 +8,17 @@ Written 25 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work;
 
 ## Speed today
 
-Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`), Node's start of 17 ms included in the WebAssembly column. *Best other* is the fastest of the 23 other languages. Machines differ, so compare across a row, not with old tables:
+Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`), Node's start of 21 ms included in the WebAssembly column. *Best other* is the fastest of the 23 other languages. Machines differ, so compare across a row, not with old tables:
 
 | Program | Native | WebAssembly | C | Best other |
 |---|---:|---:|---:|---|
-| fib | 3 | 29 | 7 | 4 (Fortran) |
-| sieve | 25 | 54 | 103 | 102 (Rust) |
-| mandelbrot | 31 | 70 | 117 | 117 (C) |
-| nbody | 56 | 88 | 103 | 90 (Object Pascal) |
-| quicksort | 108 | 170 | 235 | 235 (C) |
-| sort | 40 | 65 | 367 | 68 (Rust) |
-| words | 26 | 68 | 99 | 92 (C++) |
+| fib | 4 | 29 | 7 | 5 (Fortran) |
+| sieve | 27 | 57 | 124 | 121 (Fortran) |
+| mandelbrot | 39 | 71 | 129 | 129 (C) |
+| nbody | 63 | 95 | 132 | 115 (Fortran) |
+| quicksort | 123 | 210 | 251 | 251 (C) |
+| sort | 51 | 84 | 419 | 86 (Rust) |
+| words | 34 | 81 | 135 | 115 (C++) |
 
 ## Newest: the README
 
@@ -37,22 +37,22 @@ by `python3 benchmarks/kinds/run.py`). At first native Sprout was behind the fas
 
 | Program | Native | C | Rust | Web | Plain JavaScript |
 |---|---:|---:|---:|---:|---:|
-| life | 21 | 134 | 124 | 62 | 294 |
-| ssort | 25 | 81 | 61 | 73 | 193 |
-| trees | 80 | 156 | 133 | 288 | 154 |
-| edit | 60 | 125 | 97 | 160 | 314 |
-| table | 37 | 62 | 50 | 174 | 279 |
-| search | 120 | 148 | 175 | 153 | 317 |
-| rays | 18 | 27 | 22 | 55 | 71 |
-| fsort | 63 | 297 | 75 | 196 | 211 |
-| records | 52 | 54 | 57 | 113 | 303 |
-| queens | 10 | 11 | 10 | 41 | 38 |
-| machine | 45 | 42 | 57 | 152 | 207 |
-| hash | 33 | 31 | 31 | 94 | 98 |
-| collatz | 338 | 277 | 278 | 394 | 2893 |
-| flips | 220 | 169 | 198 | 245 | 321 |
-| heap | 52 | 46 | 40 | 99 | 122 |
-| matmul | 42 | 31 | 32 | 71 | 187 |
+| life | 24 | 135 | 152 | 78 | 339 |
+| matmul | 17 | 42 | 40 | 58 | 231 |
+| ssort | 32 | 92 | 68 | 84 | 223 |
+| trees | 90 | 177 | 162 | 85 | 219 |
+| edit | 58 | 152 | 92 | 181 | 335 |
+| search | 132 | 163 | 168 | 161 | 364 |
+| flips | 167 | 199 | 198 | 280 | 348 |
+| rays | 23 | 27 | 26 | 67 | 90 |
+| heap | 42 | 46 | 50 | 99 | 127 |
+| table | 47 | 59 | 51 | 178 | 290 |
+| fsort | 79 | 308 | 78 | 223 | 241 |
+| records | 50 | 49 | 65 | 128 | 349 |
+| machine | 56 | 53 | 55 | 178 | 234 |
+| queens | 12 | 11 | 11 | 43 | 44 |
+| hash | 41 | 35 | 39 | 103 | 111 |
+| collatz | 402 | 336 | 341 | 435 | 3244 |
 
 What that took. Every rule below was broken on purpose, one at a time, to see that a tester notices:
 
@@ -182,7 +182,7 @@ round keeps every version until the block ends.
 
 ## Next, in order
 
-1. **Where C or Rust is still ahead natively** (the table above): `collatz`, `hash`, and `machine` by a little. For `collatz`, eight rounds side by side
+1. **Where C or Rust is still ahead natively** (the table above): `collatz`, `hash`, `queens`, and `machine` and `records` by a little. For `collatz`, eight rounds side by side
    took a bit more than a third of C's time in a C trial, and a version of `planLanes` that does that for whole numbers, through a function call too, is being
    built and tested. `machine` gains from the same work: dividing by a number the compiler finds out through a list. For `hash`, whole numbers of 32 bits:
    the compiler would have to see that only the low 32 bits of a variable matter. Knowing more about how large numbers get wouldn't help: with every
