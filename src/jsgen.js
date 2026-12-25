@@ -161,11 +161,27 @@ const $bits = (x) => (typeof x === 'bigint' ? Number(BigInt.asIntN(32, x)) : x);
 const $div = (a, b) => { if (b === 0) throw $FAIL; return Math.trunc(a / b); };
 const $mod = (a, b) => { if (b === 0) throw $FAIL; return a % b; };
 const $eq = (a, b, f) => {      // f: there may be floats in them. (A struct or enum with a NaN in it isn't equal to anything, not even to itself)
-  if (a === b && !(f && a && a.$s)) return true;
-  if ((Array.isArray(a) && Array.isArray(b)) || (a instanceof Uint8Array && b instanceof Uint8Array)) return a.length === b.length && a.every((x, i) => $eq(x, b[i], f));
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && $eq(v, b.get(k), f));
-  if (a && b && typeof a === 'object' && a.$s && a.$s === b.$s && a.$v === b.$v) return Object.keys(a).every(k => k[0] === '$' || $eq(a[k], b[k], f));
-  return false; };
+  let wait = null;              // pairs still to be compared: a long row of pieces that hold each other takes no room on the stack
+  for (;;) {
+    if (a !== b || (f && a && a.$s)) {
+      if (!a || !b || typeof a !== 'object') return false;
+      if (a.$s) {
+        if (a.$s !== b.$s || a.$v !== b.$v) return false;
+        let x = null, y = null;
+        for (const k in a) {
+          if (k[0] === '$') continue;
+          const p = a[k], q = b[k];
+          if (p && p.$s) { if (x) (wait ??= []).push(x, y); x = p; y = q; }
+          else if (p !== q && !$eq(p, q, f)) return false;
+        }
+        if (x) { a = x; b = y; continue; }
+      } else if ((Array.isArray(a) && Array.isArray(b)) || (a instanceof Uint8Array && b instanceof Uint8Array)) { if (a.length !== b.length || !a.every((x, i) => $eq(x, b[i], f))) return false; }
+      else if (!(a instanceof Map && b instanceof Map && a.size === b.size && [...a].every(([k, v]) => b.has(k) && $eq(v, b.get(k), f)))) return false;
+    }
+    if (!wait || !wait.length) return true;
+    b = wait.pop(); a = wait.pop();
+  }
+};
 const $nm = (s) => { const i = s.indexOf('$'); return i < 0 ? s : s.slice(0, i); };   // see src/names.js
 const $isv = (v, e, c) => v !== null && typeof v === 'object' && v.$s === e && v.$v === c;
 const $iter = (x) => x instanceof Map ? $walk(x) : x;

@@ -449,24 +449,27 @@
   // same is read once, and a place or variable that every round adds something to (or takes something from) is
   // kept at hand and still added to one round after the other, so that the answer is the same to the last bit.
   //   ok(rec)  this variable's value is at hand and nothing else can change it
+  //   exact(e) this sum of whole numbers can't overflow
   // Returns null, or:
-  //   body     the statements: { let, value }, { place, value } (a list's place that moves), { sum, terms }
+  //   body     the statements: { let, value }, { place, value } (a list's place that moves), { sum, terms }, { index } (a `let` with a whole
+  //            number: with `still`, one that has to be worked out before the rounds; the others are only part of places)
   //   places   every place read or written, by key: { rec, node, terms: [{ e, minus }], moves, sum }
   //   apart    pairs of variables whose lists must not be the same one
   //   clear    pairs of places, [stays, moves], which must never be the same place while the loop runs
   //   least    getting ready pays off from this many rounds
   //   still(e), key(e)  a value that's the same in every round, and a name for it; place(e)  the place an index stands for
-  function planPairs(s, ok) {
+  const bare = (e) => (e.kind === 'Or' && e.l.kind === 'Index' ? e.l : e);       // `xs[i] or 0.0`, where the place is there: whoever uses this has seen to that
+  function planPairs(s, ok, exact = () => false) {
     if (s.kind !== 'For' || s.iter.kind !== 'Range' || s.byRef || (s.invariants || []).length || s.body.stmts.length > 40) return null;
-    const NO = {}, k = (e) => e.ty && e.ty.k, own = new Set(), changed = new Set(), ids = new Map(), places = new Map(), seen = new Map(), out = [];
+    const NO = {}, k = (e) => e.ty && e.ty.k, own = new Set(), firm = new Set(), moving = new Map(), changed = new Set(), ids = new Map(), places = new Map(), seen = new Map(), out = [];
     let work = 0, heavy = 0, stores = 0;
     const id = (r) => { if (!ids.has(r)) ids.set(r, ids.size); return ids.get(r); };
     walk(s.body, (n) => { if (n.kind === 'Assign' && n.target.kind === 'Ident') changed.add(n.target.rec); });
     const constant = (e) => e.kind === 'Num' || (e.kind === 'Ident' && !!(e.constPI || e.constInt));
     const fixed = (e) => e.kind === 'Ident' && !!e.rec && e.rec !== s.rec && !own.has(e.rec) && !changed.has(e.rec) && !!e.rec.type && e.rec.type.k === k(e) && ok(e.rec);
-    const stillInt = (e) => k(e) === 'int' && (constant(e) || fixed(e) || (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && stillInt(e.l) && stillInt(e.r)));
+    const stillInt = (e) => k(e) === 'int' && (constant(e) || fixed(e) || (e.kind === 'Ident' && firm.has(e.rec)) || (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && stillInt(e.l) && stillInt(e.r)));
     const key = (e) => {
-      switch (e.kind) {
+      e = bare(e); switch (e.kind) {
         case 'Num': return k(e)[0] + e.value; case 'Ident': return e.rec ? 'v' + id(e.rec) : 'c:' + e.name; case 'Unary': return `(${e.op}${key(e.e)})`; case 'Bin': return `(${key(e.l)}${e.op}${key(e.r)})`;
         case 'Call': return `${e.callee.name}(${key(e.args[0])})`; case 'Index': return `${key(e.obj)}[${key(e.idx)}]`;
       }
@@ -474,7 +477,7 @@
     };
     // the counter plus or minus things that stay the same
     const along = (e) => {
-      if (e.kind === 'Ident' && e.rec === s.rec) return [];
+      if (e.kind === 'Ident') return e.rec === s.rec ? [] : moving.has(e.rec) ? along(moving.get(e.rec)) : null;
       if (e.kind !== 'Bin' || (e.op !== '+' && e.op !== '-')) return null;
       const l = along(e.l); if (l) return stillInt(e.r) ? [...l, { e: e.r, minus: e.op === '-' }] : null;
       const r = e.op === '+' && along(e.r); return r && stillInt(e.l) ? [...r, { e: e.l, minus: false }] : null;
@@ -488,7 +491,7 @@
       const p = places.get(name); p.nodes.push(e); seen.set(e, p); return p;
     };
     const still = (e) => {
-      if (constant(e) || fixed(e) || stillInt(e)) return true;
+      e = bare(e); if (constant(e) || fixed(e) || stillInt(e)) return true;
       if (k(e) !== 'float') return false;
       if (e.kind === 'Unary') return e.op === '-' && still(e.e);
       if (e.kind === 'Bin') return ['+', '-', '*', '/'].includes(e.op) && !e.idiv && !e.dyndiv && still(e.l) && still(e.r);
@@ -496,7 +499,7 @@
       return e.kind === 'Index' && !place(e).moves;
     };
     const val = (e) => {
-      if (k(e) === 'int') { if (!(e.kind === 'Ident' && e.rec === s.rec) && !stillInt(e)) throw NO; return; }   // the counter itself, as a float
+      e = bare(e); if (k(e) === 'int') { if (!(e.kind === 'Ident' && e.rec === s.rec) && !stillInt(e)) throw NO; return; }   // the counter itself, as a float
       if (k(e) !== 'float') throw NO;
       if (constant(e) || fixed(e)) return;
       switch (e.kind) {
@@ -510,11 +513,16 @@
     };
     // `x = x + a - b`: what's added and taken away, in order; null if it isn't that
     const added = (e, me) => {
-      const terms = []; while (!me(e)) { if (e.kind !== 'Bin' || (e.op !== '+' && e.op !== '-') || k(e) !== 'float') return null; terms.unshift({ e: e.r, minus: e.op === '-' }); e = e.l; }
+      const terms = []; while (!me(e = bare(e))) { if (e.kind !== 'Bin' || (e.op !== '+' && e.op !== '-') || k(e) !== 'float') return null; terms.unshift({ e: e.r, minus: e.op === '-' }); e = e.l; }
       return terms.length ? terms : null;
     };
     const sums = new Set(), uses = new Map(); walk(s.body, (n) => { if (n.kind === 'Ident') uses.set(n.rec, (uses.get(n.rec) || 0) + 1); });
+    const sums2 = (e) => e.kind !== 'Bin' || (exact(e) && sums2(e.l) && sums2(e.r));
     const st = (n) => {
+      if (n.kind === 'Let' && n.rec && n.rec.type && n.rec.type.k === 'int' && !n.rec.global && !changed.has(n.rec)) {      // part of a place
+        const calm = stillInt(n.value); if (calm) firm.add(n.rec); else if (along(n.value) && sums2(n.value)) moving.set(n.rec, n.value); else throw NO;
+        own.add(n.rec); out.push({ index: n, still: calm }); return;
+      }
       if (n.kind === 'Let') { if (!n.rec || !n.rec.type || n.rec.type.k !== 'float' || n.rec.global) throw NO; val(n.value); own.add(n.rec); out.push({ let: n.rec, value: n.value }); return; }
       if (n.kind !== 'Assign' || !['=', '+=', '-=', '*=', '/='].includes(n.op)) throw NO;
       const g = n.target, op = n.op === '=' ? null : n.op[0];
@@ -545,5 +553,5 @@
     }
     return { body: out, places: all, apart: [...apart.values()], clear, least: heavy ? 2 : 5, still, key, place };
   }
-  Object.assign(V, { planPairs, planSkip, planEvery, everyFrom, planFind, FIND_AFTER, FIND_LEAST, planOver, planFill, planPacked, FILL_LEAST, planLanes, laneBreaks, laneFreeStep, laneWalk: walk, planScan, planSplit, SPLIT_LEAST, SCAN, SCAN_MIXED });
+  Object.assign(V, { planPairs, bare, planSkip, planEvery, everyFrom, planFind, FIND_AFTER, FIND_LEAST, planOver, planFill, planPacked, FILL_LEAST, planLanes, laneBreaks, laneFreeStep, laneWalk: walk, planScan, planSplit, SPLIT_LEAST, SCAN, SCAN_MIXED });
 })(globalThis.Sprout = globalThis.Sprout || {});

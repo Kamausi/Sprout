@@ -1285,34 +1285,47 @@
     function ifStmt(e, into, rt) {
       if (quick && !e.bind && oneOf(e, into, rt)) return;
       const thenL = L('if.then'), elseL = L('if.else'), endL = L('if.end'), failL = L('if.fail'), n = F.live.length;
-      let c;
+      // Does it only pick a number (see V.planPick)? Then both sides are worked out. If a sum there may be too large, that's one of two copies, and what follows
+      // is the `if` as it's written. Says whether nothing's left to do. calm: the condition could fail, but not here
+      let toss = ''; const pickOne = (cv, calm) => {
+        if (picking) { bothSides(e, cv, into, rt); return true; }
+        const pick = !quick && V.planPick(e, R, 2n ** 63n - 1n, calm, two), had = pick && pick.fits.filter((x) => !vouched.has(x)); if (!pick) return false;
+        const sides = () => { for (const x of had) vouched.add(x); picking = true; try { bothSides(e, cv, into, rt); } finally { for (const x of had) vouched.delete(x); picking = false; } };
+        if (!had.length || !pick.tests.length) { sides(); return true; }
+        const quickL = L('pick.quick'), whole = L('pick.whole'), over = pick.tests.map(({ rec, most, up }) => {
+          const v = t(), r = t(); emit(`${v} = load i64, ptr ${slot(rec, 'i64')}`); let x = v; if (!up) { x = t(); emit(`${x} = add i64 ${v}, ${most}`); }
+          emit(`${r} = icmp ugt i64 ${x}, ${up ? most : 2n * most}`); return r;
+        });
+        let any = over[0]; for (const o of over.slice(1)) { const r = t(); emit(`${r} = or i1 ${any}, ${o}`); any = r; }
+        emit(`br i1 ${any}, label %${whole}, label %${quickL}, !prof !910`); label(quickL); sides(); emit(`br label %${endL}`); label(whole); toss = ', !unpredictable !913'; return false;       // (LLVM finds the two copies are the same after all, and keeps one: then it has to know there too)
+      };
+      // `if i < n && a[i] < a[j]`: the first half jumps to the other side, and only the second decides the pick. (Put together again after
+      // the jump, the two are one answer that LLVM takes apart into jumps.)
+      const both = e.cond, two = !quick && !picking && !e.bind && both.kind === 'Bin' && (both.op === '&&' || both.op === '||') && onlyComputes(both) && !!V.planPick(e, R, 2n ** 63n - 1n, true, true), and = two && both.op === '&&';
+      const ask = () => {
+        if (!two) return expr(e.cond); const l = expr(both.l), go = L('if.more');
+        emit(and ? `br i1 ${l.v}, label %${go}, label %${elseL}` : `br i1 ${l.v}, label %${thenL}, label %${go}`); label(go); return expr(both.r);
+      };
+      const rest = () => {              // after the pick: what the first half jumped to
+        if (!two) return; const b = and ? e.else : e.then;
+        emit(`br label %${endL}`); label(and ? elseL : thenL); if (b) { if (into) blockInto(b, into, rt); else block(b); } if (!F.term) emit(`br label %${endL}`); label(endL);
+      };
+      let c = null, used = true;       // c: the answer. used: something in the condition jumps to where failures go
       if ((e.condFails && !quick) || e.bind) {
         region(e, failL, e.cond, () => {
-          const x = expr(e.cond);
+          const from = F.body.length, x = ask();
           if (e.bind) {
             const bt = ty(e.rec.type, e); if (bt === 'void') { regionOk(failL); emit(`br label %${thenL}`); return; }   // it only matters that it didn't fail
             const own = cnt(e.rec.type) && !lent(e.rec), xc = lent(e.rec) ? x : cp(e.cond, x); e.rec.arenaLevel = F.arenas.length;
             if (own) setSlot(slot(e.rec, bt), xc, e.rec.type); else emit(`store ${bt} ${conv(xc.v, xc.t, bt, e)}, ptr ${slot(e.rec, bt)}`);
             regionOk(failL); doneSince(n); if (own) declared(e.rec, slot(e.rec, bt)); emit(`br label %${thenL}`); }
-          else { regionOk(failL); doneSince(n); emit(`br i1 ${x.v}, label %${thenL}, label %${elseL}`); }
+          else { regionOk(failL); doneSince(n); const to = new RegExp(`%${failL.replace('.', '\\.')}\\b`); used = F.body.slice(from).some((l) => to.test(l)); c = x; }
         });
-        handler(failL); emit(`br label %${elseL}`);
+        if (c) { if (!used && pickOne(c.v, true)) { rest(); return; } emit(`br i1 ${c.v}, label %${thenL}, label %${elseL}${toss}`); }
+        if (used) { handler(failL); emit(`br label %${elseL}`); }
       } else {
-        c = expr(e.cond); doneSince(n);
-        if (picking) { bothSides(e, c.v, into, rt); return; }
-        const pick = !quick && V.planPick(e, R, 2n ** 63n - 1n), had = pick && pick.fits.filter((x) => !vouched.has(x));
-        if (pick && had.length) {
-          const quick = L('pick.quick'), whole = L('pick.whole'), over = pick.tests.map(({ rec, most, up }) => {
-            const v = t(), r = t(); emit(`${v} = load i64, ptr ${slot(rec, 'i64')}`); let x = v; if (!up) { x = t(); emit(`${x} = add i64 ${v}, ${most}`); }
-            emit(`${r} = icmp ugt i64 ${x}, ${up ? most : 2n * most}`); return r;
-          });
-          let any = over[0]; for (const o of over.slice(1)) { const r = t(); emit(`${r} = or i1 ${any}, ${o}`); any = r; }
-          emit(`br i1 ${any}, label %${whole}, label %${quick}, !prof !910`); label(quick);
-          for (const x of had) vouched.add(x); picking = true;
-          try { bothSides(e, c.v, into, rt); } finally { for (const x of had) vouched.delete(x); picking = false; }
-          emit(`br label %${endL}`); label(whole);
-        }
-        emit(`br i1 ${c.v}, label %${thenL}, label %${elseL}`);
+        c = ask(); doneSince(n); if (pickOne(c.v, false)) { rest(); return; }
+        emit(`br i1 ${c.v}, label %${thenL}, label %${elseL}${toss}`);
       }
       label(thenL); if (into) blockInto(e.then, into, rt); else block(e.then); if (!F.term) emit(`br label %${endL}`);
       label(elseL); if (e.else) { if (into) blockInto(e.else, into, rt); else block(e.else); } if (!F.term) emit(`br label %${endL}`);
@@ -1970,6 +1983,8 @@
             scopeMeta.push(`!${id} = distinct !{!${id}, !${id + 1}, !${id + 2}}`, `!${id + 1} = !{!"llvm.loop.vectorize.width", i32 1}`, `!${id + 2} = !{!"llvm.loop.interleave.count", i32 1}`);
             forRounds(s, null, iv, hi, `, !llvm.loop !${id}`); emit(`br label %${out}`); label(many); forRounds(s, null, iv, hi, ''); emit(`br label %${out}`); label(out); return;
           }
+          const rows = range && !!fast && V.planRows(s, { sure: (e) => there(e.idx), exact: (e) => fast.nsw.has(e) || fits(R.bin(e.op, e.l, e.r)), differ: (a, b) => fast.scopes.has(a) && fast.scopes.has(b) });
+          if (rows) rowsAhead(rows, iv, hi);
           forRounds(s, iter, iv, hi, ''); return;
         }
         case 'ExprStmt': {
@@ -1986,6 +2001,56 @@
       no(`'${s.kind}' isn't native yet`, s);
     }
 
+    // Loops that add to a whole row again and again (see rows.js): four rounds in one go, from `iv` on, as long as there are four. The loop as written
+    // does those that are left.
+    function rowsAhead(plan, iv, hi) {
+      const { loops, lets, row, terms, adds, apart, own } = plan, [outer, inner] = loops, two = !!inner, FOUR = [0, 1, 2, 3], ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, load = (p) => ins(`load i64, ptr ${p}`);
+      const lo = expr(row.iter.lo).v, end = expr(row.iter.hi).v, from = two && expr(inner.iter.lo).v, to = two && expr(inner.iter.hi).v, out = L('rows.out');
+      const n = ins(`select i1 ${ins(`icmp slt i64 ${lo}, ${end}`)}, i64 ${ins(`sub i64 ${end}, ${lo}`)}, i64 0`); let ok = 'true';
+      for (const { by, times } of apart) {         // the rows don't meet. (All their places are there, so there aren't that many. And rows so far apart that it doesn't fit in 64 bits don't meet, whatever this says)
+        const v = by.e ? expr(by.e).v : '1', size = ins(`select i1 ${ins(`icmp slt i64 ${v}, 0`)}, i64 ${ins(`sub i64 0, ${v}`)}, i64 ${v}`);
+        ok = ins(`and i1 ${ok}, ${ins(`icmp uge i64 ${ins(`mul i64 ${size}, ${Math.abs(by.k)}`)}, ${ins(`mul i64 ${n}, ${times}`)}`)}`);
+      }
+      const go = L('rows.go'); emit(`br i1 ${ok}, label %${go}, label %${out}`); label(go);
+      // Each of the rounds has variables of its own. (a: the round of the outer loop, b: of the one inside it)
+      const first = new Set([outer.rec, ...lets[0].map((l) => l.rec)]), kept = new Map(own.map((r) => [r, new Map()])), key = (r, a, b) => (first.has(r) ? `${a}` : two && r === inner.rec ? `.${b}` : r === row.rec ? '' : `${a}.${b}`);
+      const as = (a, b, f) => {
+        const was = own.map((r) => names.get(r)); for (const r of own) { const x = kept.get(r).get(key(r, a, b)); if (x) names.set(r, x); else names.delete(r); }
+        try { return f(); } finally { own.forEach((r, i) => { if (names.has(r)) kept.get(r).set(key(r, a, b), names.get(r)); if (was[i] === undefined) names.delete(r); else names.set(r, was[i]); }); }
+      };
+      const put = (rec, v) => emit(`store i64 ${v}, ptr ${slot(rec, 'i64')}`), plus = (v, k) => (k ? ins(`add nsw i64 ${v}, ${k}`) : v);
+      const loop = (iv, to, by, f, meta = '') => {        // f(i) for i from what's in iv on, `by` at a time, as long as there are that many
+        const head = L('rows.head'), body = L('rows.body'), done = L('rows.done'); emit(`br label %${head}`); label(head); const i = load(iv);
+        let more = ins(`icmp slt i64 ${i}, ${to}`); if (by > 1) more = ins(`and i1 ${more}, ${ins(`icmp uge i64 ${ins(`sub i64 ${to}, ${i}`)}, ${by}`)}`);
+        emit(`br i1 ${more}, label %${body}, label %${done}`); label(body); f(i); emit(`store i64 ${ins(`add nsw i64 ${i}, ${by}`)}, ptr ${iv}`); emit(`br label %${head}${meta}`); label(done);
+      };
+      // Along the row: each place is read once, gets what all the rounds add to it, one after the other, and is written once
+      const along = (as_, bs) => {
+        const lines = adds ? as_ : two ? bs : [0], turns = adds ? bs : as_, at = (l, k) => (adds ? [l, k] : [k, l]), round = (x) => {
+          as(0, 0, () => put(row.rec, x));
+          for (const [i, s] of row.body.stmts.entries()) {
+            if (s.kind === 'Let') { for (const a of as_) for (const b of bs) as(a, b, () => stmt(s)); continue; }
+            for (const l of lines) {
+              const p = as(...at(l, turns[0]), () => elemPtr(s.target.obj, s.target.idx).p); let v = getRaw(p, s.target.ty);
+              for (const k of turns) for (const { e, minus } of terms[i]) v = as(...at(l, k), () => rhs({ ...s, op: minus ? '-=' : '+=', value: e }, v, 'double')); putRaw(p, s.target.ty, v);
+            }
+          }
+        };
+        const few = L('rows.few'), many = L('rows.many'), over = L('rows.over'), j = alloca('i64'), id = scopeId; scopeId += 3;        // (as for smallNest: a handful of rounds is quicker one at a time)
+        scopeMeta.push(`!${id} = distinct !{!${id}, !${id + 1}, !${id + 2}}`, `!${id + 1} = !{!"llvm.loop.vectorize.width", i32 1}`, `!${id + 2} = !{!"llvm.loop.interleave.count", i32 1}`);
+        emit(`store i64 ${lo}, ptr ${j}`); emit(`br i1 ${ins(`icmp ult i64 ${n}, ${FEW_ROUNDS}`)}, label %${few}, label %${many}`);
+        label(few); loop(j, end, 1, round, `, !llvm.loop !${id}`); emit(`br label %${over}`); label(many); loop(j, end, 1, round); emit(`br label %${over}`); label(over);
+      };
+      const all = load(hi);
+      loop(iv, all, 4, (i) => {
+        for (const a of FOUR) as(a, 0, () => { put(outer.rec, plus(i, a)); lets[0].forEach(stmt); }); if (!two) { along(FOUR, [0]); return; }
+        const k = alloca('i64'); emit(`store i64 ${from}, ptr ${k}`);
+        for (const bs of [FOUR, [0]]) loop(k, to, bs.length, (i) => {
+          for (const b of bs) as(0, b, () => put(inner.rec, plus(i, b))); for (const a of FOUR) for (const b of bs) as(a, b, () => lets[1].forEach(stmt)); along(FOUR, bs);
+        });
+      });
+      emit(`br label %${out}`); label(out);
+    }
     // An inner loop that LLVM would do several rounds at a time, reading and writing lists. For a handful of
     // rounds that costs more than it saves: what it reads was often written a moment ago one number at a time,
     // and a processor can't hand several such writes to one wide read without waiting for them to reach the cache.
@@ -2400,7 +2465,7 @@
       const me = `@${nameOf(f.rec, 'sprout.')}`, before = new Set(names.keys()), first = self.first && fnText({ ...f, of: f, body: self.first }, { rec: f.rec, quick: true });
       for (const [rec, name] of names) if (name[0] === '%' && !before.has(rec)) names.delete(rec);   // the function itself has its own slots
       const text = fnText(f, { rec: f.rec, by: self.steps }), lines = text.length, end = first ? `${me}.first` : me;
-      const head = (x, own) => x.replace(`define `, own === me ? 'define ' : 'define internal ').replace(`${me}(`, `${own}(`).replace(/ \{$/, own === me ? ' {' : ' alwaysinline {');
+      const head = (x, own) => x.replace(`${me}(`, `${own}(`).replace(/ \{$/, own === me ? ' {' : ' alwaysinline {');
       const copy = (own, to) => { fns.push(text.map((x, i) => (i === 0 ? head(x, own) : x.includes(me) ? x.split(`${me}(`).join(`${to(0)}(`).replace(/(@\S+)\.d(\d+)\(/g, (w, n, d) => (n === me ? `${to(+d)}(` : w)) : x)).join('\n')); };
       if (first) fns.push(first.map((x, i) => (i === 0 ? head(x, end) : x)).join('\n'));
       if (self.steps && lines < 110) {   // fewer copies where each does more than a few sums
@@ -2460,7 +2525,8 @@
       }
       for (const { s: sl, c } of F.counted) { if (c === HELD) { letGo(sl, c); continue; } const v = t(); emit(`${v} = load ptr, ptr ${sl}`); release(v, c, slotTypes.get(sl)); }
       if (ret === 'void') emit('ret void'); else { const r = t(); emit(`${r} = load ${ret}, ptr %ret.slot`); emit(`ret ${ret} ${r}`); }
-      const head = `define ${ret} @${nameOf(f.rec, 'sprout.')}(${ps.map(({ p, pt }) => `${pt}${isRef(p.rec) ? ` nonnull align 8 dereferenceable(${8 * slotsOf(p.type)})` : headAttr(p.type)} %arg.${p.name}`).join(', ')}) {`;
+      // internal: only this program calls it, so clang can see what it's called with. (`run(10)`: then n is 10, and a loop up to n ten rounds)
+      const head = `define internal ${ret} @${nameOf(f.rec, 'sprout.')}(${ps.map(({ p, pt }) => `${pt}${isRef(p.rec) ? ` nonnull align 8 dereferenceable(${8 * slotsOf(p.type)})` : headAttr(p.type)} %arg.${p.name}`).join(', ')}) {`;
       return [head, 'entry:', ...F.entry, ...F.body, '}'];
     }
 
@@ -2726,25 +2792,47 @@ static void print_val(int64_t bits, const char *d){
 _Bool sprout_str_eq(const char *ap, const char *bp);
 _Bool sprout_bytes_eq(VB *a, VB *b);
 static _Bool sprout_map_eq(void *a, void *b, const char *d);
+typedef struct { int64_t a, b; const char *d; } PAIR;
+static void sprout_no_memory(void);
 _Bool sprout_val_eq(int64_t a, int64_t b, const char *d){
-  union { int64_t i; double f; void *p; } x, y; x.i = a; y.i = b;
-  switch (*d) {
-    case 'i': case 'b': return a == b;
-    case 'f': return x.f == y.f;
-    case 's': return sprout_str_eq(x.p, y.p);
-    case 'y': return sprout_bytes_eq(x.p, y.p);
-    case 'a': { VA *p = x.p, *q = y.p; if (p == q) return 1; if (p->len != q->len) return 0; for (int64_t k = 0; k < p->len; k++) if (!sprout_val_eq(va_val(p, k, d + 1), va_val(q, k, d + 1), d + 1)) return 0; return 1; }
-    case 'm': return x.p == y.p || sprout_map_eq(x.p, y.p, d + 1);
-    case 'S': case 'P': case 'E': {
-      int64_t *p = x.p, *q = y.p; if (p == q && *d == 'E' && d[1] != '~') return 1;   /* a struct or an enum value is no more than what's in it: with a NaN there it isn't equal to anything */
-      const char *r = *d == 'E' ? (const char *)(intptr_t)p[-1] : d;
-      if (*d == 'E' && (p[0] != q[0])) return 0;
-      while (*r != '{') r++; r++;
-      for (int k = 0; *r != '}';) { while (*r != '=') r++; r++; if (!sprout_val_eq(slot_val(p + k, r), slot_val(q + k, r), r)) return 0; k += desc_slots(r); r = skip_desc(r) + 1; }
-      return 1;
+  union { int64_t i; double f; void *p; } x, y;
+  PAIR few[8], *wait = few; int64_t n = 0, room = 8;      /* structs and enum values still to be compared: a long row of pieces that hold each other takes no room on the stack */
+  _Bool same = 1;
+  for (;;) {
+    x.i = a; y.i = b;
+    switch (*d) {
+      case 'i': case 'b': same = a == b; break;
+      case 'f': same = x.f == y.f; break;
+      case 's': same = sprout_str_eq(x.p, y.p); break;
+      case 'y': same = sprout_bytes_eq(x.p, y.p); break;
+      case 'a': { VA *p = x.p, *q = y.p; if (p == q) break; same = p->len == q->len; for (int64_t k = 0; same && k < p->len; k++) same = sprout_val_eq(va_val(p, k, d + 1), va_val(q, k, d + 1), d + 1); break; }
+      case 'm': same = x.p == y.p || sprout_map_eq(x.p, y.p, d + 1); break;
+      case 'S': case 'P': case 'E': {
+        int64_t *p = x.p, *q = y.p; if (p == q && *d == 'E' && d[1] != '~') break;   /* a struct or an enum value is no more than what's in it: with a NaN there it isn't equal to anything */
+        const char *r = *d == 'E' ? (const char *)(intptr_t)p[-1] : d;
+        if (*d == 'E' && (p[0] != q[0])) { same = 0; break; }
+        while (*r != '{') r++; r++;
+        for (int k = 0; same && *r != '}';) {
+          while (*r != '=') r++; r++;
+          int64_t v = slot_val(p + k, r), w = slot_val(q + k, r);
+          if (*r == 'E' || *r == 'S' || *r == 'P') {
+            if (n == room) {
+              PAIR *more = malloc((size_t)(room *= 2) * sizeof(PAIR)); if (!more) sprout_no_memory();
+              memcpy(more, wait, (size_t)n * sizeof(PAIR)); if (wait != few) free(wait); wait = more;
+            }
+            wait[n++] = (PAIR){ v, w, r };
+          } else same = *r == 'i' || *r == 'b' ? v == w : sprout_val_eq(v, w, r);
+          k += desc_slots(r); r = skip_desc(r) + 1;
+        }
+        break;
+      }
+      default: same = 0;
     }
+    if (!same || !n) break;
+    n--; a = wait[n].a; b = wait[n].b; d = wait[n].d;
   }
-  return 0;
+  if (wait != few) free(wait);
+  return same;
 }
 void sprout_print_arr(VA *a, const char *d){ union { int64_t i; void *p; } u; u.p = a; print_val(u.i, d); }
 /* ---- reference counting: structs are boxes with a 2-slot header [count, descriptor] before

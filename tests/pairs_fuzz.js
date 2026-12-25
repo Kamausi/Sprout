@@ -6,15 +6,16 @@ const S = require('../src/load.js'), fs = require('fs'), path = require('path');
 const N = +(process.argv[2] || 60); let seed = +(process.argv[3] || 1), id = 0;
 const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; }, pick = (a) => a[rnd(a.length)];
 const num = () => pick(['0.5', '1.0', '1.5', '2.0', '-0.75', '3.25', '0.1', '0.001', '7', '1e200']), LISTS = ['a', 'b', 'c', 'd'];
-const still = (v) => pick([...v.o, 'k', 'k', '0', '1', 'k + 1', `${v.o[0] || 'k'} * w`]);                              // an index that stays
-const move = (v) => pick([v.j, v.j, v.j, v.j, `${v.j} + 1`, `${v.j} - 1`, `k + ${v.j}`, `${v.j} + k`, `${v.o[0] || 'k'} * w + ${v.j}`, `${v.j} - k + 2`]);
-const at = (v) => { const l = pick(v.lists); v.used[l] = v.used[l] || (rnd(3) ? v.j : move(v)); return rnd(4) ? `${l}[${rnd(5) ? v.used[l] : move(v)}]` : `${l}[${still(v)}]`; };
+const still = (v) => pick([...v.o, ...v.calm, ...v.calm, 'k', 'k', '0', '1', 'k + 1', `${v.o[0] || 'k'} * w`]);                              // an index that stays
+const move = (v) => (v.go.length && rnd(2) ? pick([pick(v.go), pick(v.go), `${pick(v.go)} + 1`, `${pick(v.go)} - k`]) : pick([v.j, v.j, v.j, v.j, `${v.j} + 1`, `${v.j} - 1`, `k + ${v.j}`, `${v.j} + k`, `${v.o[0] || 'k'} * w + ${v.j}`, `${v.j} - k + 2`]));
+const at = (v) => { const l = pick(v.lists); v.used[l] = v.used[l] || (rnd(3) ? v.j : move(v)); const p = rnd(4) ? `${l}[${rnd(5) ? v.used[l] : move(v)}]` : `${l}[${still(v)}]`; return rnd(5) ? p : `(${p} or ${pick(['0.5', '-3.5', 'x'])})`; };
 function F(v, d) {
   if (d <= 0) return pick([() => at(v), () => at(v), () => (v.f.length ? pick(v.f) : at(v)), () => pick(['x', 'y']), num, () => `float(${pick([v.j, v.j, 'k', 'n'])})`])();
   return pick([() => `(${F(v, d - 1)} ${pick(['+', '-', '*', '*', '/'])} ${F(v, d - 1)})`, () => `(${F(v, d - 1)} ${pick(['+', '-', '*'])} ${F(v, d - 1)})`, () => `sqrt(${F(v, d - 1)})`, () => `abs(${F(v, d - 1)})`, () => `-(${F(v, d - 1)})`, () => F(v, 0)])();
 }
 function round(v) {
   const o = [], sums = ['s', 't'];
+  for (let n = pick([0, 0, 1, 2]); n--;) { const calm = !rnd(3), x = 'w' + id++, e = calm ? pick([still(v), `${still(v)} + 1`, 'k * 2']) : move(v); (calm ? v.calm : v.go).push(x); o.push(`${rnd(12) ? 'let' : 'var'} ${x} = ${e}`); if (!rnd(15)) o.push(`if k == 99 { s = float(${x}) }`); }
   for (let n = 1 + rnd(5); n--;) {
     const r = rnd(9), l = pick(v.lists), x = 'v' + id++;
     if (r < 2) { o.push(`${rnd(3) ? 'let' : 'var'} ${x}: float = ${F(v, 2)}`); if (o[o.length - 1].startsWith('var')) v.m.push(x); v.f.push(x); }
@@ -30,7 +31,7 @@ function loop(o, d) {
   const j = 'i' + id++;
   if (d > 0) return `for ${j} in 0..${pick(['w', '3', '4'])} { ${loop([j, ...o], d - 1)}${rnd(3) ? '' : `; a[${j}] = a[${j}] * 0.5 + s`} }`;
   const lo = pick(['0', '0', '1', 'k', 'k + 1', ...(o.length ? [`${o[0]} + 1`, `${o[0]} + 1`, o[0]] : [])]), hi = pick(['n', 'n', 'n', 'n - 1', 'n - k', String(rnd(8))]);
-  return `for ${j} in ${lo}..${hi} { ${round({ j, o, f: [], m: [], lists: rnd(3) ? LISTS : LISTS.slice(rnd(3)), used: {} })} }`;
+  return `for ${j} in ${lo}..${hi} { ${round({ j, o, f: [], m: [], calm: [], go: [], lists: rnd(3) ? LISTS : LISTS.slice(rnd(3)), used: {} })} }`;
 }
 const show = LISTS.map((l) => `print(${l})`).join('; ');
 function fn(k) {
@@ -65,12 +66,41 @@ const CASES = {
   'before and after': F4('for j in 1..n { a[j + k] = a[j - k] / 3.0 + b[j] }', 'f(p, q, 6, 1)'),
   'a remainder': F4('for j in 0..n { a[j] = a[j] % 1.3 + b[j] / 3.0 }', 'f(p, q, 7, 0)'),
   'the counter as a number': F4('for j in 0..n { a[j] = float(j) * 0.3 + b[j] / float(k) }', 'f(p, q, 7, 3)'),
+  'or something else, never needed': F4('for j in 0..n { a[j] = (b[j] or 9.5) * 1.5 + (a[j] or 3.5) / 7.0; s += (b[j] or 9.5) / 3.0 }', 'f(p, q, 7, 0)'),
+  'or something else, beyond the end': F4('for j in 0..n { s = s + (b[j] or 9.5) / 3.0 - (a[j + k] or 0.7) / 7.0 }', 'f(p, q, 12, 2)'),
+  'or something else, below the start': F4('for j in 0..n { s = s + (b[j - k] or 9.5) / 3.0 }', 'f(p, q, 7, 2)'),
+  'or something else, for the place that stays': F4('for j in 0..n { a[k] = (a[k] or 3.0) + b[j] / 3.0; s += (a[k + 20] or 0.3) }', 'f(p, q, 7, 2)'),
+  'or something else, where the list is short': F4('for j in 0..n { a[j] = (b[j] or 9.5) / 3.0 }', 'f(p, [0.5, 0.7, 1.1], 7, 0)'),
+  'or something else, one list': F4('for j in 0..n { a[j + 1] = (b[j] or 9.5) * 1.5 + 0.1 }', 'f(p, p, 6, 0)'),
+  'or something that adds': F4('for j in 0..n { a[k] = (a[k] or 3.0) - (b[j] or 0.1) / 3.0 + (b[k] or 0.2) / 7.0 }', 'f(p, q, 7, 2)'),
+  'a place with a name': F4('for j in 0..n { let at = j + k; let up = at + 1; a[at] = b[up] / 3.0 + a[at] }', 'f(p, q, 5, 1)'),
+  'a place with a name, one list': F4('for j in 0..n { let at = j + k; let up = at + 1; a[up] = b[at] / 3.0 + a[up] }', 'f(p, p, 5, 1)'),
+  'a place with a name, some of them missing': F4('try { for j in 0..n { let at = j + k; a[at] = b[at] / 3.0 } } else { s = 5.0 }', 'f(p, q, 7, 3)'),
+  'a place with a name that stays': F4('for j in 0..n { let at = k + 1; let far = at * 2; a[at] = a[at] + b[j] / 3.0; s += b[far] / 7.0 }', 'f(p, q, 7, 1)'),
+  'a place with a name that stays, read halfway': F4('for j in 0..n { let at = k + 1; a[at] = a[at] + b[j] / 3.0; b[j] = a[k + 1] * 0.7 }', 'f(p, q, 7, 1)'),
+  'a place with a name that stays, in the way': F4('for j in 0..n { let at = k + 1; let go = j + 1; a[at] = a[at] + b[j] / 3.0; a[go] = a[go] * 1.1 }', 'f(p, q, 6, 3)'),
+  'a whole number as a number': F4('for j in 0..n { let z = k * 3 - 1; let y = j + k; a[j] = b[j] / float(z) + float(y) }', 'f(p, q, 7, 2)'),
+  'a whole number that changes': F4('for j in 0..n { var at = j; if k == 1 { at += 1 }; a[at] = b[at] / 3.0 }', 'f(p, q, 6, 1)'),
+  'a whole number that changes further down': F4('for j in 0..n { var at = j; a[at] = b[at] / 3.0; at = at + 1; s += b[at] }', 'f(p, q, 6, 1)'),
+  'a whole number that is another one halfway': F4('for j in 0..n { var at = 1; a[j] = b[j + at] / 3.0; at = 2; a[j] = a[j] + b[j + at] / 7.0 }', 'f(p, q, 5, 1)'),
+  'a sum that is too large, for a place that is there': F4('for j in 0..n { let at = j + k * k; a[at - k * k] = b[j] / 3.0 }', 'f(p, q, 6, 4000000000) or -5.0'),
+  'a sum that is nearly too large, for a place that is there': F4('for j in 0..n { let at = j + k; a[at - k] = b[j] / 3.0 }', 'f(p, q, 6, 9007199254740989)'),
+  'a sum that is too large, for nothing': F4('for j in 0..n { let at = j + k * k; a[j] = b[j] / 3.0 }', 'f(p, q, 6, 4000000000) or -5.0'),
+  'a place with a name, and its number too': F4('for j in 0..n { let at = j + k; a[at] = b[j] / 3.0 + float(at) }', 'f(p, q, 5, 2)'),
+  'as many rounds as a list says': `fn f(a: [float], b: [float], c: [float], q: [int], m: int, w: int) -> float <fails> {\n  for k in 0..m { let x = a[k]; for j in 0..q[0] { c[j] += x * b[k * w + j] } }\n  c[0]\n}\nfn go(n: int, m: int, w: int) -> float <fails> {\n  let a = array(40, 0.7); let b = array(40, 1.3); let c = array(6, 0.1); let q = [n]; let r = f(a, b, c, q, m, w)\n  var s = r; for x in c { s = s * 1.5 + x }; for x in b { s = s * 1.1 + x }; s\n}\nfor n in [6, 5, 7, 60] { print(go(n, 4, 6) or -7.0, go(n, 2, 0) or -7.0, go(n, 9, 6) or -7.0) }`,
+  'a whole number from the round before': F4('var was = 0; for j in 0..n { let at = was + 1; a[at] = b[j] / 3.0; was = j }', 'f(p, q, 6, 1)'),
+  'twice the counter': F4('for j in 0..n { let at = j * 2; a[at] = b[j] / 3.0 }', 'f(p, q, 4, 1)'),
+  'the counter less than nothing': F4('for j in 0..n { let at = n - j; a[at] = b[j] / 3.0 }', 'f(p, q, 6, 1)'),
+  'no rounds, and a sum that would be too large': F4('let big = k * 1000000007 * 1000000007; for j in 0..n { let at = big * 9; a[j] = b[j] * float(at) }', 'f(p, q, 0, 1) or -5.0'),
+  'a sum that is too large': F4('let big = k * 1000000007 * 1000000007; for j in 0..n { let at = big * 9; a[j] = b[j] * float(at) }', 'f(p, q, 7, 1) or -5.0'),
+  'a sum that is too large, if it comes to that': F4('let big = k * 1000000007 * 1000000007 * 9; for j in 0..n { a[j] = b[j] / 3.0; let at = big + j * 1000000007 * 100000000; a[j] = a[j] * float(at) }', 'f(p, q, 7, 1) or -5.0'),
   'long enough to go on in another copy': `fn f(a: [float], b: [float], n: int) -> float <fails> {\n  var s = 0.1\n  for j in 0..n { a[0] = a[0] + b[j] / 3.0; s -= sqrt(b[j]); b[j] = b[j] * 1.5 }\n  s\n}\nfn go() -> float <fails> { var p = [1.0]; var q = array(300001, 0.7); q[17] = 3.0; let r = f(p, q, 300001); print(p, q[0], q[17], q[300000]); r }\nprint(go() or -77.0)`,
 };
 (async () => {
   let bad = 0, two = 0, ran = 0, dropped = 0;
   const check = async (name, src) => {
     const go = async (o) => { const L = []; let end = ''; try { const r = await S.run(src, { official: true, out: (x) => L.push(x), ...o }); if (r.wasm && o.wasm === 'always') two += r.wasm.pairs || 0; } catch (e) { end = e.message; } return L.join('\n') + '|' + end; };
+    const made = S.compile(src, { official: true }).wasm; if (made.error) { if (bad++ < 3) console.log(`${name}: ${made.error}`); return; }
     const want = await go({ wasm: false }); ran++;
     for (const [how, o] of [['WebAssembly', { wasm: 'always' }], ['mixed', {}]]) {
       const got = await go(o); if (got === want) continue;

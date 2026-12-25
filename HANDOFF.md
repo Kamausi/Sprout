@@ -1,8 +1,8 @@
 # Handoff
 
-Written 24 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
+Written 25 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 413 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 421 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -73,6 +73,18 @@ What that took. Every rule below was broken on purpose, one at a time, to see th
 - **On the web, `split`, `join`, `replace`, `repeat`, `lower`, `upper`, `to_int`, `to_float` and sorting texts work in WebAssembly's own memory**
   (`LONGER` in `src/text.js`, written in the small language of `src/low.js`; `ONLY=parts` and `ONLY=sorting` of `tests/texts.js`). They went through
   JavaScript, one text at a time. `table` 612 to 148 ms and `ssort` 392 to 63, where plain JavaScript takes 254 and 197.
+- **Rows that are added to again and again, as when matrices are multiplied** (`src/rows.js`, `examples/rows_and_picks.sp`, `tests/rows_fuzz.js`): four
+  rounds of both loops around the row in one go natively, two rows and four rounds on the web. `matmul` 44 to 17 ms, where C
+  takes 39, and 80 to 52 on the web.
+- **Which of two elements is smaller is a coin toss too** (which child in a heap): `planPick` takes it without a jump where this round gave the variable a
+  value already (`freshOnes`), and needs no test when the condition has worked out the same sum. `heap` 51 to 42 ms. clang takes such a pick apart into jumps
+  again if both halves of an `&&` decide it, or if there are two copies of it: so the first half jumps, and only the second decides.
+- **Natively the program's functions are its own** (`internal`), so clang sees what they're called with. `flips` 193 to 185 ms: enough
+  to pass C, not by much.
+- **On the web, enums that hold themselves (trees, linked lists) live in WebAssembly's own memory** (`boxed` in `src/wasm.js`, `examples/trees_and_rows.sp`,
+  `tests/trees_fuzz.js`): `trees` 303 to 71 ms, where plain JavaScript takes 182.
+  And **loops there clean up after themselves** (`src/tidy.js`): putting a million numbers into a tree, one by one, needs 77 MB instead of 365, Node's own included.
+  Not cleaned up yet: what a loop puts into lists or maps from before the loop, and what a function that calls itself leaves behind.
 - **Text that grows is no longer copied at every step** (`examples/growing_text.sp`, `tests/grow_fuzz.js`): behind a variable it already
   wasn't; now also in a list, struct, map, global or `arena`, inside a `try`, and after somebody looked at it. Growing one to 200,000 letters
   takes a few thousandths of a second where it took half a second and up to gigabytes. On the web too: a long text there points into a
@@ -100,7 +112,8 @@ Bugs found on the way, all fixed. All had been in `main`:
   room then, and got it where rounds of the loop had given memory back, while old notes about that memory were still there and wrote into the others.
 - **On the web, a text could turn into another one in a `while` loop whose condition changes it** (`while next(&p) { ... }`): what the condition does
   wasn't looked at when deciding whether a round may give back the memory it took. Both are cases in `tests/text_fuzz.js` now.
-- Natively, letting go of a long row of pieces that hold each other (a linked list of a few hundred thousand) crashed the program.
+- Natively, letting go of a long row of pieces that hold each other (a linked list of a few hundred thousand) crashed the program. So did comparing two
+  of them with `==`, and in JavaScript that failed from a few thousand pieces on (`examples/trees_and_rows.sp`).
 - On the web, after `if let v = f(x) { g(x) or 0 } else { xs[0] = 7 }`, a later failure didn't undo what the `else` wrote.
 - Natively, a list made in a `try`, changed in a `try` inside it and again after that, was freed twice when the outer one failed.
 - Natively, index code that replaces the list or map it indexes used freed memory, a loop over a list that gets shorter read past its end, and
@@ -161,17 +174,17 @@ round keeps every version until the block ends.
 
 ## Next, in order
 
-1. **Where C or Rust is still ahead natively** (the table above). Being built, each measured first by hand or in C: in `heap`, which of two children is
-   smaller is a coin toss, so take it without a jump (43 to 35 ms, ahead of both); in `flips`, mark the program's functions as its own (`internal`), so
-   that clang sees what they're called with (169 to 146); in `matmul`, four rounds of both outer loops in one go (33 to 15). For `collatz`, eight rounds side
-   by side took a bit more than a third of C's time in a C trial: `planLanes` only does that for floats, and not through a function call. `hash` and
-   `machine` haven't been looked into since the last round. Knowing more about how large numbers get wouldn't help: with every overflow check and every look
-   at a list's length taken out by hand, `hash`, `flips`, `queens` and `heap` weren't any faster. Loops where each round needs the one before (adding up as it
-   goes, counting into a list) aren't done in stretches. A function marked `<fails>` still makes its caller keep notes for undoing: `planTry` could do for a
-   whole function what it does for a `try`. (What `src/ranges.js` leaves out: what conditions say, as in `while row != n`, and numbers between 2^53 and 2^63.)
-2. **On the web:** enums that hold themselves keep a function on JavaScript, so `trees` is slower than plain JavaScript. (They work in WebAssembly's memory
-   in a version that's being tested, where loops also clean up after themselves.) `slice` and `concat` of lists do too; sorting floats goes through
-   JavaScript. Code outside functions never runs as WebAssembly at all, so a long loop there is as slow as in plain JavaScript.
+1. **Where C or Rust is still ahead natively** (the table above): `collatz`, `hash`, and `machine` by a little. For `collatz`, eight rounds side by side
+   took a bit more than a third of C's time in a C trial, and a version of `planLanes` that does that for whole numbers, through a function call too, is being
+   built and tested. `machine` gains from the same work: dividing by a number the compiler finds out through a list. For `hash`, whole numbers of 32 bits:
+   the compiler would have to see that only the low 32 bits of a variable matter. Knowing more about how large numbers get wouldn't help: with every
+   overflow check and every look at a list's length taken out by hand, `hash`, `flips`, `queens` and `heap` weren't any faster. Loops where each round needs
+   the one before (adding up as it goes, counting into a list) aren't done in stretches. A function marked `<fails>` still makes its caller keep notes for
+   undoing: `planTry` could do for a whole function what it does for a `try`. (What `src/ranges.js` leaves out: what conditions say, as in `while row != n`,
+   and numbers between 2^53 and 2^63.)
+2. **On the web:** `slice` and `concat` of lists keep a function on JavaScript, and sorting floats goes through JavaScript. So do enums that hold themselves
+   when a function gets them from outside, or gives them back there. Code outside functions never runs as WebAssembly at all, so a long loop there is as slow
+   as in plain JavaScript.
 3. **Native `sort`** still takes longer than our own web version at the work itself (the Blood table in `docs/benchmarks.md`). Part of it is that a native
    program gets its memory fresh from the system each time; measure that first, then try sorting inside the list itself.
 4. **Structs that hold a list or map of themselves** (`struct Node { kids: [Node] }`) aren't native yet: only an enum can. Their description would have no

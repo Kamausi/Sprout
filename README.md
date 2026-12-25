@@ -163,6 +163,8 @@ gpu.queue.writeBuffer(buffer, 0, Float32Array.from(world.positions.view()))
   a town, its map, a crowd and a small WebGPU renderer (`node examples/web/build.js`).
 
 - **Native builds** need clang. Without it, typed code still compiles to WebAssembly.
+- **Data that leads back to itself** (a list that's inside itself, say) stays in a native program's memory until it ends:
+  whatever nothing refers to any more is freed at once, but in such a circle something always does.
 
 ## Layout
 

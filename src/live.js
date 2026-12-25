@@ -36,7 +36,7 @@
     for (const f of prog.body) {
       if (f.kind !== 'Fn') continue;
       if (prog.wasm.bytes && f.wasmName) fns.push({ name: f.name, w: f.wasmName, ps: f.params.map((p) => [p.name, id(p.type, prog.wasm.typesOf(f)), p.inout ? 1 : 0]), ret: id(f.sig.ret, prog.wasm.typesOf(f)), fails: f.sig.effects.includes('fails') ? 1 : 0, maps: f.wasmInfo.maps ? 1 : 0 });
-      else { const s = [...skipped.values()].find((s) => s.name === f.name); out.push([f.name, s ? s.reason : 'it isn\'t typed']); }
+      else { const s = [...skipped.values()].find((s) => s.name === f.name); out.push([f.name, s ? s.reason : f.wasmName === null ? V.holdsItself : 'it isn\'t typed']); }
     }
     return { types: list, fns, skipped: out };
   }

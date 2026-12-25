@@ -222,7 +222,8 @@
     // A variable that only counts: it goes over a range, or it's only ever moved by a fixed step
     const steps = (rec, g) => !!g.iter || (!!g.e && g.e.kind === 'Bin' && ['+', '-'].includes(g.e.op) && g.e.l.kind === 'Ident' && g.e.l.rec === rec && g.e.r.kind === 'Num');
     const counts = (rec) => { const gs = gives.get(rec); return !!gs && gs.some((g) => steps(rec, g)) && gs.every((g) => g.first || steps(rec, g) || (!!g.e && g.e.kind === 'Num')); };
-    return { counts, of: (e) => of(e) || ANY, bin: (op, l, r) => { const a = of(l), b = of(r); return (a && b && arith(op, a, b)) || ANY; }, all: now };
+    let some = null; const justNow = (e) => (some || (some = freshOnes(prog))).has(e);
+    return { counts, justNow, of: (e) => of(e) || ANY, bin: (op, l, r) => { const a = of(l), b = of(r); return (a && b && arith(op, a, b)) || ANY; }, all: now };
   }
   // k, if c is 2^k. Otherwise -1: the logarithm alone can't tell 2^50 + 1 from 2^50
   V.log2 = (c) => { const k = Math.round(Math.log2(c)); return 2 ** k === c ? k : -1; };
@@ -248,13 +249,47 @@
   // Natively it's only what's left after dividing, or a few bits. Which of two numbers is larger often stays the same for a long time, and
   // clang makes a good choice there by itself.
   const chance = (c, R) => c.kind === 'Bin' && (c.op === '&&' || c.op === '||' ? chance(c.l, R) || chance(c.r, R) : rests(c).some((x) => !counted(R, x.l, x.r)));
-  V.planPick = function (e, R, limit) {
-    if (e.bind || e.condFails || !(V.pickAny || chance(e.cond, R))) return null;
-    const NO = {}, checks = [], NONE = new Set(); let size = 0;
+  // Which of two elements of lists is larger is a coin toss too: which child in a heap, which of two lists goes on. But not if the next round's
+  // question hangs on what's picked, as in `if a[j] < a[m] { m = j }`: a processor that guesses (nearly always no) needn't wait for the answer there.
+  // So only where this round gave the variable a value already, in the same row of statements (`justNow`), or it's a new one.
+  const element = (x) => { if (x.kind === 'Or') x = x.l; while (x.kind === 'Field') x = x.obj; return x.kind === 'Index' && !!x.obj.ty && x.obj.ty.k === 'arr'; };
+  const elements = (c) => c.kind === 'Bin' && (c.op === '&&' || c.op === '||' ? elements(c.l) || elements(c.r) : ['<', '<=', '>', '>='].includes(c.op) && element(c.l) && element(c.r));
+  const freshOnes = (prog) => {
+    const out = new Set(), skip = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'stuck', 'callee']);
+    const each = (n, f) => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) each(x, f); return; } if (n.kind) f(n); for (const k in n) if (!skip.has(k)) each(n[k], f); };
+    const given = (e) => { const s = new Set(); each([e.then, e.else], (n) => { if (n.kind === 'Assign') s.add(n.target.kind === 'Ident' ? n.target.rec : n); }); return s; };
+    const reads = (e, rec) => { let is = false; each(e, (n) => { if (n.kind === 'Ident' && n.rec === rec) is = true; }); return is; };
+    each(prog.body, (b) => {
+      const had = new Set(); if (!b.stmts) return;
+      for (const s of b.stmts) {
+        const e = s.kind === 'ExprStmt' ? s.expr : null; if (e && e.kind === 'If') { const g = given(e); if (g.size && [...g].every((r) => had.has(r))) out.add(e); }
+        const to = s.kind === 'Let' ? s.rec : s.kind === 'Assign' && s.op === '=' && s.target.kind === 'Ident' ? s.target.rec : null; if (!to) continue;
+        if (s.value && s.value.kind === 'If' && !reads(s.value, to)) out.add(s.value); had.add(to);
+      }
+    });
+    return out;
+  };
+  // calm: the condition is of a kind that could fail, but it can't here. half: it's `a && b` or `a || b`, and where `a` settles it, that has jumped
+  // elsewhere already.
+  V.planPick = function (e, R, limit, calm, half) {
+    if (e.bind || (e.condFails && !calm) || !(V.pickAny || chance(e.cond, R) || (elements(e.cond) && R.justNow(e)))) return null;
+    const NO = {}, checks = [], fits = [], NONE = new Set(); let size = 0;
+    // Sums that the condition has worked out, with the variables as they still are: those fit. `is`: what's known to have come out
+    const did = [], ran = (c, is) => {
+      if (c.kind === 'Bin' && (c.op === '&&' || c.op === '||')) { const on = c.op === '&&'; ran(c.l, is === on ? on : null); if (is === on) ran(c.r, on); return; }
+      if (c.kind === 'Bin') { did.push(c); ran(c.l, null); ran(c.r, null); } else if (c.kind === 'Unary') ran(c.e, c.op === '!' && is !== null ? !is : null);
+      else if (c.kind === 'Index') { ran(c.obj, null); ran(c.idx, null); } else if (c.kind === 'Or' && c.l.kind === 'Index' && c.l.obj.kind === 'Ident' && sure(c.l.idx)) ran(c.l.idx, null);
+    }, sure = (x) => x.kind === 'Num' || x.kind === 'Ident' || (x.kind === 'Bin' && ['+', '-', '*'].includes(x.op) && sure(x.l) && sure(x.r));
+    if (half) { ran(e.cond.l, e.cond.op === '&&'); ran(e.cond.r, null); } else ran(e.cond, null);
+    const leaf = (a, b) => a.kind === b.kind && (a.kind === 'Ident' ? !!a.rec && a.rec === b.rec && !a.rec.global : a.kind === 'Num' && a.value === b.value);
+    const known = (n, env) => {
+      const s = n.kind === 'Assign' ? { op: n.op[0], l: n.target, r: n.value } : n; if (s.kind === 'Unary' || [s.l, s.r].some((x) => x.kind === 'Ident' && env.has(x.rec))) return false;
+      return did.some((d) => d.op === s.op && ((leaf(d.l, s.l) && leaf(d.r, s.r)) || (s.op !== '-' && leaf(d.l, s.r) && leaf(d.r, s.l))));
+    };
     // What an expression can be at most when no variable is above b: { at(b), vars }
     const plain = (x) => ({ at: () => x, vars: NONE }), zero = plain(0n);
     const two = (a, b, f) => ({ at: (m) => f(a.at(m), b.at(m)), vars: new Set([...a.vars, ...b.vars]) });
-    const check = (node, r, f) => { if (r[0] === -Infinity || r[1] === Infinity) checks.push({ node, ...f }); return f; };
+    const check = (node, r, f, env) => { if (r[0] === -Infinity || r[1] === Infinity) { if (known(node, env)) fits.push(node); else checks.push({ node, ...f }); } return f; };
     const sum = (op, a, b) => two(a, b, op === '*' ? (x, y) => x * y : (x, y) => x + y);
     const val = (x, env) => {
       const k = x && x.ty && x.ty.k; if (++size > FEW || !['int', 'float', 'bool'].includes(k)) throw NO;
@@ -262,10 +297,10 @@
         case 'Bool': return zero;
         case 'Num': if (k !== 'int') return zero; if (typeof x.value !== 'number') throw NO; return plain(BIG(x.value));
         case 'Ident': if (x.constPI) return zero; if (!x.rec || x.rec.kind) throw NO; return k === 'int' ? held(x.rec, x, env) : zero;
-        case 'Unary': { const a = val(x.e, env); return k === 'int' && x.e.kind !== 'Num' ? check(x, R.of(x), a) : a; }
+        case 'Unary': { const a = val(x.e, env); return k === 'int' && x.e.kind !== 'Num' ? check(x, R.of(x), a, env) : a; }
         case 'Bin': {
           const a = val(x.l, env), b = val(x.r, env); if (k !== 'int') return zero;
-          if (['+', '-', '*'].includes(x.op)) return check(x, R.bin(x.op, x.l, x.r), sum(x.op, a, b));
+          if (['+', '-', '*'].includes(x.op)) return check(x, R.bin(x.op, x.l, x.r), sum(x.op, a, b), env);
           if (['&', '|', '^', '<<', '>>'].includes(x.op)) return plain(1n << 31n);
           if (x.r.kind !== 'Num' || !(Number(x.r.value) > 0)) throw NO;      // could fail
           const c = BigInt(x.r.value); return x.op === '/' ? { at: (m) => a.at(m) / c, vars: a.vars } : plain(c - 1n);
@@ -291,24 +326,24 @@
         }
         if (x) { val(x, env); continue; }
         if (!r || !r.type || !['int', 'float', 'bool'].includes(r.type.k) || r.global || r.inout || r.byRef) throw NO;
-        let f = val(n.value, env); if (n.kind === 'Assign' && n.op !== '=') { const old = val(n.target, env); if (r.type.k === 'int') f = check(n, R.bin(n.op[0], n.target, n.value), sum(n.op[0], old, f)); }
+        let f = val(n.value, env); if (n.kind === 'Assign' && n.op !== '=') { const old = val(n.target, env); if (r.type.k === 'int') f = check(n, R.bin(n.op[0], n.target, n.value), sum(n.op[0], old, f), env); }
         env.set(r, r.type.k === 'int' ? f : zero);
       }
       return env;
     };
     try { side(e.then, null); side(e.else, null); } catch (x) { if (x !== NO) throw x; return null; }
-    if (!checks.length) return null;
+    if (!checks.length) return { tests: [], fits };
     const vars = new Set(checks.flatMap((c) => [...c.vars])); if (!vars.size || vars.size > 2) return null;
     let lo = 0n, hi = limit; while (lo < hi) { const m = (lo + hi + 1n) / 2n; if (checks.every((c) => c.at(m) <= limit)) lo = m; else hi = m - 1n; }
     if (lo < LEAST) return null;
-    return { tests: [...vars].map((rec) => ({ rec, most: lo, up: (R.all.get(rec) || [-Infinity])[0] >= 0 })), fits: checks.map((c) => c.node) };
+    return { tests: [...vars].map((rec) => ({ rec, most: lo, up: (R.all.get(rec) || [-Infinity])[0] >= 0 })), fits: [...fits, ...checks.map((c) => c.node)] };
   };
   // The same `if` for WebAssembly, where numbers stay below 2^53: what's worked out on both sides is exact in 64 bits anyway, and only what's
   // taken needs a look. What each variable is given on either side (null: it stays as it is), or rec: null for an `if` with a value.
-  // `fine`: can this be worked out for nothing?
+  // `fine`: can this be worked out for nothing? calm: as for planPick
   V.sides = (e) => [e.then, e.else].map((b) => (b && b.stmts.length === 1 && b.stmts[0].kind === 'ExprStmt' ? b.stmts[0].expr : null));
-  V.sidesOf = function (e, valued, R, fine) {
-    if (e.bind || e.condFails || (!V.pickAny && guessed(e.cond, R))) return null;
+  V.sidesOf = function (e, valued, R, fine, calm) {
+    if (e.bind || (e.condFails && !(calm && (V.pickAny || chance(e.cond, R) || (elements(e.cond) && R.justNow(e))))) || (!V.pickAny && guessed(e.cond, R))) return null;
     if (valued) {
       const [a, b] = V.sides(e); return a && b && fine(a) && fine(b) ? [{ rec: null, a, b }] : null;
     }

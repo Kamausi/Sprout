@@ -27,7 +27,7 @@
   const ONE = {
     clz: [null, null, [0x67], [0x79]], ctz: [null, null, [0x68], [0x7a]], ones: [null, null, [0x69], [0x7b]], rotl: [null, null, [0x77], [0x89]],
     wide: [[I32], I64, [0xad]], low: [[I64], I32, [0xa7]], float: [[I32], F64, [0xb8]], floats: [[I64], F64, [0xb9]], addr: [[F64], I32, [0xfc, 3]], bits: [[F64], I64, [0xbd]], unbits: [[I64], F64, [0xbf]],
-    copy: [[I32, I32, I32], 0, [0xfc, 10, 0, 0]], fill: [[I32, I32, I32], 0, [0xfc, 11, 0]],
+    copy: [[I32, I32, I32], 0, [0xfc, 10, 0, 0]], fill: [[I32, I32, I32], 0, [0xfc, 11, 0]], pages: [[], I32, [0x3f, 0]], more: [[I32], I32, [0x40, 0]],
   };
   const TOKEN = /[ \t\r]+|\/\/[^\n]*|(\n)|([A-Za-z_]\w*)|(0x[0-9a-fA-F]+|\d+)|((?:>>|<=|>=|<|>|\/|%)s(?!\w)|(?:<<|>>|[-+*&|^])=|<<|>>|<=|>=|==|!=|&&|\|\||->|.)/gy;
   const uleb = (n) => { const o = []; do { let b = n & 0x7f; n = Math.floor(n / 128); if (n) b |= 0x80; o.push(b); } while (n); return o; };
@@ -104,7 +104,7 @@
       }
       if (eat('while')) {
         out(0x02, EMPTY); const l = { out: ++depth }; out(0x03, EMPTY); l.again = ++depth; const c = expr();
-        if (c.k !== 'num') { put({ k: 'not', e: c }); out(0x0d, ...uleb(depth - l.out)); }
+        if (c.k !== 'num') { put({ k: 'not', e: c }); out(0x0d, ...uleb(depth - l.out)); } else if (c.v !== 1n) wrong('a loop that never or always runs');
         loops.push(l); block(); loops.pop(); jump(l.again); depth -= 2; out(0x0b, 0x0b); return;
       }
       if (eat('break')) { jump(loops[loops.length - 1].out); return; } if (eat('continue')) { jump(loops[loops.length - 1].again); return; }

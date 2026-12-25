@@ -1843,11 +1843,27 @@ const $bits = (x) => (typeof x === 'bigint' ? Number(BigInt.asIntN(32, x)) : x);
 const $div = (a, b) => { if (b === 0) throw $FAIL; return Math.trunc(a / b); };
 const $mod = (a, b) => { if (b === 0) throw $FAIL; return a % b; };
 const $eq = (a, b, f) => {      // f: there may be floats in them. (A struct or enum with a NaN in it isn't equal to anything, not even to itself)
-  if (a === b && !(f && a && a.$s)) return true;
-  if ((Array.isArray(a) && Array.isArray(b)) || (a instanceof Uint8Array && b instanceof Uint8Array)) return a.length === b.length && a.every((x, i) => $eq(x, b[i], f));
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && $eq(v, b.get(k), f));
-  if (a && b && typeof a === 'object' && a.$s && a.$s === b.$s && a.$v === b.$v) return Object.keys(a).every(k => k[0] === '$' || $eq(a[k], b[k], f));
-  return false; };
+  let wait = null;              // pairs still to be compared: a long row of pieces that hold each other takes no room on the stack
+  for (;;) {
+    if (a !== b || (f && a && a.$s)) {
+      if (!a || !b || typeof a !== 'object') return false;
+      if (a.$s) {
+        if (a.$s !== b.$s || a.$v !== b.$v) return false;
+        let x = null, y = null;
+        for (const k in a) {
+          if (k[0] === '$') continue;
+          const p = a[k], q = b[k];
+          if (p && p.$s) { if (x) (wait ??= []).push(x, y); x = p; y = q; }
+          else if (p !== q && !$eq(p, q, f)) return false;
+        }
+        if (x) { a = x; b = y; continue; }
+      } else if ((Array.isArray(a) && Array.isArray(b)) || (a instanceof Uint8Array && b instanceof Uint8Array)) { if (a.length !== b.length || !a.every((x, i) => $eq(x, b[i], f))) return false; }
+      else if (!(a instanceof Map && b instanceof Map && a.size === b.size && [...a].every(([k, v]) => b.has(k) && $eq(v, b.get(k), f)))) return false;
+    }
+    if (!wait || !wait.length) return true;
+    b = wait.pop(); a = wait.pop();
+  }
+};
 const $nm = (s) => { const i = s.indexOf('$'); return i < 0 ? s : s.slice(0, i); };   // see src/names.js
 const $isv = (v, e, c) => v !== null && typeof v === 'object' && v.$s === e && v.$v === c;
 const $iter = (x) => x instanceof Map ? $walk(x) : x;
@@ -3440,7 +3456,8 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     // A variable that only counts: it goes over a range, or it's only ever moved by a fixed step
     const steps = (rec, g) => !!g.iter || (!!g.e && g.e.kind === 'Bin' && ['+', '-'].includes(g.e.op) && g.e.l.kind === 'Ident' && g.e.l.rec === rec && g.e.r.kind === 'Num');
     const counts = (rec) => { const gs = gives.get(rec); return !!gs && gs.some((g) => steps(rec, g)) && gs.every((g) => g.first || steps(rec, g) || (!!g.e && g.e.kind === 'Num')); };
-    return { counts, of: (e) => of(e) || ANY, bin: (op, l, r) => { const a = of(l), b = of(r); return (a && b && arith(op, a, b)) || ANY; }, all: now };
+    let some = null; const justNow = (e) => (some || (some = freshOnes(prog))).has(e);
+    return { counts, justNow, of: (e) => of(e) || ANY, bin: (op, l, r) => { const a = of(l), b = of(r); return (a && b && arith(op, a, b)) || ANY; }, all: now };
   }
   // k, if c is 2^k. Otherwise -1: the logarithm alone can't tell 2^50 + 1 from 2^50
   V.log2 = (c) => { const k = Math.round(Math.log2(c)); return 2 ** k === c ? k : -1; };
@@ -3466,13 +3483,47 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
   // Natively it's only what's left after dividing, or a few bits. Which of two numbers is larger often stays the same for a long time, and
   // clang makes a good choice there by itself.
   const chance = (c, R) => c.kind === 'Bin' && (c.op === '&&' || c.op === '||' ? chance(c.l, R) || chance(c.r, R) : rests(c).some((x) => !counted(R, x.l, x.r)));
-  V.planPick = function (e, R, limit) {
-    if (e.bind || e.condFails || !(V.pickAny || chance(e.cond, R))) return null;
-    const NO = {}, checks = [], NONE = new Set(); let size = 0;
+  // Which of two elements of lists is larger is a coin toss too: which child in a heap, which of two lists goes on. But not if the next round's
+  // question hangs on what's picked, as in `if a[j] < a[m] { m = j }`: a processor that guesses (nearly always no) needn't wait for the answer there.
+  // So only where this round gave the variable a value already, in the same row of statements (`justNow`), or it's a new one.
+  const element = (x) => { if (x.kind === 'Or') x = x.l; while (x.kind === 'Field') x = x.obj; return x.kind === 'Index' && !!x.obj.ty && x.obj.ty.k === 'arr'; };
+  const elements = (c) => c.kind === 'Bin' && (c.op === '&&' || c.op === '||' ? elements(c.l) || elements(c.r) : ['<', '<=', '>', '>='].includes(c.op) && element(c.l) && element(c.r));
+  const freshOnes = (prog) => {
+    const out = new Set(), skip = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'stuck', 'callee']);
+    const each = (n, f) => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) each(x, f); return; } if (n.kind) f(n); for (const k in n) if (!skip.has(k)) each(n[k], f); };
+    const given = (e) => { const s = new Set(); each([e.then, e.else], (n) => { if (n.kind === 'Assign') s.add(n.target.kind === 'Ident' ? n.target.rec : n); }); return s; };
+    const reads = (e, rec) => { let is = false; each(e, (n) => { if (n.kind === 'Ident' && n.rec === rec) is = true; }); return is; };
+    each(prog.body, (b) => {
+      const had = new Set(); if (!b.stmts) return;
+      for (const s of b.stmts) {
+        const e = s.kind === 'ExprStmt' ? s.expr : null; if (e && e.kind === 'If') { const g = given(e); if (g.size && [...g].every((r) => had.has(r))) out.add(e); }
+        const to = s.kind === 'Let' ? s.rec : s.kind === 'Assign' && s.op === '=' && s.target.kind === 'Ident' ? s.target.rec : null; if (!to) continue;
+        if (s.value && s.value.kind === 'If' && !reads(s.value, to)) out.add(s.value); had.add(to);
+      }
+    });
+    return out;
+  };
+  // calm: the condition is of a kind that could fail, but it can't here. half: it's `a && b` or `a || b`, and where `a` settles it, that has jumped
+  // elsewhere already.
+  V.planPick = function (e, R, limit, calm, half) {
+    if (e.bind || (e.condFails && !calm) || !(V.pickAny || chance(e.cond, R) || (elements(e.cond) && R.justNow(e)))) return null;
+    const NO = {}, checks = [], fits = [], NONE = new Set(); let size = 0;
+    // Sums that the condition has worked out, with the variables as they still are: those fit. `is`: what's known to have come out
+    const did = [], ran = (c, is) => {
+      if (c.kind === 'Bin' && (c.op === '&&' || c.op === '||')) { const on = c.op === '&&'; ran(c.l, is === on ? on : null); if (is === on) ran(c.r, on); return; }
+      if (c.kind === 'Bin') { did.push(c); ran(c.l, null); ran(c.r, null); } else if (c.kind === 'Unary') ran(c.e, c.op === '!' && is !== null ? !is : null);
+      else if (c.kind === 'Index') { ran(c.obj, null); ran(c.idx, null); } else if (c.kind === 'Or' && c.l.kind === 'Index' && c.l.obj.kind === 'Ident' && sure(c.l.idx)) ran(c.l.idx, null);
+    }, sure = (x) => x.kind === 'Num' || x.kind === 'Ident' || (x.kind === 'Bin' && ['+', '-', '*'].includes(x.op) && sure(x.l) && sure(x.r));
+    if (half) { ran(e.cond.l, e.cond.op === '&&'); ran(e.cond.r, null); } else ran(e.cond, null);
+    const leaf = (a, b) => a.kind === b.kind && (a.kind === 'Ident' ? !!a.rec && a.rec === b.rec && !a.rec.global : a.kind === 'Num' && a.value === b.value);
+    const known = (n, env) => {
+      const s = n.kind === 'Assign' ? { op: n.op[0], l: n.target, r: n.value } : n; if (s.kind === 'Unary' || [s.l, s.r].some((x) => x.kind === 'Ident' && env.has(x.rec))) return false;
+      return did.some((d) => d.op === s.op && ((leaf(d.l, s.l) && leaf(d.r, s.r)) || (s.op !== '-' && leaf(d.l, s.r) && leaf(d.r, s.l))));
+    };
     // What an expression can be at most when no variable is above b: { at(b), vars }
     const plain = (x) => ({ at: () => x, vars: NONE }), zero = plain(0n);
     const two = (a, b, f) => ({ at: (m) => f(a.at(m), b.at(m)), vars: new Set([...a.vars, ...b.vars]) });
-    const check = (node, r, f) => { if (r[0] === -Infinity || r[1] === Infinity) checks.push({ node, ...f }); return f; };
+    const check = (node, r, f, env) => { if (r[0] === -Infinity || r[1] === Infinity) { if (known(node, env)) fits.push(node); else checks.push({ node, ...f }); } return f; };
     const sum = (op, a, b) => two(a, b, op === '*' ? (x, y) => x * y : (x, y) => x + y);
     const val = (x, env) => {
       const k = x && x.ty && x.ty.k; if (++size > FEW || !['int', 'float', 'bool'].includes(k)) throw NO;
@@ -3480,10 +3531,10 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         case 'Bool': return zero;
         case 'Num': if (k !== 'int') return zero; if (typeof x.value !== 'number') throw NO; return plain(BIG(x.value));
         case 'Ident': if (x.constPI) return zero; if (!x.rec || x.rec.kind) throw NO; return k === 'int' ? held(x.rec, x, env) : zero;
-        case 'Unary': { const a = val(x.e, env); return k === 'int' && x.e.kind !== 'Num' ? check(x, R.of(x), a) : a; }
+        case 'Unary': { const a = val(x.e, env); return k === 'int' && x.e.kind !== 'Num' ? check(x, R.of(x), a, env) : a; }
         case 'Bin': {
           const a = val(x.l, env), b = val(x.r, env); if (k !== 'int') return zero;
-          if (['+', '-', '*'].includes(x.op)) return check(x, R.bin(x.op, x.l, x.r), sum(x.op, a, b));
+          if (['+', '-', '*'].includes(x.op)) return check(x, R.bin(x.op, x.l, x.r), sum(x.op, a, b), env);
           if (['&', '|', '^', '<<', '>>'].includes(x.op)) return plain(1n << 31n);
           if (x.r.kind !== 'Num' || !(Number(x.r.value) > 0)) throw NO;      // could fail
           const c = BigInt(x.r.value); return x.op === '/' ? { at: (m) => a.at(m) / c, vars: a.vars } : plain(c - 1n);
@@ -3509,24 +3560,24 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         }
         if (x) { val(x, env); continue; }
         if (!r || !r.type || !['int', 'float', 'bool'].includes(r.type.k) || r.global || r.inout || r.byRef) throw NO;
-        let f = val(n.value, env); if (n.kind === 'Assign' && n.op !== '=') { const old = val(n.target, env); if (r.type.k === 'int') f = check(n, R.bin(n.op[0], n.target, n.value), sum(n.op[0], old, f)); }
+        let f = val(n.value, env); if (n.kind === 'Assign' && n.op !== '=') { const old = val(n.target, env); if (r.type.k === 'int') f = check(n, R.bin(n.op[0], n.target, n.value), sum(n.op[0], old, f), env); }
         env.set(r, r.type.k === 'int' ? f : zero);
       }
       return env;
     };
     try { side(e.then, null); side(e.else, null); } catch (x) { if (x !== NO) throw x; return null; }
-    if (!checks.length) return null;
+    if (!checks.length) return { tests: [], fits };
     const vars = new Set(checks.flatMap((c) => [...c.vars])); if (!vars.size || vars.size > 2) return null;
     let lo = 0n, hi = limit; while (lo < hi) { const m = (lo + hi + 1n) / 2n; if (checks.every((c) => c.at(m) <= limit)) lo = m; else hi = m - 1n; }
     if (lo < LEAST) return null;
-    return { tests: [...vars].map((rec) => ({ rec, most: lo, up: (R.all.get(rec) || [-Infinity])[0] >= 0 })), fits: checks.map((c) => c.node) };
+    return { tests: [...vars].map((rec) => ({ rec, most: lo, up: (R.all.get(rec) || [-Infinity])[0] >= 0 })), fits: [...fits, ...checks.map((c) => c.node)] };
   };
   // The same `if` for WebAssembly, where numbers stay below 2^53: what's worked out on both sides is exact in 64 bits anyway, and only what's
   // taken needs a look. What each variable is given on either side (null: it stays as it is), or rec: null for an `if` with a value.
-  // `fine`: can this be worked out for nothing?
+  // `fine`: can this be worked out for nothing? calm: as for planPick
   V.sides = (e) => [e.then, e.else].map((b) => (b && b.stmts.length === 1 && b.stmts[0].kind === 'ExprStmt' ? b.stmts[0].expr : null));
-  V.sidesOf = function (e, valued, R, fine) {
-    if (e.bind || e.condFails || (!V.pickAny && guessed(e.cond, R))) return null;
+  V.sidesOf = function (e, valued, R, fine, calm) {
+    if (e.bind || (e.condFails && !(calm && (V.pickAny || chance(e.cond, R) || (elements(e.cond) && R.justNow(e))))) || (!V.pickAny && guessed(e.cond, R))) return null;
     if (valued) {
       const [a, b] = V.sides(e); return a && b && fine(a) && fine(b) ? [{ rec: null, a, b }] : null;
     }
@@ -5021,24 +5072,27 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
   // same is read once, and a place or variable that every round adds something to (or takes something from) is
   // kept at hand and still added to one round after the other, so that the answer is the same to the last bit.
   //   ok(rec)  this variable's value is at hand and nothing else can change it
+  //   exact(e) this sum of whole numbers can't overflow
   // Returns null, or:
-  //   body     the statements: { let, value }, { place, value } (a list's place that moves), { sum, terms }
+  //   body     the statements: { let, value }, { place, value } (a list's place that moves), { sum, terms }, { index } (a `let` with a whole
+  //            number: with `still`, one that has to be worked out before the rounds; the others are only part of places)
   //   places   every place read or written, by key: { rec, node, terms: [{ e, minus }], moves, sum }
   //   apart    pairs of variables whose lists must not be the same one
   //   clear    pairs of places, [stays, moves], which must never be the same place while the loop runs
   //   least    getting ready pays off from this many rounds
   //   still(e), key(e)  a value that's the same in every round, and a name for it; place(e)  the place an index stands for
-  function planPairs(s, ok) {
+  const bare = (e) => (e.kind === 'Or' && e.l.kind === 'Index' ? e.l : e);       // `xs[i] or 0.0`, where the place is there: whoever uses this has seen to that
+  function planPairs(s, ok, exact = () => false) {
     if (s.kind !== 'For' || s.iter.kind !== 'Range' || s.byRef || (s.invariants || []).length || s.body.stmts.length > 40) return null;
-    const NO = {}, k = (e) => e.ty && e.ty.k, own = new Set(), changed = new Set(), ids = new Map(), places = new Map(), seen = new Map(), out = [];
+    const NO = {}, k = (e) => e.ty && e.ty.k, own = new Set(), firm = new Set(), moving = new Map(), changed = new Set(), ids = new Map(), places = new Map(), seen = new Map(), out = [];
     let work = 0, heavy = 0, stores = 0;
     const id = (r) => { if (!ids.has(r)) ids.set(r, ids.size); return ids.get(r); };
     walk(s.body, (n) => { if (n.kind === 'Assign' && n.target.kind === 'Ident') changed.add(n.target.rec); });
     const constant = (e) => e.kind === 'Num' || (e.kind === 'Ident' && !!(e.constPI || e.constInt));
     const fixed = (e) => e.kind === 'Ident' && !!e.rec && e.rec !== s.rec && !own.has(e.rec) && !changed.has(e.rec) && !!e.rec.type && e.rec.type.k === k(e) && ok(e.rec);
-    const stillInt = (e) => k(e) === 'int' && (constant(e) || fixed(e) || (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && stillInt(e.l) && stillInt(e.r)));
+    const stillInt = (e) => k(e) === 'int' && (constant(e) || fixed(e) || (e.kind === 'Ident' && firm.has(e.rec)) || (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && stillInt(e.l) && stillInt(e.r)));
     const key = (e) => {
-      switch (e.kind) {
+      e = bare(e); switch (e.kind) {
         case 'Num': return k(e)[0] + e.value; case 'Ident': return e.rec ? 'v' + id(e.rec) : 'c:' + e.name; case 'Unary': return `(${e.op}${key(e.e)})`; case 'Bin': return `(${key(e.l)}${e.op}${key(e.r)})`;
         case 'Call': return `${e.callee.name}(${key(e.args[0])})`; case 'Index': return `${key(e.obj)}[${key(e.idx)}]`;
       }
@@ -5046,7 +5100,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     };
     // the counter plus or minus things that stay the same
     const along = (e) => {
-      if (e.kind === 'Ident' && e.rec === s.rec) return [];
+      if (e.kind === 'Ident') return e.rec === s.rec ? [] : moving.has(e.rec) ? along(moving.get(e.rec)) : null;
       if (e.kind !== 'Bin' || (e.op !== '+' && e.op !== '-')) return null;
       const l = along(e.l); if (l) return stillInt(e.r) ? [...l, { e: e.r, minus: e.op === '-' }] : null;
       const r = e.op === '+' && along(e.r); return r && stillInt(e.l) ? [...r, { e: e.l, minus: false }] : null;
@@ -5060,7 +5114,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       const p = places.get(name); p.nodes.push(e); seen.set(e, p); return p;
     };
     const still = (e) => {
-      if (constant(e) || fixed(e) || stillInt(e)) return true;
+      e = bare(e); if (constant(e) || fixed(e) || stillInt(e)) return true;
       if (k(e) !== 'float') return false;
       if (e.kind === 'Unary') return e.op === '-' && still(e.e);
       if (e.kind === 'Bin') return ['+', '-', '*', '/'].includes(e.op) && !e.idiv && !e.dyndiv && still(e.l) && still(e.r);
@@ -5068,7 +5122,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       return e.kind === 'Index' && !place(e).moves;
     };
     const val = (e) => {
-      if (k(e) === 'int') { if (!(e.kind === 'Ident' && e.rec === s.rec) && !stillInt(e)) throw NO; return; }   // the counter itself, as a float
+      e = bare(e); if (k(e) === 'int') { if (!(e.kind === 'Ident' && e.rec === s.rec) && !stillInt(e)) throw NO; return; }   // the counter itself, as a float
       if (k(e) !== 'float') throw NO;
       if (constant(e) || fixed(e)) return;
       switch (e.kind) {
@@ -5082,11 +5136,16 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     };
     // `x = x + a - b`: what's added and taken away, in order; null if it isn't that
     const added = (e, me) => {
-      const terms = []; while (!me(e)) { if (e.kind !== 'Bin' || (e.op !== '+' && e.op !== '-') || k(e) !== 'float') return null; terms.unshift({ e: e.r, minus: e.op === '-' }); e = e.l; }
+      const terms = []; while (!me(e = bare(e))) { if (e.kind !== 'Bin' || (e.op !== '+' && e.op !== '-') || k(e) !== 'float') return null; terms.unshift({ e: e.r, minus: e.op === '-' }); e = e.l; }
       return terms.length ? terms : null;
     };
     const sums = new Set(), uses = new Map(); walk(s.body, (n) => { if (n.kind === 'Ident') uses.set(n.rec, (uses.get(n.rec) || 0) + 1); });
+    const sums2 = (e) => e.kind !== 'Bin' || (exact(e) && sums2(e.l) && sums2(e.r));
     const st = (n) => {
+      if (n.kind === 'Let' && n.rec && n.rec.type && n.rec.type.k === 'int' && !n.rec.global && !changed.has(n.rec)) {      // part of a place
+        const calm = stillInt(n.value); if (calm) firm.add(n.rec); else if (along(n.value) && sums2(n.value)) moving.set(n.rec, n.value); else throw NO;
+        own.add(n.rec); out.push({ index: n, still: calm }); return;
+      }
       if (n.kind === 'Let') { if (!n.rec || !n.rec.type || n.rec.type.k !== 'float' || n.rec.global) throw NO; val(n.value); own.add(n.rec); out.push({ let: n.rec, value: n.value }); return; }
       if (n.kind !== 'Assign' || !['=', '+=', '-=', '*=', '/='].includes(n.op)) throw NO;
       const g = n.target, op = n.op === '=' ? null : n.op[0];
@@ -5117,7 +5176,97 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     }
     return { body: out, places: all, apart: [...apart.values()], clear, least: heavy ? 2 : 5, still, key, place };
   }
-  Object.assign(V, { planPairs, planSkip, planEvery, everyFrom, planFind, FIND_AFTER, FIND_LEAST, planOver, planFill, planPacked, FILL_LEAST, planLanes, laneBreaks, laneFreeStep, laneWalk: walk, planScan, planSplit, SPLIT_LEAST, SCAN, SCAN_MIXED });
+  Object.assign(V, { planPairs, bare, planSkip, planEvery, everyFrom, planFind, FIND_AFTER, FIND_LEAST, planOver, planFill, planPacked, FILL_LEAST, planLanes, laneBreaks, laneFreeStep, laneWalk: walk, planScan, planSplit, SPLIT_LEAST, SCAN, SCAN_MIXED });
+})(globalThis.Sprout = globalThis.Sprout || {});
+// Loops that add to a whole row again and again, as when two matrices are multiplied: shared by the native and WebAssembly backends.
+//   for i in 0..n { for k in 0..n { let x = a[i * n + k]; for j in 0..n { c[i * n + j] += x * b[k * n + j] } } }
+// Every round of the loop over k reads the whole row of c and writes it again. Four rounds of it in one go read and write it once, and
+// where the loop around it goes from row to row, four of those in one go use each number of b four times. Each place still gets the
+// same numbers added in the same order, so the answer is the same to the last bit.
+(function (V) {
+  'use strict';
+  const kind = (e) => e && e.ty && e.ty.k, isLen = (e) => e.kind === 'Call' && !!e.callee.builtin && e.callee.name === 'len' && e.args.length === 1 && e.args[0].kind === 'Ident' && kind(e.args[0]) === 'arr';
+  const over = (n) => !!n && n.kind === 'For' && n.iter.kind === 'Range' && !n.edge && !(n.invariants || []).length;
+  const same = (a, b) => a.kind === b.kind && (a.kind === 'Ident' ? !!a.rec && a.rec === b.rec : a.kind === 'Num' ? a.value === b.value && kind(a) === kind(b) : a.kind === 'Bin' ? a.op === b.op && same(a.l, b.l) && same(a.r, b.r) : a.kind === 'Unary' && a.op === b.op && same(a.e, b.e));
+  // What a statement adds to the place it writes, one after the other: [{ e, minus }], or null if it does anything else. `c[p] = c[p] + x - y` is that too.
+  function added(n) {
+    if (n.op === '+=' || n.op === '-=') return [{ e: n.value, minus: n.op === '-=' }]; if (n.op !== '=' || kind(n.target) !== 'float') return null;
+    const out = [], me = (e) => { e = V.bare(e); return e.kind === 'Index' && e.obj.kind === 'Ident' && !!e.obj.rec && e.obj.rec === n.target.obj.rec && same(e.idx, n.target.idx); };
+    let e = n.value; while (!me(e)) {
+      if (e.kind !== 'Bin' || (e.op !== '+' && e.op !== '-') || kind(e) !== 'float') return null;
+      if (e.op === '+' && me(e.r) && !me(e.l)) { out.unshift({ e: e.l, minus: false }); return out; }
+      out.unshift({ e: e.r, minus: e.op === '-' }); e = e.l;
+    }
+    return out.length ? out : null;
+  }
+  // s: the loop. o says, about the loops as they're about to be written:
+  //   sure(e)       the place e in a list is there in every round
+  //   exact(e)      this sum, difference or product of ints can't overflow
+  //   differ(a, b)  these two variables hold different lists
+  // Nothing in the loops changes a list's length, leaves early or fails: whoever calls this has seen to that, or `sure` says no.
+  // Returns null, or:
+  //   loops   the loops to do four rounds of in one go, from the outside in: s, or s and the one inside it
+  //   lets    what each of them works out first
+  //   row     the loop along the row
+  //   terms   for each of its statements, what it adds to a place in order: [{ e, minus }] (null for a `let`)
+  //   adds    which of the loops adds to the same places every round (0 or 1). The other one goes from row to row
+  //   apart   what has to hold for that: rows don't meet if |by| >= times * (how many rounds `row` has). by: { k, e }, for k * e (e: null for 1)
+  //   own     the variables made in there: each of the rounds needs its own
+  //   hangs   hangs(e): those of them that a value hangs on
+  function planRows(s, o) {
+    if (!over(s)) return null;
+    const last = (n) => n.body.stmts[n.body.stmts.length - 1], all = [s]; while (over(last(all[all.length - 1]))) all.push(last(all[all.length - 1]));
+    if (all.length < 2 || all.length > 3) return null;
+    const row = all.pop(), loops = all, lets = loops.map((l) => l.body.stmts.slice(0, -1)), own = new Map(), written = new Set(), read = new Set(); let size = 0;     // own: a variable made in here -> its `let`, or its loop
+    // worked out without failing, and without changing anything
+    const pure = (e) => {
+      if (++size > 200) return false;
+      switch (e.kind) {
+        case 'Num': return ['int', 'float'].includes(kind(e));
+        case 'Ident': return !!e.constPI || !!e.constInt || (!!e.rec && !e.rec.kind && !e.rec.inout && !e.rec.byRef && !!e.rec.type && ['int', 'float'].includes(e.rec.type.k));
+        case 'Unary': return e.op === '-' && (kind(e.e) === 'float' || e.e.kind === 'Num') && pure(e.e);
+        case 'Or': return pure(e.l);
+        case 'Index': if (e.obj.kind !== 'Ident' || kind(e.obj) !== 'arr' || !e.obj.rec || own.has(e.obj.rec) || !['int', 'float'].includes(kind(e)) || !o.sure(e) || !pure(e.idx)) return false; read.add(e.obj.rec); return true;
+        case 'Bin': return (kind(e) === 'float' ? ['+', '-', '*', '/'].includes(e.op) : kind(e) === 'int' && ['+', '-', '*'].includes(e.op) && o.exact(e)) && pure(e.l) && pure(e.r);
+        case 'Call': return isLen(e) || (!!e.callee.builtin && e.args.length === 1 && (e.callee.name === 'float' || (['sqrt', 'abs'].includes(e.callee.name) && kind(e.args[0]) === 'float')) && pure(e.args[0]));
+      }
+      return false;
+    };
+    const made = (n) => { const r = n.rec; if (n.kind !== 'Let' || !r || !r.type || r.global || !(r.type.k === kind(n.value) || (r.type.k === 'float' && kind(n.value) === 'int')) || !pure(n.value)) return false; own.set(r, n); return true; };
+    // The variables made in here that a value hangs on. (The others stay the same: nothing in here changes one.)
+    const from = (e, out = new Set()) => {
+      if (Array.isArray(e)) { for (const x of e) from(x, out); return out; } if (e.kind === 'Ident') { if (own.has(e.rec) && !out.has(e.rec)) { out.add(e.rec); const l = own.get(e.rec); if (l.kind === 'Let') from(l.value, out); } return out; }
+      for (const k of ['l', 'r', 'e', 'obj', 'idx', 'args']) if (e[k]) from(e[k], out); return out;
+    };
+    // The same in every round, and can be worked out before it's known whether there are any: then no place in a list may be looked up
+    const looks = (e) => e.kind === 'Index' || ['l', 'r', 'e'].some((k) => !!e[k] && looks(e[k])), still = (e) => !looks(e) && pure(e) && !from(e).size, ends = (l) => still(l.iter.lo) && still(l.iter.hi);
+    for (const [i, l] of loops.entries()) { if (!ends(l)) return null; own.set(l.rec, l); if (!lets[i].every(made)) return null; }
+    if (!ends(row)) return null; own.set(row.rec, row);
+    // How far a place moves when `rec` goes up by one: { k, e } for k * e (e: null for 1), 0 if it stays, null if that's not known
+    const move = (e, rec) => {
+      if (!from(e).has(rec)) return 0;
+      if (e.kind === 'Ident') return e.rec === rec ? { k: 1, e: null } : own.get(e.rec).kind === 'Let' ? move(own.get(e.rec).value, rec) : null;
+      if (e.kind !== 'Bin') return null; const a = move(e.l, rec), b = move(e.r, rec); if (a === null || b === null) return null;
+      if (e.op === '+' || e.op === '-') { const m = e.op === '-' ? -1 : 1; if (!b) return a; if (!a) return { k: m * b.k, e: b.e }; return !a.e && !b.e && a.k + m * b.k ? { k: a.k + m * b.k, e: null } : null; }
+      if (e.op !== '*') return null; const x = a || b, y = a ? e.r : e.l;
+      return y.kind === 'Num' ? { k: x.k * Number(y.value), e: x.e } : x.e || !still(y) ? null : { k: x.k, e: y };
+    };
+    const adds = [], terms = [], fine = (x) => !!x && Number.isSafeInteger(x.k) && x.k !== 0 && Math.abs(x.k) <= 1000;
+    for (const n of row.body.stmts) {
+      if (n.kind === 'Let') { if (!made(n)) return null; terms.push(null); continue; }
+      const g = n.kind === 'Assign' ? n.target : null; if (!g || g.kind !== 'Index' || g.obj.kind !== 'Ident' || !g.obj.rec || kind(g.obj) !== 'arr' || kind(g) !== 'float') return null;
+      const ts = added(n); if (!ts || own.has(g.obj.rec) || written.has(g.obj.rec) || !o.sure(g) || !pure(g.idx) || !ts.every((t) => kind(t.e) === 'float' && pure(t.e))) return null; terms.push(ts);
+      const along = move(g.idx, row.rec); if (!fine(along) || along.e) return null;       // each round of `row` has a place of its own
+      written.add(g.obj.rec); adds.push({ along: Math.abs(along.k), moves: loops.map((l) => move(g.idx, l.rec)) });
+    }
+    if (!adds.length) return null; for (const w of written) for (const x of [...read, ...written]) if (x !== w ? !o.differ(w, x) : read.has(x)) return null;
+    // One of the loops adds to the same places every round. With two of them, the other goes from row to row
+    const at = loops.findIndex((l, i) => adds.every((a) => a.moves[i] === 0)); if (at < 0) return null;
+    const apart = []; if (loops.length === 2) for (const a of adds) { const m = a.moves[1 - at]; if (!fine(m)) return null; apart.push({ by: m, times: a.along }); }
+    return { loops, lets, row, terms, adds: at, apart, own: [...own.keys()], hangs: (e) => from(e) };
+  }
+  // In WebAssembly: the fewest places in a row that it's worth it for, and how many are looked at in one go before V8 may go over to its quick version
+  Object.assign(V, { planRows, ROWS_LEAST: 8, ROWS_ROUNDS: 1 << 15 });
 })(globalThis.Sprout = globalThis.Sprout || {});
 // Loops over small lists, in registers.
 //
@@ -6509,7 +6658,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
   const ONE = {
     clz: [null, null, [0x67], [0x79]], ctz: [null, null, [0x68], [0x7a]], ones: [null, null, [0x69], [0x7b]], rotl: [null, null, [0x77], [0x89]],
     wide: [[I32], I64, [0xad]], low: [[I64], I32, [0xa7]], float: [[I32], F64, [0xb8]], floats: [[I64], F64, [0xb9]], addr: [[F64], I32, [0xfc, 3]], bits: [[F64], I64, [0xbd]], unbits: [[I64], F64, [0xbf]],
-    copy: [[I32, I32, I32], 0, [0xfc, 10, 0, 0]], fill: [[I32, I32, I32], 0, [0xfc, 11, 0]],
+    copy: [[I32, I32, I32], 0, [0xfc, 10, 0, 0]], fill: [[I32, I32, I32], 0, [0xfc, 11, 0]], pages: [[], I32, [0x3f, 0]], more: [[I32], I32, [0x40, 0]],
   };
   const TOKEN = /[ \t\r]+|\/\/[^\n]*|(\n)|([A-Za-z_]\w*)|(0x[0-9a-fA-F]+|\d+)|((?:>>|<=|>=|<|>|\/|%)s(?!\w)|(?:<<|>>|[-+*&|^])=|<<|>>|<=|>=|==|!=|&&|\|\||->|.)/gy;
   const uleb = (n) => { const o = []; do { let b = n & 0x7f; n = Math.floor(n / 128); if (n) b |= 0x80; o.push(b); } while (n); return o; };
@@ -6586,7 +6735,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       }
       if (eat('while')) {
         out(0x02, EMPTY); const l = { out: ++depth }; out(0x03, EMPTY); l.again = ++depth; const c = expr();
-        if (c.k !== 'num') { put({ k: 'not', e: c }); out(0x0d, ...uleb(depth - l.out)); }
+        if (c.k !== 'num') { put({ k: 'not', e: c }); out(0x0d, ...uleb(depth - l.out)); } else if (c.v !== 1n) wrong('a loop that never or always runs');
         loops.push(l); block(); loops.pop(); jump(l.again); depth -= 2; out(0x0b, 0x0b); return;
       }
       if (eat('break')) { jump(loops[loops.length - 1].out); return; } if (eat('continue')) { jump(loops[loops.length - 1].again); return; }
@@ -6624,6 +6773,160 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     };
     write.names = [...parts.keys()]; return write;
   };
+})(globalThis.Sprout = globalThis.Sprout || {});
+// Cleaning up while a loop goes on in WebAssembly. Memory there is only ever taken from the end (see text.js). A round that puts no
+// address anywhere gives back what it took (`roundBack` in wasm.js), but `tree = insert(tree, x)` or `row = next(row)` leaves what the
+// variable stood for before behind, round after round. So when such a loop has taken enough, everything its variables still lead to is
+// copied to the end of memory, piece by piece, and then all of it moves back to where the loop's memory begins: BASE. What was there
+// before the loop stays where it is, and isn't looked at. That's right as long as nothing from before the loop got an address meanwhile
+// (KEEP knows: see `roundBack`). If something did, all there is now stays, and BASE moves up to what comes from now on.
+//
+// Pieces can lead to each other in any way, in circles too, so each says where it went once it has moved:
+//   text   { where, MOVED }          its letters go along, unless they lie in a block or in another text
+//   block  { 0, where }              only the letters in use: a text that grows on gets a new block when it needs the room
+//   list   { length, -1, where }     with its elements right behind it, and no room to spare
+//   box    { where + 1 }             an enum that can hold itself. The first thing in one is never such a number (see `boxCase` in wasm.js)
+// What has moved but still leads to where things were is in a chain, one for each sort of piece, that goes through the places they left.
+(function (V) {
+  'use strict';
+  const letters = (n) => (n < 26 ? '' : letters(Math.floor(n / 26) - 1)) + String.fromCharCode(65 + n % 26), CHAIN = (i) => 'CHAIN' + letters(i);
+  const FIRST = (chains) => `
+fn tidycopy(to, from, size) {
+  if size > 128 { copy(to, from, size); return }
+  let i = 0; while i < size { i64[to + i] = i64[from + i]; i += 8 }
+}
+// Is there room for \`size\` bytes after what's there, and for all of the loop's memory once more?
+fn tidyroom(size) -> i32 {
+  let end = HEAP + size + DELTA + 64, have = pages() << 16
+  if end < HEAP || have == 0 { return 0 }
+  if end > have && more((end - have >> 16) + 1) == NOWHERE { return 0 }
+  return 1
+}
+// Can everything from \`base\` on that's still needed move? If not, all of it stays, and what comes next begins here
+fn tidyfrom(base) -> i32 {
+  DELTA = HEAP - base
+  if KEEP < base || tidyroom(0) == 0 { return HEAP }
+  BASE = base; ${chains.map((c) => `${c} = 0`).join('; ')}
+  return base
+}
+// How far memory may grow before the next time: as far as what there is now has taken, so that it costs no more than making it did
+fn tidynext(base) -> i32 {
+  let n = HEAP - base, l = HEAP + (n > LEAST ? n : LEAST)
+  if LEAST == 0 { return HEAP }
+  return l < HEAP ? NOWHERE : l
+}
+`;
+  // A stretch of another text leads to its letters, somewhere in the middle of what that text or its block was. Many of them can lead to
+  // the same letters. So what moves is every 256 bytes that one of them has letters in, once.
+  const TEXT = (i) => `
+fn move${i}(p) -> i32 {
+  if p < BASE { return p }
+  let n = u32[p], h = u32[p, 4], q = HEAP
+  if h == MOVED { return n }
+  if h >=s 0 {
+    let size = 2 * n + 15 & -8
+    tidycopy(q, p, size); HEAP = q + size
+  } else {
+    i64[q] = i64[p]; i64[q, 8] = i64[p, 8]; HEAP = q + 16
+    if h == NOTE { u32[p, 8] = ${CHAIN(i)}; ${CHAIN(i)} = p }
+    if h == READ { u32[q, 8] = moveblock(u32[p, 8]) }
+    if h == PART && u32[p, 8] >= BASE { u32[p, 12] = PARTS; PARTS = p }
+  }
+  u32[p] = q - DELTA; u32[p, 4] = MOVED
+  return q - DELTA
+}
+fn moveblock(b) -> i32 {
+  if b < BASE { return b }
+  if u32[b - 8] != MAGIC { return u32[b - 4] }
+  let q = HEAP, size = 2 * u32[b] + 23 & -8
+  tidycopy(q, b - 8, size); u32[q, 12] = size - 16 >> 1; HEAP = q + size
+  u32[b - 8] = 0; u32[b - 4] = q + 8 - DELTA
+  return q + 8 - DELTA
+}
+fn moveparts() {
+  let n = (DELTA >> 6) + 8, to = HEAP, table = to + DELTA + 512
+  if tidyroom(n + 512) == 0 { bail(); trap }
+  fill(table, 0, n)                     // for each 256 bytes: how many begin there, less those that ended before
+  let p = PARTS
+  while p != 0 {
+    let at = u32[p, 8] - BASE, first = table + (at >> 8) * 4, last = table + (at + 2 * u32[u32[p] + DELTA] + 7 >> 8) * 4
+    u32[first] = u32[first] + 1; u32[last, 4] = u32[last, 4] - 1; p = u32[p, 12]
+  }
+  let from = BASE, some = 0, k = table
+  while k < table + n {                 // and then: where they are now
+    some += u32[k]
+    if some != 0 { copy(to, from, 256); u32[k] = to; to += 256 }
+    from += 256; k += 4
+  }
+  HEAP = to; p = PARTS
+  while p != 0 { let at = u32[p, 8] - BASE; u32[u32[p] + DELTA, 8] = u32[table + (at >> 8) * 4] + (at & 255) - DELTA; p = u32[p, 12] }
+}
+`;
+  const LIST = (i, s) => `
+fn move${i}(p) -> i32 {
+  if p < BASE { return p }
+  if u32[p, 4] == NOWHERE { return u32[p, 8] }
+  let q = HEAP, n = u32[p], size = n * ${s.stride} + 7 & -8
+  u32[q] = n; u32[q, 4] = n; u32[q, 8] = q + 16 - DELTA
+  tidycopy(q + 16, u32[p, 8], size); HEAP = q + 16 + size
+  u32[p, 4] = NOWHERE; u32[p, 8] = q - DELTA${s.parts.length ? `; u32[p, 12] = ${CHAIN(i)}; ${CHAIN(i)} = p` : ''}
+  return q - DELTA
+}
+`;
+  const BOX = (i, s) => {
+    const full = s.cases.map((c, k) => ({ ...c, k })).filter((c) => c.size), deep = full.filter((c) => c.parts.length), chain = `u32[p, 4] = ${CHAIN(i)}; ${CHAIN(i)} = p`;
+    const size = full.slice(1).reduce((e, c) => `f == ${c.k} ? ${c.size} : (${e})`, String(full[0].size));
+    return `
+fn move${i}(p) -> i32 {
+  if p < BASE { return p }
+  let f = u32[p], q = HEAP
+  if (f & 1) != 0 && f > 65535 { return f - 1 }
+  let size = ${size}
+  tidycopy(q, p, size); HEAP = q + size
+  ${deep.length === full.length ? chain : deep.length ? `if ${deep.map((c) => `f == ${c.k}`).join(' || ')} { ${chain} }` : ''}
+  u32[p] = q - DELTA + 1
+  return q - DELTA
+}
+`;
+  };
+  const deep = (s) => s.k === 'str' || (s.k === 'arr' ? s.parts : s.cases.flatMap((c) => c.parts)).length > 0;
+  // Puts right what the pieces in this chain lead to
+  const FOLLOW = (i, s) => {
+    const c = CHAIN(i), part = ({ off, sort }) => `u32[q, ${off}] = move${sort}(u32[q, ${off}])`;
+    if (s.k === 'str') return `    while ${c} != 0 { let p = ${c}, q = u32[p] + DELTA; ${c} = u32[p, 8]; ${[8, 12].map((off) => part({ off, sort: i })).join('; ')} }`;
+    if (s.k === 'arr') return `    while ${c} != 0 {
+      let p = ${c}, q = u32[p, 8] + DELTA + 16, end = q + u32[q - 16] * ${s.stride}; ${c} = u32[p, 12]
+      while q < end { ${s.parts.map(({ off, sort }) => `f64[q, ${off}] = float(move${sort}(addr(f64[q, ${off}])))`).join('; ')}; q += ${s.stride} }
+    }`;
+    const cases = s.cases.map((x, k) => ({ ...x, k })).filter((x) => x.parts.length);
+    return `    while ${c} != 0 {
+      let p = ${c}, q = u32[p] - 1 + DELTA, f = u32[q]; ${c} = u32[p, 4]
+      ${cases.map((x) => (s.several ? `if f == ${x.k} { ${x.parts.map(part).join('; ')} }` : x.parts.map(part).join('; '))).join('\n      ')}
+    }`;
+  };
+  // sorts: what the addresses can lead to. { k: 'str' }, { k: 'arr', stride, parts } or { k: 'box', cases: [{ size, parts }], several };
+  // parts: where there are addresses in a piece, and to which sort. root: a variable can lead to one.
+  // Returns the functions' source, and the names of the variables they share.
+  V.tidySource = (sorts) => {
+    const chained = sorts.map((s, i) => ({ s, i })).filter(({ s }) => deep(s)), chains = chained.map(({ i }) => CHAIN(i)), texts = sorts.some((s) => s.k === 'str'), shared = [...chains, ...(texts ? ['PARTS'] : [])];
+    const source = FIRST(shared) + sorts.map((s, i) => (s.k === 'str' ? TEXT(i) : s.k === 'arr' ? LIST(i, s) : BOX(i, s))).join('') + `
+fn tidymove(p, sort) -> i32 {
+${sorts.flatMap((s, i) => (s.root ? [`  if sort == ${i} { return move${i}(p) }`] : [])).join('\n')}
+  return p
+}
+// When all variables have been moved: what these lead to, and what that leads to, and then back to the beginning with it
+fn tidydone() {
+${chains.length ? `  while (${chains.join(' | ')}) != 0 {\n${chained.map(({ s, i }) => FOLLOW(i, s)).join('\n')}\n  }` : ''}
+${texts ? '  if PARTS != 0 { moveparts() }' : ''}
+  let from = BASE + DELTA, n = HEAP - from
+  copy(BASE, from, n); HEAP = BASE + n
+}
+`;
+    return { source, shared: ['BASE', 'DELTA', ...shared] };
+  };
+  // Names for numbers in it. The first ones are what stands in a text's second place: see text.js
+  V.tidyNumbers = (least) => ({ NOTE: -1, READ: -2, PART: -3, MOVED: -4, NOWHERE: -1, MAGIC: V.wasmText.MAGIC[0], LEAST: least });
+  V.TIDY_LEAST = 2 ** 24;      // a loop takes at least so many bytes before it's worth it. 0: after every round that takes some (for testing)
 })(globalThis.Sprout = globalThis.Sprout || {});
 // Text, and maps with text for keys, in WebAssembly memory: the functions compiled code calls to work on
 // them. wasm.js says which functions keep their text here; the others hold JavaScript strings.
@@ -7336,7 +7639,8 @@ fn tsort(d, n) {
   const sc = (t) => !!t && SCALAR[t.k] !== undefined;
   // a string, or a map whose values are numbers, bools or strings: a JavaScript value inside WebAssembly
   const isRef = (t) => !!t && (t.k === 'str' || (t.k === 'map' && !!t.of && (sc(t.of) || t.of.k === 'str')));
-  const LEAF = { ...SCALAR, arr: I32, str: I32 };   // what a struct flattens to: an array in one is a pointer
+  const LEAF = { ...SCALAR, arr: I32, str: I32, box: I32 };   // what a struct flattens to: an array in one is a pointer, and so is an enum that holds itself
+  const ADDRESS = new Set(['arr', 'str', 'box']);
   const wt = (t) => t && SCALAR[t.k] !== undefined ? SCALAR[t.k] : null;
   const vt = (t) => !t ? null : (t.k === 'int' || t.k === 'float') ? F64 : t.k === 'bool' ? I32 : null; // kept for callers
 
@@ -7346,6 +7650,10 @@ fn tsort(d, n) {
     const decls = prog.structs ? new Map(prog.structs) : new Map(prog.body.filter(s => s.kind === 'Struct').map(s => [s.name, s]));
     const edecls = prog.enums ? new Map(prog.enums) : new Map();
     const cache = new Map(), isText = (t) => !!text && !!t && t.k === 'str';
+    // An enum that can hold itself (a tree, a linked list) has no fixed size. Each value of one lies in memory by itself, and never changes
+    // there; what's kept is its address, or the number of its case if that has no fields: smaller than any address. Only where text lies in
+    // memory too: elsewhere nobody gives memory back that's no longer needed.
+    const boxed = new Set(), boxes = new Map();
     const isMap = (t) => !!text && !!t && t.k === 'map' && !!t.of && (sc(t.of) || t.of.k === 'str');   // only for a variable of the function that makes it
     // A struct's fields flattened to scalars: [{path: ['p', 'x'], k: 'float'}, ...]
     // An enum: its case number ('#'), then every case's fields one after another ('#1' = case 1).
@@ -7363,6 +7671,7 @@ fn tsort(d, n) {
     const holds = (t, seen) => !!t && (sc(t) || isText(t) || (t.k === 'arr' ? holds(t.of, seen) : (t.k === 'struct' || t.k === 'enum') && !!leaves(t.name, seen)));   // can an array hold these?
     const leaves = (name, seen = new Set()) => {
       if (cache.has(name)) return cache.get(name);
+      if (boxed.has(name)) return [{ path: [], k: 'box', t: { k: 'enum', name } }];
       const d = decls.get(name), en = edecls.get(name);
       let out = null;
       if ((d || en) && !seen.has(name)) {
@@ -7377,10 +7686,32 @@ fn tsort(d, n) {
       cache.set(name, out);
       return out;
     };
+    if (text) {
+      const parts = (n) => (decls.has(n) ? decls.get(n).fields : edecls.has(n) ? edecls.get(n).variants.flatMap((v) => v.fields) : []).map((f) => f.type);
+      for (const name of edecls.keys()) {
+        const seen = new Set(), todo = [name];
+        while (todo.length) for (let t of parts(todo.pop())) { while (t && t.k === 'arr') t = t.of; if (t && (t.k === 'struct' || t.k === 'enum') && !seen.has(t.name)) { seen.add(t.name); todo.push(t.name); } }
+        if (seen.has(name)) boxed.add(name);
+      }
+      // one with something in it that has no place in memory isn't one either, and neither is what holds that
+      for (let again = boxed.size > 0; again;) { again = false; for (const name of boxed) if (!parts(name).every((t) => fieldLeaves({ name: '', type: t }, [], new Set(), []))) { boxed.delete(name); again = true; } cache.clear(); }
+    }
+    // Where a case's fields lie in such a piece of memory: the number of the case (if more than one has fields), what takes 4 bytes, what takes 8.
+    // What comes first is a small number, a bool or an address, all less than 65536 or even: anything else would look like a piece that has moved
+    // (see tidy.js). There always is such a first thing: if only one case has fields, that's where the enum holds itself.
+    const isBoxed = (t) => !!t && t.k === 'enum' && boxed.has(t.name);
+    const boxCase = (name, vi) => {
+      const key = name + '#' + vi; if (boxes.has(key)) return boxes.get(key);
+      const vs = edecls.get(name).variants, fields = vs[vi].fields.map((f) => ({ f, leaves: flat(f.type).map((l) => ({ ...l })) })), all = fields.flatMap((f) => f.leaves), wide = (l) => l.k === 'int' || l.k === 'float';
+      let at = vs.filter((v) => v.fields.length).length > 1 ? 4 : 0;
+      for (const l of all) if (!wide(l)) { l.off = at; at += 4; }
+      at = at + 7 & -8; for (const l of all) if (wide(l)) { l.off = at; at += 8; }
+      const c = { fields, all, size: at }; boxes.set(key, c); return c;
+    };
     const named = (t) => !!t && (t.k === 'struct' || t.k === 'enum') && !!leaves(t.name);
     const flat = (t) => sc(t) || isText(t) ? [{ path: [], k: t.k }] : named(t) ? leaves(t.name) : isArr(t) ? [{ path: [], k: 'arr', t }] : null;
     const holdsArr = (t) => (flat(t) || []).some(l => l.k === 'arr');
-    const holdsAddr = (t) => isMap(t) || (flat(t) || []).some(l => l.k === 'arr' || l.k === 'str');
+    const holdsAddr = (t) => isMap(t) || (flat(t) || []).some(l => ADDRESS.has(l.k)), listInside = (t, seen = new Set()) => !!t && (t.k === 'arr' || (!!edecls.get(t.name) || !!decls.get(t.name)) && !seen.has(t.name) && (seen.add(t.name), (t.k === 'enum' ? edecls.get(t.name).variants.flatMap((v) => v.fields) : decls.get(t.name).fields).some((f) => listInside(f.type, seen)))), holdsBox = (t, seen = new Set()) => !!t && (t.k === 'arr' ? holdsBox(t.of, seen) : isBoxed(t) || ((t.k === 'struct' || t.k === 'enum') && !seen.has(t.name) && (seen.add(t.name), (leaves(t.name) || []).some((l) => l.k === 'box' || (l.k === 'arr' && holdsBox(l.t.of, seen))))));
     const deep = (t) => isArr(t) ? holdsAddr(t.of) : isText(t) || holdsArr(t) || (named(t) && holdsAddr(t));   // are there arrays below the top, or text?
     const isStruct = (t) => !!t && t.k === 'struct' && !!leaves(t.name);
     const isEnum = (t) => !!t && t.k === 'enum' && !!leaves(t.name);
@@ -7407,11 +7738,12 @@ fn tsort(d, n) {
     // (or t itself), without going through an array. sharers: the array element types reachable from t
     // that can hold an s.
     const within = (t, s, path = '') => t.k !== 'struct' ? [] : t.name === s.name ? [path] : decls.get(t.name).fields.flatMap(f => within(f.type, s, `${path}.${f.name}`));
-    const sharers = (t, s) => !t ? [] : t.k === 'arr' ? [...(within(t.of, s).length ? [t.of] : []), ...sharers(t.of, s)]
-      : t.k === 'struct' ? decls.get(t.name).fields.flatMap(f => sharers(f.type, s)) : t.k === 'enum' ? edecls.get(t.name).variants.flatMap(v => v.fields.flatMap(f => sharers(f.type, s))) : [];
-    return { text: !!text, isText, isMap, holdsAddr, within, sharers, holdsArr, deep, leaves, flat, isStruct, isEnum, named, isArr, ok, tys, fieldRange, decls, edecls, hasEnum, caseRange };
+    const sharers = (t, s, seen = new Set()) => !t ? [] : t.k === 'arr' ? [...(within(t.of, s).length ? [t.of] : []), ...sharers(t.of, s, seen)]
+      : (t.k !== 'struct' && t.k !== 'enum') || seen.has(t.name) ? [] : (seen.add(t.name), t.k === 'struct' ? decls.get(t.name).fields.flatMap(f => sharers(f.type, s, seen)) : edecls.get(t.name).variants.flatMap(v => v.fields.flatMap(f => sharers(f.type, s, seen))));
+    return { text: !!text, isText, isMap, isBoxed, holdsBox, listInside, boxCase, holdsAddr, within, sharers, holdsArr, deep, leaves, flat, isStruct, isEnum, named, isArr, ok, tys, fieldRange, decls, edecls, hasEnum, caseRange };
   }
 
+  V.holdsItself = 'it takes or gives back an enum that can hold itself, which only functions inside WebAssembly can hand to each other';
   function genWasm(prog, opts = {}) {
     // Two ways to keep strings: in memory (M), or as JavaScript values (J). A function that hands maps in or
     // out needs J; lists and structs with strings in them need M. Functions without strings are the same in both.
@@ -7444,7 +7776,7 @@ fn tsort(d, n) {
         });
         const rt = f.sig.ret;
         if (!(rt && (rt.k === 'void' || T.ok(rt)))) throw new Skip("it doesn't return a number, bool, struct, array or nothing", f);
-        const calls = new Set(), facts = { mutates: false, maps: false, loops: 0, callLoops: [], refs: false, loopRef: 0, loopNum: 0, swaps: new Set(), held: [] };
+        const calls = new Set(), facts = { mutates: false, maps: false, loops: 0, callLoops: [], refs: false, loopRef: 0, loopNum: 0, swaps: new Set(), held: [], makes: false, makesIn: false };      // makes: lists, makesIn: in a loop
         scan(f, T, calls, facts);
         return { calls, facts };
     };
@@ -7465,6 +7797,10 @@ fn tsort(d, n) {
         ways.delete(f); skipped.push({ name: f.name, line: f.line, reason: `it passes strings to '${g.name}', which keeps them another way` }); break;
       }
     }
+    // One without any text that makes lists in a loop, or calls one there that does: for its rounds to give back what they took, it has to be one of them too
+    const anyText = inMemory.size > 0, makes = new Set([...ways].filter(([, w]) => (w.J || w.M).facts.makes).map(([f]) => f));
+    for (let changed = true; changed;) { changed = false; for (const [f, w] of ways) if (!makes.has(f) && [...(w.J || w.M).calls].some((g) => makes.has(g))) { makes.add(f); changed = true; } }
+    for (const [f, w] of ways) if (w.M && w.J && !w.J.facts.refs && !handsText(f) && (w.J.facts.makesIn || w.J.facts.callLoops.some(([g, k]) => k > 0 && makes.has(g)))) inMemory.add(f);
     for (const [f, w] of ways) { const x = w[inMemory.has(f) ? 'M' : 'J']; cand.set(f, x.calls); info.set(f, x.facts); }
     // Which structs each one replaces, directly or through calls. A `for &x in ps` whose element is
     // replaced meanwhile would find the new one there, not the one it holds: that stays on JavaScript.
@@ -7483,7 +7819,7 @@ fn tsort(d, n) {
       }
     }
     const list = [...cand.keys()];
-    if (!list.length) return { bytes: null, fns: [], skipped };
+    if (!list.length) return { bytes: null, fns: [], memory: [], skipped };
     // Who changes array memory, directly or through calls; how deeply each one loops.
     for (let changed = true; changed;) {
       changed = false;
@@ -7507,7 +7843,8 @@ fn tsort(d, n) {
       stack.delete(f); depth.set(f, d); return d;
     };
     list.forEach((f, i) => {
-      f.wasmName = `w${i}`;
+      // One that takes or gives back an enum that holds itself is only called by others here: JavaScript can't hand such a value over.
+      f.wasmName = [f.sig.ret, ...f.params.map(p => p.type)].some(t => TOf(f).holdsBox(t)) ? null : `w${i}`;
       // Array arguments are copied in (and back out) on each call from JavaScript. A function that
       // loops makes up for that several times over (a single pass over 10,000 structs runs about 3x
       // faster, copies included); one that only touches an element or two doesn't, so it stays on JS.
@@ -7518,6 +7855,8 @@ fn tsort(d, n) {
       f.wasmAlways = !!opts.always; f.wasmTypes = TOf(f);
       f.wasmInfo = { mutates: info.get(f).mutates, maps: info.get(f).maps, soft: soft.has(f), swaps: info.get(f).swaps.size > 0 };
     });
+
+    if (!list.some((f) => f.wasmName)) return { bytes: null, fns: [], memory: [], skipped: [...skipped, ...list.map((f) => ({ name: f.name, line: f.line, reason: V.holdsItself }))] };      // (nobody could call them)
 
     // 3. Encode.
     const types = [], typeKey = new Map();
@@ -7534,7 +7873,7 @@ fn tsort(d, n) {
     const n = list.length, base = IMPORTS.length;
     const index = new Map(list.map((f, i) => [f, base + i]));
     const H = {}; // helper functions, after the shims
-    const HELPERS = ['alloc', 'grow', 'newarr', 'newzero', 'refill', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'hold', 'top', 'guard', 'sortfit', 'sortback', 'sortrange', 'sorted', 'sortcount', 'sortdeal', 'sortnext', 'sortless', 'sortout', 'sortstarts', 'sortshare', 'sortints', ...Object.keys(V.wasmText.TYPES)];
+    const HELPERS = ['alloc', 'room', 'least', 'tidyfrom', 'tidynext', 'tidymove', 'tidydone', 'grow', 'newarr', 'newzero', 'refill', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'logall', 'hold', 'top', 'guard', 'sortfit', 'sortback', 'sortrange', 'sorted', 'sortcount', 'sortdeal', 'sortnext', 'sortless', 'sortout', 'sortstarts', 'sortshare', 'sortints', ...Object.keys(V.wasmText.TYPES)];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
     const texts = new Map(); let textEnd = HEAP0;   // the text in the program -> where it lies
@@ -7543,7 +7882,7 @@ fn tsort(d, n) {
     const known = new Map(), about = (g) => { if (!known.has(g)) known.set(g, { sure: (e) => V.places(prog, g).sure.has(e), maps: TOf(g).text }); return known.get(g); };
     const env = { TOf, about, deeds: V.callDeeds(about), R: V.ranges(prog), simd: opts.simd !== false && hasSimd(), anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
     const helperTypes = {
-      alloc: [[I32], [I32]], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], newzero: [[I32, I32], [I32]], refill: [[I32, I32, I32], []], log64: [[I32], []], log32: [[I32], []],
+      alloc: [[I32], [I32]], room: [[], []], least: [[I32], []], tidyfrom: [[I32], [I32]], tidynext: [[I32], [I32]], tidymove: [[I32, I32], [I32]], tidydone: [[], []], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], newzero: [[I32, I32], [I32]], refill: [[I32, I32, I32], []], log64: [[I32], []], log32: [[I32], []],
       unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], logall: [[I32, I32], []], hold: [[I32, I32], [I32]], top: [[], [I32]], guard: [[], []],
       ...V.wasmText.TYPES,
       sortfit: [[I32, I32, I32, I64, I32], [I32]], sortback: [[I32, I32, I64], []], sortrange: [[I32, I32, I32], []], sorted: [[I32, I32], [I32]], sortcount: [[I32, I32, I32, I32, I32, I32], []], sortdeal: [[I32, I32, I32, I32, I32], []],
@@ -7577,7 +7916,7 @@ fn tsort(d, n) {
         ...(data.length ? section(11, vec([[0x00, 0x41, ...sleb(HEAP0), 0x0b, ...uleb(data.length), ...data]])) : [])]);
       return { bytes, imports: ins.map(fi => IMPORTS[fi][0]) };
     };
-    const glue = ['enter', 'chk', 'alloc', 'top', 'guard', 'unwind', ...(inMemory.size ? ['tnew', 'tflat'] : [])].map(h => [h, H[h]]), shims = list.map((f, i) => [f.wasmName, base + n + i]);
+    const glue = ['enter', 'chk', 'alloc', 'top', 'guard', 'unwind', ...(anyText ? ['tnew', 'tflat'] : [])].map(h => [h, H[h]]), shims = list.map((f, i) => [f.wasmName, base + n + i]).filter(([nm]) => nm);
     const { bytes, imports } = pack([...shims, ...glue]);
     if (typeof WebAssembly !== 'undefined' && !WebAssembly.validate(bytes)) {
       let why = 'invalid module'; try { new WebAssembly.Module(bytes); } catch (e) { why = e.message; }
@@ -7585,7 +7924,7 @@ fn tsort(d, n) {
     }
     return { bytes, imports, skipped, fns: list.map(f => f.name),
       only: (names) => pack([...shims, ...glue].filter(([nm]) => names.has(nm))),   // a smaller one: these exports and no others
-      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: inMemory.size, memory: list.filter((f) => inMemory.has(f)).map((f) => f.name), pairs: env.pairs || 0, wide: env.wide || 0, stretches: env.stretches || 0, fast: env.fast || 0, nests: env.nests || 0, small: env.small ? env.small.size : 0 };
+      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: anyText ? inMemory.size : 0, memory: list.filter((f) => inMemory.has(f)).map((f) => f.name), pairs: env.pairs || 0, rows: env.rows || 0, wide: env.wide || 0, stretches: env.stretches || 0, fast: env.fast || 0, nests: env.nests || 0, small: env.small ? env.small.size : 0 };
   }
 
   // Is this top-level name ever assigned? (A `let` can't be, but check anyway: a constant must stay one.)
@@ -7650,6 +7989,7 @@ fn tsort(d, n) {
     const quants = new Set();   // names bound by the forall/exists being scanned
     const spec = (cs) => live(cs).forEach(c => ex(c.expr));
     const inJS = (e) => e.kind === 'Call' ? e.callee.name === 'str' && e.args[0].ty.k === 'float' : e.kind === 'Bin' && e.op === '+' && (e.l.ty.k === 'float' || e.r.ty.k === 'float');
+    const made = () => { facts.makes = true; if (loop) facts.makesIn = true; };
     const refOp = () => { facts.refs = true; if (loop) facts.loopRef++; };
     const ex = (e) => {
       const was = oldExpr(e);
@@ -7669,7 +8009,7 @@ fn tsort(d, n) {
         case 'Unary': if (!sc(e.ty)) throw new Skip(`'${e.op}' on a value that isn't a number or bool`, e); ex(e.e); return;
         case 'Bin':
           if ((e.op === '==' || e.op === '!=') && T.named(e.l.ty) && T.named(e.r.ty) && e.l.ty.name === e.r.ty.name) {
-            if (T.holdsArr(e.l.ty)) throw new Skip(`'${e.op}' on ${e.l.ty.k}s that hold arrays`, e);
+            if (T.holdsArr(e.l.ty) || T.listInside(e.l.ty)) throw new Skip(`'${e.op}' on ${e.l.ty.k}s that hold arrays`, e);
             ex(e.l); ex(e.r); return; }
           if (e.l.ty && e.r.ty && (e.l.ty.k === 'str' || e.r.ty.k === 'str')) {
             const other = (t) => t.k === 'str' || sc(t);
@@ -7707,7 +8047,7 @@ fn tsort(d, n) {
         case 'Array':
           if (!T.isArr(e.wasmTy || e.ty)) throw new Skip('an array literal whose type is not known', e);
           e.items.forEach(x => typed(x, (e.wasmTy || e.ty).of));
-          e.items.forEach(ex); return;
+          made(); e.items.forEach(ex); return;
         case 'Call': {
           const c = e.callee;
           if (c.kind !== 'Ident' && !(c.kind === 'Field' && c.modRec)) throw new Skip('a call through a value', e);
@@ -7751,7 +8091,7 @@ fn tsort(d, n) {
             }
             if (c.name === 'array') {
               if (!T.isArr(e.ty) || !a[0].ty || a[0].ty.k !== 'int') throw new Skip('array() of values that aren\'t numbers, bools or structs', e);
-              a.forEach(ex); return;
+              made(); a.forEach(ex); return;
             }
             if (!CALLS.has(c.name)) throw new Skip(`${c.name}() isn't compiled yet`, e);
             a.forEach(x => { if (!sc(x.ty)) throw new Skip(`${c.name}() of a value that isn't a number`, x); ex(x); }); return;
@@ -7907,7 +8247,7 @@ fn tsort(d, n) {
     const bt = (ts) => ts.length === 0 ? [EMPTY] : ts.length === 1 ? [ts[0]] : [TYPE + typeOf([], ts)];
     const block = (ts, label) => { op(0x02, ...bt(ts)); labels.push(label); };
     const failNow = () => {
-      if (loopCtx.slice(fails.length ? failAt.get(fails[fails.length - 1]) || 0 : 0).some(c => c[2] !== undefined)) { op(0x41, 0); gset(G_KEEP); }   // out of a loop that would give memory back: its round's notes are lost
+      for (const c of loopCtx.slice(fails.length ? failAt.get(fails[fails.length - 1]) || 0 : 0)) if (c[2] !== undefined) { get(c[2]); call(H.least); }   // out of these loops, in the middle of a round
       if (fails.length) op(0x0c, ...uleb(depthTo(fails[fails.length - 1])));
       else if (!f.wasmInfo.soft) { call(IMP.fail); op(0x00); }   // it never comes back: said so, or V8 keeps every register ready for that
       else if (outl) { op(0x41, ST_SOFT); set(outl.S); op(0x0c, ...uleb(depthTo(outl.exit))); }   // the call site does the rest
@@ -7952,16 +8292,16 @@ fn tsort(d, n) {
       if (k === 'bit') { get(addr); op(0x2d, 0, ...uleb(off)); return; }
       if (k === 'int') { get(addr); op(0x29, ...MA(off)); return; }
       get(addr); op(0x2b, ...MA(off));
-      if (k === 'bool') op(0x44, ...f64(0), 0x62); else if (k === 'arr' || k === 'str') op(0xab);
+      if (k === 'bool') op(0x44, ...f64(0), 0x62); else if (ADDRESS.has(k)) op(0xab);
     };
     const keepNote = (addr) => { get(addr); gget(G_KEEP); op(0x49, 0x04, EMPTY); labels.push(null); get(addr); gset(G_KEEP); end(); };
     const storeLeaf = (addr, off, k, val, log, fresh) => {      // val: a local holding the value; fresh: the memory was taken just now
-      if (env.anyText && !fresh && (k === 'arr' || k === 'str')) keepNote(addr);
+      if (env.anyText && !fresh && ADDRESS.has(k)) keepNote(addr);
       if (log) { get(addr); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(addr); if (off) op(0x41, ...sleb(off), 0x6a); call(k === 'bit' ? H.log8 : H.log64); end(); }
       if (k === 'bit') { get(addr); get(val); op(0x3a, 0, ...uleb(off)); return; }
       get(addr); get(val);
       if (k === 'int') { op(0x37, ...MA(off)); return; }
-      if (k === 'bool' || k === 'arr' || k === 'str') op(0xb8);
+      if (k === 'bool' || ADDRESS.has(k)) op(0xb8);
       op(0x39, ...MA(off));
     };
     const arrStride = (t) => t.of.k === 'bool' ? 1 : T.flat(t.of).length * 8;
@@ -8114,6 +8454,7 @@ fn tsort(d, n) {
           if (e.obj.ty && e.obj.ty.k === 'map') { mapGet(e); return; }
           readPlace(place(e)); return;
         case 'EnumLit': {
+          if (T.isBoxed(ty)) { boxLit(e); return; }
           // case number, then every case's leaves: this case's from its values, the others zero
           const en = T.edecls.get(e.en);
           op(0x42, ...sleb64(e.idx));
@@ -8157,6 +8498,21 @@ fn tsort(d, n) {
         }
       }
       throw new Error('wasm: ' + e.kind);
+    }
+    // A small piece of memory, taken without a call; its address goes into p
+    function take(size, p) {
+      gget(G_HEAP); tee(p); op(0x41, ...sleb(size), 0x6a); gset(G_HEAP);
+      get(p); op(0x41, ...sleb(size + 16), 0x6a, 0x3f, 0, 0x41, 16, 0x74, 0x4b, 0x04, EMPTY); labels.push(null); call(H.room); end();
+    }
+    const boxAt = (l, store) => op(...(l.k === 'int' ? [store ? 0x37 : 0x29, 3] : l.k === 'float' ? [store ? 0x39 : 0x2b, 3] : [store ? 0x36 : 0x28, 2]), ...uleb(l.off));
+    const severalFull = (name) => T.edecls.get(name).variants.filter((_, i) => T.boxCase(name, i).all.length).length > 1;     // then the number of the case is the first thing in there
+    function boxLit(e) {      // every value first: working them out takes memory too
+      const c = T.boxCase(e.en, e.idx), vals = c.fields.flatMap(({ f }, k) => { const ts = T.tys(f.type), ls = temps(ts); as(e.args[k], ts); popTo(ls); return ls; });
+      if (!c.all.length) { op(0x41, ...sleb(e.idx)); return; }
+      const p = newLocal(I32); take(c.size, p);
+      if (severalFull(e.en)) { get(p); op(0x41, ...sleb(e.idx), 0x36, 2, 0); }
+      c.all.forEach((l, i) => { get(p); get(vals[i]); boxAt(l, true); });
+      get(p);
     }
     // A failure context: `run` emits the body (its failures branch to `failLabel`, a block the caller
     // opened); `ok` emits the success exit (a br out). Writes the body might need undone are undone
@@ -8330,23 +8686,42 @@ fn tsort(d, n) {
       if (!n || typeof n !== 'object') return false;
       if (Array.isArray(n)) return n.some(makes);
       if (n.kind === 'Array' || (n.kind === 'Call' && !(n.callee.builtin && ['len', 'has', 'code', 'starts_with', 'ends_with', 'find', 'push', 'pop', 'sort', 'remove'].includes(n.callee.name) && !n.args.some(makes)) && !(n.callee.builtin && CALLS.has(n.callee.name) && !n.args.some(makes)))) return true;
-      if ((n.kind === 'Bin' && n.op === '+' && T.isText(n.ty)) || (n.kind === 'Index' && T.isText(n.obj.ty))) return true;
+      if ((n.kind === 'Bin' && n.op === '+' && T.isText(n.ty)) || (n.kind === 'Index' && T.isText(n.obj.ty)) || (n.kind === 'EnumLit' && n.args.length && T.isBoxed(n.ty))) return true;
       for (const k in n) if (!NOT_CODE.has(k) && makes(n[k])) return true;
       return false;
     };
-    function givesBack(s) {
-      if (!T.text || bopts.noGiveBack || !(makes(s.body) || (s.cond && makes(s.cond)))) return false;
+    function leftBehind(s) {      // the variables from outside that get an address in the loop, or null if its rounds take no memory
+      if (!T.text || bopts.noGiveBack || !(makes(s.body) || (s.cond && makes(s.cond)))) return null;
       const own = new Set(), changed = new Set(), root = (e) => e.kind === 'Ident' ? e.rec : e.kind === 'Field' ? root(e.obj) : null;
+      const lent = (r) => (s.byRef && r === s.rec) || !!(slot.get(r) || {}).ref;      // `for &x in xs`: a place in the list, so memory
       const walk = (n) => {
         if (!n || typeof n !== 'object') return;
         if (Array.isArray(n)) { n.forEach(walk); return; }
         if (n.kind === 'Let' || n.kind === 'For' || n.bind) own.add(n.rec);
         if (n.kind === 'Match') n.arms.forEach(a => (a.pat.recs || []).forEach(r => own.add(r)));
         const t = n.kind === 'Assign' ? n.target : n.kind === 'Ref' ? n.e : null, x = t && root(t);
-        if (x && T.holdsAddr(t.ty || x.type)) changed.add(x);
+        if (x && !lent(x) && T.holdsAddr(t.ty || x.type)) changed.add(x);
         for (const k in n) if (!NOT_CODE.has(k)) walk(n[k]);
       };
-      walk(s.body); if (s.cond) walk(s.cond); return [...changed].every(x => own.has(x));
+      walk(s.body); if (s.cond) walk(s.cond); return [...changed].filter(x => !own.has(x));
+    }
+    const givesBack = (s) => { const l = leftBehind(s); return !!l && !l.length; };
+    // The others leave something behind in every round: what those variables had before. When a loop has taken enough, all that they still
+    // lead to moves together, and the rest is free again (tidy.js). Between rounds nothing else knows an address from after the loop began.
+    function tidyStart(s, ctx) {
+      const left = leftBehind(s); if (!left || !left.length || ctx.find || ctx.far || left.some((r) => T.isMap(r.type) || r.packed || !slot.has(r))) return;
+      ctx.moves = left.flatMap((r) => T.flat(r.type).flatMap((l, i) => slot.get(r).locals && ADDRESS.has(l.k) ? [[slot.get(r).locals[i], sortOf(l, T, env, true)]] : []));
+      if (ctx.st !== undefined) V.stuckVars(s).forEach((r, k) => { if (T.isText(r.type)) ctx.moves.push([ctx['p' + k], sortOf({ k: 'str' }, T, env, true)]); });
+      ctx.base = newLocal(I32); ctx.keep = newLocal(I32); ctx.most = newLocal(I32);
+      gget(G_KEEP); set(ctx.keep); op(0x41, ...sleb(-1)); gset(G_KEEP); gget(G_HEAP); tee(ctx.base); op(0x41, ...sleb(V.TIDY_LEAST), 0x6a); set(ctx.most);
+    }
+    function tidyRound({ base, keep, most, moves }) {
+      if (base === undefined) return;
+      const from = newLocal(I32); gget(G_HEAP); get(most); op(0x4b, 0x04, EMPTY); labels.push(null);
+      get(base); call(H.tidyfrom); tee(from); get(base); op(0x46, 0x04, EMPTY); labels.push(null);
+      for (const [l, sort] of moves) { get(l); op(0x41, ...sleb(sort)); call(H.tidymove); set(l); }
+      call(H.tidydone); op(0x05); get(from); set(base); keepLeast(keep); gget(G_KEEP); set(keep); op(0x41, ...sleb(-1)); gset(G_KEEP); end();
+      get(base); call(H.tidynext); set(most); end();
     }
     const keepLeast = (l) => { gget(G_KEEP); get(l); gget(G_KEEP); get(l); op(0x49, 0x1b); gset(G_KEEP); };
     const walkNote = (m) => { get(m); op(0x41, 12, 0x6a); call(H.note); };   // a failure in a walk ends it
@@ -8389,16 +8764,22 @@ fn tsort(d, n) {
       if (res === 'n') toSafeInt();
       return true;
     }
-    const zeroLeaf = (k) => { if (k === 'int') op(0x42, 0); else if (k === 'bool' || k === 'arr' || k === 'str') op(0x41, 0); else op(0x44, ...f64(0)); };
+    const zeroLeaf = (k) => { if (k === 'int') op(0x42, 0); else if (k === 'bool' || ADDRESS.has(k)) op(0x41, 0); else op(0x44, ...f64(0)); };
     // match: the case number picks the arm; an arm's names are copies of that case's leaves
     function matchx(e, ts) {
       const valued = ts.length > 0;
       if (!valued) ts = [];
       const all = temps(T.tys(e.subj.ty)); expr(e.subj); popTo(all);
-      const name = e.subj.ty.name;
+      const name = e.subj.ty.name, box = T.isBoxed(e.subj.ty), several = box && severalFull(name), cases = T.edecls.get(name).variants.length;
+      if (several) { all.push(newLocal(I32)); get(all[0]); op(0x28, 2, 0); get(all[0]); get(all[0]); op(0x41, ...sleb(cases), 0x4f, 0x1b); set(all[1]); }      // which case: the first thing in there, or the value itself (there's always something at small addresses)
       const arm = (a) => {
         const p = a.pat;
-        if (!p.wild && p.recs) {
+        if (box && !p.wild && p.recs) {
+          T.boxCase(name, p.idx).fields.forEach(({ leaves }, k) => {
+            const r = p.recs[k]; if (!r || !usesAny(a.body, new Set([r]))) return;
+            const sl = recSlot(r); leaves.forEach((l, j) => { get(all[0]); boxAt(l, false); set(sl.locals[j]); });
+          });
+        } else if (!p.wild && p.recs) {
           const { start, fields } = T.caseRange(name, p.idx);
           let at = start;
           fields.forEach((fl, k) => {
@@ -8415,7 +8796,11 @@ fn tsort(d, n) {
       const go = (i) => {
         if (i >= arms.length) { if (wild) arm(wild); else op(0x00); return; }
         if (i === arms.length - 1 && !wild) { arm(arms[i]); return; }
-        get(all[0]); op(0x42, ...sleb64(arms[i].pat.idx), 0x51);
+        const idx = arms[i].pat.idx;
+        if (!box) { get(all[0]); op(0x42, ...sleb64(idx), 0x51); }
+        else if (several) { get(all[1]); op(0x41, ...sleb(idx), 0x46); }
+        else if (T.boxCase(name, idx).all.length) { get(all[0]); op(0x41, ...sleb(cases), 0x4f); }
+        else { get(all[0]); op(0x41, ...sleb(idx), 0x46); }
         op(0x04, ...bt(ts)); labels.push(null);
         arm(arms[i]); op(0x05); go(i + 1); end();
       };
@@ -8424,9 +8809,14 @@ fn tsort(d, n) {
     // == on structs: all their leaves equal (a case of an enum in one has zeros where the other cases' are); on enums: the same case, and
     // that case's leaves equal
     function valueEq(e) {
+      if (T.isBoxed(e.l.ty)) {
+        const bare = (x) => x.kind === 'EnumLit' && !x.args.length;
+        if (bare(e.l) || bare(e.r)) { const [x, y] = bare(e.r) ? [e.l, e.r] : [e.r, e.l]; expr(x); op(0x41, ...sleb(y.idx), e.op === '==' ? 0x46 : 0x47); return; }
+        expr(e.l); expr(e.r); call(sameBox(e.l.ty.name, T, env)); if (e.op === '!=') op(0x45); return;
+      }
       const n = T.tys(e.l.ty), a = temps(n), b = temps(n);
       expr(e.l); popTo(a); expr(e.r); popTo(b);
-      const leaves = T.flat(e.l.ty), en = T.edecls.get(e.l.ty.name), same = (j) => { get(a[j]); get(b[j]); if (leaves[j].k === 'str') call(H.teq); else op(leaves[j].k === 'int' ? 0x51 : leaves[j].k === 'bool' ? 0x46 : 0x61); };
+      const leaves = T.flat(e.l.ty), en = T.edecls.get(e.l.ty.name), same = (j) => { get(a[j]); get(b[j]); if (leaves[j].k === 'str') call(H.teq); else if (leaves[j].k === 'box') call(sameBox(leaves[j].t.name, T, env)); else op(leaves[j].k === 'int' ? 0x51 : leaves[j].k === 'bool' ? 0x46 : 0x61); };
       if (e.l.ty.k === 'struct') { leaves.forEach((_, j) => { same(j); if (j) op(0x71); }); if (e.op === '!=') op(0x45); return; }
       same(0);
       en.variants.forEach((v, vi) => {
@@ -8673,7 +9063,8 @@ fn tsort(d, n) {
     function ifx(e, ts) {
       const valued = ts.length > 0 && !!e.else;
       if (!valued) ts = [];
-      ops = 0; const outs = !valued || (ts.length === 1 && (ts[0] === I64 || ts[0] === I32)) ? V.sidesOf(e, valued, env.R, easy) : null;
+      const calm = !!e.condFails && !e.bind && !risks(e, e.cond).fails;       // it looks up places in lists, but they're all there
+      ops = 0; const outs = !valued || (ts.length === 1 && (ts[0] === I64 || ts[0] === I32)) ? V.sidesOf(e, valued, env.R, easy, calm) : null;
       if (outs && ops <= 6 && outs.length <= 2) { both(e, outs, false); return; }
       if (e.bind) {
         const mark = {};
@@ -8687,13 +9078,13 @@ fn tsort(d, n) {
         if (e.else) { if (valued) valueBlockBody(e.else, ts); else stmts(e.else); } else if (valued) op(0x00);
         end(); return;
       }
-      if (!valued && !e.condFails && isAndOr(e.cond)) {   // if a && b { } else { }: branch directly
+      if (!valued && (!e.condFails || calm) && isAndOr(e.cond)) {   // if a && b { } else { }: branch directly
         const els = {}, done = {};
         block([], done); block([], els);
         condFalse(e.cond, els); stmts(e.then); op(0x0c, ...uleb(depthTo(done)));
         end(); if (e.else) stmts(e.else); end(); return;
       }
-      if (e.condFails) {
+      if (e.condFails && !calm) {
         const c = newLocal(I32), mark = {}, out = {};
         op(0x41, 0); set(c);
         block([], out); block([], mark);
@@ -8788,10 +9179,11 @@ fn tsort(d, n) {
           if (split) { splitAhead(split); const had = ahead; ahead = s; try { stmt(s); } finally { ahead = had; } return; }
           if (!s.edge && (smallAhead(s) || checkedOnce(s))) return;
           const fill = V.planFill(s), filled = fill && packed(fill.obj); if (filled) fillAhead(fill);
-          const ctx = loopInit(s);
+          const ctx = loopInit(s); tidyStart(s, ctx);
           const how = bopts.noChunk || outl || filled ? null : budget ? mayBeLong(s) : 'any';
           if (how) chunkedLoop(s, ctx, how === 'ahead');
           else loopPart(s, ctx, false);
+          if (ctx.base !== undefined) keepLeast(ctx.keep);
           return;
         }
         case 'ExprStmt': {
@@ -8918,20 +9310,28 @@ fn tsort(d, n) {
         }
         and();
       }
+      const sum = (e) => plan.nsw.has(e) || size(env.R.bin(e.op, e.l, e.r)) < SAFE;
       const pairs = new Map(), sure = new Set(plan.known.map((k) => k.n));   // loops that can do two rounds at once, if the lists they use are different ones
       if (!bopts.noSimd && hasSimd()) V.laneWalk(plan.s, (n) => {
-        const p = n.kind === 'For' && V.planPairs(n, (rec) => !rec.byRef && !rec.inout && !rec.global && (T.isArr(rec.type) ? arrays.has(rec) && elemLeaves(rec.type).length === 1 : true));
+        const p = n.kind === 'For' && V.planPairs(n, (rec) => !rec.byRef && !rec.inout && !rec.global && (T.isArr(rec.type) ? arrays.has(rec) && elemLeaves(rec.type).length === 1 : true), sum);
         if (!p || !p.places.every((x) => x.nodes.every((y) => sure.has(y)))) return;
         let apart = null;
         if (p.apart.length) { apart = newLocal(I32); p.apart.forEach(([a, b], i) => { get(arrays.get(a).data); get(arrays.get(b).data); op(0x47); if (i) op(0x71); }); set(apart); }
         pairs.set(n, { plan: p, apart });
+      });
+      const rows = new Map(), taken = new Set();         // loops that add to whole rows: several rows at once
+      if (pairs.size) V.laneWalk(plan.s, (n) => {
+        if (n.kind !== 'For' || taken.has(n)) return; const ask = [];
+        const p = V.planRows(n, { sure: (e) => sure.has(e) || surely(e), exact: sum, differ: (a, b) => arrays.has(a) && arrays.has(b) && !!ask.push([a, b]) }), two = p && pairs.get(p.row);
+        if (!two) return; const apart = ask.length ? newLocal(I32) : null; ask.forEach(([a, b], i) => { get(arrays.get(a).data); get(arrays.get(b).data); op(0x47); if (i) op(0x71); }); if (apart !== null) set(apart);
+        rows.set(n, { ...p, pairs: two.plan, clear: apart }); p.loops.forEach((l) => taken.add(l));
       });
       env.fast = (env.fast || 0) + 1;
       get(ok); op(0x04, EMPTY); labels.push(null);
       if (whole) {
         writes.forEach(rec => { get(at(rec).data); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(slot.get(rec).locals[0]); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); end(); });
       }
-      emitWith({ arrays, ok: sure, always: new Set(plan.known.filter((k) => k.always).map((k) => k.n)), nsw: plan.nsw, moving, noLog: true, pairs }, plan.s);
+      emitWith({ arrays, ok: sure, always: new Set(plan.known.filter((k) => k.always).map((k) => k.n)), nsw: plan.nsw, moving, noLog: true, pairs, rows }, plan.s);
       op(0x05); emitWith({ ...slow, second: true }); end();
       return true;
     }
@@ -8960,6 +9360,7 @@ fn tsort(d, n) {
             ctx.wide = { plan, slots: new Map(), home: new Map(), fixed: new Map(), pool: [], bad: newLocal(V128), last: newLocal(I64) };
           }
         }
+        const rows = !ctx.wide && nest && nest.rows && nest.rows.get(s); if (rows) { rowsStart(ctx, rows); return ctx; }
         ctx.every = !ctx.wide && V.planEvery(s); if (ctx.every) toCounted(ctx.every, v, s.iter.lo);
         const find = !ctx.wide && findPlan(s); if (find) findStart(ctx, find, v, () => get(h));
         const far = !ctx.wide && !ctx.every && !find && !(nest && nest.pairs && nest.pairs.get(s)) && !V.planSkip(s) && farPlan(s); if (far) farStart(ctx, far, v, () => get(h));
@@ -9193,7 +9594,7 @@ fn tsort(d, n) {
             back.done(); backEdge(outer); op(0x0c, 0); end(); end(); if (scan) { after(); end(); } return;
           }
           const hop = ctx.find || ctx.far, fi = ctx.find ? recSlot(ctx.find.rec).locals[0] : hop && hop.i;
-          block([], 'brk'); if (hop) findOpen(ctx); op(0x03, EMPTY); labels.push('cont');
+          block([], 'brk'); if (hop) findOpen(ctx); op(0x03, EMPTY); labels.push('cont'); tidyRound(ctx);
           live(s.invariants).forEach(guard);
           if (hop) findTest(ctx, fi); else condFalse(s.cond, 'brk');
           if (ctx.dec !== undefined) {   // at least 0, and less than last round: one comparison without signs is both
@@ -9203,38 +9604,38 @@ fn tsort(d, n) {
           }
           if (ctx.st !== undefined) stuckCheck(s, ctx);
           const skip = !ctx.find && V.planSkip(s), every = V.planEvery(s); if (skip) skipAhead(skip, recSlot(skip.rec).locals[0], (x) => expr(x), 'cont');
-          loopCtx.push([jsDepth, memDepth]);
+          loopCtx.push([jsDepth, memDepth, ctx.keep]);
           if (every) { const none = {}; block([], none); everyAhead(every, none); stmts(every.body); end(); stmt(every.step); } else stmts(s.body);
           loopCtx.pop(); backEdge(outer); op(0x0c, 0); end(); if (hop) leap(ctx, fi); end(); if (scan) { after(); end(); } return;
         }
         if (s.iter.kind === 'Range') {
           const { v, h } = ctx;
           const again = {}, two = !ctx.wide && nest && nest.pairs && nest.pairs.get(s);
-          block([], 'brk'); if (two) pairRounds(s, two, ctx, outer);
-          const hop = ctx.find || ctx.far; if (hop) findOpen(ctx); op(0x03, EMPTY); labels.push(again);
+          block([], 'brk'); if (two) pairRounds(s, two, ctx, outer); if (ctx.rows) rowsAhead(ctx, outer);
+          const hop = ctx.find || ctx.far; if (hop) findOpen(ctx); op(0x03, EMPTY); labels.push(again); tidyRound(ctx);
           if (hop) findTest(ctx, v); else { get(v); get(h); op(0x59, 0x0d, 1); }
           if (ctx.wide) wideRounds(s, ctx, outer, again);
           const skip = !ctx.wide && !ctx.find && V.planSkip(s); if (skip) skipAhead(skip, v, () => get(h), again);
           const back = givesBack(s) && roundBack();
           live(s.invariants).forEach(guard);
-          block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : undefined]); stmts(ctx.every ? ctx.every.body : s.body); loopCtx.pop(); end(); if (back) back.done();
+          block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : ctx.keep]); stmts(ctx.every ? ctx.every.body : s.body); loopCtx.pop(); end(); if (back) back.done();
           get(v); op(0x42, ...sleb64(ctx.every ? ctx.every.by : 1), 0x7c); set(v); backEdge(outer); op(0x0c, 0);
           end(); if (hop) leap(ctx, v); end(); return;
         }
         if (ctx.over) {     // the flags of a packed list
           const { v, h, over: { not } } = ctx, again = {}, go = {}, hd = nest && nest.arrays.get(s.iter.rec);
-          block([], 'brk'); op(0x03, EMPTY); labels.push(again);
+          block([], 'brk'); op(0x03, EMPTY); labels.push(again); tidyRound(ctx);
           if (not !== undefined) { block([], go); skipBits(s.iter, not, v, [], go, again); end(); }
           get(v); get(h); op(0x59, 0x0d, 1);
           if (hd) get(hd.data); else { get(recSlot(s.iter.rec).locals[0]); op(0x28, 2, 8); }
           get(v); op(0x42, 3, 0x88, 0xa7, 0x6a, 0x2d, 0, 0); get(v); op(0xa7, 0x41, 7, 0x71, 0x76, 0x41, 1, 0x71); set(recSlot(s.rec).locals[0]);
           const back = givesBack(s) && roundBack(); live(s.invariants).forEach(guard);
-          block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : undefined]); stmts(s.body); loopCtx.pop(); end(); if (back) back.done();
+          block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : ctx.keep]); stmts(s.body); loopCtx.pop(); end(); if (back) back.done();
           get(v); op(0x42, 1, 0x7c); set(v); backEdge(outer); op(0x0c, 0);
           end(); end(); return;
         }
         const { a, i, addr, stride, leaves, sl, hd } = ctx;
-        const hop = ctx.find || ctx.far; block([], 'brk'); if (hop) findOpen(ctx); op(0x03, EMPTY); labels.push(null);
+        const hop = ctx.find || ctx.far; block([], 'brk'); if (hop) findOpen(ctx); op(0x03, EMPTY); labels.push(null); tidyRound(ctx);
         if (ctx.text !== undefined || ctx.map !== undefined) {
           const back = givesBack(s) && roundBack(), m = ctx.map, over = {}, key = sl.locals[0], out = () => { if (back) back.done(); };
           block([], over); block([], 'cont');
@@ -9245,7 +9646,7 @@ fn tsort(d, n) {
             get(key); op(0x45, 0x0d, ...uleb(depthTo('cont')));     // removed
           }
           live(s.invariants).forEach(guard);
-          loopCtx.push([jsDepth, memDepth, back ? back.keep : undefined]); stmts(s.body); loopCtx.pop(); end();
+          loopCtx.push([jsDepth, memDepth, back ? back.keep : ctx.keep]); stmts(s.body); loopCtx.pop(); end();
           out(); backEdge(outer); op(0x0c, 1); end();
           out(); op(0x0c, ...uleb(depthTo('brk'))); end(); end();
           if (m !== undefined) { walkNote(m); get(m); get(m); op(0x28, 2, 12, 0x41, 1, 0x6b, 0x36, 2, 12); }
@@ -9256,7 +9657,7 @@ fn tsort(d, n) {
         if (sl) { readPlace(memPlace(addr, leaves)); popTo(sl.locals); }
         const back = givesBack(s) && roundBack();
         live(s.invariants).forEach(guard);
-        block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : undefined]); stmts(s.body); loopCtx.pop(); end(); if (back) back.done();
+        block([], 'cont'); loopCtx.push([jsDepth, memDepth, back ? back.keep : ctx.keep]); stmts(s.body); loopCtx.pop(); end(); if (back) back.done();
         get(i); op(0x41, 1, 0x6a); set(i); backEdge(outer); op(0x0c, 0);
         end(); if (hop) leap(ctx, i); end();
     }
@@ -9284,7 +9685,7 @@ fn tsort(d, n) {
         };
         const read = (p) => { if (!at.has(p)) { const l = newLocal(type); address(p); if (two) sd(0, 3, 0); else op(0x2b, 3, 0); set(l); at.set(p, l); } get(at.get(p)); };
         const value = (e) => {
-          if (plan.still(e)) { steady(e); return; }
+          e = V.bare(e); if (plan.still(e)) { steady(e); return; }
           switch (e.kind) {
             case 'Ident':
               if (e.rec !== s.rec) { get(vars.get(e.rec)); return; }
@@ -9298,6 +9699,7 @@ fn tsort(d, n) {
         };
         code = body; get(v); op(0xa7, 0x41, 3, 0x74); set(jb);
         for (const n of plan.body) {
+          if (n.index) continue;
           if (n.let) { if (n.op) get(vars.get(n.let)); value(n.value); if (n.op) math(n.op); if (!vars.has(n.let)) vars.set(n.let, newLocal(type)); set(vars.get(n.let)); continue; }
           if (n.place) {
             if (n.op) read(n.place); value(n.value); if (n.op) math(n.op); const l = at.has(n.place) ? at.get(n.place) : newLocal(type); set(l); at.set(n.place, l);
@@ -9308,9 +9710,10 @@ fn tsort(d, n) {
         }
         get(v); op(0x42, two ? 2 : 1, 0x7c); set(v); code = was; return body;
       };
+      const calm = plan.body.filter((n) => n.still); let was = code; code = first; for (const n of calm) stmt(n.index); code = was;
       const single = rounds(false), pair = rounds(true);
       block([], skip); const toSkip = () => op(0x0d, ...uleb(depthTo(skip)));
-      get(v); get(h); op(0x42, plan.least - 1, 0x7d, 0x59); toSkip();
+      get(v); get(h); op(0x42, plan.least - 1, 0x7d, 0x59); toSkip(); if (calm.length) { for (const x of first) code.push(x); first.length = 0; }
       if (apart !== null) { get(apart); op(0x45); toSkip(); }
       const start = s.iter.lo, after = (e) => start.kind === 'Bin' && start.op === '+' && start.r.kind === 'Num' && Number(start.r.value) >= 1 && plan.key(start.l) === plan.key(e);   // `for j in i + 1..n` never comes to i
       const tested = new Set();
@@ -9326,6 +9729,118 @@ fn tsort(d, n) {
       get(v); get(h); op(0x53); if (budget && outer) { get(budget.B); op(0x41, 0, 0x4e, 0x71); } op(0x0d, 0); end();
       for (const [p, l] of sums) { get(nest.arrays.get(p.rec).data); expr(p.node.idx); op(0xa7, 0x41, 3, 0x74, 0x6a); get(l); op(0x39, 3, 0); }
       backEdge(outer); end();
+    }
+    // Loops that add to a whole row again and again (see rows.js): four rounds of the one that adds to the same row, and two rows if there's a
+    // loop over those. `many`: how many places a row has, or 0 if it can't be done like this. `at`: how far the inner of the two loops is.
+    function rowsStart(ctx, rows) {
+      const { loops: [, inner], row, apart, clear } = rows, n = newLocal(I64), x = newLocal(I64), no = {}; ctx.rows = rows; ctx.many = newLocal(I32);
+      if (inner) { ctx.at = newLocal(I64); as(inner.iter.lo, I64); set(ctx.at); }
+      op(0x41, 0); set(ctx.many); as(row.iter.hi, I64); as(row.iter.lo, I64); op(0x7d); set(n);
+      block([], no); const out = () => op(0x0d, ...uleb(depthTo(no)));
+      get(n); op(0x42, ...sleb64(V.ROWS_LEAST), 0x7d, 0x42, ...sleb64(2 ** 28), 0x5a); out(); if (clear !== null) { get(clear); op(0x45); out(); }
+      for (const { by, times } of apart) {         // the rows don't meet
+        if (by.e) as(by.e, I64); else op(0x42, 1); set(x); op(0x42, 0); get(x); op(0x7d); get(x); get(x); op(0x42, 0, 0x53, 0x1b, 0x42, ...sleb64(Math.abs(by.k)), 0x7e); get(n); op(0x42, ...sleb64(times), 0x7e, 0x53); out();
+      }
+      get(n); op(0xa7); set(ctx.many); end();
+    }
+    function rowsAhead(ctx, outer) {
+      const { v, h, many, rows: { loops, adds } } = ctx, skip = {}, again = {}, by = loops[1] && adds ? 2 : 4; if (!ctx.rower) ctx.rower = rower(ctx, by);
+      block([], skip); get(many); op(0x45, 0x0d, 0); op(0x03, EMPTY); labels.push(again);
+      get(h); get(v); op(0x7d, 0x42, by, 0x53, 0x0d, 1); ctx.rower();
+      if (budget) { get(budget.B); get(ctx.done); op(0x6b); tee(budget.B); if (outer) op(0x41, 0, 0x48, 0x0d, ...uleb(depthTo(budget.out))); else op(0x1a); }
+      op(0x0c, 0); end(); end();
+    }
+    // The function that does it, which V8 optimizes apart from the rest: so many rounds of the outer loop, or as much of them as is good for one call.
+    function rower(ctx, by) {
+      const { v, h, many, at } = ctx, { loops, lets, row, own, hangs } = ctx.rows, [outer, inner] = loops, done = ctx.done = newLocal(I32), first = Array.from({ length: by }, (_, i) => i);
+      env.rows = (env.rows || 0) + 1; return aside(done, () => {
+        // Each of the rounds has variables of its own. (a: the round of the outer loop, b: of the one inside it)
+        const kept = new Map(own.map((r) => [r, new Map()])), round = (e, a, b) => { const x = hangs(e); return `${x.has(outer.rec) ? a : ''}.${inner && x.has(inner.rec) ? b : ''}`; }, key = (r, a, b) => round({ kind: 'Ident', rec: r }, a, b);
+        const being = (a, b, f) => {
+          const was = own.map((r) => slot.get(r)); for (const r of own) { const x = kept.get(r).get(key(r, a, b)); if (x) slot.set(r, x); else slot.delete(r); }
+          try { return f(); } finally { own.forEach((r, i) => { if (slot.has(r)) kept.get(r).set(key(r, a, b), slot.get(r)); if (was[i] === undefined) slot.delete(r); else slot.set(r, was[i]); }); }
+        };
+        const start = (loop, from, k, a, b) => being(a, b, () => { get(from); if (k) op(0x42, k, 0x7c); set(recSlot(loop.rec).locals[0]); });
+        const make = (ls, as_, bs) => { for (const l of ls) { const made = new Set(); for (const a of as_) for (const b of bs) { const k = key(l.rec, a, b); if (!made.has(k)) { made.add(k); being(a, b, () => stmt(l)); } } } };
+        const exit = {}, steps = () => { get(done); get(many); op(0x6a); set(done); }, enough = () => { get(done); op(0x41, ...sleb(V.ROWS_ROUNDS), 0x4e); };
+        op(0x41, 0); set(done); block([], exit);
+        if (!inner) {
+          op(0x03, EMPTY); labels.push(null); for (const a of first) start(outer, v, a, a, 0); make(lets[0], first, [0]); along(ctx, first, [0], being, round); steps();
+          get(v); op(0x42, by, 0x7c); set(v); enough(); op(0x0d, 1); get(h); get(v); op(0x7d, 0x42, by, 0x59, 0x0d, 0); end();
+        } else {
+          const to = newLocal(I64); as(inner.iter.hi, I64); set(to); for (const a of first) start(outer, v, a, a, 0); make(lets[0], first, [0]);
+          for (const n of [by === 2 ? 4 : 2, 1]) {
+            const bs = Array.from({ length: n }, (_, i) => i); op(0x02, EMPTY); labels.push(null); op(0x03, EMPTY); labels.push(null);
+            get(to); get(at); op(0x7d, 0x42, n, 0x53, 0x0d, 1); for (const b of bs) start(inner, at, b, 0, b); make(lets[1], first, bs); along(ctx, first, bs, being, round); steps();
+            get(at); op(0x42, n, 0x7c); set(at); enough(); op(0x0d, ...uleb(depthTo(exit)), 0x0c, 0); end(); end();
+          }
+          get(v); op(0x42, by, 0x7c); set(v); as(inner.iter.lo, I64); set(at);
+        }
+        end();
+      });
+    }
+    // Along the row, two places at a time: each is read once, gets what all the rounds add to it, one after the other, and is written once.
+    function along({ many, rows: { loops, row, terms, adds, pairs } }, as_, bs, being, round) {
+      const sd = (n, ...imm) => op(0xfd, ...uleb(n), ...imm), jb = newLocal(I32), end_ = newLocal(I32), first = [], fixed = new Map();
+      const lines = adds ? as_ : loops[1] ? bs : [0], turns = adds ? bs : as_, at = (l, k) => (adds ? [l, k] : [k, l]);
+      const once = (name, type, make) => { if (!fixed.has(name)) { const l = newLocal(type), was = code; fixed.set(name, l); code = []; make(); set(l); first.push(...code); code = was; } return fixed.get(name); };
+      const address = (p, a, b) => {
+        get(once(`[${pairs.places.indexOf(p)}@${round(p.node.idx, a, b)}`, I32, () => being(a, b, () => { get(nest.arrays.get(p.rec).data); as(row.iter.lo, I64); for (const t of p.terms) { expr(t.e); op(t.minus ? 0x7d : 0x7c); } op(0xa7, 0x41, 3, 0x74, 0x6a); })));
+        get(jb); op(0x6a);
+      };
+      const rounds = (two) => {
+        const type = two ? V128 : F64, vars = new Map(), at1 = new Map(), was = code, body = code = []; let count = null;
+        const math = (o) => (two ? sd({ '+': 240, '-': 241, '*': 242, '/': 243 }[o]) : op({ '+': 0xa0, '-': 0xa1, '*': 0xa2, '/': 0xa3 }[o])), load = () => { if (two) sd(0, 3, 0); else op(0x2b, 3, 0); };
+        const value = (e, a, b) => {
+          e = V.bare(e); if (pairs.still(e)) {
+            if (!two && e.kind === 'Num') { as(e, F64); return; }
+            const n = `${pairs.key(e)}${tyOf(e).k === 'int' ? 'i' : ''}@${round(e, a, b)}`, one = once(n, F64, () => being(a, b, () => as(e, F64))); get(two ? once(n + ' twice', V128, () => { get(one); sd(20); }) : one); return;
+          }
+          switch (e.kind) {
+            case 'Ident':
+              if (e.rec !== row.rec) { get(vars.get(e.rec).get(round(e, a, b))); return; }
+              if (count === null) { count = newLocal(type); as(row.iter.lo, I64); get(jb); op(0x41, 3, 0x76, 0xad, 0x7c, 0xb9); if (two) { sd(20); sd(12, ...f64(0), ...f64(1)); sd(240); } set(count); }
+              get(count); return;
+            case 'Unary': value(e.e, a, b); if (two) sd(237); else op(0x9a); return;
+            case 'Call': value(e.args[0], a, b); if (e.callee.name === 'float') return; if (two) sd(e.callee.name === 'sqrt' ? 239 : 236); else op(MATH1[e.callee.name]); return;
+            case 'Index': { const p = pairs.place(e), n = `${pairs.places.indexOf(p)}@${round(e.idx, a, b)}`; if (!at1.has(n)) { const l = newLocal(type); address(p, a, b); load(); set(l); at1.set(n, l); } get(at1.get(n)); return; }
+          }
+          value(e.l, a, b); value(e.r, a, b); math(e.op);
+        };
+        for (const [i, n] of pairs.body.entries()) {
+          if (n.index) continue;
+          if (n.let) {
+            const mine = new Map(); vars.set(n.let, mine);
+            for (const a of as_) for (const b of bs) { const k = round({ kind: 'Ident', rec: n.let }, a, b); if (mine.has(k)) continue; const l = newLocal(type); value(n.value, a, b); set(l); mine.set(k, l); }
+            continue;
+          }
+          const sums = lines.map((l) => { const x = newLocal(type); address(n.place, ...at(l, turns[0])); load(); set(x); return x; });
+          for (const k of turns) for (const { e, minus } of terms[i]) lines.forEach((l, i) => { get(sums[i]); value(e, ...at(l, k)); math(minus ? '-' : '+'); set(sums[i]); });
+          lines.forEach((l, i) => { address(n.place, ...at(l, turns[0])); get(sums[i]); if (two) sd(11, 3, 0); else op(0x39, 3, 0); });
+        }
+        get(jb); op(0x41, two ? 16 : 8, 0x6a); set(jb); code = was; return body;
+      };
+      const was = code; code = first; for (const n of pairs.body) if (n.still) { const made = new Set(); for (const a of as_) for (const b of bs) { const k = round({ kind: 'Ident', rec: n.index.rec }, a, b); if (!made.has(k)) { made.add(k); being(a, b, () => stmt(n.index)); } } } code = was;
+      const single = rounds(false), pair = rounds(true); for (const x of first) code.push(x);
+      op(0x41, 0); set(jb); get(many); op(0x41, 3, 0x74); set(end_); get(many); op(0x41, 1, 0x71, 0x04, EMPTY); labels.push(null); for (const x of single) code.push(x); end();
+      op(0x03, EMPTY); labels.push(null); for (const x of pair) code.push(x); get(jb); get(end_); op(0x49, 0x0d, 0); end();
+    }
+    // Code in a function of its own. It takes the locals it uses that are there already, and hands back those it changes, and `S`. Returns what calls it.
+    function aside(S, write) {
+      const out = { fn: f, index: env.outlinedBase + env.outlined.length, S, before: nlocal }, saved = { code, labels, fails, budget, outl }; env.outlined.push(out); mine.push(out);
+      code = []; labels = []; fails = []; budget = null; outl = { S };
+      try { write(); handOver(out, () => true); } finally { ({ code, labels, fails, budget, outl } = saved); }
+      return () => { out.takes.forEach(get); op(callTo(out.index)); set(S); out.state.slice().reverse().forEach(set); };
+    }
+    function handOver(out, keeps) {
+      const used = new Set(), changed = new Set(), up = (x, y) => x - y, { S, before } = out;
+      for (const x of code) if (typeof x === 'object') { used.add(x.i); if (x.o !== 0x20) changed.add(x.i); }
+      out.state = [...changed].filter((i) => i < before && i !== S && keeps(i)).sort(up);
+      out.takes = [...used].filter((i) => i < before && i !== S).sort(up);
+      out.own = [...used].filter((i) => i >= before || i === S).sort(up);
+      out.state.forEach(get); get(S);
+      if (out.takes.length > MAX_SHARED_LOCALS) throw new TooManyLocals();
+      out.code = code;
     }
     // Eight rounds of the loop at once, two to a vector (see lanes.js and wideLoop in llvm.js, which this
     // mirrors). Falls through to the ordinary round when there are too few rounds left, when the lanes
@@ -9599,14 +10114,7 @@ fn tsort(d, n) {
         op(0x41, ST_BAIL); set(S); op(0x0c, ...uleb(depthTo(exit)));
         for (let k = 0; k < proxies.length; k++) { end(); op(0x41, ...sleb(ST_FAIL + k)); set(S); op(0x0c, ...uleb(depthTo(exit))); }
         end();   // exit
-        const used = new Set(), changed = new Set(), up = (x, y) => x - y;
-        for (const x of code) if (typeof x === 'object') { used.add(x.i); if (x.o !== 0x20) changed.add(x.i); }
-        out.state = [...changed].filter(i => i < before && i !== B && i !== S && (!keep || keep.has(i))).sort(up);
-        out.takes = [...used].filter(i => i < before && i !== S).sort(up);
-        out.own = [...used].filter(i => i >= before || i === S).sort(up);
-        out.state.forEach(get); get(S);
-        if (out.takes.length > MAX_SHARED_LOCALS) throw new TooManyLocals();
-        out.code = code;
+        handOver(out, (i) => i !== B && (!keep || keep.has(i)));
       } finally { ({ code, labels, fails, budget } = saved); outl = null; }
     }
     const mine = [];
@@ -9883,8 +10391,57 @@ fn tsort(d, n) {
     env.outlined.push(o); made.set('open', o); return o.index;
   }
 
+  // Are two values of an enum that holds itself the same? A function for each such enum. A long row of them (a list, whose last field is
+  // the rest of it) is walked in a loop: calls inside calls would run out of stack.
+  function sameBox(name, T, env) {
+    const made = env.splitters || (env.splitters = new Map()), key = 'same ' + name, had = made.get(key);
+    if (had && env.outlined[had.index - env.outlinedBase] === had) return had.index;
+    const o = { index: env.outlinedBase + env.outlined.length, type: env.typeOf([I32, I32], [I32]) }; env.outlined.push(o); made.set(key, o);
+    const vs = T.edecls.get(name).variants, n = vs.length, full = vs.map((_, i) => i).filter((i) => T.boxCase(name, i).all.length), known = { teq: [[I32, I32], [I32]] }, H = { teq: env.H.teq };
+    const nan = V.holdsFloat({ k: 'enum', name }, T.decls, T.edecls), rank = { int: 0, bool: 0, float: 0, str: 1, box: 2 };     // with a NaN in it, it isn't even the same as itself
+    const src = ['fn same(a, b) -> i32 {', 'while 1 {', `if a == b${nan ? ` && a < ${n}` : ''} { return 1 }`, `if a < ${n} || b < ${n} { return 0 }`];
+    if (full.length > 1) src.push('if u32[a] != u32[b] { return 0 }');
+    for (const i of full) {
+      const all = [...T.boxCase(name, i).all].map((l, j) => ({ l, j })).sort((x, y) => rank[x.l.k] - rank[y.l.k] || x.j - y.j).map((x) => x.l), last = all[all.length - 1], rest = last.k === 'box' && last.t.name === name ? all.pop() : null;
+      if (full.length > 1) src.push(`if u32[a] == ${i} {`);
+      for (const l of all) {
+        const [x, y] = ['a', 'b'].map((v) => `${l.k === 'int' ? 'i64' : l.k === 'float' ? 'f64' : 'u32'}[${v}, ${l.off}]`);
+        if (l.k === 'box') { const f = 'same' + [...T.edecls.keys()].indexOf(l.t.name); H[f] = l.t.name === name ? o.index : sameBox(l.t.name, T, env); known[f] = [[I32, I32], [I32]]; src.push(`if ${f}(${x}, ${y}) == 0 { return 0 }`); }
+        else if (l.k === 'str') src.push(`if teq(${x}, ${y}) == 0 { return 0 }`); else src.push(`if ${x} != ${y} { return 0 }`);
+      }
+      src.push(rest ? `a = u32[a, ${rest.off}]; b = u32[b, ${rest.off}]; continue` : 'return 1'); if (full.length > 1) src.push('}');
+    }
+    src.push('return 0', '}', '}');
+    const c = [], locals = V.low(src.join('\n'), known, {})('same', { op: (...b) => c.push(...b), call: (fi) => c.push(callTo(fi)), H, IMP, GLOBALS: {} });
+    o.bytes = [...vec(locals.map((x) => [1, x])), ...c, 0x0b]; return o.index;
+  }
+
+  // What an address leads to, for cleaning up (tidy.js): a number for each sort of piece. root: a variable has it
+  function sortOf(leaf, T, env, root = false) {
+    const made = env.tidy || (env.tidy = { at: new Map(), sorts: [] }), name = (t) => t.k === 'arr' ? `[${name(t.of)}]` : `${t.k} ${t.name || ''}`, key = leaf.k === 'str' ? 'str' : name(leaf.t);
+    if (!made.at.has(key)) {
+      const s = { k: leaf.k }, parts = (ls) => ls.filter((l) => ADDRESS.has(l.k)).map((l) => ({ off: l.off, sort: sortOf(l, T, env) })); made.at.set(key, made.sorts.length); made.sorts.push(s);
+      if (s.k === 'arr') { const ls = leaf.t.of.k === 'bool' ? [] : T.flat(leaf.t.of).map((l, i) => ({ ...l, off: 8 * i })); s.stride = leaf.t.of.k === 'bool' ? 1 : 8 * ls.length; s.parts = parts(ls); }
+      if (s.k === 'box') { s.cases = T.edecls.get(leaf.t.name).variants.map((_, i) => { const c = T.boxCase(leaf.t.name, i); return { size: c.all.length ? c.size : 0, parts: parts(c.all) }; }); s.several = s.cases.filter((c) => c.size).length > 1; }
+    }
+    const i = made.at.get(key); if (root) made.sorts[i].root = true; return i;
+  }
+  function tidyHelper(name, env) {
+    const t = env.tidy; if (!t) return [0, 0x00, 0x0b];
+    if (!t.write) {
+      const { source, shared } = V.tidySource(t.sorts), known = { bail: [[], []] }; t.GLOBALS = { HEAP: G_HEAP, KEEP: G_KEEP }; t.H = {};
+      for (const g of shared) t.GLOBALS[g] = FIXED_GLOBALS + env.scans++;
+      t.write = V.low(source, known, V.tidyNumbers(V.TIDY_LEAST));
+      t.code = (n) => { const c = [], locals = t.write(n, { op: (...b) => c.push(...b), call: (fi) => c.push(callTo(fi)), H: t.H, IMP, GLOBALS: t.GLOBALS }); return [...vec(locals.map((x) => [1, x])), ...c, 0x0b]; };
+      const own = t.write.names.filter((n) => env.H[n] === undefined).map((n) => { const o = { index: env.outlinedBase + env.outlined.length, type: env.typeOf(...known[n]), n }; env.outlined.push(o); t.H[n] = o.index; return o; });
+      own.forEach((o) => { o.bytes = t.code(o.n); });
+    }
+    return t.code(name);
+  }
+
   // Runtime helpers, written as wasm. Locals: params first.
   function helper(name, env) {
+    if (name.startsWith('tidy')) return tidyHelper(name, env);
     const { H } = env;
     const c = [];
     const op = (...b) => c.push(...b);
@@ -9911,6 +10468,9 @@ fn tsort(d, n) {
         op(0x04, EMPTY); call(IMP.bail); op(0x00, 0x0b);
         op(0x0b);
         get(1); break;
+      }
+      case 'room': {    // () : memory for what was taken just now, up to G_HEAP
+        gget(G_HEAP); i32(16); op(0x6a, 0x3f, 0); i32(16); op(0x74, 0x6b); i32(65535); op(0x6a); i32(16); op(0x76, 0x3f, 0); i32(2); op(0x76, 0x6a, 0x40, 0); i32(-1); op(0x46, 0x04, EMPTY); call(IMP.bail); op(0x00, 0x0b); break;
       }
       case 'newarr': {  // (len, stride) -> header with room for len elements
         locals = [I32];
@@ -9974,6 +10534,8 @@ fn tsort(d, n) {
         i32(0); get(2); op(0x36, 2, HELD); i32(0); get(3); op(0x36, 2, HELD_LEN);
         break;
       }
+      case 'least':     // (address): the oldest place that got an address is no newer than this one
+        get(0); gget(G_KEEP); op(0x49, 0x04, EMPTY); get(0); gset(G_KEEP); op(0x0b); break;
       case 'hold':      // (header of a list of ints or floats, how many are about to change) -> can they be written without a log? If they're a good part of it, remembers all of it first
         locals = [I32, I32, I32];   // 2: data, 3: bytes, 4: how far into the stretch that's been recorded
         get(0); op(0x28, 2, 8); tee(2); gget(G_NEW); op(0x4f, 0x04, EMPTY); i32(1); op(0x0f, 0x0b);
@@ -10670,7 +11232,7 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
     for (const f of prog.body) {
       if (f.kind !== 'Fn') continue;
       if (prog.wasm.bytes && f.wasmName) fns.push({ name: f.name, w: f.wasmName, ps: f.params.map((p) => [p.name, id(p.type, prog.wasm.typesOf(f)), p.inout ? 1 : 0]), ret: id(f.sig.ret, prog.wasm.typesOf(f)), fails: f.sig.effects.includes('fails') ? 1 : 0, maps: f.wasmInfo.maps ? 1 : 0 });
-      else { const s = [...skipped.values()].find((s) => s.name === f.name); out.push([f.name, s ? s.reason : 'it isn\'t typed']); }
+      else { const s = [...skipped.values()].find((s) => s.name === f.name); out.push([f.name, s ? s.reason : f.wasmName === null ? V.holdsItself : 'it isn\'t typed']); }
     }
     return { types: list, fns, skipped: out };
   }
@@ -12681,34 +13243,47 @@ end:
     function ifStmt(e, into, rt) {
       if (quick && !e.bind && oneOf(e, into, rt)) return;
       const thenL = L('if.then'), elseL = L('if.else'), endL = L('if.end'), failL = L('if.fail'), n = F.live.length;
-      let c;
+      // Does it only pick a number (see V.planPick)? Then both sides are worked out. If a sum there may be too large, that's one of two copies, and what follows
+      // is the `if` as it's written. Says whether nothing's left to do. calm: the condition could fail, but not here
+      let toss = ''; const pickOne = (cv, calm) => {
+        if (picking) { bothSides(e, cv, into, rt); return true; }
+        const pick = !quick && V.planPick(e, R, 2n ** 63n - 1n, calm, two), had = pick && pick.fits.filter((x) => !vouched.has(x)); if (!pick) return false;
+        const sides = () => { for (const x of had) vouched.add(x); picking = true; try { bothSides(e, cv, into, rt); } finally { for (const x of had) vouched.delete(x); picking = false; } };
+        if (!had.length || !pick.tests.length) { sides(); return true; }
+        const quickL = L('pick.quick'), whole = L('pick.whole'), over = pick.tests.map(({ rec, most, up }) => {
+          const v = t(), r = t(); emit(`${v} = load i64, ptr ${slot(rec, 'i64')}`); let x = v; if (!up) { x = t(); emit(`${x} = add i64 ${v}, ${most}`); }
+          emit(`${r} = icmp ugt i64 ${x}, ${up ? most : 2n * most}`); return r;
+        });
+        let any = over[0]; for (const o of over.slice(1)) { const r = t(); emit(`${r} = or i1 ${any}, ${o}`); any = r; }
+        emit(`br i1 ${any}, label %${whole}, label %${quickL}, !prof !910`); label(quickL); sides(); emit(`br label %${endL}`); label(whole); toss = ', !unpredictable !913'; return false;       // (LLVM finds the two copies are the same after all, and keeps one: then it has to know there too)
+      };
+      // `if i < n && a[i] < a[j]`: the first half jumps to the other side, and only the second decides the pick. (Put together again after
+      // the jump, the two are one answer that LLVM takes apart into jumps.)
+      const both = e.cond, two = !quick && !picking && !e.bind && both.kind === 'Bin' && (both.op === '&&' || both.op === '||') && onlyComputes(both) && !!V.planPick(e, R, 2n ** 63n - 1n, true, true), and = two && both.op === '&&';
+      const ask = () => {
+        if (!two) return expr(e.cond); const l = expr(both.l), go = L('if.more');
+        emit(and ? `br i1 ${l.v}, label %${go}, label %${elseL}` : `br i1 ${l.v}, label %${thenL}, label %${go}`); label(go); return expr(both.r);
+      };
+      const rest = () => {              // after the pick: what the first half jumped to
+        if (!two) return; const b = and ? e.else : e.then;
+        emit(`br label %${endL}`); label(and ? elseL : thenL); if (b) { if (into) blockInto(b, into, rt); else block(b); } if (!F.term) emit(`br label %${endL}`); label(endL);
+      };
+      let c = null, used = true;       // c: the answer. used: something in the condition jumps to where failures go
       if ((e.condFails && !quick) || e.bind) {
         region(e, failL, e.cond, () => {
-          const x = expr(e.cond);
+          const from = F.body.length, x = ask();
           if (e.bind) {
             const bt = ty(e.rec.type, e); if (bt === 'void') { regionOk(failL); emit(`br label %${thenL}`); return; }   // it only matters that it didn't fail
             const own = cnt(e.rec.type) && !lent(e.rec), xc = lent(e.rec) ? x : cp(e.cond, x); e.rec.arenaLevel = F.arenas.length;
             if (own) setSlot(slot(e.rec, bt), xc, e.rec.type); else emit(`store ${bt} ${conv(xc.v, xc.t, bt, e)}, ptr ${slot(e.rec, bt)}`);
             regionOk(failL); doneSince(n); if (own) declared(e.rec, slot(e.rec, bt)); emit(`br label %${thenL}`); }
-          else { regionOk(failL); doneSince(n); emit(`br i1 ${x.v}, label %${thenL}, label %${elseL}`); }
+          else { regionOk(failL); doneSince(n); const to = new RegExp(`%${failL.replace('.', '\\.')}\\b`); used = F.body.slice(from).some((l) => to.test(l)); c = x; }
         });
-        handler(failL); emit(`br label %${elseL}`);
+        if (c) { if (!used && pickOne(c.v, true)) { rest(); return; } emit(`br i1 ${c.v}, label %${thenL}, label %${elseL}${toss}`); }
+        if (used) { handler(failL); emit(`br label %${elseL}`); }
       } else {
-        c = expr(e.cond); doneSince(n);
-        if (picking) { bothSides(e, c.v, into, rt); return; }
-        const pick = !quick && V.planPick(e, R, 2n ** 63n - 1n), had = pick && pick.fits.filter((x) => !vouched.has(x));
-        if (pick && had.length) {
-          const quick = L('pick.quick'), whole = L('pick.whole'), over = pick.tests.map(({ rec, most, up }) => {
-            const v = t(), r = t(); emit(`${v} = load i64, ptr ${slot(rec, 'i64')}`); let x = v; if (!up) { x = t(); emit(`${x} = add i64 ${v}, ${most}`); }
-            emit(`${r} = icmp ugt i64 ${x}, ${up ? most : 2n * most}`); return r;
-          });
-          let any = over[0]; for (const o of over.slice(1)) { const r = t(); emit(`${r} = or i1 ${any}, ${o}`); any = r; }
-          emit(`br i1 ${any}, label %${whole}, label %${quick}, !prof !910`); label(quick);
-          for (const x of had) vouched.add(x); picking = true;
-          try { bothSides(e, c.v, into, rt); } finally { for (const x of had) vouched.delete(x); picking = false; }
-          emit(`br label %${endL}`); label(whole);
-        }
-        emit(`br i1 ${c.v}, label %${thenL}, label %${elseL}`);
+        c = ask(); doneSince(n); if (pickOne(c.v, false)) { rest(); return; }
+        emit(`br i1 ${c.v}, label %${thenL}, label %${elseL}${toss}`);
       }
       label(thenL); if (into) blockInto(e.then, into, rt); else block(e.then); if (!F.term) emit(`br label %${endL}`);
       label(elseL); if (e.else) { if (into) blockInto(e.else, into, rt); else block(e.else); } if (!F.term) emit(`br label %${endL}`);
@@ -13366,6 +13941,8 @@ end:
             scopeMeta.push(`!${id} = distinct !{!${id}, !${id + 1}, !${id + 2}}`, `!${id + 1} = !{!"llvm.loop.vectorize.width", i32 1}`, `!${id + 2} = !{!"llvm.loop.interleave.count", i32 1}`);
             forRounds(s, null, iv, hi, `, !llvm.loop !${id}`); emit(`br label %${out}`); label(many); forRounds(s, null, iv, hi, ''); emit(`br label %${out}`); label(out); return;
           }
+          const rows = range && !!fast && V.planRows(s, { sure: (e) => there(e.idx), exact: (e) => fast.nsw.has(e) || fits(R.bin(e.op, e.l, e.r)), differ: (a, b) => fast.scopes.has(a) && fast.scopes.has(b) });
+          if (rows) rowsAhead(rows, iv, hi);
           forRounds(s, iter, iv, hi, ''); return;
         }
         case 'ExprStmt': {
@@ -13382,6 +13959,56 @@ end:
       no(`'${s.kind}' isn't native yet`, s);
     }
 
+    // Loops that add to a whole row again and again (see rows.js): four rounds in one go, from `iv` on, as long as there are four. The loop as written
+    // does those that are left.
+    function rowsAhead(plan, iv, hi) {
+      const { loops, lets, row, terms, adds, apart, own } = plan, [outer, inner] = loops, two = !!inner, FOUR = [0, 1, 2, 3], ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, load = (p) => ins(`load i64, ptr ${p}`);
+      const lo = expr(row.iter.lo).v, end = expr(row.iter.hi).v, from = two && expr(inner.iter.lo).v, to = two && expr(inner.iter.hi).v, out = L('rows.out');
+      const n = ins(`select i1 ${ins(`icmp slt i64 ${lo}, ${end}`)}, i64 ${ins(`sub i64 ${end}, ${lo}`)}, i64 0`); let ok = 'true';
+      for (const { by, times } of apart) {         // the rows don't meet. (All their places are there, so there aren't that many. And rows so far apart that it doesn't fit in 64 bits don't meet, whatever this says)
+        const v = by.e ? expr(by.e).v : '1', size = ins(`select i1 ${ins(`icmp slt i64 ${v}, 0`)}, i64 ${ins(`sub i64 0, ${v}`)}, i64 ${v}`);
+        ok = ins(`and i1 ${ok}, ${ins(`icmp uge i64 ${ins(`mul i64 ${size}, ${Math.abs(by.k)}`)}, ${ins(`mul i64 ${n}, ${times}`)}`)}`);
+      }
+      const go = L('rows.go'); emit(`br i1 ${ok}, label %${go}, label %${out}`); label(go);
+      // Each of the rounds has variables of its own. (a: the round of the outer loop, b: of the one inside it)
+      const first = new Set([outer.rec, ...lets[0].map((l) => l.rec)]), kept = new Map(own.map((r) => [r, new Map()])), key = (r, a, b) => (first.has(r) ? `${a}` : two && r === inner.rec ? `.${b}` : r === row.rec ? '' : `${a}.${b}`);
+      const as = (a, b, f) => {
+        const was = own.map((r) => names.get(r)); for (const r of own) { const x = kept.get(r).get(key(r, a, b)); if (x) names.set(r, x); else names.delete(r); }
+        try { return f(); } finally { own.forEach((r, i) => { if (names.has(r)) kept.get(r).set(key(r, a, b), names.get(r)); if (was[i] === undefined) names.delete(r); else names.set(r, was[i]); }); }
+      };
+      const put = (rec, v) => emit(`store i64 ${v}, ptr ${slot(rec, 'i64')}`), plus = (v, k) => (k ? ins(`add nsw i64 ${v}, ${k}`) : v);
+      const loop = (iv, to, by, f, meta = '') => {        // f(i) for i from what's in iv on, `by` at a time, as long as there are that many
+        const head = L('rows.head'), body = L('rows.body'), done = L('rows.done'); emit(`br label %${head}`); label(head); const i = load(iv);
+        let more = ins(`icmp slt i64 ${i}, ${to}`); if (by > 1) more = ins(`and i1 ${more}, ${ins(`icmp uge i64 ${ins(`sub i64 ${to}, ${i}`)}, ${by}`)}`);
+        emit(`br i1 ${more}, label %${body}, label %${done}`); label(body); f(i); emit(`store i64 ${ins(`add nsw i64 ${i}, ${by}`)}, ptr ${iv}`); emit(`br label %${head}${meta}`); label(done);
+      };
+      // Along the row: each place is read once, gets what all the rounds add to it, one after the other, and is written once
+      const along = (as_, bs) => {
+        const lines = adds ? as_ : two ? bs : [0], turns = adds ? bs : as_, at = (l, k) => (adds ? [l, k] : [k, l]), round = (x) => {
+          as(0, 0, () => put(row.rec, x));
+          for (const [i, s] of row.body.stmts.entries()) {
+            if (s.kind === 'Let') { for (const a of as_) for (const b of bs) as(a, b, () => stmt(s)); continue; }
+            for (const l of lines) {
+              const p = as(...at(l, turns[0]), () => elemPtr(s.target.obj, s.target.idx).p); let v = getRaw(p, s.target.ty);
+              for (const k of turns) for (const { e, minus } of terms[i]) v = as(...at(l, k), () => rhs({ ...s, op: minus ? '-=' : '+=', value: e }, v, 'double')); putRaw(p, s.target.ty, v);
+            }
+          }
+        };
+        const few = L('rows.few'), many = L('rows.many'), over = L('rows.over'), j = alloca('i64'), id = scopeId; scopeId += 3;        // (as for smallNest: a handful of rounds is quicker one at a time)
+        scopeMeta.push(`!${id} = distinct !{!${id}, !${id + 1}, !${id + 2}}`, `!${id + 1} = !{!"llvm.loop.vectorize.width", i32 1}`, `!${id + 2} = !{!"llvm.loop.interleave.count", i32 1}`);
+        emit(`store i64 ${lo}, ptr ${j}`); emit(`br i1 ${ins(`icmp ult i64 ${n}, ${FEW_ROUNDS}`)}, label %${few}, label %${many}`);
+        label(few); loop(j, end, 1, round, `, !llvm.loop !${id}`); emit(`br label %${over}`); label(many); loop(j, end, 1, round); emit(`br label %${over}`); label(over);
+      };
+      const all = load(hi);
+      loop(iv, all, 4, (i) => {
+        for (const a of FOUR) as(a, 0, () => { put(outer.rec, plus(i, a)); lets[0].forEach(stmt); }); if (!two) { along(FOUR, [0]); return; }
+        const k = alloca('i64'); emit(`store i64 ${from}, ptr ${k}`);
+        for (const bs of [FOUR, [0]]) loop(k, to, bs.length, (i) => {
+          for (const b of bs) as(0, b, () => put(inner.rec, plus(i, b))); for (const a of FOUR) for (const b of bs) as(a, b, () => lets[1].forEach(stmt)); along(FOUR, bs);
+        });
+      });
+      emit(`br label %${out}`); label(out);
+    }
     // An inner loop that LLVM would do several rounds at a time, reading and writing lists. For a handful of
     // rounds that costs more than it saves: what it reads was often written a moment ago one number at a time,
     // and a processor can't hand several such writes to one wide read without waiting for them to reach the cache.
@@ -13796,7 +14423,7 @@ end:
       const me = `@${nameOf(f.rec, 'sprout.')}`, before = new Set(names.keys()), first = self.first && fnText({ ...f, of: f, body: self.first }, { rec: f.rec, quick: true });
       for (const [rec, name] of names) if (name[0] === '%' && !before.has(rec)) names.delete(rec);   // the function itself has its own slots
       const text = fnText(f, { rec: f.rec, by: self.steps }), lines = text.length, end = first ? `${me}.first` : me;
-      const head = (x, own) => x.replace(`define `, own === me ? 'define ' : 'define internal ').replace(`${me}(`, `${own}(`).replace(/ \{$/, own === me ? ' {' : ' alwaysinline {');
+      const head = (x, own) => x.replace(`${me}(`, `${own}(`).replace(/ \{$/, own === me ? ' {' : ' alwaysinline {');
       const copy = (own, to) => { fns.push(text.map((x, i) => (i === 0 ? head(x, own) : x.includes(me) ? x.split(`${me}(`).join(`${to(0)}(`).replace(/(@\S+)\.d(\d+)\(/g, (w, n, d) => (n === me ? `${to(+d)}(` : w)) : x)).join('\n')); };
       if (first) fns.push(first.map((x, i) => (i === 0 ? head(x, end) : x)).join('\n'));
       if (self.steps && lines < 110) {   // fewer copies where each does more than a few sums
@@ -13856,7 +14483,8 @@ end:
       }
       for (const { s: sl, c } of F.counted) { if (c === HELD) { letGo(sl, c); continue; } const v = t(); emit(`${v} = load ptr, ptr ${sl}`); release(v, c, slotTypes.get(sl)); }
       if (ret === 'void') emit('ret void'); else { const r = t(); emit(`${r} = load ${ret}, ptr %ret.slot`); emit(`ret ${ret} ${r}`); }
-      const head = `define ${ret} @${nameOf(f.rec, 'sprout.')}(${ps.map(({ p, pt }) => `${pt}${isRef(p.rec) ? ` nonnull align 8 dereferenceable(${8 * slotsOf(p.type)})` : headAttr(p.type)} %arg.${p.name}`).join(', ')}) {`;
+      // internal: only this program calls it, so clang can see what it's called with. (`run(10)`: then n is 10, and a loop up to n ten rounds)
+      const head = `define internal ${ret} @${nameOf(f.rec, 'sprout.')}(${ps.map(({ p, pt }) => `${pt}${isRef(p.rec) ? ` nonnull align 8 dereferenceable(${8 * slotsOf(p.type)})` : headAttr(p.type)} %arg.${p.name}`).join(', ')}) {`;
       return [head, 'entry:', ...F.entry, ...F.body, '}'];
     }
 
@@ -14122,25 +14750,47 @@ static void print_val(int64_t bits, const char *d){
 _Bool sprout_str_eq(const char *ap, const char *bp);
 _Bool sprout_bytes_eq(VB *a, VB *b);
 static _Bool sprout_map_eq(void *a, void *b, const char *d);
+typedef struct { int64_t a, b; const char *d; } PAIR;
+static void sprout_no_memory(void);
 _Bool sprout_val_eq(int64_t a, int64_t b, const char *d){
-  union { int64_t i; double f; void *p; } x, y; x.i = a; y.i = b;
-  switch (*d) {
-    case 'i': case 'b': return a == b;
-    case 'f': return x.f == y.f;
-    case 's': return sprout_str_eq(x.p, y.p);
-    case 'y': return sprout_bytes_eq(x.p, y.p);
-    case 'a': { VA *p = x.p, *q = y.p; if (p == q) return 1; if (p->len != q->len) return 0; for (int64_t k = 0; k < p->len; k++) if (!sprout_val_eq(va_val(p, k, d + 1), va_val(q, k, d + 1), d + 1)) return 0; return 1; }
-    case 'm': return x.p == y.p || sprout_map_eq(x.p, y.p, d + 1);
-    case 'S': case 'P': case 'E': {
-      int64_t *p = x.p, *q = y.p; if (p == q && *d == 'E' && d[1] != '~') return 1;   /* a struct or an enum value is no more than what's in it: with a NaN there it isn't equal to anything */
-      const char *r = *d == 'E' ? (const char *)(intptr_t)p[-1] : d;
-      if (*d == 'E' && (p[0] != q[0])) return 0;
-      while (*r != '{') r++; r++;
-      for (int k = 0; *r != '}';) { while (*r != '=') r++; r++; if (!sprout_val_eq(slot_val(p + k, r), slot_val(q + k, r), r)) return 0; k += desc_slots(r); r = skip_desc(r) + 1; }
-      return 1;
+  union { int64_t i; double f; void *p; } x, y;
+  PAIR few[8], *wait = few; int64_t n = 0, room = 8;      /* structs and enum values still to be compared: a long row of pieces that hold each other takes no room on the stack */
+  _Bool same = 1;
+  for (;;) {
+    x.i = a; y.i = b;
+    switch (*d) {
+      case 'i': case 'b': same = a == b; break;
+      case 'f': same = x.f == y.f; break;
+      case 's': same = sprout_str_eq(x.p, y.p); break;
+      case 'y': same = sprout_bytes_eq(x.p, y.p); break;
+      case 'a': { VA *p = x.p, *q = y.p; if (p == q) break; same = p->len == q->len; for (int64_t k = 0; same && k < p->len; k++) same = sprout_val_eq(va_val(p, k, d + 1), va_val(q, k, d + 1), d + 1); break; }
+      case 'm': same = x.p == y.p || sprout_map_eq(x.p, y.p, d + 1); break;
+      case 'S': case 'P': case 'E': {
+        int64_t *p = x.p, *q = y.p; if (p == q && *d == 'E' && d[1] != '~') break;   /* a struct or an enum value is no more than what's in it: with a NaN there it isn't equal to anything */
+        const char *r = *d == 'E' ? (const char *)(intptr_t)p[-1] : d;
+        if (*d == 'E' && (p[0] != q[0])) { same = 0; break; }
+        while (*r != '{') r++; r++;
+        for (int k = 0; same && *r != '}';) {
+          while (*r != '=') r++; r++;
+          int64_t v = slot_val(p + k, r), w = slot_val(q + k, r);
+          if (*r == 'E' || *r == 'S' || *r == 'P') {
+            if (n == room) {
+              PAIR *more = malloc((size_t)(room *= 2) * sizeof(PAIR)); if (!more) sprout_no_memory();
+              memcpy(more, wait, (size_t)n * sizeof(PAIR)); if (wait != few) free(wait); wait = more;
+            }
+            wait[n++] = (PAIR){ v, w, r };
+          } else same = *r == 'i' || *r == 'b' ? v == w : sprout_val_eq(v, w, r);
+          k += desc_slots(r); r = skip_desc(r) + 1;
+        }
+        break;
+      }
+      default: same = 0;
     }
+    if (!same || !n) break;
+    n--; a = wait[n].a; b = wait[n].b; d = wait[n].d;
   }
-  return 0;
+  if (wait != few) free(wait);
+  return same;
 }
 void sprout_print_arr(VA *a, const char *d){ union { int64_t i; void *p; } u; u.p = a; print_val(u.i, d); }
 /* ---- reference counting: structs are boxes with a 2-slot header [count, descriptor] before

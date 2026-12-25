@@ -84,6 +84,47 @@ fn f(a: int, b: int) -> int { var p = P{n: a % 100}; var x = 0; if bump(&p) { x 
 fn g(a: int, b: int) -> int { var p = P{n: 7}; var x = b; if a % 2 == 0 { p.n = 9; x = a / 2 } else { x = 3 }; x + p.n }
 fn h(a: int, b: int) -> int { var p = P{n: 6}; let r = if a < b { if bump(&p) { a + 1 } else { 2 } } else { 3 }; r / 2 + p.n }
 fn k(a: int, b: int) -> int { var p = P{n: 6}; var x = 1; if a < b { if bump(&p) { x = a + 1 } else { x = 2 } }; x / 2 + p.n }`],
+  ['sums that the condition has worked out already, and some that look like it', `fn f(a: int, b: int) -> int { var x = a; if x + 1 <= b { x = x + 1; x = x + 1 }; x / 2 }
+fn g(a: int, b: int) -> int { var x = a; var y = b; if x + 1 <= b { y = y + 1 }; x / 2 + y / 2 }
+fn h(a: int, b: int) -> int { var x = a; if x + 1 <= b { x = x + 2 }; x / 2 }
+fn k(a: int, b: int) -> int { var x = a; if x - b < 5 { x = b - x }; x / 2 }
+fn l(a: int, b: int) -> int { var x = a; if x + 2 < b { x = x * 2 }; x / 2 }
+fn m(a: int, b: int) -> int { var x = a; if x + 1 < b { x += 1 } else { x = 1 + x }; if x - 1 > b { x -= 1 }; if 3 * x > b { x = x * 3 }; x / 2 }
+fn n(a: int, b: int) -> int { var x = a; if x * 2 < b { x = x + 2 } else { x = 2 * x }; x / 2 }
+fn p(a: int, b: int) -> int { var x = a; if x + 1 < b { let t = x + 1; x = t * 2 } else { let t = 5; x = t + 1 }; x / 2 }
+fn q(a: int, b: int) -> int { var x = a; var y = b; if x + 1 < b { x = b; y = x + 1 }; x / 2 + y / 2 }`],
+  ['sums that only half of the condition has worked out', `fn f(a: int, b: int) -> int { var x = a; if a > b && a + 1 > 5 { x = 1 } else { x = a + 1 }; x / 2 }
+fn g(a: int, b: int) -> int { var x = a; if a > b || a + 1 > 5 { x = a + 1 } else { x = 3 }; x / 2 }
+fn h(a: int, b: int) -> int { var x = a; if a < b && a + 1 < b { x = a + 1 } else { x = b - 1 }; x / 2 }
+fn k(a: int, b: int) -> int { var x = a; if !(a > b && a + 1 > 5) { x = a + 1 }; x / 2 }
+fn l(a: int, b: int) -> int { var x = a; if (a < b && a - 1 < 5) || b % 2 == 0 { x = a - 1 }; x / 2 }
+fn m(a: int, b: int) -> int { var x = a; if (a > b || a - 1 > 5) && b % 2 == 0 { x = a - 1 }; x / 2 }
+fn n(a: int, b: int) -> int { var x = a; if a % 3 == 0 && (a > b || a - 1 > 5) { x = a - 1 } else { x = 7 }; x / 2 }
+fn p(a: int, b: int) -> int { var x = a; if (a < b) == (a < 3 && a - 1 < b) { x = a - 1 }; x / 2 }
+fn q(a: int, b: int) -> int { var x = a; if !(a >= b || a - 1 < 5) { x = 3 } else { x = a - 1 }; x / 2 }
+fn r(a: int, b: int) -> int { var x = a; if !(a > b && a + 1 > 5) && b % 2 != 0 { x = a + 1 } else { x = 3 }; x / 2 }
+fn s(a: int, b: int) -> int { var x = a; if !(a < b || a - 1 < 5) || b % 3 == 0 { x = a - 1 } else { x = 2 }; x / 2 }
+fn t(a: int, b: int) -> int { let xs = [a, b, 3]; var x = 0; if (xs[0] or a + 1) <= b { x = a + 1 } else { x = 4 }; x / 2 }`],
+  ['a condition with a name, of two answers that are there', `fn f(a: int, b: int) -> int { let xs = [a < b, b % 2 == 0]; if let v = xs[0] && xs[1] { if v { 1 } else { 2 } } else { 3 } }
+fn g(a: int, b: int) -> int { let xs = [a < b, b % 2 == 0]; var x = 5; if let v = xs[0] || xs[1] { x = if v { a / 2 } else { b / 2 } } else { x = 3 }; x }`],
+  ['a condition in two halves', `fn f(a: int, b: int) -> int { let xs = [a, b, 3, -1, a / 2]; var c = 0; var s = 0; while c < 4 { var d = c + 1; if d + 1 < 5 && (xs[d + 1] or 0) < (xs[d] or 0) { d += 1 }; s = s * 3 + d; c = d }; s }
+fn g(a: int, b: int) -> int { let xs = [a, b, 3, -1, a / 2]; var c = 0; var s = 0; while c < 4 { let d = if c + 2 >= 5 || (xs[c + 1] or 0) > (xs[c + 2] or 0) { c + 1 } else { c + 2 }; s = s * 3 + d; c = d }; s }
+fn h(a: int, b: int) -> int { let r = if a < b && a % 2 == 0 { a / 2 } else { b - 1 }; let s = if a < b || a % 2 == 0 { a / 2 } else { b - 1 }; r / 2 + s / 2 }
+fn k(a: int, b: int) -> int { var x = 0; if a < 5 && b < 5 { x = 1 } else { x = a * 3 }; x }
+fn l(a: int, b: int) -> int { var x = 0; if a < 5 || b < 5 { x = a * 3 } else { x = 1 }; x }
+fn m(a: int, b: int) -> int { var x = 0; var y = b; if a < 5 && b < 5 { y = 3 }; if a < 5 || b < 5 { x = y / 2 }; if a > 5 && b % 2 == 0 { x = y / 2 + 1 } else if a > 5 || b % 3 == 0 { x = 9; y = 1 }; x + y / 2 }
+fn n(a: int, b: int) -> int { let r = if a < b && a > 0 { if a % 2 == 0 && b % 2 == 0 { 1 } else { a * 3 } } else { if a % 2 == 0 || b % 2 == 0 { a - 1 } else { 2 } }; r / 2 }
+fn p(a: int, b: int) -> int { let r = if a < 9 && a / b > 3 { 1 } else { 2 }; let s = if a < 9 || a / b > 3 { 3 } else { 4 }; let u = if a / b > 3 && a < 9 { 5 } else { 6 }; r * 100 + s * 10 + u }`],
+  ['elements of lists, some of them missing', `fn f(a: int, b: int) -> int { let xs = [a, b]; var m = 0; if xs[1] < xs[0] { m = 1 }; let r = if xs[0] < xs[1] { 3 } else { 4 }; m * 10 + r }
+fn g(a: int, b: int) -> int { let xs = [a, b]; var m = 5; let i = if a % 2 == 0 { 1 } else { 7 }; if xs[i] < xs[0] { m = a / 2 } else { m = b / 2 }; m }
+fn h(a: int, b: int) -> int { let xs = [a, b, 5, 6]; var m = 0; for i in 1..4 { if xs[i] < xs[m] { m = i } }; var u = 1; for i in 0..4 { let j = i; if xs[j] <= xs[u] && i != u { u = j } }; m * 10 + u }
+fn k(a: int, b: int) -> int { let xs = [a, b, 5]; var m = 0; var n = 0; for i in 0..5 { var t = i; if xs[i + 1] < xs[i] { t = i + 1 }; m = m * 5 + t; if i < 2 && xs[i] < b { n += i } else { n -= 1 } }; m * 100 + n }
+fn l(a: int, b: int) -> int { let xs = [a, b]; let r = if xs[0] < xs[1] { a * 3 } else { b * 3 }; r / 2 }
+fn n(a: int, b: int) -> int { let xs = [a, b]; var x = a; if xs[0] / xs[1] > 2 { x = 1 } else { x = a / 2 }; x }`],
+  ['a condition that changes what it asked about', `var total = 0
+fn up(n: int) -> bool { total = n; true }
+fn f(a: int, b: int) -> int { total = 1; var x = 0; if total + 1 < b && up(b) { x = total + 1 }; x / 2 }
+fn g(a: int, b: int) -> int { total = 1; var x = 0; if up(b) && total - 1 < a { x = total - 1 } else { x = 4 }; x / 2 }`],
   ['counting in a loop', `fn f(a: int, b: int) -> int { var n = a % 100000; var up = 0; var down = 0; for i in 0..200 { n = (n * 1103515 + 12345) % 2147483648; if n % 3 == 0 { up += n } else { down -= n }; if n > 1000000000 { up += 1 } }; up / 3 + down }
 fn g(a: int, b: int) -> int { var n = a % 1000000; var steps = 0; if n < 1 { n = 1 - n }; while n != 1 && steps < 300 { n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 }; steps += 1 }; steps }
 fn h(a: int, b: int) -> int { var x = a; for i in 0..70 { x = if x % 2 == 0 { x + b % 3 } else { x * 2 + 1 } }; x }`],
@@ -94,17 +135,19 @@ const SMALL = () => String(rnd(10)), C = () => one([SMALL, SMALL, () => String(r
 function body() {
   const vars = ['x', 'y', 'z'], v = () => pick(['x', 'x', 'y', 'z', 'a', 'b', 'i']); let temps = 0;
   const atom = () => (rnd(6) ? v() : C());
-  const side = (d) => one([atom, atom, () => `${v()} + ${SMALL()}`, () => `${v()} - ${C()}`, () => `${atom()} + ${atom()}`, () => `${atom()} - ${atom()}`, () => `${1 + rnd(9)} * ${v()}`, () => `${1 + rnd(9)} * ${v()} + ${SMALL()}`, () => `${v()} * ${1 + rnd(9)} - ${v()}`,
+  const side = (d) => one([atom, atom, () => `${v()} + ${SMALL()}`, () => `${v()} ${pick(['+', '+', '-', '*'])} ${pick([1, 1, 2])}`, () => `${v()} - ${C()}`, () => `${atom()} + ${atom()}`, () => `${atom()} - ${atom()}`, () => `${1 + rnd(9)} * ${v()}`, () => `${1 + rnd(9)} * ${v()} + ${SMALL()}`, () => `${v()} * ${1 + rnd(9)} - ${v()}`,
     () => `${v()} / ${1 + rnd(9)}`, () => `${v()} / ${2 ** (1 + rnd(4))}`, () => `${v()} % ${1 + rnd(1000)}`, () => `(-${v()})`, () => `(${v()} ${pick(['&', '|', '^'])} ${atom()})`, () => `(${v()} ${pick(['>>', '<<'])} ${rnd(9)})`, () => `${v()} * ${v()}`,
     () => `(${v()} % 1000) * (${v()} % 1000)`, () => `(${v()} + ${SMALL()}) / 2`, () => `(${v()} - ${v()}) % 97`, ...(d > 0 ? [() => value(d - 1), () => value(d - 1)] : []), ...(rnd(12) ? [] : [() => `(xs[${v()} & 3] or ${v()})`, () => `min(${v()}, ${v()})`])]);
-  const cond = (d = 1) => one([() => `${v()} ${pick(['<', '<=', '>', '>='])} ${atom()}`, () => `${v()} ${pick(['<', '>'])} ${v()}`, () => `${v()} % ${pick([2, 2, 2, 3, 4, 5, 8, 16, 100])} ${pick(['==', '!='])} ${pick([0, 0, 0, 1])}`, () => `(${v()} & ${1 + rnd(15)}) ${pick(['==', '!='])} ${rnd(3)}`,
-    'flag', () => `!flag`, () => `(${v()} + ${v()} % 9) % 4 == 0`, () => `${v()} == ${SMALL()}`, ...(d ? [() => `${cond(0)} && ${cond(0)}`, () => `${cond(0)} || ${cond(0)}`] : [])]);
+  const cond = (d = 1, sure = false) => one([       // sure: one that can't fail
+    () => `${v()} ${pick(['<', '<=', '>', '>='])} ${atom()}`, () => `${v()} ${pick(['<', '>'])} ${v()}`, () => `${v()} % ${pick([2, 2, 2, 3, 4, 5, 8, 16, 100])} ${pick(['==', '!='])} ${pick([0, 0, 0, 1])}`, () => `(${v()} & ${1 + rnd(15)}) ${pick(['==', '!='])} ${rnd(3)}`,
+    'flag', () => `!flag`, () => `(${v()} + ${v()} % 9) % 4 == 0`, () => `${v()} == ${SMALL()}`, () => `${v()} ${pick(['+', '+', '-', '*'])} ${pick([1, 1, 2])} ${pick(['<', '<=', '>'])} ${v()}`,
+    () => { const e = () => `xs[${pick([0, 1, 2, 3, `${v()} & 3`, `${v()} % 5`])}]`, o = () => (!sure && rnd(2) ? e() : `(${e()} or ${v()})`); return `${o()} ${pick(['<', '<=', '>'])} ${o()}`; }, ...(d ? [() => `${cond(0, sure)} && ${cond(0, sure)}`, () => `${cond(0, sure)} || ${cond(0, sure)}`] : [])]);
   const value = (d) => `(if ${cond()} { ${side(d)} } else ${rnd(5) ? `{ ${side(d)} }` : value(d - 1).slice(1, -1)})`;
   const sets = (x) => one([() => `${x} = ${side(1)}`, () => `${x} = ${side(0)}`, () => `${x} ${pick(['+=', '-='])} ${atom()}`, () => `${x} *= ${1 + rnd(5)}`, () => (rnd(3) ? `${x} += 1` : `${x} = ${value(0)}`)]);
   const some = () => { const n = pick([1, 1, 1, 2, 2, 3]); return Array.from({ length: n }, () => { if (rnd(9)) return sets(pick(vars)); const t = `t${temps++}`; return `let ${t} = ${side(0)}\n${pick(vars)} = ${t} + 1`; }).join('\n'); };
   const small = (x) => `if ${x} > ${2 ** LIM()} || ${x} < -${2 ** LIM()} { ${x} = ${x} % ${1000 + rnd(1e6)} }`;
   const line = () => one([() => `${pick(vars)} = ${value(1)}`, () => `${pick(vars)} = ${value(1)}`, () => `if ${cond()} { ${some()} } else { ${some()} }`, () => `if ${cond()} { ${some()} }`, () => `if ${cond()} { ${some()} }`, () => `if ${cond()} { ${some()} } else if ${cond()} { ${some()} } else { ${some()} }`,
-    () => `flag = ${rnd(2) ? cond() : `if ${cond()} { ${cond(0)} } else { flag }`}`, () => `if ${cond()} { f = f * 0.5 } else { f = f + 1.5 }`, () => { const t = `t${temps++}`; return `let ${t} = ${value(1)}\n${pick(vars)} = ${t}`; }]);
+    () => `flag = ${rnd(2) ? cond(1, true) : `if ${cond()} { ${cond(0, true)} } else { flag }`}`, () => `if ${cond()} { f = f * 0.5 } else { f = f + 1.5 }`, () => { const t = `t${temps++}`; return `let ${t} = ${value(1)}\n${pick(vars)} = ${t}`; }]);
   const L = ['let xs = [a, 3, b, -1]', `var x = ${pick(['a', 'a', 'b', 'a / 3'])}`, `var y = ${pick(['b', 'b', '1', 'a'])}`, `var z = ${pick(['0', '1', 'a', 'b'])}`, 'var flag = a > b', 'var f = 1.0', 'var h = 7'];
   const n = 1 + rnd(4), lines = Array.from({ length: n }, line), rounds = pick([1, 1, 3, 10, 40]); if (rnd(3)) lines.push(...vars.filter(() => rnd(3)).map(small));
   if (rnd(3)) L.push(`for i in 0..${rounds} {`, ...lines, 'h = (h * 31 + x % 1000003 + y % 1000003 - z % 1000003) % 1000000007', '}');
