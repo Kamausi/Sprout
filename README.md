@@ -95,22 +95,22 @@ Seven programs in Sprout, C, Rust, Go, Java, JavaScript and Python, plus the sam
 each ([docs/benchmarks.md](docs/benchmarks.md), all rerunnable from `benchmarks/`):
 
 - **Native Sprout against C**, as a share of C's time, with bounds and overflow checks on: faster on fib
-  (0.46×), sieve (0.24×), mandelbrot (0.24×), nbody (0.55×), quicksort (0.45×), sort (0.10×), words
-  (0.25×). Mandelbrot's lead comes from running eight pixels at once, which the compiler does by itself;
+  (0.46×), sieve (0.24×), mandelbrot (0.26×), nbody (0.54×), quicksort (0.46×), sort (0.11×), words
+  (0.26×). Mandelbrot's lead comes from running eight pixels at once, which the compiler does by itself;
   C written by hand with vector instructions could do the same.
-- **In the browser or Node**, with nothing to install, typed code runs as WebAssembly: 0.04–0.60× the
-  time of hand-written JavaScript, and 9–195× faster than Python. Against C compiled for the machine,
-  with the 17 ms Node takes to start counted against Sprout: faster on sieve (0.48×), mandelbrot (0.53×),
-  nbody (0.79×), quicksort (0.74×), sort (0.15×), words (0.61×); slower on fib (3.56×).
+- **In the browser or Node**, with nothing to install, typed code runs as WebAssembly: 0.04–0.74× the
+  time of hand-written JavaScript, and 8–194× faster than Python. Against C compiled for the machine,
+  with the 17 ms Node takes to start counted against Sprout: faster on sieve (0.52×), mandelbrot (0.60×),
+  nbody (0.86×), quicksort (0.72×), sort (0.18×), words (0.69×); slower on fib (4.20×).
 - **Against 17 more languages** (Julia, C++, C#, Swift, Kotlin, Dart, Fortran, PHP, Ruby, R, SQL and others): native
   Sprout is the fastest on all seven programs. So is its WebAssembly version, with Node's start counted, except on fib,
   where Node alone takes longer to start than some of them take altogether; [the page](docs/benchmarks.md) has every time.
 - **Against Blood**, a new language with the same aims: Sprout is ahead on all seven, natively and on the web.
   The fib program as a web file is 2.3 KB zipped in Sprout, loader included, and 1.3 KB in Blood without one.
 - **On 16 other kinds of programs**, written to look for places where Sprout is behind, native Sprout is
-  ahead of both C and Rust on 6 (edit, rays, search, ssort, table, trees), even with the faster one on
-  machine, records, and takes longer on collatz (1.7×), flips (1.1×), fsort (1.1×), hash (1.2×), heap
-  (1.1×), life (1.3×), matmul (1.1×), queens (1.1×). That list is what gets worked on next.
+  ahead of both C and Rust on 8 (edit, fsort, life, rays, search, ssort, table, trees), even with the
+  faster one on queens, records, and takes longer on collatz (1.2×), flips (1.3×), hash (1.1×), heap
+  (1.3×), machine (1.1×), matmul (1.3×). That list is what gets worked on next.
 - **Bugs:** out-of-bounds indexing and division by zero don't compile until the code says what
   happens. Overflow and a never-ending loop get a counterexample from the prover, and without
   it they stop the program with a line number. The others crash, hang, print a wrong answer or

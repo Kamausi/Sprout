@@ -24,13 +24,13 @@ same without its WebAssembly, both run as
 
 | program | Sprout native | Sprout JS | Sprout mixed (Wasm) | C | Rust | Go | Java | JavaScript (Node) | Python |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| fib | **3** | 44 | 23 | 6 | 7 | 11 | 42 | 38 | 193 |
-| sieve | **23** | 665 | 46 | 96 | 93 | 102 | 148 | 154 | 2,667 |
-| mandelbrot | **30** | 163 | 66 | 124 | 126 | 124 | 174 | 149 | 12,928 |
-| nbody | **59** | 334 | 85 | 107 | 116 | 135 | 166 | 176 | 7,322 |
-| quicksort | **109** | 762 | 180 | 244 | 266 | 262 | 343 | 541 | 7,292 |
-| sort | **40** | 410 | 58 | 384 | 72 | 260 | 301 | 1,513 | 1,691 |
-| words | **26** | 184 | 64 | 106 | 113 | 98 | 206 | 181 | 664 |
+| fib | **3** | 46 | 29 | 7 | 7 | 10 | 47 | 39 | 231 |
+| sieve | **25** | 555 | 54 | 103 | 102 | 108 | 156 | 165 | 3,253 |
+| mandelbrot | **31** | 153 | 70 | 117 | 118 | 121 | 172 | 148 | 13,625 |
+| nbody | **56** | 329 | 88 | 103 | 119 | 130 | 182 | 170 | 7,479 |
+| quicksort | **108** | 723 | 170 | 235 | 272 | 245 | 339 | 512 | 8,615 |
+| sort | **40** | 411 | 65 | 367 | 68 | 248 | 343 | 1,488 | 1,755 |
+| words | **26** | 186 | 68 | 99 | 113 | 104 | 210 | 175 | 654 |
 
 - **fib**: recursive Fibonacci of 32: calls and int adds
 - **sieve**: primes below 20 million in a `[bool]`: one big array, strided writes
@@ -42,32 +42,32 @@ same without its WebAssembly, both run as
 
 ### What it shows
 
-**Native Sprout against C: faster on 7 of 7 (fib 0.46×, sieve 0.24×, mandelbrot 0.24×, nbody 0.55×, quicksort 0.45×, sort 0.10×, words 0.25× of its time)**, while checking every array index the way Rust, Go and Java do and C does not.
+**Native Sprout against C: faster on 7 of 7 (fib 0.46×, sieve 0.24×, mandelbrot 0.26×, nbody 0.54×, quicksort 0.46×, sort 0.11×, words 0.26× of its time)**, while checking every array index the way Rust, Go and Java do and C does not.
 
-**Sprout as WebAssembly against C, with Node's start counted: faster on 6 of 7 (sieve 0.48×, mandelbrot 0.53×, nbody 0.79×, quicksort 0.74×, sort 0.15×, words 0.61× of its time); slower on fib 3.56×.** `fib` can't be won this way: Node takes longer to start than C takes to finish.
+**Sprout as WebAssembly against C, with Node's start counted: faster on 6 of 7 (sieve 0.52×, mandelbrot 0.60×, nbody 0.86×, quicksort 0.72×, sort 0.18×, words 0.69× of its time); slower on fib 4.20×.** `fib` can't be won this way: Node takes longer to start than C takes to finish.
 
 Of the others in the table, these are more than 5% faster than the WebAssembly version: Rust on fib; Go on fib.
 
 Until 23 December 2026 the two web columns here were 10 to 35 ms too low. They were timed inside Node as a run with its compiling, less a
 second compile, and a second compile is much quicker than a first. Now the whole command is timed, as for every other language.
 
-**The JavaScript backend, which needs no install and runs in any browser, is within 0.27×–4.3× of hand-written JavaScript** (fib 1.2×, sieve 4.3×, mandelbrot 1.1×, nbody 1.9×, quicksort 1.4×, sort 0.27×, words 1.0×), and 3.6×–79.2× faster than Python. The gap to plain JavaScript is the price of Sprout's guarantees on a JavaScript engine: exact 64-bit ints (a JS number silently loses precision past 2^53; Sprout switches to BigInt there and stops past 64 bits, like native), bounds checks that turn `xs[i]` past the end into a handled failure instead of `undefined`, and rollback of failed code.
+**The JavaScript backend, which needs no install and runs in any browser, is within 0.28×–3.4× of hand-written JavaScript** (fib 1.2×, sieve 3.4×, mandelbrot 1.0×, nbody 1.9×, quicksort 1.4×, sort 0.28×, words 1.1×), and 3.5×–88.9× faster than Python. The gap to plain JavaScript is the price of Sprout's guarantees on a JavaScript engine: exact 64-bit ints (a JS number silently loses precision past 2^53; Sprout switches to BigInt there and stops past 64 bits, like native), bounds checks that turn `xs[i]` past the end into a handled failure instead of `undefined`, and rollback of failed code.
 
 **Mixed mode compiles typed functions to WebAssembly.** It is within 5% of the JS backend or faster on every program.
 
 | program | Sprout JS | mixed (Wasm) | mixed, V8 optimizer forced | C |
 |---|---:|---:|---:|---:|
-| fib | 44 | 23 | 22 | 6 |
-| sieve | 665 | 46 | 48 | 96 |
-| mandelbrot | 163 | 66 | 70 | 124 |
-| nbody | 334 | 85 | 89 | 107 |
-| quicksort | 762 | 180 | 183 | 244 |
-| sort | 410 | 58 | 61 | 384 |
-| words | 184 | 64 | 68 | 106 |
+| fib | 46 | 29 | 25 | 7 |
+| sieve | 555 | 54 | 49 | 103 |
+| mandelbrot | 153 | 70 | 68 | 117 |
+| nbody | 329 | 88 | 96 | 103 |
+| quicksort | 723 | 170 | 175 | 235 |
+| sort | 411 | 65 | 63 | 367 |
+| words | 186 | 68 | 68 | 99 |
 
 V8 runs new WebAssembly in its baseline compiler and moves a function to the optimizing one only for its next call, so one long call never sped up. (JavaScript loops can switch in the middle.) Sprout now works around it: a loop still going after 16,384 rounds moves to a copy of itself in its own function, called once per 65,536 rounds, so V8 optimizes it within a few calls. A long loop inside another does the same. The forced column (`node --no-liftoff`, which a browser can't be given) is about the same now, so little is left to gain this way.
 
-**Startup and builds.** Compiling isn't in the times above, for any language that does it beforehand. Sprout took 16–24 ms to turn one of these into JavaScript, and 32–136 with WebAssembly, on first use. Node starts in 17 ms (included above for Sprout JS/mixed and for Node). A native Sprout build (Sprout to LLVM IR, then clang) took 209 ms for fib, against 62 ms for C, 145 ms for Go and 106 ms for Rust. The first build on a machine also compiles Sprout's C runtime, about 0.7 s, which is then cached.
+**Startup and builds.** Compiling isn't in the times above, for any language that does it beforehand. Sprout took 18–33 ms to turn one of these into JavaScript, and 68–192 with WebAssembly, on first use. Node starts in 17 ms (included above for Sprout JS/mixed and for Node). A native Sprout build (Sprout to LLVM IR, then clang) took 238 ms for fib, against 62 ms for C, 176 ms for Go and 142 ms for Rust. The first build on a machine also compiles Sprout's C runtime, about 0.7 s, which is then cached.
 
 ### The other popular languages
 
@@ -77,31 +77,31 @@ Sprout, C and Python are from the table above, to compare with.
 
 | language | fib | sieve | mandelbrot | nbody | quicksort | sort | words |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Sprout, native** | 3 | 23 | 30 | 59 | 109 | 40 | 26 |
-| **Sprout, WebAssembly** | 23 | 46 | 66 | 85 | 180 | 58 | 64 |
-| C | 6 | 96 | 124 | 107 | 244 | 384 | 106 |
-| Python | 193 | 2,667 | 12,928 | 7,322 | 7,292 | 1,691 | 664 |
-| C++ | 6 | 98 | 126 | 99 | 239 | 214 | 96 |
-| C# | 32 | 120 | 150 | 132 | 353 | 344 | 211 |
-| Visual Basic | 34 | 151 | 150 | 134 | 384 | 346 | 211 |
-| Kotlin | 46 | 140 | 182 | 156 | 338 | 325 | 223 |
-| Swift | 14 | 105 | 131 | 187 | 304 | 277 | 140 |
-| Dart | 16 | 104 | 144 | 123 | 290 | 724 | 154 |
-| Julia | 539 | 654 | 672 | 838 | 825 | 639 | 959 |
-| Fortran | 4 | 94 | 149 | 92 | 286 | – | – |
-| Object Pascal | 11 | 103 | 165 | 95 | 264 | 382 | 389 |
-| PHP | 50 | 687 | 167 | 574 | 668 | 715 | 123 |
-| Perl | 578 | 4,530 | 7,810 | 8,625 | 5,395 | 1,211 | 227 |
-| Ruby | 187 | 2,631 | 5,942 | 9,278 | 3,561 | 683 | 548 |
-| Lua | 104 | 1,531 | 1,471 | 3,474 | 1,448 | 1,074 | 514 |
-| LuaJIT | 18 | 523 | 130 | 306 | 523 | 981 | 121 |
-| R | 1,656 | 3,810 | 5,302 | 11,829 | 11,150 | 659 | 5,128 |
-| Octave | 21,663 | 21,280 | 3,766 | – | – | 8,352 | – |
-| SQL (SQLite) | – | – | 27,925 | – | – | 2,324 | 1,176 |
+| **Sprout, native** | 3 | 25 | 31 | 56 | 108 | 40 | 26 |
+| **Sprout, WebAssembly** | 29 | 54 | 70 | 88 | 170 | 65 | 68 |
+| C | 7 | 103 | 117 | 103 | 235 | 367 | 99 |
+| Python | 231 | 3,253 | 13,625 | 7,479 | 8,615 | 1,755 | 654 |
+| C++ | 8 | 127 | 145 | 92 | 272 | 210 | 92 |
+| C# | 32 | 155 | 146 | 138 | 404 | 339 | 242 |
+| Visual Basic | 34 | 161 | 161 | 161 | 378 | 346 | 202 |
+| Kotlin | 53 | 182 | 218 | 159 | 376 | 388 | 246 |
+| Swift | 16 | 118 | 157 | 181 | 358 | 326 | 150 |
+| Dart | 15 | 141 | 146 | 115 | 308 | 757 | 147 |
+| Julia | 546 | 758 | 763 | 984 | 916 | 744 | 997 |
+| Fortran | 4 | 103 | 171 | 90 | 268 | – | – |
+| Object Pascal | 13 | 107 | 185 | 90 | 310 | 362 | 382 |
+| PHP | 57 | 701 | 190 | 571 | 685 | 666 | 134 |
+| Perl | 577 | 6,723 | 9,191 | 8,898 | 5,438 | 1,280 | 251 |
+| Ruby | 194 | 2,809 | 7,207 | 9,888 | 3,984 | 647 | 535 |
+| Lua | 125 | 1,595 | 1,430 | 3,329 | 1,503 | 1,015 | 484 |
+| LuaJIT | 14 | 404 | 122 | 284 | 645 | 965 | 148 |
+| R | 1,616 | 4,065 | 5,808 | 13,414 | 11,800 | 742 | 5,475 |
+| Octave | 26,018 | 24,626 | 3,760 | – | – | 9,500 | – |
+| SQL (SQLite) | – | – | 31,975 | – | – | 2,425 | 1,233 |
 
 A dash: the language has no way to say it (SQL has no arrays, Fortran no built-in sort or map), or it was left out (Octave).
 
-Julia compiles as it starts, so most of its times are that. **Its work alone**, the best of 5 runs once compiled: fib 10, sieve 88, mandelbrot 124, nbody 97, quicksort 238, sort 65, words 375 ms. Even so, native Sprout with its startup is faster on all of them.
+Julia compiles as it starts, so most of its times are that. **Its work alone**, the best of 5 runs once compiled: fib 11, sieve 123, mandelbrot 147, nbody 113, quicksort 281, sort 68, words 452 ms. Even so, native Sprout with its startup is faster on all of them.
 
 **Where another language beats native Sprout** by more than 5%: nowhere here.
 
@@ -122,18 +122,18 @@ the best call, then the first call.
 
 | program | Sprout | Blood | Blood, tuned | C | Sprout, web | Blood, web |
 |---|---:|---:|---:|---:|---:|---:|
-| fib | **3** | 9 | 9 | 6 | **3** (5) | 12 (13) |
-| sieve | **24** | 93 | 94 | 95 | **22** (26) | 96 (178) |
-| mandelbrot | **33** | 120 | 126 | 125 | **41** (46) | 124 (170) |
-| nbody | **60** | 117 | 114 | 112 | **58** (62) | 105 (164) |
-| quicksort | **111** | 280 | 279 | 244 | **154** (165) | 305 (339) |
-| sort | **44** | 67 | 66 | 390 | **30** (45) | 69 (98) |
-| words | **29** | 90 | 82 | 106 | **40** (43) | 138 (149) |
+| fib | **3** | 11 | 9 | 8 | **3** (6) | 15 (16) |
+| sieve | **24** | 103 | 123 | 119 | **23** (27) | 118 (197) |
+| mandelbrot | **30** | 130 | 130 | 129 | **43** (51) | 121 (174) |
+| nbody | **55** | 109 | 112 | 109 | **55** (57) | 101 (154) |
+| quicksort | **122** | 311 | 260 | 223 | **138** (147) | 284 (314) |
+| sort | **48** | 64 | 67 | 371 | **26** (37) | 63 (77) |
+| words | **28** | 106 | 104 | 105 | **43** (43) | 137 (148) |
 
 Bold: the fastest of the two languages, or within 5% of it.
 
 **Size.** The smallest web program, fib, is 2.3 KB of Sprout after gzip and 1.3 KB of Blood. Sprout's file holds the JavaScript that loads it and checks
-what it's given; Blood's is WebAssembly alone, and needs some JavaScript to load it. Native `words`: Sprout 150 KB, Blood 139, C 16.
+what it's given; Blood's is WebAssembly alone, and needs some JavaScript to load it. Native `words`: Sprout 159 KB, Blood 139, C 16.
 
 **Bugs.** Blood's compiler accepts all four of the bugs below. When run, it stops the overflow, the bad index and the
 division with a message and a line number, and the endless loop hangs. Its contracts are checked as the program runs, not proven.
@@ -148,26 +148,26 @@ of text, small records. Best of 11 runs taking turns, in milliseconds, Node's st
 
 | program | what it does | Sprout, native | C | Rust | Sprout, web | JavaScript |
 |---|---|---:|---:|---:|---:|---:|
-| collatz | the longest chain of "halve it, or triple it and add one" below two million | 494 | **296** | **294** | **641** | 2672 |
-| edit | how many changes turn one word of 6,000 letters into another | **49** | 128 | 82 | **152** | 284 |
-| flips | turning round the front of every order of ten numbers (fannkuch) | 174 | **162** | 185 | **226** | 296 |
-| fsort | two million floats, sorted by the language's own sort | 61 | 272 | **57** | **179** | 201 |
-| hash | SHA-256 of eight million bytes, written out | 41 | **34** | **33** | **89** | **92** |
-| heap | the shortest ways through a grid, with a heap kept in two lists | 47 | **42** | **41** | **88** | 108 |
-| life | the game of life, 512 by 512, 100 rounds | 145 | **114** | 133 | **209** | 304 |
-| machine | a small machine that runs a program of its own, 30 million steps | **44** | **45** | **46** | **145** | 194 |
-| matmul | two matrices of 500 by 500 floats multiplied | 32 | **30** | **30** | **65** | 181 |
-| queens | eleven queens on a board, tried and undone | 10 | **9** | **9** | **33** | 36 |
-| rays | rays against spheres, with small structs handed around | **19** | 24 | 23 | **52** | 64 |
-| records | a list of 100,000 small records that move, 200 rounds | **34** | **33** | 55 | **109** | 285 |
-| search | a search tree of 200,000 numbers kept in a list, a million look-ups | **99** | 142 | 156 | **135** | 279 |
-| ssort | 300,000 short texts, sorted by the language's own sort | **25** | 82 | 51 | 358 | **174** |
-| table | a text of 300,000 lines taken apart and added up in a map | **37** | 49 | 39 | 606 | **220** |
-| trees | binary trees, made and thrown away | **66** | 127 | 126 | 328 | **157** |
+| collatz | the longest chain of "halve it, or triple it and add one" below two million | 338 | **277** | **278** | **394** | 2893 |
+| edit | how many changes turn one word of 6,000 letters into another | **60** | 125 | 97 | **160** | 314 |
+| flips | turning round the front of every order of ten numbers (fannkuch) | 220 | **169** | 198 | **245** | 321 |
+| fsort | two million floats, sorted by the language's own sort | **63** | 297 | 75 | **196** | 211 |
+| hash | SHA-256 of eight million bytes, written out | 33 | **31** | **31** | **94** | **98** |
+| heap | the shortest ways through a grid, with a heap kept in two lists | 52 | 46 | **40** | **99** | 122 |
+| life | the game of life, 512 by 512, 100 rounds | **21** | 134 | 124 | **62** | 294 |
+| machine | a small machine that runs a program of its own, 30 million steps | 45 | **42** | 57 | **152** | 207 |
+| matmul | two matrices of 500 by 500 floats multiplied | 42 | **31** | **32** | **71** | 187 |
+| queens | eleven queens on a board, tried and undone | **10** | 11 | **10** | 41 | **38** |
+| rays | rays against spheres, with small structs handed around | **18** | 27 | 22 | **55** | 71 |
+| records | a list of 100,000 small records that move, 200 rounds | **52** | **54** | 57 | **113** | 303 |
+| search | a search tree of 200,000 numbers kept in a list, a million look-ups | **120** | 148 | 175 | **153** | 317 |
+| ssort | 300,000 short texts, sorted by the language's own sort | **25** | 81 | 61 | **73** | 193 |
+| table | a text of 300,000 lines taken apart and added up in a map | **37** | 62 | 50 | **174** | 279 |
+| trees | binary trees, made and thrown away | **80** | 156 | 133 | 288 | **154** |
 
 Bold: the fastest of the native ones, and of the two that run in Node, or within 5% of it.
 
-Native Sprout is ahead of both C and Rust on 6 of the 16 (edit, rays, search, ssort, table, trees), even with the faster of the two on machine, records, and **behind on 8**: collatz (1.7×), flips (1.1×), fsort (1.1×), hash (1.2×), heap (1.1×), life (1.3×), matmul (1.1×), queens (1.1×), as a share of the faster one's time. On the web it's ahead of plain JavaScript on 12 and behind on ssort, table, trees.
+Native Sprout is ahead of both C and Rust on 8 of the 16 (edit, fsort, life, rays, search, ssort, table, trees), even with the faster of the two on queens, records, and **behind on 6**: collatz (1.2×), flips (1.3×), hash (1.1×), heap (1.3×), machine (1.1×), matmul (1.3×), as a share of the faster one's time. On the web it's ahead of plain JavaScript on 13 and behind on queens, trees.
 
 The C programs do what C programs usually do: `qsort` with a function that compares, `malloc` for each piece of a tree. Written with more
 care some would be faster, and so would the others.
@@ -179,10 +179,10 @@ compiler, with tests, not by changing the benchmark programs:
 
 | program | native before | native now | JS before | JS now |
 |---|---:|---:|---:|---:|
-| sieve | 1,768 | 23 | 1,656 | 665 |
-| nbody | 3,219 | 59 | 4,404 | 334 |
-| quicksort | 1,197 | 109 | 2,453 | 762 |
-| words | 147 | 26 | 411 | 184 |
+| sieve | 1,768 | 25 | 1,656 | 555 |
+| nbody | 3,219 | 56 | 4,404 | 329 |
+| quicksort | 1,197 | 108 | 2,453 | 723 |
+| words | 147 | 26 | 411 | 186 |
 
 - **Undo log on fresh arrays (native).** Code inside `or`/`try` keeps an undo log so a failure can roll
   writes back. Arrays made *inside* that code didn't exist when it started, so nothing about them needs
@@ -306,7 +306,7 @@ Verse is compared separately, from its documentation: [verse.md](verse.md).
 ## Next
 
 - `fib` in the browser: the compiled languages take less time natively than Node takes to start.
-- The kinds of programs where C or Rust is still ahead: collatz, flips, fsort, hash, heap, life, matmul, queens.
+- The kinds of programs where C or Rust is still ahead: collatz, flips, hash, heap, machine, matmul.
 - `[bool]` in the plain JS backend is an ordinary array, the largest gap to hand-written JavaScript.
 - The JS backend's remaining gap: exact-int helpers in hot loops could be dropped where the prover
   shows an int stays within 2^53.

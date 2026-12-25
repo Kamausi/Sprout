@@ -1,13 +1,13 @@
 {
  "meta": {
   "julia_inside": {
-   "fib": 9.5,
-   "sieve": 88.5,
-   "mandelbrot": 123.5,
-   "nbody": 96.6,
-   "quicksort": 238.3,
-   "sort": 64.6,
-   "words": 374.6
+   "fib": 11.1,
+   "sieve": 122.6,
+   "mandelbrot": 147.3,
+   "nbody": 113.3,
+   "quicksort": 280.8,
+   "sort": 67.9,
+   "words": 451.7
   },
   "rounds": 7,
   "limit": 100,
@@ -34,180 +34,180 @@
  "results": {
   "C++": {
    "fib": {
-    "ms": 6.1
+    "ms": 7.9
    },
    "sieve": {
-    "ms": 97.9
+    "ms": 126.7
    },
    "mandelbrot": {
-    "ms": 125.5
+    "ms": 144.6
    },
    "nbody": {
-    "ms": 98.7
+    "ms": 91.6
    },
    "quicksort": {
-    "ms": 239.3
+    "ms": 272.5
    },
    "sort": {
-    "ms": 213.6
+    "ms": 210.3
    },
    "words": {
-    "ms": 96.4
+    "ms": 92.5
    }
   },
   "C#": {
    "fib": {
-    "ms": 31.8
+    "ms": 32.4
    },
    "sieve": {
-    "ms": 120.2
+    "ms": 154.8
    },
    "mandelbrot": {
-    "ms": 149.5
+    "ms": 146.1
    },
    "nbody": {
-    "ms": 131.5
+    "ms": 138.4
    },
    "quicksort": {
-    "ms": 353.0
+    "ms": 403.9
    },
    "sort": {
-    "ms": 344.2
+    "ms": 339.0
    },
    "words": {
-    "ms": 211.0
+    "ms": 241.8
    }
   },
   "Visual Basic": {
    "fib": {
-    "ms": 33.5
+    "ms": 34.0
    },
    "sieve": {
-    "ms": 151.0
+    "ms": 160.9
    },
    "mandelbrot": {
-    "ms": 150.3
+    "ms": 160.7
    },
    "nbody": {
-    "ms": 133.6
+    "ms": 160.7
    },
    "quicksort": {
-    "ms": 384.4
+    "ms": 377.6
    },
    "sort": {
-    "ms": 346.2
+    "ms": 345.6
    },
    "words": {
-    "ms": 211.4
+    "ms": 202.5
    }
   },
   "Kotlin": {
    "fib": {
-    "ms": 45.7
+    "ms": 53.1
    },
    "sieve": {
-    "ms": 140.5
+    "ms": 182.1
    },
    "mandelbrot": {
-    "ms": 181.7
+    "ms": 217.9
    },
    "nbody": {
-    "ms": 155.7
+    "ms": 158.8
    },
    "quicksort": {
-    "ms": 338.3
+    "ms": 375.6
    },
    "sort": {
-    "ms": 324.8
+    "ms": 387.5
    },
    "words": {
-    "ms": 223.0
+    "ms": 246.4
    }
   },
   "Swift": {
    "fib": {
-    "ms": 13.5
+    "ms": 15.8
    },
    "sieve": {
-    "ms": 104.6
+    "ms": 118.1
    },
    "mandelbrot": {
-    "ms": 131.3
+    "ms": 156.7
    },
    "nbody": {
-    "ms": 186.7
+    "ms": 180.9
    },
    "quicksort": {
-    "ms": 304.2
+    "ms": 357.5
    },
    "sort": {
-    "ms": 277.1
+    "ms": 325.7
    },
    "words": {
-    "ms": 139.6
+    "ms": 150.4
    }
   },
   "Dart": {
    "fib": {
-    "ms": 15.5
+    "ms": 15.2
    },
    "sieve": {
-    "ms": 104.0
+    "ms": 140.6
    },
    "mandelbrot": {
-    "ms": 143.8
+    "ms": 146.4
    },
    "nbody": {
-    "ms": 123.2
+    "ms": 115.1
    },
    "quicksort": {
-    "ms": 290.5
+    "ms": 308.4
    },
    "sort": {
-    "ms": 724.4
+    "ms": 756.9
    },
    "words": {
-    "ms": 154.1
+    "ms": 146.8
    }
   },
   "Julia": {
    "fib": {
-    "ms": 538.8
+    "ms": 546.5
    },
    "sieve": {
-    "ms": 653.6
+    "ms": 758.2
    },
    "mandelbrot": {
-    "ms": 672.3
+    "ms": 763.0
    },
    "nbody": {
-    "ms": 838.3
+    "ms": 983.7
    },
    "quicksort": {
-    "ms": 825.3
+    "ms": 915.7
    },
    "sort": {
-    "ms": 638.8
+    "ms": 743.8
    },
    "words": {
-    "ms": 958.6
+    "ms": 996.7
    }
   },
   "Fortran": {
    "fib": {
-    "ms": 3.9
+    "ms": 4.3
    },
    "sieve": {
-    "ms": 94.4
+    "ms": 103.4
    },
    "mandelbrot": {
-    "ms": 148.8
+    "ms": 171.0
    },
    "nbody": {
-    "ms": 92.1
+    "ms": 90.3
    },
    "quicksort": {
-    "ms": 286.4
+    "ms": 268.3
    },
    "sort": {
     "why": "no sort in the language"
@@ -218,174 +218,174 @@
   },
   "Object Pascal": {
    "fib": {
-    "ms": 11.1
+    "ms": 13.4
    },
    "sieve": {
-    "ms": 102.9
+    "ms": 107.0
    },
    "mandelbrot": {
-    "ms": 164.7
+    "ms": 185.2
    },
    "nbody": {
-    "ms": 95.2
+    "ms": 90.2
    },
    "quicksort": {
-    "ms": 263.6
+    "ms": 309.9
    },
    "sort": {
-    "ms": 382.1
+    "ms": 361.9
    },
    "words": {
-    "ms": 389.0
+    "ms": 382.1
    }
   },
   "PHP": {
    "fib": {
-    "ms": 49.8
+    "ms": 57.1
    },
    "sieve": {
-    "ms": 687.1
+    "ms": 700.9
    },
    "mandelbrot": {
-    "ms": 166.7
+    "ms": 190.1
    },
    "nbody": {
-    "ms": 574.4
+    "ms": 570.9
    },
    "quicksort": {
-    "ms": 668.4
+    "ms": 685.0
    },
    "sort": {
-    "ms": 714.7
+    "ms": 666.1
    },
    "words": {
-    "ms": 122.9
+    "ms": 134.0
    }
   },
   "Perl": {
    "fib": {
-    "ms": 578.2
+    "ms": 576.7
    },
    "sieve": {
-    "ms": 4529.5
+    "ms": 6723.0
    },
    "mandelbrot": {
-    "ms": 7810.2
+    "ms": 9191.2
    },
    "nbody": {
-    "ms": 8624.9
+    "ms": 8898.2
    },
    "quicksort": {
-    "ms": 5395.1
+    "ms": 5437.7
    },
    "sort": {
-    "ms": 1211.2
+    "ms": 1279.7
    },
    "words": {
-    "ms": 227.0
+    "ms": 251.4
    }
   },
   "Ruby": {
    "fib": {
-    "ms": 187.1
+    "ms": 194.2
    },
    "sieve": {
-    "ms": 2631.0
+    "ms": 2808.7
    },
    "mandelbrot": {
-    "ms": 5942.5
+    "ms": 7207.4
    },
    "nbody": {
-    "ms": 9278.3
+    "ms": 9888.2
    },
    "quicksort": {
-    "ms": 3560.7
+    "ms": 3983.6
    },
    "sort": {
-    "ms": 682.9
+    "ms": 646.6
    },
    "words": {
-    "ms": 548.4
+    "ms": 535.0
    }
   },
   "Lua": {
    "fib": {
-    "ms": 104.1
+    "ms": 124.6
    },
    "sieve": {
-    "ms": 1530.6
+    "ms": 1594.7
    },
    "mandelbrot": {
-    "ms": 1471.1
+    "ms": 1430.0
    },
    "nbody": {
-    "ms": 3473.9
+    "ms": 3329.0
    },
    "quicksort": {
-    "ms": 1448.2
+    "ms": 1503.0
    },
    "sort": {
-    "ms": 1073.8
+    "ms": 1015.1
    },
    "words": {
-    "ms": 513.8
+    "ms": 483.7
    }
   },
   "LuaJIT": {
    "fib": {
-    "ms": 18.1
+    "ms": 13.8
    },
    "sieve": {
-    "ms": 523.3
+    "ms": 404.1
    },
    "mandelbrot": {
-    "ms": 130.1
+    "ms": 121.5
    },
    "nbody": {
-    "ms": 306.2
+    "ms": 283.9
    },
    "quicksort": {
-    "ms": 522.7
+    "ms": 644.8
    },
    "sort": {
-    "ms": 980.8
+    "ms": 965.1
    },
    "words": {
-    "ms": 120.8
+    "ms": 147.9
    }
   },
   "R": {
    "fib": {
-    "ms": 1656.2
+    "ms": 1615.6
    },
    "sieve": {
-    "ms": 3809.5
+    "ms": 4064.9
    },
    "mandelbrot": {
-    "ms": 5302.3
+    "ms": 5807.8
    },
    "nbody": {
-    "ms": 11828.8
+    "ms": 13413.7
    },
    "quicksort": {
-    "ms": 11149.8
+    "ms": 11799.9
    },
    "sort": {
-    "ms": 659.2
+    "ms": 741.9
    },
    "words": {
-    "ms": 5128.5
+    "ms": 5475.0
    }
   },
   "Octave": {
    "fib": {
-    "ms": 21663.0
+    "ms": 26017.6
    },
    "sieve": {
-    "ms": 21279.9
+    "ms": 24625.6
    },
    "mandelbrot": {
-    "ms": 3766.0
+    "ms": 3759.5
    },
    "nbody": {
     "why": "left out"
@@ -394,7 +394,7 @@
     "why": "left out"
    },
    "sort": {
-    "ms": 8352.3
+    "ms": 9500.1
    },
    "words": {
     "why": "left out"
@@ -408,7 +408,7 @@
     "why": "no arrays"
    },
    "mandelbrot": {
-    "ms": 27924.6
+    "ms": 31975.3
    },
    "nbody": {
     "why": "no arrays"
@@ -417,10 +417,10 @@
     "why": "no arrays"
    },
    "sort": {
-    "ms": 2324.1
+    "ms": 2425.3
    },
    "words": {
-    "ms": 1175.7
+    "ms": 1233.2
    }
   }
  }

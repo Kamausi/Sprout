@@ -2,7 +2,7 @@
 
 Written 24 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 406 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 413 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 
@@ -12,13 +12,13 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 
 | Program | Native | WebAssembly | C | Best other |
 |---|---:|---:|---:|---|
-| fib | 3 | 23 | 6 | 4 (Fortran) |
-| sieve | 23 | 46 | 96 | 93 (Rust) |
-| mandelbrot | 30 | 66 | 124 | 124 (C) |
-| nbody | 59 | 85 | 107 | 92 (Fortran) |
-| quicksort | 109 | 180 | 244 | 239 (C++) |
-| sort | 40 | 58 | 384 | 72 (Rust) |
-| words | 26 | 64 | 106 | 96 (C++) |
+| fib | 3 | 29 | 7 | 4 (Fortran) |
+| sieve | 25 | 54 | 103 | 102 (Rust) |
+| mandelbrot | 31 | 70 | 117 | 117 (C) |
+| nbody | 56 | 88 | 103 | 90 (Object Pascal) |
+| quicksort | 108 | 170 | 235 | 235 (C) |
+| sort | 40 | 65 | 367 | 68 (Rust) |
+| words | 26 | 68 | 99 | 92 (C++) |
 
 ## Newest: other kinds of programs
 
@@ -29,22 +29,22 @@ by `python3 benchmarks/kinds/run.py`). At first native Sprout was behind the fas
 
 | Program | Native | C | Rust | Web | Plain JavaScript |
 |---|---:|---:|---:|---:|---:|
-| ssort | 25 | 82 | 51 | 358 | 174 |
-| trees | 66 | 127 | 126 | 328 | 157 |
-| edit | 49 | 128 | 82 | 152 | 284 |
-| search | 99 | 142 | 156 | 135 | 279 |
-| rays | 19 | 24 | 23 | 52 | 64 |
-| table | 37 | 49 | 39 | 606 | 220 |
-| machine | 44 | 45 | 46 | 145 | 194 |
-| records | 34 | 33 | 55 | 109 | 285 |
-| matmul | 32 | 30 | 30 | 65 | 181 |
-| flips | 174 | 162 | 185 | 226 | 296 |
-| fsort | 61 | 272 | 57 | 179 | 201 |
-| queens | 10 | 9 | 9 | 33 | 36 |
-| heap | 47 | 42 | 41 | 88 | 108 |
-| hash | 41 | 34 | 33 | 89 | 92 |
-| life | 145 | 114 | 133 | 209 | 304 |
-| collatz | 494 | 296 | 294 | 641 | 2672 |
+| life | 21 | 134 | 124 | 62 | 294 |
+| ssort | 25 | 81 | 61 | 73 | 193 |
+| trees | 80 | 156 | 133 | 288 | 154 |
+| edit | 60 | 125 | 97 | 160 | 314 |
+| table | 37 | 62 | 50 | 174 | 279 |
+| search | 120 | 148 | 175 | 153 | 317 |
+| rays | 18 | 27 | 22 | 55 | 71 |
+| fsort | 63 | 297 | 75 | 196 | 211 |
+| records | 52 | 54 | 57 | 113 | 303 |
+| queens | 10 | 11 | 10 | 41 | 38 |
+| machine | 45 | 42 | 57 | 152 | 207 |
+| hash | 33 | 31 | 31 | 94 | 98 |
+| collatz | 338 | 277 | 278 | 394 | 2893 |
+| flips | 220 | 169 | 198 | 245 | 321 |
+| heap | 52 | 46 | 40 | 99 | 122 |
+| matmul | 42 | 31 | 32 | 71 | 187 |
 
 What that took. Every rule below was broken on purpose, one at a time, to see that a tester notices:
 
@@ -161,21 +161,23 @@ round keeps every version until the block ends.
 
 ## Next, in order
 
-1. **Where C or Rust is still ahead natively** (the table above). Knowing more about how large numbers get wouldn't help there: with every overflow check
-   and every look at a list's length taken out by hand, `hash`, `flips`, `queens` and `heap` weren't any faster. So it's in something else, for `heap`
-   perhaps in how `push` and `pop` are called. `fsort` and `matmul` (several rows at once?): not looked into since the last round. Loops where each round
-   needs the one before (adding up as it goes, counting into a list) aren't done in stretches. A function marked `<fails>` still makes its caller keep
-   notes for undoing: `planTry` could do for a whole function what it does for a `try`. (What `src/ranges.js` leaves out: what conditions say, as in
-   `while row != n`, and numbers between 2^53 and 2^63.)
-2. **On the web:** enums that hold themselves keep a function on JavaScript, so `trees` is slower than plain JavaScript; `slice` and `concat` of lists do
-   too; sorting floats goes through JavaScript. Code outside functions never runs as WebAssembly at all, so a long loop there is as slow as in plain
-   JavaScript.
+1. **Where C or Rust is still ahead natively** (the table above). Being built, each measured first by hand or in C: in `heap`, which of two children is
+   smaller is a coin toss, so take it without a jump (43 to 35 ms, ahead of both); in `flips`, mark the program's functions as its own (`internal`), so
+   that clang sees what they're called with (169 to 146); in `matmul`, four rounds of both outer loops in one go (33 to 15). For `collatz`, eight rounds side
+   by side took a bit more than a third of C's time in a C trial: `planLanes` only does that for floats, and not through a function call. `hash` and
+   `machine` haven't been looked into since the last round. Knowing more about how large numbers get wouldn't help: with every overflow check and every look
+   at a list's length taken out by hand, `hash`, `flips`, `queens` and `heap` weren't any faster. Loops where each round needs the one before (adding up as it
+   goes, counting into a list) aren't done in stretches. A function marked `<fails>` still makes its caller keep notes for undoing: `planTry` could do for a
+   whole function what it does for a `try`. (What `src/ranges.js` leaves out: what conditions say, as in `while row != n`, and numbers between 2^53 and 2^63.)
+2. **On the web:** enums that hold themselves keep a function on JavaScript, so `trees` is slower than plain JavaScript. (They work in WebAssembly's memory
+   in a version that's being tested, where loops also clean up after themselves.) `slice` and `concat` of lists do too; sorting floats goes through
+   JavaScript. Code outside functions never runs as WebAssembly at all, so a long loop there is as slow as in plain JavaScript.
 3. **Native `sort`** still takes longer than our own web version at the work itself (the Blood table in `docs/benchmarks.md`). Part of it is that a native
    program gets its memory fresh from the system each time; measure that first, then try sorting inside the list itself.
 4. **Structs that hold a list or map of themselves** (`struct Node { kids: [Node] }`) aren't native yet: only an enum can. Their description would have no
    end; a letter in it for "look in the box" would do.
 5. **More of the page library:** storage, then WebGPU. After that: a debugger, and the package commands.
-6. **Where Blood is ahead:** its smallest web program is smaller (1.3 KB against 2.3), its native `words` too (139 KB against 150: leaving out the parts of
+6. **Where Blood is ahead:** its smallest web program is smaller (1.3 KB against 2.3), its native `words` too (139 KB against 159: leaving out the parts of
    the C runtime that a program doesn't use, when linking, should win that back), and its property tests with shrinking are worth having.
 7. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
 8. **Maps everywhere in WebAssembly's memory:** as parameters, results, and inside lists and structs.
