@@ -45,16 +45,16 @@
   // Back to text. Operators were read one character at a time, so two that touched must still touch
   // and two that didn't must not (`a + +b`): `gap` says which.
   function text(ts) {
-    let s = '', p = null;
+    let s = '', p = null, last = '';   // the last letter so far (asking `s` for it would copy the whole text every time)
     for (const t of ts) {
       if (p) {
         const join = p.k === 'op' && (p.s === ';' || p.s === ',' || p.s === '{' || p.s === '(' || p.s === '[');
-        if (t.nl && !join && !(t.k === 'op' && /^[;,)\]}.:?]$/.test(t.s))) s += '\n';
-        else if (word.test(s[s.length - 1]) && word.test(t.s[0])) s += ' ';
-        else if (t.gap && t.k !== 'str' && t.k !== 'tpl' && /[-+*/<>=!&|?.]/.test(s[s.length - 1]) && /[-+*/<>=!&|?.]/.test(t.s[0])) s += ' ';
+        if (t.nl && !join && !(t.k === 'op' && /^[;,)\]}.:?]$/.test(t.s))) { s += '\n'; last = '\n'; }
+        else if (word.test(last) && word.test(t.s[0])) s += ' ';
+        else if (t.gap && t.k !== 'str' && t.k !== 'tpl' && /[-+*/<>=!&|?.]/.test(last) && /[-+*/<>=!&|?.]/.test(t.s[0])) s += ' ';
         else if (p.k === 'num' && t.s[0] === '.') s += ' ';
       }
-      s += t.s; p = t;
+      s += t.s; p = t; last = t.s[t.s.length - 1];
     }
     return s;
   }

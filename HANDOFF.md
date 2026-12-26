@@ -1,10 +1,11 @@
 # Handoff
 
-Written 25 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
+Written 26 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 441 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 449 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
+- **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own. It's a good test for the compiler: see "Newest".
 
 ## Speed today
 
@@ -20,7 +21,20 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 | sort | 52 | 85 | 466 | 89 (Rust) |
 | words | 31 | 81 | 133 | 118 (C++) |
 
-## Newest: raw bytes, and functions that can fail
+## Newest: quicker builds, and what a 3D library asked for
+
+Blake asked what there is to learn from "FLTC". What's most likely meant is FTLC, a new and very quick C and C++ compiler by Rysana (rysana.com/ftlc). Its programs are about as fast
+as Clang's by independent measurements; its builds take a fifteenth to a thirtieth of the time. How: one process from source to finished program, all cores, and nothing done twice.
+
+- **A native program that hasn't changed isn't built again** (`src/native.js`): `examples/43.sp`, the largest here, 1.2 s instead of 5. The last 40 are kept.
+- **WebAssembly is no longer made where nobody uses it** (`bin/sprout`): a web build of that program takes 2.4 s instead of 3.6, a native one 0.2 s less.
+- **Large programs as one JavaScript file: a minute became 2.4 s** (`text` in `src/shrink.js`). It asked the text it was putting together for its last letter at every word, and for that
+  Node has to copy all of it. The file is the same to the byte.
+- **`tan` works natively** (`examples/slopes.sp`). three.sp was the first to need it.
+- **What three.sp taught:** a long loop that writes to lists inside one `try` notes down every write for undoing. A small `try` in each round instead, which the compiler can test
+  beforehand, made its frames twice as fast (29 to 15 ms for 50,000 things). The compiler could do that by itself where the `else` is empty.
+
+## Before that: raw bytes, and functions that can fail
 
 Eighteen more kinds of programs were written, to find where other languages are still ahead: checksums, base64, FFT, equations, a sudoku and so on. They're in
 `benchmarks/kinds/` now, with the sixteen from before, so the chart in the README says where Sprout is behind. At first plain JavaScript was up to 20 times as fast
@@ -61,7 +75,7 @@ Four bugs found on the way, all of them in `main` until now:
 - A module called like a function of the program, with a function called `first` in it, didn't build natively. What the compiler adds to a name begins with a `$` now, which
   no name in a program can have (`tests/names.js`).
 
-## Before that: whole numbers side by side
+## Before that, too: whole numbers side by side
 
 - **A loop whose rounds each go on until their number is done** (halve it or triple it and add one, until it's 1; how many digits; a small interpreter) does eight
   rounds side by side natively, also through a function call (`planLanes` in `src/lanes.js`, `wideLoop` in `src/llvm.js`, `tests/chains_fuzz.js`). A round that's done waits for
@@ -79,7 +93,7 @@ Bugs found on the way, all fixed. The first four had been in `main`:
 - Natively, `text(bytes)` kept the mark that some files start with to say that they're UTF-8; JavaScript leaves it out (`examples/bytes_that_are_no_text.sp`).
 - While this was built: loops with large products were slower side by side than one by one, so those stay as they were.
 
-## Before that, too: the README
+## Then: the README
 
 Blake asked for a full overhaul. [README.md](README.md) is new from top to bottom, short enough for a phone. [docs/guide.md](docs/guide.md) is new too: the
 language in ten minutes, and every built-in function. `tests/readme.js` runs all the code in them and in the rest of `docs/`, compares what's printed with the
@@ -283,6 +297,8 @@ round keeps every version until the block ends.
 7. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
 8. **Maps everywhere in WebAssembly's memory:** as parameters, results, and inside lists and structs.
 9. **More library:** FFT, primes.
+
+Ideas for quicker builds, measured on `examples/43.sp` but not built: clang's last step (writing machine code, 1.3 of its 3 s) could run on all cores; a build without optimizing takes clang 0.2 s, good for trying things out; `src/places.js` is the slowest of our own passes (0.24 s).
 
 Smaller ideas for speed, not tried: lists of ints kept in 4 bytes where the ranges show that every value fits (about 5 ms of `sort` on the web); small lists inside structs; a rare hit that doesn't leave the loop (`if xs[i] > limit { count += 1 }`) searched for the same way; result types for functions that give back lists without `-> T`.
 

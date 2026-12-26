@@ -1021,7 +1021,7 @@
       return no(`can't turn ${V.showType(n.ty)} into text natively yet`, n);
     }
 
-    const MATH1 = { sqrt: 'llvm.sqrt.f64', abs: 'llvm.fabs.f64', sin: 'llvm.sin.f64', cos: 'llvm.cos.f64', exp: 'llvm.exp.f64', log: 'llvm.log.f64' };
+    const MATH1 = { sqrt: 'llvm.sqrt.f64', abs: 'llvm.fabs.f64', sin: 'llvm.sin.f64', cos: 'llvm.cos.f64', tan: 'tan', exp: 'llvm.exp.f64', log: 'llvm.log.f64' };
 
     function callExpr(e) {
       let rec = null, name;

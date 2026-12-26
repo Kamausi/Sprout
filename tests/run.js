@@ -151,6 +151,15 @@ function native(code) {
     // a file's name that grew where it is, after it had been longer: the system reads a name up to the first zero
     fs.writeFileSync(path.join(d, 'names.sp'), 'fn piece(n: int) -> str { if n > 0 { "and-seventeen-now" } else { "" } }\nvar s = repeat("a-name-that-grows-", 9)\ns += "0123456789-0123456789"\ntry { s += "a-long-piece-that-comes-and-goes-again-" + piece(1); fail } else { }\ns += piece(2)\nwrite_file(s, "there")\nprint(text(read_file(repeat("a-name-that-grows-", 9) + "0123456789-0123456789and-seventeen-now")) or "none")\n');
     r = cli('run', 'names.sp'); expect('a file name that grew', r.code === 0 && r.out === 'there\n', r);
+    // building it again takes the program that was kept; a changed one is built anew, and only the last few are kept
+    { const say = (t) => { fs.writeFileSync(path.join(d, 'kept.sp'), `print("${t}")\n`); const b = cli('build', 'kept.sp', '-o', 'kept'); return b.code === 0 && cp.spawnSync(path.join(d, 'kept'), { encoding: 'utf8' }).stdout; };
+      const kept = () => fs.readdirSync(path.join(d, 'cache')).filter((f) => f.startsWith('program-'));
+      if (cp.spawnSync('clang', ['--version']).status === 0) {
+        const one = say('one'), n = kept().length, again = say('one'), m = kept().length; expect('a program kept', one === 'one\n' && again === one && n === 1 && m === 1, [one, again, n, m]);
+        fs.writeFileSync(path.join(d, 'cache', kept()[0]), '#!/bin/sh\necho kept\n'); r = say('one'); expect('the kept one is used', r === 'kept\n', r);
+        r = say('two'); expect('a changed program', r === 'two\n' && kept().length === 2, r);
+        for (let i = 0; i < 60; i++) fs.writeFileSync(path.join(d, 'cache', `program-old${i}`), ''); r = say('three'); expect('old programs are forgotten', r === 'three\n' && kept().length === 40, [r, kept().length]);
+      } }
     r = cli('check', 'bad.sp'); expect('check reports errors', r.code === 1 && /unexpected/.test(r.err), r);
     r = cli('verify', 'over.sp', '--all'); expect('verify finds overflow', r.code === 1 && /overflow/.test(r.out), r);
     // modules beside the program, with a type of the same name in each

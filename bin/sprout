@@ -55,7 +55,7 @@ if (cmd === 'run') {
   S.run(src, { ...opts, fs: disk, out: print, wasm: has('--js') ? false : undefined })
     .then((r) => { if (r.errors.length) showErrors(r.errors); }, (e) => { flush(); die(String((e && e.message) || e), 3); });
 } else {
-  const c = S.compile(src, opts);
+  const c = S.compile(src, { ...opts, wasm: false });   // the web builds below make their own WebAssembly; the others have no use for it
   if (c.errors.length) showErrors(c.errors);
   const makesPage = (ast) => ast.body.some((s) => s.kind === 'Import' && s.name === 'page');
   if (cmd === 'build' && has('--page')) {
