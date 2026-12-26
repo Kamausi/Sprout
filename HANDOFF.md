@@ -5,7 +5,7 @@ Written 26 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work;
 - **Version:** 0.5.0, on `main`. All 463 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
-- **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own (its `CLAUDE.md` says how it works). It's a good test for the compiler: see "Newest".
+- **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.sp (its `CLAUDE.md` says how it works). It's a good test for the compiler: see "Newest".
 
 ## Speed today
 
