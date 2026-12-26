@@ -38,7 +38,7 @@ print("from zip:", json.at(json.parse(text(zip.read(pack, "level.json") or new_b
 # Images: decode a compressed PNG, edit pixels, re-encode in other formats
 if let img = image.decode(load("data/gradient.png")) {
   print("\nimage:", img.width, "x", img.height, " pixel(15,15):", image.get(img, 15, 15) or [])
-  for y in 0..img.height { try { image.set(img, y, y, [255, 255, 255, 255]) } else {} }
+  for y in 0..img.height { try { image.set(img, y, y, [255, 255, 255, 255]) } else { } }
   let q = image.qoi(img)
   let back = image.decode(q) or image.new(1, 1)
   print("QOI:", len(q), "bytes, lossless:", back.pixels == img.pixels, " BMP:", len(image.bmp(img)), "bytes")

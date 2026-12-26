@@ -42,7 +42,7 @@ var ins = [In { n: 1 }, In { n: 2 }]
 fn poke(at: int) <fails> { ins[at].n += 50 }
 var seen: [int] = []
 var i = 0
-for v in ins { try { poke(i) } else {}; push(seen, v.n); i += 1 }
+for v in ins { try { poke(i) } else { }; push(seen, v.n); i += 1 }
 print(seen, ins)
 for v in ins { aside(); push(seen, v.n) }
 print(seen, far.x)

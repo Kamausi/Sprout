@@ -317,7 +317,7 @@ fn look(tx: float, ty: float, tz: float, round_: float, up: float, far: float, t
   let a = over(1.0, wide)
   let b = over(1.0, tall)
   View { m: [rx * a, ux * b, fx * k, fx, 0.0, uy * b, fy * k, fy, rz * a, uz * b, fz * k, fz,
-      0.0 - (rx * x + rz * z) * a, 0.0 - (ux * x + uy * y + uz * z) * b, 0.0 - (fx * x + fy * y + fz * z) * k - near * k, 0.0 - (fx * x + fy * y + fz * z)],
+    0.0 - (rx * x + rz * z) * a, 0.0 - (ux * x + uy * y + uz * z) * b, 0.0 - (fx * x + fy * y + fz * z) * k - near * k, 0.0 - (fx * x + fy * y + fz * z)],
     x: x, y: y, z: z, fx: fx, fy: fy, fz: fz, rx: rx, rz: rz, ux: ux, uy: uy, uz: uz, wide: wide, tall: tall }
 }
 

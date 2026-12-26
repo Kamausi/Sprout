@@ -18,7 +18,7 @@ for n in [0, 1, 5, 100, 5000, 20000] {
   let xs = numbers(n, 3)
   let ys = numbers(n, 500)
   var shots: [Shot] = []
-  for i in 0..n { push(shots, Shot{x: xs[i] or 0, y: ys[i] or 0, hit: i % 3 != 1}) }
+  for i in 0..n { push(shots, Shot { x: xs[i] or 0, y: ys[i] or 0, hit: i % 3 != 1 }) }
   print(n, "numbers:", total(xs), over(xs, 250), evens(xs), dot(xs, ys), apart(xs, ys), hits(shots), mixed(xs), if n > 0 { ends(xs) } else { "none" })
   # one of them is very large, and one is very small
   try { xs[n - 2] = 3000000000000000000; xs[n / 2] = -3000000000000000000 } else { print("  too short") }

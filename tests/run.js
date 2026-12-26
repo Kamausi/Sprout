@@ -116,6 +116,8 @@ function native(code) {
     const wrong = S.compile('import wrong\nstruct Point { b: int }\nprint(wrong.f())', { modules }).errors[0];
     const lost = S.compile('import lost\nprint(lost.g())', { modules }).errors[0];
     if (wrong.file === 'wrong' && wrong.line === 2 && lost.file === 'lost' && lost.line === 2) pass++; else { fail++; console.log('FAIL names: an error says which module it is in'); }
+    const inside = S.compile('import till\nprint(till.rate)', { modules: { till: 'var rate = 3\nfn the() -> int { rate }' } }).errors[0];
+    if (inside.line === 2 && inside.message.includes("'rate' is a variable of module 'till', and only its functions can be used from outside")) pass++; else { fail++; console.log('FAIL names: a variable of a module: ' + inside.message); }
     const web = await S.open('import plane\nstruct Point { a: int }\nfn sum(ps: [plane.Point]) -> int { var t = 0; for p in ps { t += p.x }; t }\nfn one() -> plane.Point { plane.Point { x: 2, y: 3 } }', { modules });
     let no = ''; try { web.fns.sum([{ $s: 'Other', x: 1, y: 2 }]); } catch (e) { no = e.message; }
     if (web.fns.sum([{ $s: 'Point', x: 4, y: 2 }]) === 4 && web.fns.one().x === 2 && /takes plane\.Point/.test(no)) pass++; else { fail++; console.log('FAIL names: from JavaScript: ' + no); }
@@ -136,6 +138,8 @@ function native(code) {
     const lines = []; try { const r = await S.run(code, { out: (s) => lines.push(s) }); for (const e of r.errors) lines.push(e.message); } catch (e) { lines.push('stopped: ' + e.message); }
     if (lines.join('\n') === want) pass++; else { fail++; console.log(`FAIL mistakes: ${code}\n${lines.join('\n')}`); }
   }
+  // ---- sprout fmt: every program here is written as it writes it, and it never changes what one means
+  if (mine()) { const r = cp.spawnSync(process.execPath, [path.join(__dirname, 'fmt.js'), '1'], { encoding: 'utf8' }); if (r.status === 0) pass++; else { fail++; console.log('FAIL fmt\n' + r.stdout + r.stderr); } }
   // ---- the command line: the same program run and built must print the same; bad input exits non-zero
   if (mine()) {
     const cp = require('child_process'), os = require('os'), d = fs.mkdtempSync(path.join(os.tmpdir(), 'sprout-cli-'));

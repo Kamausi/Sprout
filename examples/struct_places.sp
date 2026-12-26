@@ -54,7 +54,7 @@ fn chg(p: inout P) -> P { p.a += 1000; return p }
 fn chgInt(p: inout P) -> int { p.a += 1000; return p.a }
 fn show(p: P, xs: [P]) { let k = popPush(xs); print(p, k, xs) }
 fn loops(xs: [P]) { for x in xs { let k = popPush(xs); print(x, k) } }
-fn sw(xs: [Shape]) -> int { try { xs[0] = Shape.At(P { a: 77, b: 7.0 }, 1.0) } else {}; return 1 }
+fn sw(xs: [Shape]) -> int { try { xs[0] = Shape.At(P { a: 77, b: 7.0 }, 1.0) } else { }; return 1 }
 fn matched(xs: [Shape]) <fails> { match xs[0] { At(p, r) => { let k = sw(xs); print(p, r, k) }, _ => { print("no") } } }
 fn two(b: inout P, c: P) -> int { b.a += c.a; return b.a }
 fn repG() -> int { g = P { a: 5, b: 5.0 }; return 1 }

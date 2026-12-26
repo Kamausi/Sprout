@@ -1,0 +1,3 @@
+120 7
+contract broken: requires at < len(s.books) of 'pages' (line 4)
+[exit 3]

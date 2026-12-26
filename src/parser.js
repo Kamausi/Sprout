@@ -173,7 +173,7 @@
     function expr(level = 0) {
       if (level >= PREC.length) return unary();
       let l = expr(level + 1);
-      while (PREC[level].includes(peek().type)) {
+      while (PREC[level].includes(peek().type) && !peek().starts) {
         const t = toks[p++];
         const r = expr(level + 1);
         l = t.type === 'or' ? node('Or', t, { l, r })

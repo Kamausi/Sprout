@@ -39,7 +39,7 @@ let src;
 try { src = fs.readFileSync(file, 'utf8'); } catch (e) { die(`can't read ${file}: ${e.code || e.message}`); }
 
 if (cmd === 'fmt') {
-  const f = S.format(src);
+  let f; try { f = S.format(src); } catch (e) { die(S.report(src, e, path.basename(file))); }
   if (has('--check')) { if (f !== src) die(`${file} isn't formatted`); } else if (f !== src) fs.writeFileSync(file, f);
   process.exit(0);
 }
@@ -57,22 +57,23 @@ if (cmd === 'run') {
 } else {
   const c = S.compile(src, { ...opts, wasm: false });   // the web builds below make their own WebAssembly; the others have no use for it
   if (c.errors.length) showErrors(c.errors);
+  const size = (text) => `${Math.round(Buffer.byteLength(text) / 1024)} KB`;      // (the WebAssembly in it is written in letters that take two or three bytes)
   const makesPage = (ast) => ast.body.some((s) => s.kind === 'Import' && s.name === 'page');
   if (cmd === 'build' && has('--page')) {
     if (!makesPage(c.ast)) die(`${file} doesn't describe a page: it needs \`import page\` and a loop, \`while page.next() { ... }\``);
     const to = out || path.basename(file, '.sp') + '.html', w = S.webPage(src, { ...opts, title: path.basename(file, '.sp') });
     fs.writeFileSync(to, w.text);
-    console.log(`built ${to} (${Math.round(w.text.length / 1024)} KB)`);
+    console.log(`built ${to} (${size(w.text)})`);
   } else if (cmd === 'build' && has('--js')) {
     if (makesPage(c.ast)) die(`${file} describes a page: build it with --page`);
     const to = out || path.basename(file, '.sp') + '.js', w = script(S, src, { ...opts, name: path.basename(file) });
     fs.writeFileSync(to, w.text);
-    console.log(`built ${to} (${Math.round(w.text.length / 1024)} KB)`);
+    console.log(`built ${to} (${size(w.text)})`);
   } else if (cmd === 'build' && has('--web')) {
     const to = out || path.basename(file, '.sp') + '.js';
     let w; try { w = S.webModule(src, { ...opts, name: path.basename(file) }); } catch (e) { die(e.message, 2); }
     fs.writeFileSync(to, w.text);
-    console.log(`built ${to} (${Math.round(w.text.length / 1024)} KB)`);
+    console.log(`built ${to} (${size(w.text)})`);
     for (const s of w.skipped) console.log(`  without ${s.name} (line ${s.line}): ${s.reason}`);
   } else if (cmd === 'build') {
     const rep = S.nativeReport(c.ast);

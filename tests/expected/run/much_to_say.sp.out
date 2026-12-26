@@ -1,0 +1,2 @@
+120 7
+RUNTIME: contract broken: requires at < len(s.books) of 'pages' (line 4) with s = Shelf{name: "one", books: [310, 120], sizes: {"small": 1, "large": 2}}, others = [Shelf{name: "one", books: [310, 120], sizes: {"small": 1, "large": 2}}, Shelf{name: "every every every every every every every every every every every every every ev...", ...}, ...], at = 2

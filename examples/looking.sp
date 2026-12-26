@@ -36,23 +36,23 @@ fn far(xs: [float], from: float, most: float) -> int {
 var xs: [int] = []
 for i in 0..100 { push(xs, i * 3) }
 print(in_order(xs), holds(xs, 297), holds(xs, 298))
-try { xs[99] = 5 } else {}
+try { xs[99] = 5 } else { }
 print(in_order(xs), holds(xs, 5))
-try { xs[1] = -1 } else {}
+try { xs[1] = -1 } else { }
 print(in_order(xs), holds([], 0), in_order([4]))
 
 var a = array(70, 1.5)
 var b = array(70, 1.5)
 print(differ(a, b), far(a, 1.0, 0.5), far(a, 1.0, 0.4))
-try { b[69] = float("nan"); a[69] = float("nan") } else {}      # nan is not the same as nan
+try { b[69] = float("nan"); a[69] = float("nan") } else { }      # nan is not the same as nan
 print(differ(a, b), far(a, 1.0, 0.5))
 push(a, 2.0)
-try { b[41] = -1.5 } else {}
+try { b[41] = -1.5 } else { }
 print(differ(a, b), differ([], a), differ(a, []))
 
 var flags = array(90, true)
 print(off(flags, 0), off(flags, 90), off(flags, 95))
-for i in [80, 33, 8, 7, 0] { try { flags[i] = false } else {}; print(off(flags, 0), off(flags, i + 1)) }
+for i in [80, 33, 8, 7, 0] { try { flags[i] = false } else { }; print(off(flags, 0), off(flags, i + 1)) }
 
 # Every so-manieth: also from below 0 (where % gives a number below 0, or 0), and with & instead.
 fn sevens(from: int, to: int, rest: int) -> [int] {

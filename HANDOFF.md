@@ -2,10 +2,10 @@
 
 Written 26 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 449 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 463 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
-- **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own. It's a good test for the compiler: see "Newest".
+- **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own (its `CLAUDE.md` says how it works). It's a good test for the compiler: see "Newest".
 
 ## Speed today
 
@@ -21,7 +21,38 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 | sort | 52 | 85 | 466 | 89 (Rust) |
 | words | 31 | 81 | 133 | 118 (C++) |
 
-## Newest: quicker builds, and what a 3D library asked for
+## Newest: lists in structs
+
+three.sp keeps its world in one struct of lists, as most programs would, and that was up to 20 times slower than the same loop over lists with a name of their own: everything that
+makes a loop fast only looked at those. Now such a loop gets a variable for each list and number that stays the same while it runs (`src/fields.js`, `tests/fields_fuzz.js`).
+The same two programs written in different ways, in milliseconds, before and after (natively, then on the web):
+
+| How it's written | Native before | now | Web before | now |
+|---|---:|---:|---:|---:|
+| 20,000 dots, 1,000 steps: four lists as parameters | 15 | 15 | 21 | 21 |
+| ... in a struct (`d.x[i] += ...`) | 300 | 20 | 550 | 25 |
+| ... in a struct handed over as `inout` | 350 | 18 | 580 | 21 |
+| ... lists outside all functions | 80 | 20 | 2,300 | 2,300 |
+| ... a struct of lists outside all functions | 315 | 20 | 2,400 | 2,400 |
+| ... a list of structs, `for &p in ps` | 60 | 60 | 90 | 90 |
+| Life: flat lists | 6 | 6 | 47 | 47 |
+| ... lists of lists (`rows[y][x]`) | 46 | 46 | 126 | 126 |
+| Matrix product: flat lists | 4 | 4 | 9 | 9 |
+| ... lists of lists | 48 | 48 | 145 | 145 |
+
+What's still slow there comes next, see "Next, in order". Also new:
+
+- **A loop that can never end because of a number in a struct** (`while i < w.n { }`) stops with a message, as others did already. It hung on every backend.
+- A variable of a module can't be used from outside; the message says so now, and what to do.
+- A broken contract shows only the start of a long list or text (`$start` in `src/jsgen.js`). It held all of them, and took longer than the program.
+- **`sprout fmt` changes only the space between things.** It wrote `0xff6347` as `16737095`, lost digits of large numbers and the marks in `1_000_000`, and had no test. It's written anew
+  (`src/fmt.js`), breaks its own work off if anything but space would change, and every program in this repository is now as it writes it (`tests/fmt.js`).
+- **A line that starts with `-x` is a value of its own**, `- x` goes on with the line before (`starts` in `src/lexer.js`). `if n < 0 { return -1 }` with `-n` on the next line used to be
+  "can't apply '-' to void and int". Within brackets nothing new can start, so there it makes no difference.
+- `sprout build` says how many bytes a file has. It counted letters, and those that WebAssembly is written in take two or three bytes.
+- `FIELDS=1 node tests/stress.js TESTER` puts the lists of any tester's programs in structs. All testers of loops pass with it, so no speed-up gets lost that way.
+
+## Before that: quicker builds, and what a 3D library asked for
 
 Blake asked what there is to learn from "FLTC". What's most likely meant is FTLC, a new and very quick C and C++ compiler by Rysana (rysana.com/ftlc). Its programs are about as fast
 as Clang's by independent measurements; its builds take a fifteenth to a thirtieth of the time. How: one process from source to finished program, all cores, and nothing done twice.
@@ -34,7 +65,7 @@ as Clang's by independent measurements; its builds take a fifteenth to a thirtie
 - **What three.sp taught:** a long loop that writes to lists inside one `try` notes down every write for undoing. A small `try` in each round instead, which the compiler can test
   beforehand, made its frames twice as fast (29 to 15 ms for 50,000 things). The compiler could do that by itself where the `else` is empty.
 
-## Before that: raw bytes, and functions that can fail
+## Then: raw bytes, and functions that can fail
 
 Eighteen more kinds of programs were written, to find where other languages are still ahead: checksums, base64, FFT, equations, a sudoku and so on. They're in
 `benchmarks/kinds/` now, with the sixteen from before, so the chart in the README says where Sprout is behind. At first plain JavaScript was up to 20 times as fast
@@ -273,7 +304,13 @@ round keeps every version until the block ends.
 
 ## Next, in order
 
-1. **The kinds of programs where C or Rust is still ahead** (the table above; the chart in the README). What each of them waits for, as far as it's known:
+1. **Functions that use what stands outside them, on the web.** Such a function never becomes WebAssembly (`mine` in `src/wasm.js`), and then a loop in it is a hundred times slower (the
+   table under "Newest"). Whatever never gets another value could be handed over as one more parameter that nobody sees, from the outside and from function to function; what does change
+   could go in and come back out.
+2. **Lists of lists** (`rows[y][x]`), and lists of structs that are in a list (`ps[i].xs[j]`): 3 to 16 times slower than a flat list. Before the innermost loop: is the row there? Then
+   `let row = rows[y]`, and the loop runs with that; otherwise as it's written. Only where nothing in the loop changes `y` or puts another list into a list of such lists. It fits in
+   `src/fields.js`, which does the same for structs.
+3. **The kinds of programs where C or Rust is still ahead** (the table above; the chart in the README). What each of them waits for, as far as it's known:
    - `kmer` (counting pieces of a long text): every piece is made into a text of its own before the map is asked. Look it up where it stands, and make the text only if it's a new
      key.
    - `floyd`: ahead of C, but Rust, whose version copies the row it adds to first, takes half as long. Our inner loop doesn't run in long stretches (`planStretch`), because it
@@ -284,19 +321,22 @@ round keeps every version until the block ends.
    - `fft` and `lu` take 1.1 times the faster one's time natively.
    - On the web: `fft`, `crc` and `perm` take about 1.2 times plain JavaScript's time. A variable of which only the low half counts, but that doesn't always fit in 32 bits
      (`crc`), could be kept in 32 bits too.
-2. **On the web:** `slice` and `concat` of lists keep a function on JavaScript, and sorting floats goes through JavaScript. So do enums that hold themselves
+4. **On the web:** `slice` and `concat` of lists keep a function on JavaScript, and sorting floats goes through JavaScript. So do enums that hold themselves
    when a function gets them from outside, or gives them back there. Code outside functions never runs as WebAssembly at all, so a long loop there is as slow
    as in plain JavaScript.
-3. **Native `sort`** still takes longer than our own web version at the work itself (the Blood table in `docs/benchmarks.md`). Part of it is that a native
+5. **Native `sort`** still takes longer than our own web version at the work itself (the Blood table in `docs/benchmarks.md`). Part of it is that a native
    program gets its memory fresh from the system each time; measure that first, then try sorting inside the list itself.
-4. **Structs that hold a list or map of themselves** (`struct Node { kids: [Node] }`) aren't native yet: only an enum can. Their description would have no
+6. **Structs that hold a list or map of themselves** (`struct Node { kids: [Node] }`) aren't native yet: only an enum can. Their description would have no
    end; a letter in it for "look in the box" would do.
-5. **More of the page library:** storage, then WebGPU. After that: a debugger, and the package commands.
-6. **Where Blood is ahead:** its smallest web program is smaller (1.3 KB against 2.3), its native `words` too (139 KB against 159: leaving out the parts of
+7. **More of the page library:** storage, then WebGPU. After that: a debugger, and the package commands.
+8. **Where Blood is ahead:** its smallest web program is smaller (1.3 KB against 2.3), its native `words` too (139 KB against 159: leaving out the parts of
    the C runtime that a program doesn't use, when linking, should win that back), and its property tests with shrinking are worth having.
-7. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
-8. **Maps everywhere in WebAssembly's memory:** as parameters, results, and inside lists and structs.
-9. **More library:** FFT, primes.
+9. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
+10. **Maps everywhere in WebAssembly's memory:** as parameters, results, and inside lists and structs.
+11. **More library:** FFT, primes.
+
+A message about something that went wrong names the line but not the file, and the line may be in a module: `(line 167)` of `three.sp`, say. The nodes know it (`file`; for a contract's
+clause, `clause.expr.file`). Lines of module number k could count from k million up, and a table of names put that right where a message is written, in all three backends.
 
 Ideas for quicker builds, measured on `examples/43.sp` but not built: clang's last step (writing machine code, 1.3 of its 3 s) could run on all cores; a build without optimizing takes clang 0.2 s, good for trying things out; `src/places.js` is the slowest of our own passes (0.24 s).
 

@@ -17,7 +17,7 @@ fn total(T: type, xs: [T]) -> T {
 print(total(int, [1, 2, 3]), total(float, [0.5, 0.25]))
 
 # 2. Libraries that feel built in: json.encode / json.decode are generated for Unit
-let u = Unit{ name: "scout", hp: 12, pos: Pos{ x: 1.5, y: -2.0 }, tags: ["fast"] }
+let u = Unit { name: "scout", hp: 12, pos: Pos { x: 1.5, y: -2.0 }, tags: ["fast"] }
 let text = json.encode(Unit, u)
 print(text)
 

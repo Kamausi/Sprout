@@ -700,8 +700,9 @@
             if (m && m.kind === 'module') {
               const r = m.scope.vars.get(e.name);
               if (!r || !r.fn) {
-                const near = closest(e.name, [...m.scope.vars.keys()].filter(n => !n.startsWith('_')));
-                error(e, `module '${m.name}' has no function '${e.name}'`, near ? `did you mean \`${m.name}.${near}\`?` : undefined); return ANY;
+                if (r && !r.kind) error(e, `'${e.name}' is a variable of module '${m.name}', and only its functions can be used from outside`, `give the module a function that hands it out, like \`fn the_${e.name}() -> ${show(r.type)} { ${e.name} }\``);
+                else { const near = closest(e.name, [...m.scope.vars].filter(([n, x]) => x.fn && !n.startsWith('_')).map(([n]) => n)); error(e, `module '${m.name}' has no function '${e.name}'`, near ? `did you mean \`${m.name}.${near}\`?` : undefined); }
+                return ANY;
               }
               if (e.name.startsWith('_')) error(e, `'${m.name}.${e.name}' is private to its module`, `names starting with _ aren't exported`);
               ctx.refs.add(r); e.modRec = r; return r.type;
@@ -930,11 +931,12 @@
   // or of one stored inside it? Follows the calls it makes; code it can't see counts as writing to all.
   // (Lists inside a struct are shared by its copies anyway, so writes to those don't matter here.)
   // Putting a new struct in the place of another counts too, and so does taking one off a list: a function that
-  // runs as WebAssembly fills in the struct that JavaScript has there. `puts` holds the types of those.
+  // runs as WebAssembly fills in the struct that JavaScript has there. `puts` holds the types of those, `fields` the fields that get
+  // another value (`Point.x`), and `vars` the variables that do.
   const written = new WeakMap(), HIDDEN = new Set(['Sync', 'Race', 'Rush', 'Branch', 'Spawn', 'Unsafe']);
   function structsWritten(node) {
     if (written.has(node)) return written.get(node);
-    const out = new Set(), seen = new Set(), todo = [node]; let all = false; out.puts = new Set();
+    const out = new Set(), seen = new Set(), todo = [node]; let all = false; out.puts = new Set(); out.fields = new Set(); out.vars = new Set();
     const hits = (t, put) => { if (!t || t.k === 'any') all = true; else if (t.k === 'struct') { out.add(t.name); if (put) out.puts.add(t.name); } };
     const walk = (n) => {
       if (all || !n || typeof n !== 'object') return;
@@ -942,7 +944,7 @@
       if (HIDDEN.has(n.kind)) { all = true; return; }
       if (n.kind === 'Assign') {
         const g = n.target;
-        if (g.kind === 'Ident') hits(g.rec && g.rec.type, true); else { hits(g.obj && g.obj.ty); hits(g.ty, true); }
+        if (g.kind === 'Ident') { hits(g.rec && g.rec.type, true); out.vars.add(g.rec); } else { hits(g.obj && g.obj.ty); if (g.kind === 'Field' && g.obj.ty) out.fields.add(`${g.obj.ty.name}.${g.name}`); hits(g.ty, true); }
       } else if (n.kind === 'Call') {
         const c = n.callee, r = c.kind === 'Ident' ? c.rec : c.modRec;
         if (((c.ty && c.ty.effects) || []).includes('suspends')) all = true;
@@ -984,11 +986,12 @@
   // endless on purpose, or visibly steps every round) or when we can't be sure. Being sure matters
   // more than catching everything: a loop that would have ended must never be stopped.
   const SCALAR_KINDS = new Set(['int', 'float', 'bool']);
-  function stuckVars(s) {
+  // (structs: prog.structs. A field that nothing in the loop writes to is no variable: src/fields.js.)
+  function stuckVars(s, structs = new Map()) {
     if (s.stuck !== undefined) return s.stuck;
-    return (s.stuck = findStuck(s));
+    return (s.stuck = findStuck(s, structs));
   }
-  function findStuck(s) {
+  function findStuck(s, structs) {
     if ((s.decreases || []).length) return null;
     const deps = new Map(), inner = new Set(), slice = new Set(), GIVE_UP = {};
     let readsContents = false, readsLength = false, writesContents = false, writesLength = false, exits = false, continues = false;
@@ -1007,7 +1010,7 @@
           if (e.op === '/' || e.op === '%') steer(e.r);      // can fail
           ex(e.l, reads); ex(e.r, reads); return;
         case 'Index': steer(e.obj); steer(e.idx); readsLength = true; reads.add(CONTENTS); return;
-        case 'Field': ex(e.obj, reads); reads.add(CONTENTS); return;
+        case 'Field': { const p = V.placeOf(e); if (p && p.path.length && !inner.has(p.rec) && V.staysSame(p, s, structs)) return; ex(e.obj, reads); reads.add(CONTENTS); return; }
         case 'Array': e.items.forEach((x) => ex(x, reads)); return;
         case 'Or': steer(e.l); ex(e.l, reads); ex(e.r, reads); return;
         case 'If': steer(e.cond); if (e.bind || e.rec || e.name) throw GIVE_UP; blk(e.then, reads); blk(e.else, reads); return;

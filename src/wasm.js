@@ -1352,7 +1352,7 @@
     function tidyStart(s, ctx) {
       const left = leftBehind(s); if (!left || !left.length || ctx.find || ctx.far || left.some((r) => T.isMap(r.type) || r.packed || !slot.has(r))) return;
       ctx.moves = left.flatMap((r) => T.flat(r.type).flatMap((l, i) => slot.get(r).locals && ADDRESS.has(l.k) ? [[slot.get(r).locals[i], sortOf(l, T, env, true)]] : []));
-      if (ctx.st !== undefined) V.stuckVars(s).forEach((r, k) => { if (T.isText(r.type)) ctx.moves.push([ctx['p' + k], sortOf({ k: 'str' }, T, env, true)]); });
+      if (ctx.st !== undefined) V.stuckVars(s, T.decls).forEach((r, k) => { if (T.isText(r.type)) ctx.moves.push([ctx['p' + k], sortOf({ k: 'str' }, T, env, true)]); });
       ctx.base = newLocal(I32); ctx.keep = newLocal(I32); ctx.most = newLocal(I32);
       gget(G_KEEP); set(ctx.keep); op(0x41, ...sleb(-1)); gset(G_KEEP); gget(G_HEAP); tee(ctx.base); op(0x41, ...sleb(V.TIDY_LEAST), 0x6a); set(ctx.most);
     }
@@ -2011,7 +2011,7 @@
     // state between rounds lives in locals, so an outlined copy can pick up where the inline one left)
     function loopInit(s) {
       if (s.kind === 'While') {   // room to remember the variables that decide whether the loop ends
-        const vars = nest && nest.moving.has(s) ? null : V.stuckVars(s), ctx = {};
+        const vars = nest && nest.moving.has(s) ? null : V.stuckVars(s, T.decls), ctx = {};
         const find = findPlan(s); if (find) findStart(ctx, find, recSlot(find.rec).locals[0], () => { expr(find.limit.e); if (find.limit.last) op(0x42, 1, 0x7c); });
         const as1 = !find && !V.planScan(s) && !V.planSkip(s) && !V.planEvery(s) && V.asFor(s), far = as1 && farPlan(as1.s); if (far) farStart(ctx, far, recSlot(as1.s.rec).locals[0], () => expr(as1.s.iter.hi), as1.last);
         if (live(s.decreases).length) { ctx.dec = newLocal(I64); op(0x42, ...sleb64(2 ** 62)); set(ctx.dec); }   // above any int that gets this far
@@ -2060,7 +2060,7 @@
     }
     // a whole round moved none of them: the loop can't end. Rerun on JavaScript, which stops with the message.
     function stuckCheck(s, ctx) {
-      const vars = V.stuckVars(s);
+      const vars = V.stuckVars(s, T.decls);
       get(ctx.st);
       vars.forEach((r, k) => {
         const l = recSlot(r).locals[0], ty = T.tys(r.type)[0];
@@ -2631,7 +2631,7 @@
             // A loop with others in it counts its own 64 rounds: with one count for all, its turn might never come.
             let tick = ctx.tick; if (masks) V.laneWalk(n.body, (x) => { if ((x.kind === 'While' || x.kind === 'For') && tick === ctx.tick) tick = newLocal(I32); }); if (tick !== ctx.tick) { op(0x41, 0); set(tick); }
             // A lane that never ends: whatever could end it is as it was 64 rounds ago. Then the ordinary loop does this group, and says so.
-            const deciding = masks && !isFor ? V.stuckVars(n) : null, was = deciding && deciding.map((r) => { const l = tmps(); hs.forEach((h) => { get(slots.get(r).l[h]); set(l[h]); }); return { r, l }; });
+            const deciding = masks && !isFor ? V.stuckVars(n, T.decls) : null, was = deciding && deciding.map((r) => { const l = tmps(); hs.forEach((h) => { get(slots.get(r).l[h]); set(l[h]); }); return { r, l }; });
             // Lanes that may stop at different times: every 64 rounds, count how many are busy. The count sits in a
             // loop around the hot one, because V8 makes much worse code for a loop that has it inside.
             if (masks) { op(0x03, EMPTY); labels.push(null); } op(0x03, EMPTY); labels.push(null); const r0 = [...reads], w0 = [...writes]; reads.clear(); writes.clear();

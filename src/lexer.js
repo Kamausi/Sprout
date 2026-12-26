@@ -81,6 +81,14 @@
       adv(op.length); push(op, op);
     }
     toks.push({ type: 'eof', value: null, line, col, nl: true });
+    // A line that starts with `-x` is a value of its own (`if n < 0 { return 0 }`, and then `-n`); one with `- x` goes on with the line before. Within ( ) or [ ],
+    // and between the fields of a struct, nothing new can start.
+    const open = []; toks.forEach((t, k) => {
+      if (t.type === '(' || t.type === '[') open.push(true);
+      else if (t.type === '{') open.push(k > 0 && toks[k - 1].type === 'ident' && toks[k + 1].type === 'ident' && toks[k + 2].type === ':');
+      else if (t.type === ')' || t.type === ']' || t.type === '}') open.pop();
+      else if (t.type === '-' && t.nl && toks[k + 1].pos === t.end && !open[open.length - 1]) t.starts = true;
+    });
     return toks;
   }
 

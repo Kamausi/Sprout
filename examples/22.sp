@@ -33,7 +33,6 @@ fn demo() <fails> {
   try { let x = pop(keep) or true; keep[1] = x; fail } else { print("undone again") }
   print(keep)
 
-
   var grid = [[true, false], [false, false, true]]
   grid[1][0] = true
   var row = Row { name: "r", cells: array(4, true) }

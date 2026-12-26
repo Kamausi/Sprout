@@ -117,7 +117,8 @@
   // f(), while every loop in `prog` that has something to gain by it is in parts. What's worked out in there about the program (see ranges.js,
   // places.js) stays true of the program as written, but knows more about these loops than that would.
   const known = new WeakMap();
-  V.withMiddles = function (prog, f) {
+  V.withMiddles = (prog, f) => V.withFields(prog, () => withParts(prog, f));      // (what the loops use of structs has a name of its own by then: src/fields.js)
+  function withParts(prog, f) {
     const undo = [], seen = new Set();
     const look = (n) => {
       if (!n || typeof n !== 'object' || seen.has(n)) return; seen.add(n); if (Array.isArray(n)) { n.forEach(look); return; }
@@ -128,5 +129,5 @@
     };
     if (!V.noMiddle) look(prog);
     try { return f(); } finally { for (const [n, at, was] of undo) n[at] = was; }
-  };
+  }
 })(globalThis.Sprout = globalThis.Sprout || {});

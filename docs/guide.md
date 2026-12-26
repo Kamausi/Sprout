@@ -7,7 +7,8 @@ Every block here runs as it stands, and prints what its comments say: `tests/rea
 [When something can fail](#when-something-can-fail) · [Structs](#structs) · [Enums](#enums) ·
 [Promises](#promises) · [What a function may do](#what-a-function-may-do) ·
 [Several things at once](#several-things-at-once) · [More than one file](#more-than-one-file) ·
-[One function for many types](#one-function-for-many-types) · [Memory](#memory) · [Files and bytes](#files-and-bytes) ·
+[One function for many types](#one-function-for-many-types) · [Memory](#memory) · [Keeping it fast](#keeping-it-fast) ·
+[Files and bytes](#files-and-bytes) ·
 [Calling C](#calling-c) · [Built-in functions](#built-in-functions)
 
 ## Names and numbers
@@ -51,6 +52,8 @@ print(twice(fn(x) { x * 3 }, 2))            # 18
 ```
 
 `if` and `match` have a value too: `let sign = if x < 0 { "-" } else { "+" }`.
+
+A long sum can go on in the next line: `a`, and below it `- b`. Written `-b`, without the space, it's a value of its own.
 
 ## Lists, maps and text
 
@@ -264,6 +267,29 @@ for frame in 0..3 {
   }
 }
 print(total)                                # 6.0
+```
+
+## Keeping it fast
+
+Write a program the plain way first. Where it works hard, this is what counts:
+
+- **Types.** A function with types becomes WebAssembly or machine code; one without them stays JavaScript.
+- **Lists of numbers are the quickest**, on their own or in a struct. In the same loop, a list of structs takes about four
+  times as long, and lists in a list (`rows[y][x]`) 3 to 16 times: keep the rows in one list, `cells[y * width + x]`.
+- **In a browser, hand a function what it needs.** One that uses a variable from outside stays JavaScript there, and a loop
+  in it can take a hundred times as long. Natively it makes hardly any difference.
+- **A `try` inside a loop, not around it.** It has to remember all that was written since it began, to put it back.
+
+```nim
+struct Dots { x: [float], speed: [float] }
+
+fn move(d: Dots, dt: float) {
+  for i in 0..len(d.x) { try { d.x[i] += d.speed[i] * dt } else { } }
+}
+
+let dots = Dots { x: [0.0, 1.0], speed: [3.0, 5.0] }
+move(dots, 0.5)
+print(dots.x)                           # [1.5, 3.5]
 ```
 
 ## Files and bytes

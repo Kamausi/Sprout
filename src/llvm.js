@@ -117,7 +117,7 @@
     // A loop none of whose deciding variables moved in a whole round will never end (see V.stuckVars).
     // resetL runs before the loop is entered, check at the top of each round.
     function stuckCheck(s) {
-      const vars = fast && fast.moving.has(s) ? null : V.stuckVars(s); if (!vars) return null;
+      const vars = fast && fast.moving.has(s) ? null : V.stuckVars(s, prog.structs); if (!vars) return null;
       const st = alloca('i1'), cells = vars.map((r) => ({ sl: slot(r, ty(r.type, s)), t: ty(r.type, s) })).map((c) => ({ ...c, old: alloca(c.t) }));
       emit(`store i1 0, ptr ${st}`);
       return () => {
@@ -1589,7 +1589,7 @@
             if (n.kind === 'For') { const lo = ve(n.iter.lo, m), h = ve(n.iter.hi, m); top = h.v; iv2 = slotOf(n.rec, -1); emit(`store ${vt('i64')} ${lo.v}, ptr ${iv2.p}`); }
             else l2.free = V.laneFreeStep(n);
             // A lane that never ends: whatever could end it is as it was 64 rounds ago. Then the ordinary loop does this group, and says so.
-            const deciding = n.kind === 'While' ? V.stuckVars(n) : null, turn = deciding && alloca('i64');
+            const deciding = n.kind === 'While' ? V.stuckVars(n, prog.structs) : null, turn = deciding && alloca('i64');
             const was = deciding && deciding.map((r) => { const sl = slots.get(r), old = alloca(vt(sl.t)); emit(`store ${vt(sl.t)} ${vload(vt(sl.t), sl.p)}, ptr ${old}`); return { ...sl, old }; }); if (deciding) emit(`store i64 0, ptr ${turn}`);
             emit(`br label %${head}`); label(head);
             if (deciding) {

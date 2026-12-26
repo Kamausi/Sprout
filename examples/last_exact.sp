@@ -12,7 +12,7 @@ fn grow(from: int, by: int, n: int) -> int { var t = from; for i in 0..n { t += 
 fn shrink(from: int, by: int, n: int) -> int { var t = from; for i in 0..n { t -= by }; t }
 fn double(from: int, n: int) -> int { var t = from; for i in 0..n { t *= 2 }; t }
 fn in_list(a: int, b: int) -> [int] { let xs = array(3, a); for i in 0..3 { try { xs[i] = a + b * i } else { } }; xs }
-fn in_struct(a: int, b: int) -> Pair { Pair{a: a + b, b: a - b} }
+fn in_struct(a: int, b: int) -> Pair { Pair { a: a + b, b: a - b } }
 fn sum(xs: [int]) -> int { var t = 0; for x in xs { t += x }; t }
 fn is(a: int, b: int) -> str { if a == b { "same" } else { "NOT the same: " + str(a) + " and " + str(b) } }
 
@@ -28,4 +28,4 @@ let xs = in_list(last, 1)
 print(xs, is(xs[1] or 0, 9007199254740992), is(xs[2] or 0, 9007199254740993), sum([last, 1]) == 9007199254740992, sum([0 - last, -1]) == -9007199254740992)
 let p = in_struct(4503599627370496, 4503599627370496)
 let q = in_struct(9007199254740990, 1)
-print(p == Pair{a: 9007199254740992, b: 0}, q == Pair{a: 9007199254740991, b: 9007199254740989}, in_struct(-1, last) == Pair{a: 9007199254740990, b: -9007199254740992})
+print(p == Pair { a: 9007199254740992, b: 0 }, q == Pair { a: 9007199254740991, b: 9007199254740989 }, in_struct(-1, last) == Pair { a: 9007199254740990, b: -9007199254740992 })

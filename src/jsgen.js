@@ -212,8 +212,17 @@ const $snap = (v, seen = new Map()) => {   // a copy that later changes can't re
   if (!v.$s) return v;
   const c = {}; seen.set(v, c); for (const k in v) c[k] = $snap(v[k], seen); return c;
 };
+// The start of a value: a message about a list of a million numbers can't hold them all, and putting them together would take longer than the program.
+const $start = (v) => {
+  let room = 150;
+  const few = (xs, f) => { const out = []; for (const x of xs) { if (room <= 0) { out.push('...'); break; } const n = room, t = f(x); room = Math.min(room, n - t.length - 2); out.push(t); } return out.join(', '); };
+  const go = (v) => typeof v === 'string' ? JSON.stringify(v.length > 80 ? v.slice(0, 80) + '...' : v)
+    : v instanceof Map ? '{' + few(v, ([k, x]) => JSON.stringify(k) + ': ' + go(x)) + '}' : Array.isArray(v) ? '[' + few(v, go) + ']'
+    : v && typeof v === 'object' && v.$s && v.$v === undefined ? $nm(v.$s) + '{' + few(Object.keys(v).filter(k => k[0] !== '$'), k => k + ': ' + go(v[k])) + '}' : $showIn(v);
+  return go(v);
+};
 const $contract = (kind, fn, text, line, vals) => {
-  const shown = vals ? Object.entries(vals).map(([k, v]) => k + ' = ' + $showIn(v)).join(', ') : '';
+  const shown = vals ? Object.entries(vals).map(([k, v]) => k + ' = ' + $start(v)).join(', ') : '';
   throw new Error('contract broken: ' + kind + ' ' + text + (fn ? " of '" + fn + "'" : '') + ' (line ' + line + ')' + (shown ? ' with ' + shown : ''));
 };
 const $b64 = (s) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
@@ -495,7 +504,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         case 'Continue': emit('continue;'); return;
         case 'While': {
           const invs = (s.invariants || []).filter(c => !c.proven);
-          const stuck = V.stuckVars(s), st = stuck && fresh('st'), olds = stuck ? stuck.map(() => fresh('p')) : [];
+          const stuck = V.stuckVars(s, prog.structs), st = stuck && fresh('st'), olds = stuck ? stuck.map(() => fresh('p')) : [];
           if (stuck) emit(`let ${[st + ' = false', ...olds].join(', ')};`);
           // an unproven `decreases` is checked as the loop runs: the measure must stay >= 0 and
           // go down every round, so a loop that would never end stops with a broken contract

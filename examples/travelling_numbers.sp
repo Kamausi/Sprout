@@ -45,17 +45,17 @@ print(n6 / 7, n6 % 1000, n6 * 3)
 
 print("fields")
 fn move(p: inout Point, by: int) { p.x += by; p.y = p.x % 100 }
-var p = Point{ x: 4294967290, y: 6 }
+var p = Point { x: 4294967290, y: 6 }
 move(&p, 10)
 print(p.x / 7, p.x % 1000, p.x * 3, p.y * 3)
 let mine = [1, 2]
-var shelf = Shelf{ rows: mine, most: 3 }
+var shelf = Shelf { rows: mine, most: 3 }
 fn fill(s: inout Shelf, n: int) { push(s.rows, n); s.most = max(s.most, n - 1) }
 fill(&shelf, big + 5)
 let n7 = mine[2] or 0
 print(n7 / 7, n7 % 1000, n7 * 3, shelf.most / 7)
 let yours = [1, 2]
-var box = Box{ rows: [0] }
+var box = Box { rows: [0] }
 box.rows = yours
 push(box.rows, big + 6)
 let n8 = yours[2] or 0
@@ -118,7 +118,7 @@ print(n19 / 7, n19 % 1000, n19 * 3)
 let first = [1]
 let other = [2]
 push((try { if len(few) > 1 { fail }
-first } else { other }), big + 12)
+  first } else { other }), big + 12)
 let n14 = other[1] or 0
 print(n14 / 7, n14 % 1000, n14 * 3)
 let some = [3]

@@ -90,7 +90,7 @@ fn step_untyped(ps, dt) {
       ps[i].x += ps[i].vx * dt
       ps[i].y += ps[i].vy * dt
       if ps[i].y < 0.0 { ps[i].y = 0.0 - ps[i].y; ps[i].vy = 0.0 - ps[i].vy * 0.8 }
-    } else {}
+    } else { }
   }
 }
 fn particles(n: int) -> [Particle] {
