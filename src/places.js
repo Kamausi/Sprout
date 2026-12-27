@@ -349,6 +349,8 @@
           if (c.name === 'push') { if (moved) return; grow(s, e.args[0], 1); }
           if (c.name === 'pop') { mark(e, !!len && holds(s, num(1), len, 0)); if (len) learn(s, num(1), len, 0); grow(s, e.args[0], -1); }
           if (c.name === 'slice') { const a = len && still(e) && sum(e.args[1]), b = a && sum(e.args[2]); mark(e, !!b && holds(s, num(0), a, 0) && holds(s, a, b, 0) && holds(s, b, len, 0)); if (b) { learn(s, num(0), a, 0); learn(s, a, b, 0); learn(s, b, len, 0); } }
+          const wide = V.FROM_BYTES.get(c.name) || V.INTO_BYTES.get(c.name);
+          if (wide) { const a = len && still(e.args[1]) && sum(e.args[1]), end = a && plus(a, num(wide)); mark(e, !!a && holds(s, num(0), a, 0) && holds(s, end, len, 0)); if (a) { learn(s, num(0), a, 0); learn(s, end, len, 0); } }
           if (c.name === 'code') { const x = e.args[0]; mark(e, (x.kind === 'Index' && !!x.obj.ty && x.obj.ty.k === 'str') || (!!len && holds(s, num(1), len, 0))); }
           return;
         }

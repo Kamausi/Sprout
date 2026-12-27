@@ -1,0 +1,15 @@
+0 0 192 63 254 255 255 255 154 153 153 153 153 153 185 63
+1.5 -2 0.1
+7 0.10000000149011612
+at -1 a number of 4 bytes doesn't and one of 8 doesn't
+at 9 a number of 4 bytes fits and one of 8 doesn't
+at 12 a number of 4 bytes fits and one of 8 doesn't
+at 13 a number of 4 bytes doesn't and one of 8 doesn't
+at 16 a number of 4 bytes doesn't and one of 8 doesn't
+undone: true
+1 2 1 2 3 4 5 8
+2 3 4 5 3 4 5 8
+2 3 9 9 3 4 5 8 | 9 9 3 4
+too many. All of it is undone: 1 2 3 4 5 6 7 8 | 3 4 5 6
+0 0 192 127 | 0 0 0 0 0 0 248 127 | 0 0 128 127
+2.8450406217708286 -0.8522008497671888 -0.5753861119575491

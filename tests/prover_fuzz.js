@@ -47,7 +47,7 @@ for (let k = 0; k < COUNT * 4 && bad < 5; k++) {
   const its = ivars.map((t, i) => ({ t, f: (e) => e.n[i] }));
   for (let j = 0; j < 6; j++) {
     const a = pick(terms), b = pick(terms), op = pick(['+', '+', '-', '*', '*', '/', 'neg', 'sqrt', 'abs', 'log', 'exp', 'sin', 'cos', 'min', 'max', 'float', 'float', 'whole+', 'whole*']);
-    const un = { sqrt: Math.sqrt, abs: Math.abs, log: Math.log, exp: Math.exp, sin: Math.sin, cos: Math.cos };
+    const un = { sqrt: Math.sqrt, abs: Math.abs, log: Math.log, exp: Math.exp, sin: S.sine, cos: S.cosine };
     if (op === 'float') { const m = pick(its); const w = { t: F.fromInt(m.t), f: (e) => Number(m.f(e)) }; whole.push(w); terms.push(w); }
     else if (op === 'whole+' && whole.length) { const x = pick(whole), y = pick(whole), w = { t: F.bin('+', x.t, y.t), f: (e) => x.f(e) + y.f(e) }; whole.push(w); terms.push(w); }
     else if (op === 'whole*' && whole.length) { const x = pick(whole), c = rnd(9) - 4, w = { t: F.bin('*', x.t, F.lit(c)), f: (e) => x.f(e) * c }; whole.push(w); terms.push(w); }

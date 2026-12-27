@@ -89,7 +89,7 @@
       for (const f of (prog.structs.get(t.name) || { fields: [] }).fields) { if (isInt(f.type)) give(`${t.name}.${f.name}`, { e: null, fixed: [0, 0] }); zero(f.type); }
     };
     // These only look at the lists they're given
-    const LOOKS = new Set(['print', 'str', 'len', 'keys', 'has', 'remove', 'sort', 'join', 'bytes_from', 'slice', 'values', 'concat', 'pop']);
+    const LOOKS = new Set(['print', 'str', 'len', 'keys', 'has', 'remove', 'sort', 'join', 'bytes_from', 'slice', 'values', 'concat', 'pop', ...V.INTO_BYTES.keys()]);
     const changed = (n) => (n.op === '=' ? { e: n.value } : { e: { kind: 'Bin', op: n.op.slice(0, -1), l: n.target, r: n.value, idiv: true, ty: n.target.ty } });
     function also(n, fn) {
       if (isList(n.ty)) potOf(n);      // (`(a or b)[0]`: that's one of two lists, so these are together, also if it's only read)
@@ -191,6 +191,7 @@
           const [a, b] = e.args.map((x) => (isInt(x.ty) ? of(x) : ANY));
           if (c.name === 'len') return [0, 2 ** 48];
           if (c.name === 'code') return [0, 0x10ffff];
+          if (c.name === 'read_i32') return [-(2 ** 31), 2 ** 31 - 1];
           if ((c.name === 'min' || c.name === 'max') && e.args.length === 2) { const m = Math[c.name]; return a && b && [m(a[0], b[0]), m(a[1], b[1])]; }
           return ANY;
         }

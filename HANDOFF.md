@@ -1,8 +1,8 @@
 # Handoff
 
-Written 26 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
+Written 27 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 463 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 467 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 - **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.sp (its `CLAUDE.md` says how it works). It's a good test for the compiler: see "Newest".
@@ -21,7 +21,21 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 | sort | 52 | 85 | 466 | 89 (Rust) |
 | words | 31 | 81 | 133 | 118 (C++) |
 
-## Newest: lists in structs
+## Newest: Sprout's own sine, and numbers in bytes
+
+Blake wants three.sp to be faster than C, C++, C# and Objective-C, natively and in the browser. `bench/` over there measures it: eight kinds of work with 50,000 things, against careful
+C that does the same (`node bench/run.js`). At the start C was ahead by 1.7 to 13 times. What the compiler needed first is here now:
+
+- **Sine and cosine are worked out by Sprout itself** (`src/sines.js`), with the same plain sums everywhere, so a number has the same last digit in a browser, in Node and natively. They were
+  the C library's natively and V8's elsewhere, and those differ now and then. At most 0.8 of a step from the true ones (`tests/sines.js`).
+  Because they're plain sums, several can be worked out side by side; that's to come.
+- **Numbers can be written into bytes, and read from them, in place:** `write_f32`, `write_f64`, `write_i32`, `read_i32` and `copy_bytes`. A graphics card wants numbers of 32 bits, and a
+  list in Sprout has 64 for each. What's no number is always written the same way, because processors differ there.
+
+What comes next for that, in this order: places in bytes looked at once before a loop, as places in lists are (`fastloops.js`); sines, and loops that write rows of numbers into bytes,
+several rounds at a time; a quicker way to make a list longer by many; then three.sp's frame written anew, with one list for each number and little work for what doesn't move.
+
+## Before that: lists in structs
 
 three.sp keeps its world in one struct of lists, as most programs would, and that was up to 20 times slower than the same loop over lists with a name of their own: everything that
 makes a loop fast only looked at those. Now such a loop gets a variable for each list and number that stays the same while it runs (`src/fields.js`, `tests/fields_fuzz.js`).
@@ -52,7 +66,7 @@ What's still slow there comes next, see "Next, in order". Also new:
 - `sprout build` says how many bytes a file has. It counted letters, and those that WebAssembly is written in take two or three bytes.
 - `FIELDS=1 node tests/stress.js TESTER` puts the lists of any tester's programs in structs. All testers of loops pass with it, so no speed-up gets lost that way.
 
-## Before that: quicker builds, and what a 3D library asked for
+## Then: quicker builds, and what a 3D library asked for
 
 Blake asked what there is to learn from "FLTC". What's most likely meant is FTLC, a new and very quick C and C++ compiler by Rysana (rysana.com/ftlc). Its programs are about as fast
 as Clang's by independent measurements; its builds take a fifteenth to a thirtieth of the time. How: one process from source to finished program, all cores, and nothing done twice.

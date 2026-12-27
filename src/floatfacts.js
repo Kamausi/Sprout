@@ -228,7 +228,7 @@
           busy.add(s); const [op, a, b] = c, put = (r) => { if (r === 0) real.set(s, r); v = keyOf(r); };
           if (op === 'float') put(Number(val(termOf(a))));
           else if (op === 'floor' || op === 'round' || op === 'int') { const f = float(termOf(a)), r = op === 'floor' ? Math.floor(f) : op === 'round' ? Math.round(f) : Math.trunc(f); v = Math.abs(r) < 2 ** 63 ? BigInt(r) : 0n; }
-          else put(OPS[op] ? OPS[op](float(termOf(a)), float(termOf(b))) : Math[op](float(termOf(a))));
+          else put(OPS[op] ? OPS[op](float(termOf(a)), float(termOf(b))) : (op === 'sin' ? V.sine : op === 'cos' ? V.cosine : Math[op])(float(termOf(a))));
         } else if (e !== undefined && !busy.has(s)) { busy.add(s); v = val(e); if (env.has(s)) return env.get(s); if (v === 0n && isF(s) && rnd(2)) real.set(s, -0); }      // equal to 0.0 is either zero
         else if (given.has(s)) { v = given.get(s); if (v === NEG0) { real.set(s, -0); v = 0n; } free.push(s); }
         else { free.push(s); v = o.decls.get(s) === 'Bool' ? rnd(2) === 1 : isF(s) ? (v = plainF[rnd(Math.min(wide, plainF.length))], v === 0 && real.set(s, v), keyOf(v)) : plainI[rnd(Math.min(wide, plainI.length))]; }

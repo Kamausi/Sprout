@@ -340,7 +340,7 @@ Those marked *fails* need `or`, `if let`, `try` or `<fails>` around them.
 |---|---|
 | `min(a, b)`, `max(a, b)` | the smaller, the larger |
 | `abs(x)`, `sqrt(x)`, `pow(x, y)`, `exp(x)`, `log(x)` | give a `float` |
-| `sin(x)`, `cos(x)`, `tan(x)`, `atan2(y, x)` | in radians |
+| `sin(x)`, `cos(x)`, `tan(x)`, `atan2(y, x)` | in radians; `sin` and `cos` give the same number on every device, to the last digit |
 | `floor(x)`, `round(x)`, `int(x)` | to a whole number: down, to the nearest, towards zero |
 | `float(x)` | a whole number or text as a `float` |
 | `wrap_add(a, b)`, `wrap_sub(a, b)`, `wrap_mul(a, b)` | wrap round at 64 bits instead of stopping |
@@ -383,7 +383,10 @@ Those marked *fails* need `or`, `if let`, `try` or `<fails>` around them.
 | `read_file(path)`, `map_file(path)`, `write_file(path, data)`, `exists(path)` | the first two *fail* when it can't be read; the second doesn't copy it into memory |
 | `open(path)`, `read_chunk(f, size)`, `close(f)` | a large file, piece by piece |
 | `text(b)`, `bytes_of(s)`, `new_bytes(n)`, `bytes_from(list)` | between bytes and other things |
-| `read_f32(b, i)`, `read_f64(b, i)`, `f32_bytes(x)`, `f64_bytes(x)` | floats in binary files |
+| `read_f32(b, i)`, `read_f64(b, i)`, `read_i32(b, i)` | the number that starts at byte `i`: a float of 4 or 8 bytes, or a whole number of 4; *fail* when not all of it is there |
+| `write_f32(b, i, x)`, `write_f64(b, i, x)`, `write_i32(b, i, n)` | puts one there, and *fails* the same way; of a larger `n`, the lowest 32 bits |
+| `copy_bytes(to, i, from, j, n)` | `n` bytes at once, also within the same bytes; *fails* when they aren't all there |
+| `f32_bytes(x)`, `f64_bytes(x)` | a float as new bytes |
 | `embed(path)`, `embed_bytes(path)` | a file put into the program while compiling |
 
 **The rest**

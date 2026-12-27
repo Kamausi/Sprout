@@ -351,7 +351,7 @@
     const n = list.length, base = IMPORTS.length;
     const index = new Map(list.map((f, i) => [f, base + i]));
     const H = {}; // helper functions, after the shims
-    const HELPERS = ['alloc', 'room', 'least', 'tidyfrom', 'tidynext', 'tidymove', 'tidydone', 'grow', 'newarr', 'newzero', 'refill', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'note64', 'note8', 'logall', 'hold', 'top', 'guard', 'sortfit', 'sortback', 'sortrange', 'sorted', 'sortcount', 'sortdeal', 'sortnext', 'sortless', 'sortout', 'sortstarts', 'sortshare', 'sortints', ...Object.keys(V.wasmText.TYPES)];
+    const HELPERS = ['alloc', 'room', 'least', 'tidyfrom', 'tidynext', 'tidymove', 'tidydone', 'grow', 'newarr', 'newzero', 'refill', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'note64', 'note8', 'notes8', 'logall', 'hold', 'top', 'guard', 'sortfit', 'sortback', 'sortrange', 'sorted', 'sortcount', 'sortdeal', 'sortnext', 'sortless', 'sortout', 'sortstarts', 'sortshare', 'sortints', 'sine', 'cosine', ...Object.keys(V.wasmText.TYPES)];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
     const texts = new Map(); let textEnd = HEAP0;   // the text in the program -> where it lies
@@ -361,8 +361,8 @@
     const env = { TOf, about, deeds: V.callDeeds(about), R: V.ranges(prog), simd: opts.simd !== false && hasSimd(), anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
     const helperTypes = {
       alloc: [[I32], [I32]], room: [[], []], least: [[I32], []], tidyfrom: [[I32], [I32]], tidynext: [[I32], [I32]], tidymove: [[I32, I32], [I32]], tidydone: [[], []], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], newzero: [[I32, I32], [I32]], refill: [[I32, I32, I32], []], log64: [[I32], []], log32: [[I32], []],
-      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], note64: [[I32, I32, I32], []], note8: [[I32, I32, I32], []], logall: [[I32, I32], []], hold: [[I32, I32], [I32]], top: [[], [I32]], guard: [[], []],
-      ...V.wasmText.TYPES,
+      unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], note64: [[I32, I32, I32], []], note8: [[I32, I32, I32], []], notes8: [[I32, I32, I32], []], logall: [[I32, I32], []], hold: [[I32, I32], [I32]], top: [[], [I32]], guard: [[], []],
+      sine: [[F64], [F64]], cosine: [[F64], [F64]], ...V.wasmText.TYPES,
       sortfit: [[I32, I32, I32, I64, I32], [I32]], sortback: [[I32, I32, I64], []], sortrange: [[I32, I32, I32], []], sorted: [[I32, I32], [I32]], sortcount: [[I32, I32, I32, I32, I32, I32], []], sortdeal: [[I32, I32, I32, I32, I32], []],
       sortnext: [[I32, I32, I32, I32, I32, I32, I32], []], sortless: [[I32, I32, I32, I32], []], sortout: [[I32, I32, I32, I32, I32, I64], []], sortstarts: [[I32, I32, I32, I32], []], sortshare: [[I32, I32, I32, I32, I32, I64, I32], []], sortints: [[I32, I32], [I32]],
     };
@@ -488,7 +488,9 @@
       else if (n === 'bytes_of') { if (!T.text || !T.isText(first)) throw new Skip('bytes_of() where strings stay on JavaScript', e); made(); }
       else if (!isBytes(first)) return false;
       else if (n === 'text') { if (!T.text) throw new Skip('text() where strings stay on JavaScript', e); }
-      else if (n === 'read_f32' || n === 'read_f64') int(a[1]);
+      else if (V.FROM_BYTES.has(n)) int(a[1]);
+      else if (n === 'copy_bytes') { if (!isBytes(a[2].ty)) throw new Skip('copy_bytes() from something that isn\'t bytes', e); int(a[1]); int(a[3]); int(a[4]); changes(a[0]); }
+      else if (V.INTO_BYTES.has(n)) { int(a[1]); if (n === 'write_i32') int(a[2]); else if (!sc(a[2].ty) || a[2].ty.k === 'bool') throw new Skip(`${n}() of something that isn't a number`, e); changes(a[0]); }
       else if (n === 'slice') { int(a[1]); int(a[2]); made(); }
       else if (n === 'concat') { if (!isBytes(a[1].ty)) throw new Skip('concat() of bytes and something else', e); made(); }
       else if (n !== 'len') return false;
@@ -773,7 +775,7 @@
     const walk = (n) => {
       if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { n.forEach(walk); return; }
       if (n.kind === 'Index') note(n.obj);
-      if (n.kind === 'Call' && n.callee.builtin && ['len', 'read_f32', 'read_f64'].includes(n.callee.name)) note(n.args[0]);
+      if (n.kind === 'Call' && n.callee.builtin && (n.callee.name === 'len' || V.FROM_BYTES.has(n.callee.name) || V.INTO_BYTES.has(n.callee.name))) { note(n.args[0]); if (n.callee.name === 'copy_bytes') note(n.args[2]); }
       const r = n.kind === 'Call' && !n.callee.builtin && crec(n.callee), g = r && r.fn;
       if (g && g !== f && g.body && smallFn(g)) {      // it may stand here in place of its call, and then its parameters are the caller's own variables (see inPlace)
         looksInto(g); n.args.forEach((a, i) => { const at = a.kind !== 'Ref' && root(a), of = g.params[i] && looks.get(g.params[i].rec); if (at && of) for (const q of [...of]) mark(at[0], [at[1], q].filter(Boolean).join('.')); });
@@ -1326,7 +1328,7 @@
     const makes = (n) => {   // could it take memory that's soon no longer needed?
       if (!n || typeof n !== 'object') return false;
       if (Array.isArray(n)) return n.some(makes);
-      if (n.kind === 'Array' || (n.kind === 'Call' && !(n.callee.builtin && ['len', 'has', 'code', 'starts_with', 'ends_with', 'find', 'push', 'pop', 'sort', 'remove', 'read_f32', 'read_f64'].includes(n.callee.name) && !n.args.some(makes)) && !(n.callee.builtin && CALLS.has(n.callee.name) && !n.args.some(makes)))) return true;
+      if (n.kind === 'Array' || (n.kind === 'Call' && !(n.callee.builtin && ['len', 'has', 'code', 'starts_with', 'ends_with', 'find', 'push', 'pop', 'sort', 'remove', ...V.FROM_BYTES.keys(), ...V.INTO_BYTES.keys()].includes(n.callee.name) && !n.args.some(makes)) && !(n.callee.builtin && CALLS.has(n.callee.name) && !n.args.some(makes)))) return true;
       if ((n.kind === 'Bin' && n.op === '+' && T.isText(n.ty)) || (n.kind === 'Index' && T.isText(n.obj.ty)) || (n.kind === 'EnumLit' && n.args.length && T.isBoxed(n.ty))) return true;
       for (const k in n) if (!NOT_CODE.has(k) && makes(n[k])) return true;
       return false;
@@ -1588,16 +1590,40 @@
         if (a[0].kind !== 'Array') { expr(a[0]); call(H.bfrom); return true; }
         const ls = a[0].items.map((x) => { const l = newLocal(I64); as(x, I64); set(l); return l; }), p = fresh(ls.length); ls.forEach((l, i) => { get(p); get(l); op(0x3c, 0, ...uleb(16 + i)); }); get(p); return true;
       }
-      if (n === 'f32_bytes' || n === 'f64_bytes') { const l = into(a[0], F64), p = fresh(n === 'f32_bytes' ? 4 : 8); get(p); get(l); if (n === 'f32_bytes') op(0xb6, 0x38, 0, 16); else op(0x39, 0, 16); get(p); return true; }
+      // a float as it lies in bytes, as a whole number (what's no number looks the same everywhere), and where it goes
+      const putFloat = (l, size, off = 0) => { if (size === 4) { get(l); op(0xb6, 0xbc, 0x41, ...sleb(0x7fc00000)); } else { get(l); op(0xbd, 0x42, ...sleb64(0x7ff8000000000000n)); } get(l); get(l); op(0x61, 0x1b, size === 4 ? 0x36 : 0x37, 0, ...uleb(off)); };
+      if (n === 'f32_bytes' || n === 'f64_bytes') { const size = n === 'f32_bytes' ? 4 : 8, l = into(a[0], F64), p = fresh(size); get(p); putFloat(l, size, 16); get(p); return true; }
       if (n === 'bytes_of') { expr(a[0]); call(H.bof); return true; }
       if (!isBytes(first)) return false;
       const at = !oldAt.has(a[0]) && isPlace(a[0]) && place(a[0]), w = at && at.locals ? views.get(at.locals[0]) : null;
       if (n === 'len') { if (w) get(w.len); else { expr(a[0]); op(0x35, 2, 0); } return true; }
       if (n === 'text') { const b = into(a[0], I32), t = newLocal(I32); get(b); call(H.btext); tee(t); op(0x45, 0x04, EMPTY); labels.push(null); get(b); op(0x28, 2, 8); get(b); op(0x28, 2, 0); call(IMP.x_text); set(t); end(); get(t); return true; }
-      if (n === 'read_f32' || n === 'read_f64') {
-        const size = n === 'read_f32' ? 4 : 8, b = into(a[0], I32), i = into(a[1], I64);
-        get(i); op(0x42, 0, 0x53); get(i); op(0x42, size, 0x7c); get(b); op(0x35, 2, 0, 0x55, 0x72); fail();
-        get(b); op(0x28, 2, 8); get(i); op(0xa7, 0x6a); if (size === 4) op(0x2a, 0, 0, 0xbb); else op(0x2b, 0, 0); return true;
+      // Pieces of bytes. later: what's worked out before anybody looks at them
+      const some = (x, later) => { const p = !oldAt.has(x) && isPlace(x) && !rebinds(later) && place(x), v = p && p.locals ? views.get(p.locals[0]) : null, b = v ? p.locals[0] : into(x, I32); return { b, data: () => { if (v) get(v.data); else { get(b); op(0x28, 2, 8); } }, len: () => { if (v) get(v.len); else { get(b); op(0x35, 2, 0); } } }; };
+      const many = (size) => { if (typeof size === 'number') op(0x42, ...sleb64(size)); else get(size.l); }, piece = (x, i, size, idx) => {      // where the piece from place i on lies: fails if it isn't all there
+        const at = newLocal(I32); if (!surely(e) && !vouched.has(e)) { const low = env.R.of(idx)[0] >= 0; if (!low) { get(i); op(0x42, 0, 0x53); } get(i); many(size); op(0x7c); x.len(); op(0x55); if (!low) op(0x72); fail(); }
+        x.data(); get(i); op(0xa7, 0x6a); set(at); return at;
+      };
+      const noted = (x, at, size) => {      // it's about to change: older than what a failure has to put back, and not remembered whole since?
+        if ((nest && nest.noLog) || (a[0].kind === 'Ident' && quiet(a[0].rec))) return; const owner = () => { get(x.b); op(0x28, 2, 4); };
+        get(at); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); owner(); op(0x28, 2, NOTED); gget(G_SINCE); op(0x48, 0x04, EMPTY); labels.push(null); owner(); get(at); many(size); op(0xa7); call(H.notes8); end(); end();
+      };
+      if (V.FROM_BYTES.has(n)) {
+        const size = V.FROM_BYTES.get(n), b = some(a[0], a.slice(1)), i = into(a[1], I64); get(piece(b, i, size, a[1]));
+        if (n === 'read_i32') op(0x34, 0, 0); else if (size === 4) op(0x2a, 0, 0, 0xbb); else op(0x2b, 0, 0); return true;
+      }
+      if (n === 'copy_bytes') {
+        const b = some(a[0], a.slice(1)), i = into(a[1], I64), o = some(a[2], a.slice(3)), j = into(a[3], I64), k = into(a[4], I64), fixed = a[4].kind === 'Num' ? a[4].value : null;
+        if (!(env.R.of(a[4])[0] >= 0)) { get(k); op(0x42, 0, 0x53); fail(); }
+        const to = piece(b, i, { l: k }, a[1]), from = piece(o, j, { l: k }, a[3]); noted(b, to, { l: k });
+        if (fixed === null || fixed > 128) { get(to); get(from); get(k); op(0xa7, 0xfc, 10, 0, 0); return true; }
+        const parts = []; for (let at = 0; at < fixed;) { const size = [16, 8, 4, 2, 1].find((s) => s <= fixed - at && (s < 16 || env.simd)); parts.push([at, size, newLocal(size === 16 ? V128 : size === 8 ? I64 : I32)]); at += size; }      // (all read, before the first is written: they may be the same bytes)
+        for (const [at, size, l] of parts) { get(from); op(...{ 16: [0xfd, 0], 8: [0x29], 4: [0x28], 2: [0x2f], 1: [0x2d] }[size], 0, ...uleb(at)); set(l); }
+        for (const [at, size, l] of parts) { get(to); get(l); op(...{ 16: [0xfd, 11], 8: [0x37], 4: [0x36], 2: [0x3b], 1: [0x3a] }[size], 0, ...uleb(at)); } return true;
+      }
+      if (V.INTO_BYTES.has(n)) {
+        const size = V.INTO_BYTES.get(n), b = some(a[0], a.slice(1)), i = into(a[1], I64), v = into(a[2], n === 'write_i32' ? I64 : F64), at = piece(b, i, size, a[1]); noted(b, at, size);
+        get(at); if (n === 'write_i32') { get(v); op(0xa7, 0x36, 0, 0); } else putFloat(v, size); return true;
       }
       if (n === 'slice') {      // a window: no byte is copied
         const b = into(a[0], I32), from = into(a[1], I64), to = into(a[2], I64), p = newLocal(I32);
@@ -1674,7 +1700,7 @@
         if (MATH1[n]) op(MATH1[n]);
         else if (n === 'min') op(0xa4);
         else if (n === 'max') op(0xa5);
-        else call(IMP[n]);
+        else call(n === 'sin' ? H.sine : n === 'cos' ? H.cosine : IMP[n]);
         if (t === I64) toSafeInt();     // floor, round
         return;
       }
@@ -3140,6 +3166,13 @@
     const lost = () => { if (env.anyText) { i32(0); gset(G_KEEP); } };   // the undo log moved to the end of memory: nothing there can go
     let locals = V.wasmText.helper(name, { op, get, set, tee, i32, call, H, IMP, gget, gset, G_HEAP, G_NEW, G_KEEP, GLOBALS: { HEAP: G_HEAP, NEW: G_NEW, KEEP: G_KEEP }, sleb64, uleb }) || [];
     switch (name) {
+      case 'sine': case 'cosine': {      // (x) -> x's sine: the steps of sines.js. Far out, JavaScript's
+        const cos = name === 'cosine', { FAR, FIRST, SINE, COSINE, follow } = V.SINES, at = new Map(), num = (x) => () => op(0x44, ...f64(x)); locals = [];
+        const run = (steps) => { for (const s of steps) { let l = at.get(s.to); if (l === undefined) { at.set(s.to, l = 1 + locals.length); locals.push(F64); } follow([s], Object.fromEntries([['x', 0], ...at].map(([k, v]) => [k, () => get(v)])), num, (o, a, b) => { a(); b(); op({ '+': 0xa0, '-': 0xa1, '*': 0xa2 }[o]); set(l); }); } };
+        const give = (v, up) => { get(at.get('t')); op(0xbd); if (up) op(0x42, 1, 0x7c); op(0x42, 2, 0x83, 0x42, 62, 0x86); get(at.get(v)); op(0xbd, 0x85, 0xbf); };      // (with the sign that quarter turn has)
+        get(0); op(0x99, 0x44, ...f64(FAR), 0x63, 0x45, 0x04, EMPTY); get(0); call(IMP[cos ? 'cos' : 'sin']); op(0x0f, 0x0b); run(FIRST);
+        get(at.get('t')); op(0xbd, 0xa7, 0x41, 1, 0x71); if (cos) op(0x45); op(0x04, F64); run(COSINE); give('cos', false); op(0x05); run(SINE); give('sin', cos); op(0x0b); break;
+      }
       case 'alloc': {   // (bytes) -> address, 8-aligned; grows memory, or reruns on JavaScript when it can't
         locals = [I32];   // 1: result
         gget(G_HEAP); set(1);
@@ -3204,6 +3237,9 @@
         get(3); i32(-NOTES_LEAST); op(0x4c, 0x04, EMPTY); get(0); op(0x28, 2, 0); get(2); op(0x6c); tee(2); i32(0); get(3); op(0x6b); i32(NOTES_WORTH); op(0x74, 0x4d); get(2); i32(WHOLE_MOST); op(0x4d, 0x71, 0x04, EMPTY);
         get(0); get(2); get(0); op(0x28, 2, 0, 0x6e); call(H.logall); op(0x0f, 0x0b, 0x0b);
         get(1); call(name === 'note8' ? H.log8 : H.log64); break;
+      case 'notes8':    // (header of bytes, address, how many): the same for some of them. Once all are remembered, no more notes are needed
+        op(0x02, EMPTY, 0x03, EMPTY); get(2); op(0x45, 0x0d, 1); get(0); op(0x28, 2, NOTED); gget(G_SINCE); op(0x4e, 0x0d, 1); get(0); get(1); i32(1); call(H.note8);
+        get(1); i32(1); op(0x6a); set(1); get(2); i32(1); op(0x6b); set(2); op(0x0c, 0, 0x0b, 0x0b); break;
       case 'log64': case 'log32': case 'log8': {   // (address): remember what's there before it changes
         get(0); i32(0); op(0x28, 2, HELD, 0x6b); i32(0); op(0x28, 2, HELD_LEN, 0x49, 0x04, EMPTY, 0x0f, 0x0b);
         gget(G_LOG); i32(0); op(0x28, 2, LOG_TO, 0x4f, 0x04, EMPTY); gget(G_LOG); gget(G_NEW); call(IMP.full); gset(G_LOG); lost(); op(0x0b);
@@ -3588,7 +3624,7 @@ const $BAIL = { bail: true };   // an int left the range JavaScript keeps exact:
 const $fl = (f) => (...a) => { try { return f(...a); } catch (e) { if (e !== $FAIL) throw e; $wa.bad = 1; return 0; } };
 const $far = (v) => typeof v === 'bigint' ? Infinity : v;   // an int that's too large for WebAssembly, which hands the call over when it sees this
 // What a module can import. (src/shrink.js leaves out what a program's module doesn't.)
-const $imp = { fail: () => { throw $FAIL; }, bail: () => { throw $BAIL; }, fmod: (a, b) => a % b, round: Math.round, sin: Math.sin, cos: Math.cos, tan: Math.tan,
+const $imp = { fail: () => { throw $FAIL; }, bail: () => { throw $BAIL; }, fmod: (a, b) => a % b, round: Math.round, sin: $sin, cos: $cos, tan: Math.tan,
     atan2: Math.atan2, pow: Math.pow, exp: Math.exp, log: Math.log, now: $b.now, random: Math.random,
     sconst: (i) => $wa.strs[i], scat: (a, b) => a + b, sfrom_n: (x) => String(x), sfrom_b: (b) => String(b !== 0), sshowf: (x) => $showf(x),
     slen: (s) => s.length, sat: (s, i) => Number.isInteger(i) && i >= 0 && i < s.length ? s[i] : null,

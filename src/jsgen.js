@@ -52,7 +52,7 @@ const $tidy = () => {
   const all = $L.length, own = all - $M, since = all + $K - $E; if (2 * since < own) { $N = $E + own - since; return; }      // (most of them were looked through already)
   const seen = new Map(), whole = []; let a, s, w = $M;
   const about = (x) => { if (x !== a) { a = x; s = seen.get(x); if (!s) seen.set(x, s = { own: x.$tx >= $TX, tx: x.$tx, one: x instanceof Map, n: 0, all: false, was: null, keys: null }); } };
-  for (let r = $L.length - 4; r >= $M; r -= 4) { about($L[r + 1]); if ($L[r] === $Uall || $L[r] === $Uvar) { s.tx = $L[r + 2]; s.own = s.tx >= $TX; } if ($L[r] === $Uall) s.all = true; else s.n++; if ($L[r] === $Uvar) s.one = true; }
+  for (let r = $L.length - 4; r >= $M; r -= 4) { about($L[r + 1]); if ($L[r] === $Uall || $L[r] === $Uvar) { s.tx = $L[r + 2]; s.own = s.tx >= $TX; } if ($L[r] === $Uall) s.all = true; else s.n += $L[r] === $Upiece ? $L[r + 3].length : 1; if ($L[r] === $Uvar) s.one = true; }
   for (const [x, s] of seen) if (!s.own && !s.one && (s.all || (s.n > 3 && (x.$s !== undefined || 4 * s.n >= x.length)))) whole.push(x, s), s.all = true; else s.all = false;
   if (whole.length) for (let r = $L.length - 4; r >= $M; r -= 4) {
     about($L[r + 1]); if (!s.all) continue;
@@ -227,6 +227,18 @@ const $contract = (kind, fn, text, line, vals) => {
 };
 const $b64 = (s) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const $cancelled = (t) => { for (; t; t = t.p) if (t.c) return true; return false; };
+// Numbers in bytes, the lowest byte first: put together in $n8, and then copied. What's no number looks the same everywhere.
+const $n8 = new Uint8Array(8), $nv = new DataView($n8.buffer);
+const $in = (b, i, n) => { if (!(Number.isInteger(i) && i >= 0 && i + n <= b.length)) throw $FAIL; };
+const $of4 = (x) => { if (x === x) $nv.setFloat32(0, x, true); else $nv.setUint32(0, 0x7fc00000, true); };
+const $of8 = (x) => { if (x === x) $nv.setFloat64(0, x, true); else { $nv.setUint32(0, 0, true); $nv.setUint32(4, 0x7ff80000, true); } };
+const $get = (b, i, n) => { $in(b, i, n); for (let k = 0; k < n; k++) $n8[k] = b[i + k]; };
+const $put = (b, i, n) => { if ($D !== 0) for (let k = 0; k < n; k++) $lg(b, i + k); for (let k = 0; k < n; k++) b[i + k] = $n8[k]; };
+const $Upiece = (a, k, o) => { a.set(o, k); };
+// (see sines.js: the same bits everywhere)
+${V.SINES.farJS('$distant')}
+${V.SINES.js('$sin', false, '$distant')}
+${V.SINES.js('$cos', true, '$distant')}
 const $b = {
   print: (...a) => { $out(a.join(' ')); },
   wrap_add: (a, b) => { if (typeof a === 'number' && typeof b === 'number') { const r = a + b; if (r <= $MS && r >= -$MS) return r; } return $Iw(BigInt(a) + BigInt(b)); },
@@ -247,7 +259,7 @@ const $b = {
   now: () => (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000,
   random: () => Math.random(),
   sqrt: Math.sqrt, abs: Math.abs, floor: Math.floor, round: Math.round,
-  sin: Math.sin, cos: Math.cos, tan: Math.tan, atan2: Math.atan2, pow: Math.pow, exp: Math.exp, log: Math.log,
+  sin: $sin, cos: $cos, tan: Math.tan, atan2: Math.atan2, pow: Math.pow, exp: Math.exp, log: Math.log,
   min: Math.min, max: Math.max,
   bytes_of: (s) => $new(new TextEncoder().encode(s)),
   text: (b) => new TextDecoder().decode(b),
@@ -296,10 +308,19 @@ const $b = {
     return $new(Array.from({ length: n }, () => $cp(v)));
   },
   pop: (a) => { if (!a.length) throw $FAIL; if ($logs(a)) $note($Upop, a, 0, a[a.length - 1]); return a.pop(); },
-  read_f32: (b, i) => { if (!(Number.isInteger(i) && i >= 0 && i + 4 <= b.length)) throw $FAIL; return new DataView(b.buffer, b.byteOffset).getFloat32(i, true); },
-  read_f64: (b, i) => { if (!(Number.isInteger(i) && i >= 0 && i + 8 <= b.length)) throw $FAIL; return new DataView(b.buffer, b.byteOffset).getFloat64(i, true); },
-  f32_bytes: (x) => { const b = new Uint8Array(4); new DataView(b.buffer).setFloat32(0, x, true); return b; },
-  f64_bytes: (x) => { const b = new Uint8Array(8); new DataView(b.buffer).setFloat64(0, x, true); return b; },
+  read_f32: (b, i) => { $get(b, i, 4); return $nv.getFloat32(0, true); },
+  read_f64: (b, i) => { $get(b, i, 8); return $nv.getFloat64(0, true); },
+  read_i32: (b, i) => { $in(b, i, 4); return b[i] | b[i + 1] << 8 | b[i + 2] << 16 | b[i + 3] << 24; },
+  f32_bytes: (x) => { $of4(x); return $new($n8.slice(0, 4)); },
+  f64_bytes: (x) => { $of8(x); return $new($n8.slice()); },
+  write_f32: (b, i, x) => { $in(b, i, 4); $of4(x); $put(b, i, 4); },
+  write_f64: (b, i, x) => { $in(b, i, 8); $of8(x); $put(b, i, 8); },
+  write_i32: (b, i, x) => { $in(b, i, 4); $nv.setInt32(0, typeof x === 'number' ? x : Number(BigInt.asIntN(32, x)), true); $put(b, i, 4); },
+  copy_bytes: (to, at, from, start, n) => {
+    if (!(Number.isInteger(n) && n >= 0)) throw $FAIL; $in(to, at, n); $in(from, start, n); if (n === 0) return;
+    const all = to.$of || to, k = at + to.byteOffset - all.byteOffset;
+    if ($logs(all)) { $K += n >> 4; $note($Upiece, all, k, all.slice(k, k + n)); }
+    if (n < 100 && all !== (from.$of || from)) for (let j = 0; j < n; j++) to[at + j] = from[start + j]; else to.set(from.subarray(start, start + n), at); },
   null_ptr: () => null, is_null: (p) => p == null,
   read_ptr: $nativeOnly('read_ptr'), ptr_cell: $nativeOnly('ptr_cell'), ptr_str: $nativeOnly('ptr_str'), ptr_bytes: $nativeOnly('ptr_bytes'),
   sleep: async (t, s) => { await new Promise(r => setTimeout(r, s * 1000)); if ($cancelled(t)) throw $CANCEL; },

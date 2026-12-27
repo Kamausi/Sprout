@@ -1021,7 +1021,7 @@
       return no(`can't turn ${V.showType(n.ty)} into text natively yet`, n);
     }
 
-    const MATH1 = { sqrt: 'llvm.sqrt.f64', abs: 'llvm.fabs.f64', sin: 'llvm.sin.f64', cos: 'llvm.cos.f64', tan: 'tan', exp: 'llvm.exp.f64', log: 'llvm.log.f64' };
+    const MATH1 = { sqrt: 'llvm.sqrt.f64', abs: 'llvm.fabs.f64', tan: 'tan', exp: 'llvm.exp.f64', log: 'llvm.log.f64' };
 
     function callExpr(e) {
       let rec = null, name;
@@ -1162,10 +1162,7 @@
         case 'f32_bytes': case 'f64_bytes': {   // little-endian IEEE float, 4 or 8 bytes
           const x = A(0); const w = name === 'f32_bytes' ? 4 : 8;
           const b = call('ptr', '@sprout_bytes_new', `i64 ${w}`); fresh(b, { k: 'bytes' });
-          const p = bdata(b);
-          if (w === 4) { const f = t(); emit(`${f} = fptrunc double ${conv(x.v, x.t, 'double', e)} to float`); emit(`store float ${f}, ptr ${p}`); }
-          else emit(`store double ${conv(x.v, x.t, 'double', e)}, ptr ${p}`);
-          return { v: b, t: 'ptr' };
+          const p = bdata(b), v = floatBits(conv(x.v, x.t, 'double', e), w); emit(`store i${8 * w} ${v}, ptr ${p}`); return { v: b, t: 'ptr' };
         }
         case 'bytes_of': return { v: call('ptr', '@sprout_bytes_of', `ptr ${A(0).v}`), t: 'ptr', own: true };
         case 'text': return { v: call('ptr', '@sprout_text', `ptr ${A(0).v}`), t: 'ptr', own: true };
@@ -1289,15 +1286,26 @@
         case 'find': { const v = call('i64', '@sprout_str_find', `ptr ${A(0).v}, ptr ${A(1).v}`); const c = t(), ok = L('f.ok'), bad = L('f.bad'); emit(`${c} = icmp slt i64 ${v}, 0`); emit(`br i1 ${c}, label %${bad}, label %${ok}`); label(bad); failHere(e); label(ok); return { v, t: 'i64' }; }
         case 'ptr_cell': return { v: call('ptr', '@sprout_ptr_cell', `ptr ${A(0).v}`), t: 'ptr', own: true };
         case 'ptr_bytes': return { v: call('ptr', '@sprout_bytes_from_ptr', `ptr ${A(0).v}, i64 ${A(1).v}`), t: 'ptr', own: true };
-        case 'read_f32': case 'read_f64': {
-          const b = A(0), i = A(1); const w = name === 'read_f32' ? 4 : 8, last = t(); emit(`${last} = sub i64 ${blen(b.v)}, ${w}`);      // the last place where one can begin: below 0 if there's no room for any
-          const from = t(), to = t(), ok = t(); emit(`${from} = icmp sge i64 ${i.v}, 0`); emit(`${to} = icmp sle i64 ${i.v}, ${last}`); emit(`${ok} = and i1 ${from}, ${to}`);
-          const good = L('rf.ok'), bad = L('rf.bad'); emit(`br i1 ${ok}, label %${good}, label %${bad}`);
-          label(bad); failHere(e); label(good);
-          const p = t(); emit(`${p} = getelementptr i8, ptr ${bdata(b.v)}, i64 ${i.v}`);
-          if (w === 4) { const f = t(); emit(`${f} = load float, ptr ${p}`); emit(`${r} = fpext float ${f} to double`); } else emit(`${r} = load double, ptr ${p}`);
+        case 'read_f32': case 'read_f64': case 'read_i32': {
+          const b = A(0), i = A(1), w = V.FROM_BYTES.get(name), p = piece(b.v, i.v, w, e);
+          if (name === 'read_i32') { const x = t(); emit(`${x} = load i32, ptr ${p}, align 1`); emit(`${r} = sext i32 ${x} to i64`); return { v: r, t: 'i64' }; }
+          if (w === 4) { const f = t(); emit(`${f} = load float, ptr ${p}, align 1`); emit(`${r} = fpext float ${f} to double`); } else emit(`${r} = load double, ptr ${p}, align 1`);
           return { v: r, t: 'double' };
         }
+        case 'write_f32': case 'write_f64': case 'write_i32': {
+          const b = A(0), i = A(1), x = A(2), w = V.INTO_BYTES.get(name), p = piece(b.v, i.v, w, e); let v;
+          if (name === 'write_i32') { v = t(); emit(`${v} = trunc i64 ${x.v} to i32`); } else v = floatBits(conv(x.v, x.t, 'double', e), w);
+          noteBytes(e.args[0], b.v, p, w); emit(`store i${8 * w} ${v}, ptr ${p}, align 1`); return { v: null, t: 'void' };
+        }
+        case 'copy_bytes': {
+          const b = A(0), at = A(1), o = A(2), from = A(3), n = A(4), c = t(), good = L('cp.ok'), bad = L('cp.bad'); emit(`${c} = icmp sge i64 ${n.v}, 0`); emit(`br i1 ${c}, label %${good}, label %${bad}, !prof !912`); label(bad); failHere(e); label(good);
+          const p = piece(b.v, at.v, n.v, e), q = piece(o.v, from.v, n.v, e); noteBytes(e.args[0], b.v, p, n.v);
+          declare('declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)'); emit(`call void @llvm.memmove.p0.p0.i64(ptr ${p}, ptr ${q}, i64 ${n.v}, i1 false)`); return { v: null, t: 'void' };
+        }
+      }
+      if (name === 'sin' || name === 'cos') {      // the same bits as everywhere (sines.js)
+        const x = A(0), v = conv(x.v, x.t, 'double', e); declare('declare double @llvm.fabs.f64(double)'); declare(`declare double @sprout_far_${name}(double) memory(none) nounwind`); laneFns.add(V.SINES.llvm(`@sprout_.${name}`, name === 'cos'));
+        emit(`${r} = call double @sprout_.${name}(double ${v})`); return { v: r, t: 'double' };
       }
       if (MATH1[name]) {
         const x = A(0); const v = conv(x.v, x.t, 'double', e);
@@ -2428,6 +2436,20 @@
       emit(`${r} = ${type === 'double' ? op[1] : op[0]} ${type} ${cur}, ${v}`); return r;
     }
     const noLog = (o) => o.kind === 'Ident' && ((!!fast && fast.fresh.has(o.rec)) || quiet(o.rec));
+    // w bytes from place i on in the bytes b: where they are. (Fails if they aren't all there; w is at least 0.)
+    function piece(b, i, w, e) {
+      if (!there(e) && !surely(e)) {
+        const last = t(), from = t(), to = t(), ok = t(), good = L('pc.ok'), bad = L('pc.bad'); emit(`${last} = sub i64 ${blen(b)}, ${w}`);      // the last place where they can begin: below 0 if there's no room at all
+        emit(`${from} = icmp sge i64 ${i}, 0`); emit(`${to} = icmp sle i64 ${i}, ${last}`); emit(`${ok} = and i1 ${from}, ${to}`); emit(`br i1 ${ok}, label %${good}, label %${bad}, !prof !912`); label(bad); failHere(e); label(good);
+      }
+      const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${bdata(b)}, i64 ${i}`); return p;
+    }
+    const noteBytes = (node, b, p, n) => { if (!noLog(node)) remember('%VBF', b, () => call('void', typeof n === 'number' ? '@sprout_tx_log_bytes' : '@sprout_tx_log_piece', `ptr ${p}, ptr ${b}, i64 ${n}`)); };
+    // A float as it's written to bytes, 4 or 8 of them: as a whole number. What's no number looks the same everywhere
+    const floatBits = (x, w) => {
+      const none = t(), r = t(); let v = x; if (w === 4) { v = t(); emit(`${v} = fptrunc double ${x} to float`); }
+      const b = t(); emit(`${b} = bitcast ${w === 4 ? 'float' : 'double'} ${v} to i${8 * w}`); emit(`${none} = fcmp uno double ${x}, 0.0`); emit(`${r} = select i1 ${none}, i${8 * w} ${w === 4 ? '2143289344' : '9221120237041090560'}, i${8 * w} ${b}`); return r;
+    };
     function assignTo(s, keep) {
       const tg = s.target, busy = !!keep; keep = keep || ((o) => o);
       if (tg.kind === 'Ident' && flat(tg.rec.type)) {
@@ -2709,7 +2731,7 @@ end:
       'declare void @sprout_retain(ptr, i8)', 'declare void @sprout_release(ptr, i8)', 'declare void @sprout_set(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged(ptr, ptr, i8, i1, ptr)',
       'declare void @sprout_set_elem(ptr, i64, ptr, i8, i1)', 'declare void @sprout_arr_set_desc(ptr, ptr)', 'declare ptr @sprout_arr_fill_c(i64, ptr, ptr)', 'declare i64 @sprout_arr_pop_c(ptr, i8)', 'declare ptr @sprout_arr_new(i64)', 'declare ptr @sprout_arr_fill(i64, i64)', 'declare void @sprout_arr_push(ptr, i64)',
       'declare ptr @sprout_arr_new_w(i64, i64)', 'declare ptr @sprout_arr_fill_w(i64, i64, i64)', 'declare void @sprout_arr_push_b(ptr, i64)', 'declare void @sprout_arr_room(ptr, i64)', 'declare ptr @sprout_arr_fill_n(i64, ptr, i64)', 'declare i64 @sprout_bits_fill(ptr, i64, i64, i64, i1 zeroext)', 'declare ptr @sprout_bits_open(ptr, i64)', 'declare ptr @sprout_arr_as_bools(ptr)',
-      '@sprout_tx_depth = external global i64', '@sprout_tx_inner = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_arr_whole(ptr)', 'declare void @sprout_tx_log(i32, ptr, i64, i8) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_slots(i32, ptr, i64, i64) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_push(ptr, i64) memory(read, inaccessiblemem: readwrite) nounwind',
+      '@sprout_tx_depth = external global i64', '@sprout_tx_inner = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_arr_whole(ptr)', 'declare void @sprout_tx_log(i32, ptr, i64, i8) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_bytes(ptr, ptr, i64) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_piece(ptr, ptr, i64)', 'declare void @sprout_tx_log_slots(i32, ptr, i64, i64) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_push(ptr, i64) memory(read, inaccessiblemem: readwrite) nounwind',
       'declare i64 @sprout_to_int(ptr, ptr)', 'declare double @sprout_to_float(ptr, ptr)',
       // strings, maps, text of values (the text runtime)
       'declare i1 @sprout_val_eq(i64, i64, ptr)', 'declare i1 @sprout_str_eq(ptr, ptr)', 'declare ptr @sprout_str_grow(ptr, i64, ptr, i64, i64)', 'declare i64 @sprout_str_hold(ptr, ptr)', 'declare void @sprout_str_unheld(ptr)', 'declare void @sprout_str_back(ptr, i64)', 'declare ptr @sprout_str_at(ptr, i64)', 'declare ptr @sprout_str_next(ptr, ptr)', 'declare i64 @sprout_str_bytes(ptr)',
@@ -3249,6 +3271,7 @@ int64_t sprout_arr_pop_c(VA *a, char c){
   a->len--;
   return v;
 }
+${V.SINES.farC()}
 double sprout_now(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 /* Memory for a long list: ask for 2 MB pages, which take a fraction of the time to hand out and to look up.
    Only a hint, and only for whole pages inside the block. */
@@ -3448,6 +3471,7 @@ void sprout_tx_log(int kind, void *p, int64_t i, char c){
     : kind == 4 ? (i < ((VA *)p)->cap ? va_at(p, i) : 0) : kind == 5 ? va_at(p, i - 1) : ((VA *)p)->len;
   ulog[ulen++] = (UE){ kind, c, p, i, old }; if (c) udue = 1;
 }
+void sprout_tx_log_bytes(uint8_t *p, VB *b, int64_t n){ for (int64_t k = 0; k < n; k++) sprout_tx_log(1, p + k, (int64_t)(intptr_t)b, 0); }      /* n bytes from p on, which are some of b's */
 void sprout_tx_log_slots(int kind, void *p, int64_t i, int64_t n){ for (int64_t k = 0; k < n; k++) if (kind) sprout_tx_log(kind, p, i + k, 0); else sprout_tx_log(0, (int64_t *)p + k, i, 0); }
 /* About to add an element of k numbers: the length, and what's in its slots (a pop can have left them there, for a failure to bring back). */
 void sprout_tx_log_push(VA *a, int64_t k){
@@ -3472,6 +3496,14 @@ static void utx_list_back(VA *a, int64_t *b){
 static int64_t *utx_bytes_copy(VB *y){
   int64_t *b = malloc((size_t)y->len + 16); if (!b) sprout_no_memory(); sprout_fresh += y->len;
   b[0] = y->born; b[1] = y->len; memcpy(b + 2, y->data, (size_t)y->len); return b;
+}
+/* About to change n bytes from p on, which are some of b's: a note for each, or one with all that b has if they're a good part of it */
+void sprout_tx_log_piece(uint8_t *p, VB *b, int64_t n){
+  if (!TXD) return;
+  if (b->base && b->base != SPROUT_MAPPED) b = b->base;
+  if (b->born >= sprout_tx_inner) return;
+  if (32 * n < b->len) { sprout_tx_log_bytes(p, b, n); return; }
+  sprout_tx_look(); int64_t *c = utx_bytes_copy(b); sprout_tx_note(11, b, 0, (int64_t)(intptr_t)c, 0); b->born = sprout_tx_inner;
 }
 /* About to change much of a list: remember all of it at once. It then counts as made in here, so nothing else that happens to it needs a note,
    until a context inside this one opens. */

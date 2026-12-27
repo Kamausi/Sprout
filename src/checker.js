@@ -102,7 +102,16 @@
     read_f64: [[BYTES, INT], FLOAT, ['fails', 'pure']],
     f32_bytes: [[FLOAT], BYTES, ['pure']],
     f64_bytes: [[FLOAT], BYTES, ['pure']],
+    read_i32: [[BYTES, INT], INT, ['fails', 'pure']],     // the lowest byte first, as in the floats
+    write_f32: [[BYTES, INT, FLOAT], VOID, ['fails', 'mut']],
+    write_f64: [[BYTES, INT, FLOAT], VOID, ['fails', 'mut']],
+    write_i32: [[BYTES, INT, INT], VOID, ['fails', 'mut']],      // (its lowest 32 bits)
+    copy_bytes: [[BYTES, INT, BYTES, INT, INT], VOID, ['fails', 'mut']],      // to where, from which place on, from where, from which place on, how many
   };
+
+  // These write to the bytes that they're handed first, and to nothing else
+  const INTO_BYTES = V.INTO_BYTES = new Map([['write_f32', 4], ['write_i32', 4], ['write_f64', 8], ['copy_bytes', 0]]);
+  V.FROM_BYTES = new Map([['read_f32', 4], ['read_i32', 4], ['read_f64', 8]]);
 
   // Is `got` less known than `want` somewhere (an untyped value where a type is wanted)?
   function loose(got, want) {
@@ -1023,7 +1032,7 @@
           if (c.name === 'print') { e.args.forEach((x) => ex(x, new Set())); return; }
           if (c.name === 'len') { ex(e.args[0], reads); readsLength = true; return; }
           if (c.name === 'push' || c.name === 'pop') { writesLength = writesContents = true; e.args.forEach((x) => { steer(x); ex(x, reads); }); readsLength = true; reads.add(CONTENTS); return; }
-          if (!fx.includes('pure')) throw GIVE_UP;
+          if (INTO_BYTES.has(c.name)) writesContents = true; else if (!fx.includes('pure')) throw GIVE_UP;
           e.args.forEach((x) => { if (fx.includes('fails')) steer(x); ex(x, reads); });
           if (e.args.some((x) => !x.ty || !SCALAR_KINDS.has(x.ty.k))) { reads.add(CONTENTS); readsLength = true; }
           return;
