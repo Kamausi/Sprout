@@ -1,4 +1,4 @@
-// Which array indexes in a loop nest can be checked once, before it starts: shared by the native and WebAssembly backends.
+// Which places in lists and bytes a loop nest can look at once, before it starts: shared by the native and WebAssembly backends.
 (function (V) {
   'use strict';
   const SKIP = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee', 'stuck']);
@@ -24,20 +24,20 @@
   const CONTRACT = new Set(['invariants', 'decreases', 'clause']);   // these only read, and a forall in one has a variable of its own
   const NESTED = new Set(['Lambda', 'Match', 'Arena', 'Unsafe', 'Sync', 'Race', 'Spawn', 'Ref', 'Fn']);
 
-  // Work out the smallest and largest value every array index in a loop nest can take, from values
-  // that don't change while it runs. One test before the loop then picks an unchecked copy or the
-  // loop as written. Anything the analysis isn't sure of keeps its checks in both copies.
+  // Work out the smallest and largest value every index into a list or bytes in a loop nest can take, from
+  // values that don't change while it runs. One test before the loop then picks an unchecked copy or the
+  // loop as written. (Reading or writing a number in bytes looks up several places at once: V.looksUp.) Anything the analysis isn't sure of keeps its checks in both copies.
   // Nothing in a planned nest can change an array's length, or enter or leave a failure context that
   // has something to undo. The caller says what its backend can take:
   //   plain(type)  an element of this type can be written without anything else to do (no reference counts)
   //   flat(type)   a struct of this type is plain values: literals and `a[i].x = ...` are fine
   //   fixed(rec)   this variable's value can be read before the loop (default: yes)
-  //   within(e, steady)   ends for the index of e that can't be worked out here (places.js)
+  //   within(p, steady)   ends for the place p that can't be worked out here (places.js)
   //   risks(owner, node, sure)   what a failure in node has to put back (undo.js); sure(e): e can't fail. Without this, no `try`
   //                may be in the nest. With it, the unchecked copy leaves out every `try` that can't fail once its indexes are tested
   // Returns null, or:
-  //   known    [{ n: index node, lo(w), hi(w) }]: functions that work out the ends with the emitter w
-  //   arrays   every array indexed by name that is the same array throughout; writes: which arrays are written
+  //   known    [{ n: what looks it up, rec: the list or bytes, lo(w), hi(w) }]: functions that work out the ends with the emitter w
+  //   arrays   every list or bytes looked into by name that is the same throughout; writes: which of them are written
   //   covers   every write goes to an element of one of `writes`, so recording those arrays can undo the nest
   //   rounds   the range loops that every round goes through, one inside the other: [{ lo, hi }] as above
   //            (at most this many rounds; null when it isn't known, or something could leave early)
@@ -47,6 +47,9 @@
   // w has: start(rec), the variable's value now; len(rec); op(o, a, b), exact or the test fails, where
   // o is + - * or 'min' or 'max';
   // atLeast0(v), atLeast1(v). Values are whatever the backend uses, except that constants are strings.
+  const isList = (type) => !!type && (type.k === 'arr' || type.k === 'bytes');
+  // The places that n looks up in lists and bytes with names of their own: null if there are none, or if one of them is in another
+  const placesOf = (n) => { const l = n.kind === 'Index' || n.kind === 'Call' ? V.looksUp(n) : []; return l.length && l.every((p) => p.obj.kind === 'Ident' && isList(p.obj.ty)) ? l : null; };
   // The loops directly inside s, and the variables made between the two.
   function directly(s) {
     const loops = [], recs = new Set(), add = (r) => { if (r) recs.add(r); };
@@ -81,6 +84,7 @@
   function plan(s, o) {
     let tries = 0; const NO = {}, assigned = new Set(), sets = new Map(), whiles = [], counters = new Map(), loops = new Map(), lets = new Map(), acc = [], writes = new Set();
     let size = 0, logs = true;
+    const into = (list) => { if (list.kind === 'Ident') writes.add(list.rec); else logs = false; }, look = (n) => { const places = placesOf(n); if (places) acc.push({ n, places }); };
     const scan = (n) => {
       if (!n || typeof n !== 'object') return;
       if (Array.isArray(n)) { n.forEach(scan); return; }
@@ -88,8 +92,9 @@
       switch (n.kind) {
         case 'Call': {
           const c = n.callee, b = c && c.kind === 'Ident' && c.builtin && Object.hasOwn(V.BUILTINS, c.name) ? V.BUILTINS[c.name] : null;
-          if (!b || !((b[2] || []).includes('pure') || c.name === 'print')) throw NO;   // could change an array's length
-          scan(n.args); return;
+          if (!b || !((b[2] || []).includes('pure') || c.name === 'print' || V.INTO_BYTES.has(c.name))) throw NO;   // could change a list's length
+          if (V.INTO_BYTES.has(c.name)) into(n.args[0]);
+          look(n); scan(n.args); return;
         }
         case 'StructLit': case 'EnumLit': if (!o.flat || !o.flat(n.ty)) throw NO; break;
         case 'Or': if (!readOnly(n.l)) throw NO; break;
@@ -99,11 +104,11 @@
         case 'Assign': {
           let g = n.target; while (g.kind === 'Field' && o.flat && o.flat(g.obj.ty)) g = g.obj;
           if (g.kind === 'Ident') { assigned.add(g.rec); if (!sets.has(g.rec)) sets.set(g.rec, []); sets.get(g.rec).push(n); }
-          else if (g.kind === 'Index' && g.obj.ty && g.obj.ty.k === 'arr' && o.plain(g.obj.ty.of)) { if (g.obj.kind === 'Ident') writes.add(g.obj.rec); else logs = false; }
+          else if (g.kind === 'Index' && isList(g.obj.ty) && (g.obj.ty.k === 'bytes' || o.plain(g.obj.ty.of))) into(g.obj);
           else throw NO;
           break;
         }
-        case 'Index': if (n.obj.kind === 'Ident' && n.obj.ty && n.obj.ty.k === 'arr') acc.push(n); break;
+        case 'Index': look(n); break;
         case 'While': whiles.push(n); break;
         case 'Try': if (!o.risks) throw NO; tries++; break;
         default: if (NESTED.has(n.kind)) throw NO;
@@ -233,7 +238,7 @@
         if (!e.rec || !e.rec.type || e.rec.type.k !== 'int') return null;
         return rangeIn(e.rec, e, chain);
       }
-      if (e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args[0].kind === 'Ident' && e.args[0].ty && e.args[0].ty.k === 'arr' && steady(e.args[0].rec)) {
+      if (e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args[0].kind === 'Ident' && isList(e.args[0].ty) && steady(e.args[0].rec)) {
         const v = once((w) => w.len(e.args[0].rec)); return { lo: v, hi: v };
       }
       if (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && e.ty && e.ty.k === 'int') {
@@ -244,10 +249,16 @@
       }
       return null;
     }
-    const firm = (rec, len) => steady(rec) && !!rec.type && rec.type.k === (len ? 'arr' : 'int');
+    const firm = (rec, len) => steady(rec) && !!rec.type && (len ? isList(rec.type) : rec.type.k === 'int');
     // (always: what's tested holds for every round, whatever the conditions around the place say)
     const plainly = (e, chain) => { while (chain && !madeOf(e).has(chain.rec)) chain = chain.up; return !chain; };
-    const known = acc.map((n) => { const c = around.get(n) || null, r = steady(n.obj.rec) ? range(n.idx, c) : null; return { n, r: r || (o.within && steady(n.obj.rec) ? o.within(n, firm) : null), exact: !!r, always: !!r && plainly(n.idx, c) }; }).filter((x) => x.r).map(({ n, r, exact, always }) => ({ n, lo: once(r.lo), hi: once(r.hi), exact, always }));
+    const endsOf = (p, c) => {      // of one place, or of several in a row
+      if (!steady(p.obj.rec)) return null; const r = range(p.idx, c), many = typeof p.wide === 'object' ? range(p.wide, c) : null, near = () => { const q = o.within && o.within(p, firm); return q ? { ...q, exact: false, always: false } : null; };
+      if (!r || (typeof p.wide === 'object' && !many)) return near();
+      const hi = many ? (w) => { w.atLeast0(many.lo(w)); return w.op('-', w.op('+', r.hi(w), many.hi(w)), '1'); } : p.wide > 1 ? (w) => w.op('+', r.hi(w), String(p.wide - 1)) : r.hi;
+      return { lo: r.lo, hi, exact: true, always: plainly(p.idx, c) && (!many || plainly(p.wide, c)) };
+    };
+    const known = acc.flatMap(({ n, places }) => { const c = around.get(n) || null, l = places.map((p) => endsOf(p, c)); return l.every(Boolean) ? l.map((r, i) => ({ n, rec: places[i].obj.rec, lo: once(r.lo), hi: once(r.hi), exact: r.exact, always: r.always })) : []; });
     let rounds = [], leaves = false;
     walk(s, (n) => { if (['Break', 'Continue', 'Return', 'Fail'].includes(n.kind)) leaves = true; });
     for (let at = s; at && rounds;) {
@@ -257,13 +268,22 @@
     }
     return {
       s, tries, covers: logs && [...writes].every(steady), rounds: leaves ? null : rounds,
-      known, nsw, logs, steady, writes: [...writes].filter(steady), wrote: writes.size > 0 || !logs, arrays: [...new Set(acc.map((n) => n.obj.rec).filter(steady))],
+      known, nsw, logs, steady, writes: [...writes].filter(steady), wrote: writes.size > 0 || !logs, arrays: [...new Set(acc.flatMap(({ places }) => places.map((p) => p.obj.rec)).filter(steady))],
       finish(w) {
         const moving = new Set();
         for (const k of counters.values()) if (k.steps) { k.steps(w); nsw.add(k.last); if (!k.skips) moving.add(k.w); }   // a continue can skip the step: then it may stand still
         return moving;
       },
     };
+  }
+  // The places in here that a test beforehand can vouch for: [{ n, rec, lo(w), hi(w) }], as for a loop
+  function askBefore(body, o, steady, owner) {
+    const once = (f) => { let v = null; return (w) => (v === null ? (v = f(w)) : v); }, known = [];
+    walk(body, (n) => {
+      const places = placesOf(n); if (!places || o.sure(n) || !places.every((p) => steady(p.obj.rec, true))) return;
+      const l = places.map((p) => o.within(p, steady, owner)); if (l.every(Boolean)) l.forEach((r, i) => known.push({ n, rec: places[i].obj.rec, lo: once(r.lo), hi: once(r.hi) }));
+    });
+    return known;
   }
   // A `try` that has to undo what it wrote only because places in lists may not be there. If a test just before it shows that they are,
   // nothing in it can fail after it wrote something: a copy of it then needs no undo log. What the caller gives is as for planFast:
@@ -276,30 +296,22 @@
       if (n.kind === 'Assign') changed.add(root(n.target)); if (n.kind === 'Ref') changed.add(root(n.e));
       if (n.kind === 'Let' || n.kind === 'For' || n.bind) changed.add(n.rec); if (n.kind === 'Match') n.arms.forEach((a) => ((a.pat && a.pat.recs) || []).forEach((r) => changed.add(r)));
     });
-    const steady = (rec, len, before) => !!rec.type && rec.type.k === (len ? 'arr' : 'int') && (!o.fixed || o.fixed(rec)) && (before || (!changed.has(rec) && !given.has(rec)));
-    const once = (f) => { let v = null; return (w) => (v === null ? (v = f(w)) : v); }, known = [];
-    walk(e.body, (n) => {
-      if (n.kind !== 'Index' || n.obj.kind !== 'Ident' || !n.obj.ty || n.obj.ty.k !== 'arr' || o.sure(n) || !steady(n.obj.rec, true)) return;
-      const r = o.within(n, steady, e); if (r) known.push({ n, lo: once(r.lo), hi: once(r.hi) });
-    });
+    const steady = (rec, len, before) => !!rec.type && (len ? isList(rec.type) : rec.type.k === 'int') && (!o.fixed || o.fixed(rec)) && (before || (!changed.has(rec) && !given.has(rec)));
+    const known = askBefore(e.body, o, steady, e);
     if (!known.length || known.length > 40) return null;
     const all = new Set(known.map((k) => k.n)), now = o.risks(e, e.body, (n) => all.has(n)); return now.mem || now.maps ? null : { known };
   }
   // A function that calls itself, and can only fail because a place isn't in one of the lists it was handed. A test at its start says that all of
   // them are there, and then a copy of it runs that can't fail, so there's nothing to undo either. That copy calls itself without another test: every
   // such call hands on the same lists and the same numbers, as far as the test looks at them, and nothing in there makes a list longer or shorter.
-  // o: risks(there, calls), for the function's body, if these places are there and these calls can't fail; sure(n); within(n, steady, owner)
+  // o: risks(there, calls), for the function's body, if these places are there and these calls can't fail; sure(n); within(p, steady, owner)
   // Returns { known: what the test is about, as for planTry, calls: its calls to the copy }, or null.
   function planFirm(f, o) {
     const self = (f.effects || []).includes('fails') ? V.selfCalls(f) : null; if (!self || V.resizes(f.body)) return null;
     let size = 0; const calls = new Set(), to = (c) => (c.callee.kind === 'Field' ? c.callee.modRec : c.callee.rec);
     for (const b of [f.body, self.first]) walk(b, (n) => { size++; if (n.kind === 'Call' && !n.callee.builtin && to(n) === f.rec) calls.add(n); }); if (size > 1000) return null;
     const same = new Set(f.params.filter((p, i) => !p.inout && [...calls].every((c) => c.args[i].kind === 'Ident' && c.args[i].rec === p.rec)).map((p) => p.rec));
-    const steady = (rec, len, before) => !before && same.has(rec) && rec.type.k === (len ? 'arr' : 'int'), once = (g) => { let v = null; return (w) => (v === null ? (v = g(w)) : v); }, known = [];
-    walk(f.body, (n) => {
-      if (n.kind !== 'Index' || n.obj.kind !== 'Ident' || !n.obj.ty || n.obj.ty.k !== 'arr' || o.sure(n) || !steady(n.obj.rec, true)) return;
-      const r = o.within(n, steady, null); if (r) known.push({ n, lo: once(r.lo), hi: once(r.hi) });
-    });
+    const steady = (rec, len, before) => !before && same.has(rec) && (len ? isList(rec.type) : rec.type.k === 'int'), known = askBefore(f.body, o, steady, null);
     if (!known.length || known.length > 40) return null;
     const there = new Set(known.map((k) => k.n)); return o.risks((n) => there.has(n), calls).fails ? null : { known, calls };
   }

@@ -957,11 +957,11 @@
     // late: before it's looked up, code runs that may give variables something else
     function place(e, late = false) {
       if (e.kind === 'Index' && isBytes(e.obj.ty)) {
-        const sure = vouched.has(e) || surely(e), quiet1 = e.obj.kind === 'Ident' && quiet(e.obj.rec), p = !oldAt.has(e.obj) && isPlace(e.obj) && place(e.obj), here = p && p.locals && p.locals.length === 1 ? p.locals[0] : null, w = here === null ? null : views.get(here);
+        const tested = !!nest && nest.ok.has(e), sure = tested || vouched.has(e) || surely(e), quiet1 = e.obj.kind === 'Ident' && quiet(e.obj.rec), p = !oldAt.has(e.obj) && isPlace(e.obj) && place(e.obj), here = p && p.locals && p.locals.length === 1 ? p.locals[0] : null, w = here === null ? null : views.get(here);
         const addr = newLocal(I32), copy = (l) => { const c = twin(l); get(l); put(c); return c; };
-        if (!w) { const al = newLocal(I32); expr(e.obj); put(al); const il = idx(e.idx); return { base: { addr, resolve() { elemAddr(al, il, 1, addr, sure); } }, off: 0, leaves: BYTE, quiet: quiet1, list: { head: al, stride: 1, window: true } }; }
+        if (!w) { const al = newLocal(I32); expr(e.obj); put(al); const il = idx(e.idx, tested); return { base: { addr, resolve() { elemAddr(al, il, 1, addr, sure); } }, off: 0, leaves: BYTE, quiet: quiet1, list: { head: al, stride: 1, window: true } }; }
         const own = late || rebinds(e.idx), data = own ? copy(w.data) : w.data, len = own && !sure ? copy(w.len) : w.len, head = own ? copy(here) : here;
-        const il = idx(e.idx);
+        const il = idx(e.idx, tested);
         return { base: { addr, resolve() {
           if (!sure) { inside(il, () => { get(len); op(0xa7); }); op(0x45, 0x04, EMPTY); labels.push(null); failNow(); end(); }
           get(data); at32(il); op(0x6a); put(addr);
@@ -1600,8 +1600,8 @@
       if (n === 'text') { const b = into(a[0], I32), t = newLocal(I32); get(b); call(H.btext); tee(t); op(0x45, 0x04, EMPTY); labels.push(null); get(b); op(0x28, 2, 8); get(b); op(0x28, 2, 0); call(IMP.x_text); set(t); end(); get(t); return true; }
       // Pieces of bytes. later: what's worked out before anybody looks at them
       const some = (x, later) => { const p = !oldAt.has(x) && isPlace(x) && !rebinds(later) && place(x), v = p && p.locals ? views.get(p.locals[0]) : null, b = v ? p.locals[0] : into(x, I32); return { b, data: () => { if (v) get(v.data); else { get(b); op(0x28, 2, 8); } }, len: () => { if (v) get(v.len); else { get(b); op(0x35, 2, 0); } } }; };
-      const many = (size) => { if (typeof size === 'number') op(0x42, ...sleb64(size)); else get(size.l); }, piece = (x, i, size, idx) => {      // where the piece from place i on lies: fails if it isn't all there
-        const at = newLocal(I32); if (!surely(e) && !vouched.has(e)) { const low = env.R.of(idx)[0] >= 0; if (!low) { get(i); op(0x42, 0, 0x53); } get(i); many(size); op(0x7c); x.len(); op(0x55); if (!low) op(0x72); fail(); }
+      const many = (size) => { if (typeof size === 'number') op(0x42, ...sleb64(size)); else get(size.l); }, there = surely(e) || vouched.has(e) || (!!nest && nest.ok.has(e)), piece = (x, i, size, idx) => {      // where the piece from place i on lies: fails if it isn't all there
+        const at = newLocal(I32); if (!there) { const low = env.R.of(idx)[0] >= 0; if (!low) { get(i); op(0x42, 0, 0x53); } get(i); many(size); op(0x7c); x.len(); op(0x55); if (!low) op(0x72); fail(); }
         x.data(); get(i); op(0xa7, 0x6a); set(at); return at;
       };
       const noted = (x, at, size) => {      // it's about to change: older than what a failure has to put back, and not remembered whole since?
@@ -1614,7 +1614,7 @@
       }
       if (n === 'copy_bytes') {
         const b = some(a[0], a.slice(1)), i = into(a[1], I64), o = some(a[2], a.slice(3)), j = into(a[3], I64), k = into(a[4], I64), fixed = a[4].kind === 'Num' ? a[4].value : null;
-        if (!(env.R.of(a[4])[0] >= 0)) { get(k); op(0x42, 0, 0x53); fail(); }
+        if (!there && !(env.R.of(a[4])[0] >= 0)) { get(k); op(0x42, 0, 0x53); fail(); }
         const to = piece(b, i, { l: k }, a[1]), from = piece(o, j, { l: k }, a[3]); noted(b, to, { l: k });
         if (fixed === null || fixed > 128) { get(to); get(from); get(k); op(0xa7, 0xfc, 10, 0, 0); return true; }
         const parts = []; for (let at = 0; at < fixed;) { const size = [16, 8, 4, 2, 1].find((s) => s <= fixed - at && (s < 16 || env.simd)); parts.push([at, size, newLocal(size === 16 ? V128 : size === 8 ? I64 : I32)]); at += size; }      // (all read, before the first is written: they may be the same bytes)
@@ -1965,8 +1965,8 @@
         atLeast1(v) { if (typeof v === 'string' && Number(v) >= 1) return; need(`1 ${typeof v} ${v}`, () => { put(v); op(0x42, 1, 0x59); }); },
         atLeast0(v) { if (typeof v === 'string' && Number(v) >= 0) return; need(`0 ${typeof v} ${v}`, () => { put(v); op(0x42, 0, 0x59); }); },
       };
-      const inside = ({ n, lo, hi }) => {
-        const from = lo(w), to = hi(w), len = lenOf(n.obj.rec); w.atLeast0(from);
+      const inside = ({ rec, lo, hi }) => {
+        const from = lo(w), to = hi(w), len = lenOf(rec); w.atLeast0(from);
         need(`< ${typeof to} ${to} ${len}`, () => { put(to); get(len); op(0x53); });
       };
       return { ok, w, and, put, inside };
@@ -1976,10 +1976,12 @@
       if (nest || bopts.noFast) return false;
       const plan = V.planFast(s, { plain: () => true, flat: () => true, risks, within: V.places(env.prog, whose()).within, fixed: (rec) => !!rec.wasmConst || (!rec.byRef && slot.has(rec) && !!slot.get(rec).locals) });
       if (!plan) return false;
+      const writes = plan.writes.filter((rec) => !rec.packed && !quiet(rec)), wrote = plan.wrote && !(plan.covers && !writes.length);   // (a write to a packed list never has to be undone)
       const arrays = new Map(), at = (rec) => {
         if (!arrays.has(rec)) {
-          const a = slot.get(rec).locals[0], hd = { data: newLocal(I32), len: rec.packed ? flagLen(rec) : newLocal(I64) };
-          get(a); op(0x28, 2, 8); set(hd.data); if (!rec.packed) { get(a); op(0x28, 2, 0, 0xad); set(hd.len); } arrays.set(rec, hd);
+          const a = slot.get(rec).locals[0], hd = { ...(views.get(a) || { data: newLocal(I32), len: rec.packed ? flagLen(rec) : newLocal(I64) }), head: a };
+          if (!views.has(a)) { get(a); op(0x28, 2, 8); set(hd.data); if (!rec.packed) { get(a); op(0x28, 2, 0, 0xad); set(hd.len); } } arrays.set(rec, hd);
+          if (isBytes(rec.type) && writes.includes(rec)) { hd.head = newLocal(I32); get(a); op(0x28, 2, 4); set(hd.head); }      // (whose bytes they are: that's what is remembered)
         }
         return arrays.get(rec);
       };
@@ -1993,17 +1995,16 @@
         for (const rec of [...slot.keys()]) if (!had.has(rec)) slot.delete(rec);   // the other copy has its own
       };
       env.nests = (env.nests || 0) + 1;
-      const writes = plan.writes.filter((rec) => !rec.packed && !quiet(rec)), wrote = plan.wrote && !(plan.covers && !writes.length);   // (a write to a packed list never has to be undone)
       const whole = wrote && plan.covers && plan.rounds;
       if (!plan.known.length && !wrote && plan.s === s) { emitWith(slow); return true; }
       const { ok, w, and, put, inside } = tester((rec) => at(rec).len); plan.known.forEach(inside);
       const moving = plan.finish(w);
       if (wrote) {
         if (!plan.covers) { gget(G_NEW); op(0x45); }   // no failure context
-        else { op(0x41, 1); writes.forEach(rec => { unnoted(slot.get(rec).locals[0], at(rec).data); op(0x71); }); }   // or everything it writes is new, or remembered whole
+        else { op(0x41, 1); writes.forEach(rec => { unnoted(at(rec).head, at(rec).data); op(0x71); }); }   // or everything it writes is new, or remembered whole
         if (whole) {
           whole.forEach(({ lo, hi }, i) => { put(hi(w)); op(0xb9); put(lo(w)); op(0xb9, 0xa1, 0x44, ...f64(0), 0xa5); if (i) op(0xa2); });
-          writes.forEach((rec, i) => { get(at(rec).len); op(0xb9, 0x44, ...f64(elemLeaves(rec.type).length), 0xa2); if (i) op(0xa0); });
+          writes.forEach((rec, i) => { if (isBytes(rec.type)) { get(at(rec).head); op(0x28, 2, 0, 0xb8, 0x44, ...f64(0.125), 0xa2); } else { get(at(rec).len); op(0xb9, 0x44, ...f64(elemLeaves(rec.type).length), 0xa2); } if (i) op(0xa0); });
           op(0x44, ...f64(0.125), 0xa2, 0x66, 0x72);   // recording an array is a plain copy: 8 numbers for the price of a round
         }
         and();
@@ -2027,7 +2028,7 @@
       env.fast = (env.fast || 0) + 1;
       get(ok); op(0x04, EMPTY); labels.push(null);
       if (whole) {
-        writes.forEach(rec => { unnoted(slot.get(rec).locals[0], at(rec).data); op(0x45, 0x04, EMPTY); labels.push(null); get(slot.get(rec).locals[0]); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); end(); });
+        writes.forEach(rec => { unnoted(at(rec).head, at(rec).data); op(0x45, 0x04, EMPTY); labels.push(null); get(at(rec).head); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); end(); });
       }
       emitWith({ arrays, ok: sure, always: new Set(plan.known.filter((k) => k.always).map((k) => k.n)), nsw: plan.nsw, moving, noLog: true, pairs, rows }, plan.s);
       op(0x05); emitWith({ ...slow, second: true }); end();

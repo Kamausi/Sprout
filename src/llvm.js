@@ -77,7 +77,7 @@
     const fits = ([lo, hi]) => lo > -Infinity && hi < Infinity;
     // int arithmetic that stops the program when the result doesn't fit in 64 bits. `range`: what the result can be
     function intOp(op, a, b, line, node, range) {
-      if (quick || fits(range) || vouched.has(node) || (fast && node && fast.nsw.has(node))) {   // known to fit, or its whole range was tested before the loop
+      if (quick || fits(range) || tested(node)) {   // known to fit, or its whole range was tested before the loop
         const r = t(); emit(`${r} = ${{ '+': 'add', '-': 'sub', '*': 'mul' }[op]}${!quick || quick.exact.has(node) ? ' nsw' : ''} i64 ${a}, ${b}`); return r;
       }
       const name = { '+': 'sadd', '-': 'ssub', '*': 'smul' }[op], p = t(), r = t(), o = t(), bad = L('ovf'), ok = L('ok');
@@ -142,8 +142,9 @@
     //   slow: the loop as written, with every check.
     // Both do the same thing. Anything the analysis isn't sure of keeps its checks in both copies.
     let planned = false;              // inside a slow copy: don't plan its inner loops again
-    let fast = null;                  // while emitting a fast copy: {ok: index nodes, fresh, scopes, nsw}
-    const vouched = new Set();        // while emitting the copy of a try that needs no undo log: the places in it that were tested before it; and sums that were (see V.planPick)
+    let fast = null;                  // while emitting a fast copy: {ok: what finds all it looks up, at: the indexes that are inside, nsw: the sums that fit, fresh, scopes}
+    const vouched = { ok: new Set(), at: new Set(), nsw: new Set() };      // the same, of what was tested before the copy of a try that needs no undo log, or before an `if` that only picks a number (V.planPick)
+    // (In `ys[xs[i]]`, `xs[i]` finds something, and it's an index too: that it's there says nothing about what's at that place in ys. So these never go together.)
     const laneFns = new Set();        // vector intrinsics to declare
     const scopeMeta = []; let scopeId = 1000;
     // What a test in front of a loop or a try is made of (see fastloops.js). all(): the i1 that says everything held.
@@ -153,7 +154,7 @@
       const cmp = (op, a, b) => { const r = t(); emit(`${r} = icmp ${op} i64 ${a}, ${b}`); return r; };
       const w = {
         start(rec) { const r = t(); emit(`${r} = load i64, ptr ${slot(rec, 'i64')}`); return r; },
-        len: (rec) => (rec.packed ? bitLen(rec) : alen(arrOf(rec))),
+        len: (rec) => (rec.packed ? bitLen(rec) : rec.type.k === 'bytes' ? blen(arrOf(rec)) : alen(arrOf(rec))),
         op(o, a, b) {   // exact, or the copy is off
           if (o === 'min' || o === 'max') { if (a === b) return a; const c = cmp(o === 'min' ? 'slt' : 'sgt', a, b), r = t(); emit(`${r} = select i1 ${c}, i64 ${a}, i64 ${b}`); return r; }
           if (/^-?\d+$/.test(a) && /^-?\d+$/.test(b)) { const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y; if (z >= -(2n ** 63n) && z < 2n ** 63n) return String(z); }
@@ -166,7 +167,7 @@
         atLeast0(v) { if (/^\d+$/.test(v)) return; need('p' + v, () => cmp('sge', v, '0')); },
       };
       const lens = new Map(), len = (rec) => { if (!lens.has(rec)) lens.set(rec, w.len(rec)); return lens.get(rec); };
-      const inside = ({ n, lo: from, hi: to }) => { const lo = from(w), hi = to(w); w.atLeast0(lo); need(`${hi}<${len(n.obj.rec)}`, () => cmp('slt', hi, len(n.obj.rec))); };
+      const inside = ({ rec, lo: from, hi: to }) => { const lo = from(w), hi = to(w); w.atLeast0(lo); need(`${hi}<${len(rec)}`, () => cmp('slt', hi, len(rec))); };
       return { w, and, cmp, len, inside, all: () => ok };
     }
     function planFast(s) {
@@ -176,7 +177,7 @@
       return {
         s: plan.s,
         // what the fast copy starts with: a failure further out can put all of these lists back
-        start() { if (whole) for (const rec of logged) call('void', '@sprout_arr_whole', `ptr ${arrOf(rec)}`); },
+        start() { if (whole) for (const rec of logged) { const a = arrOf(rec); if (rec.type.k === 'bytes') call('void', '@sprout_tx_log_piece', `ptr ${bdata(a)}, ptr ${a}, i64 ${blen(a)}`); else call('void', '@sprout_arr_whole', `ptr ${a}`); } },
         // emit the test; returns the i1 that says the fast copy may run
         test() {
           const { w, and, cmp, len, inside, all: held } = tester(arrOf); known.forEach(inside);
@@ -184,15 +185,21 @@
           if (logs && logged.length) {
             const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, D = (v) => ins(`sitofp i64 ${v} to double`), mul = (a, b) => ins(`fmul double ${a}, ${b}`);
             const d = t(), dz = t(), inn = t(); emit(`${d} = ${depth()}`); emit(`${dz} = icmp eq i64 ${d}, 0`); emit(`${inn} = load i64, ptr @sprout_tx_inner`);
-            let free = 'true'; for (const rec of logged) { const f = cmp('sge', field(arrOf(rec), '%VAF', 5, 'i64'), inn); free = free === 'true' ? f : ins(`and i1 ${free}, ${f}`); }
+            let free = 'true'; for (const rec of logged) { const f = cmp('sge', rec.type.k === 'bytes' ? field(arrOf(rec), '%VBF', 4, 'i64') : field(arrOf(rec), '%VAF', 5, 'i64'), inn); free = free === 'true' ? f : ins(`and i1 ${free}, ${f}`); }
             free = ins(`or i1 ${dz}, ${free}`);
             if (whole) {                // or remembering all of them first costs little next to what the loop does: a plain copy, 8 numbers for the price of a round
               const times = whole.map(({ lo, hi }) => { const x = ins(`fsub double ${D(hi(w))}, ${D(lo(w))}`); return ins(`select i1 ${ins(`fcmp ogt double ${x}, 0.0`)}, double ${x}, double 0.0`); }).reduce(mul);
-              const size = logged.map((rec) => { const n = slotsOf(rec.type.of), l = D(len(rec)); return n > 1 ? mul(l, `${n}.0`) : l; }).reduce((a, b) => ins(`fadd double ${a}, ${b}`)); free = ins(`or i1 ${free}, ${ins(`fcmp oge double ${mul(times, '8.0')}, ${size}`)}`);
+              const size = logged.map((rec) => {
+                if (rec.type.k === 'bytes') return ins(`select i1 ${ins(`icmp eq ptr ${field(arrOf(rec), '%VBF', 3, 'ptr')}, null`)}, double ${mul(D(len(rec)), '0.125')}, double 0x7FF0000000000000`);      // (a slice: all that it's cut from would have to be remembered, however much that is)
+                const n = slotsOf(rec.type.of), l = D(len(rec)); return n > 1 ? mul(l, `${n}.0`) : l; }).reduce((a, b) => ins(`fadd double ${a}, ${b}`)); free = ins(`or i1 ${free}, ${ins(`fcmp oge double ${mul(times, '8.0')}, ${size}`)}`);
             }
             and(free);
           }
-          for (const a of W) for (const b of all) if (a !== b && !(W.includes(b) && all.indexOf(b) < all.indexOf(a))) { const r = t(); emit(`${r} = icmp ne ptr ${arrOf(a)}, ${arrOf(b)}`); and(r); }
+          for (const a of W) for (const b of all) if (a !== b && a.type.k === b.type.k && !(W.includes(b) && all.indexOf(b) < all.indexOf(a))) {
+            const r = t(), A = arrOf(a), B = arrOf(b); if (a.type.k !== 'bytes') { emit(`${r} = icmp ne ptr ${A}, ${B}`); and(r); continue; }
+            const [x, y] = [A, B].map(bdata), [p, q] = [[A, x], [B, y]].map(([o, d]) => { const e = t(); emit(`${e} = getelementptr i8, ptr ${d}, i64 ${blen(o)}`); return e; }), before = t(), after = t();      // two slices may share some of their bytes
+            emit(`${before} = icmp ule ptr ${p}, ${y}`); emit(`${after} = icmp ule ptr ${q}, ${x}`); emit(`${r} = or i1 ${before}, ${after}`); and(r);
+          }
           const dom = scopeId++, ids = new Map(all.map((r) => [r, scopeId++]));
           const lists = new Map(); scopeMeta.push(`!${dom} = distinct !{!${dom}, !"sprout.loop"}`);
           for (const [, id] of ids) scopeMeta.push(`!${id} = distinct !{!${id}, !${dom}}`);
@@ -202,7 +209,7 @@
             lists.set(r, `, !alias.scope !${mine}` + (rest.length ? `, !noalias !${others}` : ''));
           }
           // `all` may hold two names of one array when neither is written: harmless, reads don't conflict
-          this.info = { ok: new Set(known.map((k) => k.n.idx)), always: new Set(known.filter((k) => k.always).map((k) => k.n.idx)), fresh: new Set(logs ? W : []), scopes: W.length ? lists : new Map(), nsw, moving };
+          this.info = { ok: new Set(known.map((k) => k.n)), at: new Set(indexes(known)), always: new Set(known.filter((k) => k.always).map((k) => k.n.idx)), fresh: new Set(logs ? W : []), scopes: W.length ? lists : new Map(), nsw, moving };
           return held();
         },
       };
@@ -257,7 +264,7 @@
     const hdrPtrs = new Set(), eltPtrs = new Set(), lenPtrs = new Set(), eltScope = new Map();
     const tagged = (s) => {
       if (s === undefined) return s;
-      let m = /^%\S+ = load [^,]+, ptr (\S+)$/.exec(s) || /^store [^,]+, ptr (\S+)$/.exec(s);
+      let m = /^%\S+ = load [^,]+, ptr (\S+?)(?:, align 1)?$/.exec(s) || /^store [^,]+, ptr (\S+?)(?:, align 1)?$/.exec(s);
       if (!m) return s;
       if (m[1].startsWith('@sprout_tx_depth') || m[1] === '@sprout_tx_inner') return s + ', !tbaa !903';
       if (lenPtrs.has(m[1]) && s[0] === '%') return s + ', !tbaa !901, !range !911';   // a length is never negative: i < len means i + 1 can't overflow
@@ -348,7 +355,7 @@
     // owner: the `try`, `or` or `if` that takes over when something in `node` fails
     function risks(owner, node, sure) {
       const f = F.fn, own = f && V.ownLists(f), lost = f && V.lostLists(f).get(owner);
-      return V.risks(node, { ...about(f), calls: deeds, sure: (e) => surely(e) || vouched.has(e) || (!!fast && fast.ok.has(e.idx)) || !!(sure && sure(e)), lost: (r) => !!lost && own.has(r) && lost.has(own.get(r)) });
+      return V.risks(node, { ...about(f), calls: deeds, sure: (e) => finds(e) || !!(sure && sure(e)), lost: (r) => !!lost && own.has(r) && lost.has(own.get(r)) });
     }
     // Writes to a list that only this function can see, and that no open region of its own has to put back, need no log.
     // (whole: nor has any of them anything else to put back)
@@ -509,7 +516,15 @@
     const flagPtr = (objNode, a, i) => { let k = i; if (packed(objNode)) { k = t(); emit(`${k} = lshr i64 ${i}, 3`); } const p = scoped(elt(t()), objNode); emit(`${p} = getelementptr i8, ptr ${adata(a)}, i64 ${k}`); return p; };
     const loadFlag = (objNode, p, i) => (packed(objNode) ? loadBit(p, i) : loadBool(p));
 
-    const there = (idxNode) => (!!quick && quick.there.has(idxNode)) || (!!fast && fast.ok.has(idxNode)) || vouched.has(idxNode) || about(F.fn).at.has(idxNode);      // it's always inside the list
+    const there = (idxNode) => (!!quick && quick.there.has(idxNode)) || (!!fast && fast.at.has(idxNode)) || vouched.at.has(idxNode) || about(F.fn).at.has(idxNode);      // this index is always inside the list
+    const finds = (e) => surely(e) || vouched.ok.has(e) || (!!fast && fast.ok.has(e));      // whatever e looks up is there
+    const tested = (sum) => !!sum && (vouched.nsw.has(sum) || vouched.at.has(sum) || (!!fast && fast.nsw.has(sum)));      // it was found to fit
+    const indexes = (known) => known.map((k) => k.n.idx).filter(Boolean);
+    // what f writes runs only after a test that all of this is there
+    function vouching(known, f) {
+      const add = (set, l) => l.filter((x) => !set.has(x) && set.add(x)), ok = add(vouched.ok, known.map((k) => k.n)), at = add(vouched.at, indexes(known));
+      try { return f(); } finally { ok.forEach((x) => vouched.ok.delete(x)); at.forEach((x) => vouched.at.delete(x)); }
+    }
     const inBounds = (i, arr, idxNode, objNode) => { if (!there(idxNode)) checkBounds(i, lenOf(objNode, arr), idxNode); };
     const scoped = (p, objNode) => { const m = fast && objNode.kind === 'Ident' && fast.scopes.get(objNode.rec); if (m) eltScope.set(p, m); return p; };
     // xs[i] on a named array of plain values, where neither part can itself fail
@@ -523,7 +538,7 @@
     // the bounds check and the address: any code run after this may move the elements
     function elemAt(objNode, idxNode, o, i) {
       const k = objNode.ty.k;
-      if (k === 'bytes') { if (!there(idxNode)) checkBounds(i.v, blen(o.v), idxNode); const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${bdata(o.v)}, i64 ${i.v}`); return { p, kind: 'bytes', vb: o.v }; }
+      if (k === 'bytes') { if (!there(idxNode)) checkBounds(i.v, blen(o.v), idxNode); const p = scoped(elt(t()), objNode); emit(`${p} = getelementptr i8, ptr ${bdata(o.v)}, i64 ${i.v}`); return { p, kind: 'bytes', vb: o.v }; }
       if (k === 'arr' && boolArr(objNode.ty)) { inBounds(i.v, o.v, idxNode, objNode); const p = flagPtr(objNode, o.v, i.v); return { p, kind: 'bools', arr: o.v, i: i.v, bits: packed(objNode) }; }
       if (k === 'arr') { inBounds(i.v, o.v, idxNode, objNode); return { p: cellPtr(objNode, o.v, i.v), kind: 'arr', elt: ty(objNode.ty.of, objNode), arr: o.v, i: i.v }; }
       return no(`indexing ${V.showType(objNode.ty)} isn't native yet`, objNode);
@@ -721,7 +736,7 @@
         }
         case 'Unary': {
           const a = expr(e.e);
-          if (e.op === '-' && a.t === 'i64' && e.e.kind !== 'Num' && !quick && !vouched.has(e) && !fits(R.of(e))) {
+          if (e.op === '-' && a.t === 'i64' && e.e.kind !== 'Num' && !quick && !tested(e) && !fits(R.of(e))) {
             const z = t(), bad = L('ovf'), ok = L('ok'), n = t(); emit(`${z} = icmp eq i64 ${a.v}, -9223372036854775808`); emit(`br i1 ${z}, label %${bad}, label %${ok}, !prof !910`);
             label(bad); overflowed('n', a.v, 0, e.line); label(ok); emit(`${n} = sub nsw i64 0, ${a.v}`); return { v: n, t: 'i64' };
           }
@@ -839,7 +854,7 @@
     // sum hangs on nothing but the low halves of what's in it. A sum that may be too large for 64 bits is worked out in full, to notice.
     const BITS = { '&': 'and', '|': 'or', '^': 'xor', '<<': 'shl', '>>': 'ashr' };
     function low(e) {
-      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, sure = () => !!quick || vouched.has(e) || (!!fast && fast.nsw.has(e));
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, sure = () => !!quick || tested(e);
       if (e.kind === 'Num' && e.ty && e.ty.k === 'int') return String(BigInt.asIntN(32, BigInt(e.raw || e.value)));
       if (e.kind === 'Ident' && e.rec && !e.rec.kind && !e.constInt && !e.constPI && e.rec.type && e.rec.type.k === 'int') return ins(`load i32, ptr ${slot(e.rec, 'i64')}`);
       if (e.kind === 'Unary' && e.op === '-' && e.ty && e.ty.k === 'int' && (e.e.kind === 'Num' || sure() || fits(R.of(e)))) return ins(`sub i32 0, ${low(e.e)}`);
@@ -1287,20 +1302,21 @@
         case 'ptr_cell': return { v: call('ptr', '@sprout_ptr_cell', `ptr ${A(0).v}`), t: 'ptr', own: true };
         case 'ptr_bytes': return { v: call('ptr', '@sprout_bytes_from_ptr', `ptr ${A(0).v}, i64 ${A(1).v}`), t: 'ptr', own: true };
         case 'read_f32': case 'read_f64': case 'read_i32': {
-          const b = A(0), i = A(1), w = V.FROM_BYTES.get(name), p = piece(b.v, i.v, w, e);
+          const b = A(0), i = A(1), w = V.FROM_BYTES.get(name), p = piece(b.v, i.v, w, e, e.args[0]);
           if (name === 'read_i32') { const x = t(); emit(`${x} = load i32, ptr ${p}, align 1`); emit(`${r} = sext i32 ${x} to i64`); return { v: r, t: 'i64' }; }
           if (w === 4) { const f = t(); emit(`${f} = load float, ptr ${p}, align 1`); emit(`${r} = fpext float ${f} to double`); } else emit(`${r} = load double, ptr ${p}, align 1`);
           return { v: r, t: 'double' };
         }
         case 'write_f32': case 'write_f64': case 'write_i32': {
-          const b = A(0), i = A(1), x = A(2), w = V.INTO_BYTES.get(name), p = piece(b.v, i.v, w, e); let v;
+          const b = A(0), i = A(1), x = A(2), w = V.INTO_BYTES.get(name), p = piece(b.v, i.v, w, e, e.args[0]); let v;
           if (name === 'write_i32') { v = t(); emit(`${v} = trunc i64 ${x.v} to i32`); } else v = floatBits(conv(x.v, x.t, 'double', e), w);
           noteBytes(e.args[0], b.v, p, w); emit(`store i${8 * w} ${v}, ptr ${p}, align 1`); return { v: null, t: 'void' };
         }
         case 'copy_bytes': {
-          const b = A(0), at = A(1), o = A(2), from = A(3), n = A(4), c = t(), good = L('cp.ok'), bad = L('cp.bad'); emit(`${c} = icmp sge i64 ${n.v}, 0`); emit(`br i1 ${c}, label %${good}, label %${bad}, !prof !912`); label(bad); failHere(e); label(good);
-          const p = piece(b.v, at.v, n.v, e), q = piece(o.v, from.v, n.v, e); noteBytes(e.args[0], b.v, p, n.v);
-          declare('declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)'); emit(`call void @llvm.memmove.p0.p0.i64(ptr ${p}, ptr ${q}, i64 ${n.v}, i1 false)`); return { v: null, t: 'void' };
+          const b = A(0), at = A(1), o = A(2), from = A(3), n = A(4);
+          if (!finds(e) && !(R.of(e.args[4])[0] >= 0)) { const c = t(), good = L('cp.ok'), bad = L('cp.bad'); emit(`${c} = icmp sge i64 ${n.v}, 0`); emit(`br i1 ${c}, label %${good}, label %${bad}, !prof !912`); label(bad); failHere(e); label(good); }
+          const p = piece(b.v, at.v, n.v, e, e.args[0]), q = piece(o.v, from.v, n.v, e, e.args[2]); noteBytes(e.args[0], b.v, p, n.v);
+          declare('declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)'); emit(`call void @llvm.memmove.p0.p0.i64(ptr ${p}, ptr ${q}, i64 ${n.v}, i1 false), !tbaa !902`); return { v: null, t: 'void' };
         }
       }
       if (name === 'sin' || name === 'cos') {      // the same bits as everywhere (sines.js)
@@ -1323,8 +1339,8 @@
       // is the `if` as it's written. Says whether nothing's left to do. calm: the condition could fail, but not here
       let toss = ''; const pickOne = (cv, calm) => {
         if (picking) { bothSides(e, cv, into, rt); return true; }
-        const pick = !quick && V.planPick(e, R, 2n ** 63n - 1n, calm, two), had = pick && pick.fits.filter((x) => !vouched.has(x)); if (!pick) return false;
-        const sides = () => { for (const x of had) vouched.add(x); picking = true; try { bothSides(e, cv, into, rt); } finally { for (const x of had) vouched.delete(x); picking = false; } };
+        const pick = !quick && V.planPick(e, R, 2n ** 63n - 1n, calm, two), had = pick && pick.fits.filter((x) => !vouched.nsw.has(x)); if (!pick) return false;
+        const sides = () => { for (const x of had) vouched.nsw.add(x); picking = true; try { bothSides(e, cv, into, rt); } finally { for (const x of had) vouched.nsw.delete(x); picking = false; } };
         if (!had.length || !pick.tests.length) { sides(); return true; }
         const quickL = L('pick.quick'), whole = L('pick.whole'), over = pick.tests.map(({ rec, most, up }) => {
           const v = t(), r = t(); emit(`${v} = load i64, ptr ${slot(rec, 'i64')}`); let x = v; if (!up) { x = t(); emit(`${x} = add i64 ${v}, ${most}`); }
@@ -1417,12 +1433,11 @@
     // If a test before it shows that nothing in it can fail once it wrote something, a copy of it runs that needs no undo log.
     function tryStmt(e, into, rt) {
       if (quick) { if (into) blockInto(e.body, into, rt); else block(e.body); return; }       // nothing in there can fail
-      const plan = F.arenas.length ? null : V.planTry(e, { risks, sure: (n) => surely(n) || vouched.has(n) || (!!fast && fast.ok.has(n.idx)), within: V.places(prog, F.fn, true).within, fixed: (rec) => !isRef(rec) && (names.has(rec) || !!rec.global) });
+      const plan = F.arenas.length ? null : V.planTry(e, { risks, sure: finds, within: V.places(prog, F.fn, true).within, fixed: (rec) => !isRef(rec) && (names.has(rec) || !!rec.global) });
       if (!plan) { tryAs(e, into, rt); return; }
       const arrs = new Map(), arrOf = (rec) => { if (!arrs.has(rec)) { const r = t(); emit(`${r} = load ptr, ptr ${slot(rec, 'ptr')}`); arrs.set(rec, r); } return arrs.get(rec); };
-      const test = tester(arrOf), f = L('try.quick'), g = L('try.whole'), done = L('try.done'), had = plan.known.flatMap(({ n }) => [n, n.idx]).filter((x) => !vouched.has(x)); plan.known.forEach(test.inside);
-      emit(`br i1 ${test.all()}, label %${f}, label %${g}`); label(f); for (const x of had) vouched.add(x);
-      try { tryAs(e, into, rt); } finally { for (const x of had) vouched.delete(x); }
+      const test = tester(arrOf), f = L('try.quick'), g = L('try.whole'), done = L('try.done'); plan.known.forEach(test.inside);
+      emit(`br i1 ${test.all()}, label %${f}, label %${g}`); label(f); vouching(plan.known, () => tryAs(e, into, rt));
       if (!F.term) emit(`br label %${done}`); label(g); tryAs(e, into, rt); if (!F.term) emit(`br label %${done}`); label(done);
     }
     function tryAs(e, into, rt) {
@@ -2437,12 +2452,12 @@
     }
     const noLog = (o) => o.kind === 'Ident' && ((!!fast && fast.fresh.has(o.rec)) || quiet(o.rec));
     // w bytes from place i on in the bytes b: where they are. (Fails if they aren't all there; w is at least 0.)
-    function piece(b, i, w, e) {
-      if (!there(e) && !surely(e)) {
+    function piece(b, i, w, e, node) {
+      if (!finds(e)) {
         const last = t(), from = t(), to = t(), ok = t(), good = L('pc.ok'), bad = L('pc.bad'); emit(`${last} = sub i64 ${blen(b)}, ${w}`);      // the last place where they can begin: below 0 if there's no room at all
         emit(`${from} = icmp sge i64 ${i}, 0`); emit(`${to} = icmp sle i64 ${i}, ${last}`); emit(`${ok} = and i1 ${from}, ${to}`); emit(`br i1 ${ok}, label %${good}, label %${bad}, !prof !912`); label(bad); failHere(e); label(good);
       }
-      const p = elt(t()); emit(`${p} = getelementptr i8, ptr ${bdata(b)}, i64 ${i}`); return p;
+      const p = scoped(elt(t()), node); emit(`${p} = getelementptr i8, ptr ${bdata(b)}, i64 ${i}`); return p;
     }
     const noteBytes = (node, b, p, n) => { if (!noLog(node)) remember('%VBF', b, () => call('void', typeof n === 'number' ? '@sprout_tx_log_bytes' : '@sprout_tx_log_piece', `ptr ${p}, ptr ${b}, i64 ${n}`)); };
     // A float as it's written to bytes, 4 or 8 of them: as a whole number. What's no number looks the same everywhere
@@ -2588,8 +2603,7 @@
     // self: for a function that calls itself. { rec, by: how far each call goes down, quick: this is only `first` }
     // firm: this is the copy that can't fail. ask: this is the other one, that first asks whether that copy can run
     function fnText(f, self, firm, ask) {
-      const had = firm ? firm.known.flatMap(({ n }) => [n, n.idx]).filter((x) => !vouched.has(x)) : []; for (const x of had) vouched.add(x);
-      try { return textOf(f, self, firm, ask); } finally { for (const x of had) vouched.delete(x); }
+      return vouching(firm ? firm.known : [], () => textOf(f, self, firm, ask));
     }
     function textOf(f, self, firm, ask) {
       V.planPacked(f);

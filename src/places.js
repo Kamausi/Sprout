@@ -12,6 +12,12 @@
   const ownFn = (c) => { const r = recOf(c); return r && r.kind === 'fn' && r.fn && r.fn.body ? r.fn : null; };
   const effects = (c) => (Object.hasOwn(V.BUILTINS, c.name) ? V.BUILTINS[c.name][2] || [] : null);
   const root = (e) => { while (e.kind === 'Field') e = e.obj; return e.kind === 'Ident' ? e.rec : null; };
+  // The places in lists and bytes that a node looks up: [{ obj, idx, wide }], `wide` of them from idx on (a number, or what says how many)
+  const looksUp = (n) => {
+    if (n.kind === 'Index') return n.obj.ty && n.obj.ty.k !== 'map' ? [{ obj: n.obj, idx: n.idx, wide: 1 }] : [];
+    if (n.kind !== 'Call' || !n.callee.builtin || !n.args.length) return []; const w = V.FROM_BYTES.get(n.callee.name) || V.INTO_BYTES.get(n.callee.name);
+    return w ? [{ obj: n.args[0], idx: n.args[1], wide: w }] : n.callee.name === 'copy_bytes' ? [{ obj: n.args[0], idx: n.args[1], wide: n.args[4] }, { obj: n.args[2], idx: n.args[3], wide: n.args[4] }] : [];
+  };
   // Code that may run at another moment than where it stands, or change what this can't see. (Another task may change a shared list while one waits.)
   const ODD = new Set(['Lambda', 'Fn', 'Arena', 'Unsafe', 'Sync', 'Race', 'Rush', 'Branch', 'Spawn', 'Comptime']);
   const isOdd = (n) => ODD.has(n.kind) || (n.kind === 'Call' && (n.callee.builtin ? !effects(n.callee) || effects(n.callee).includes('suspends') : !ownFn(n.callee) || (ownFn(n.callee).effects || []).includes('suspends')));
@@ -36,8 +42,9 @@
   const FAR = 2 ** 41, NONE = [-Infinity, Infinity], TOO_MUCH = {};
   const BUDGET = 60000, ROOM = 140;      // how much work a function may take before this gives up on it, and how many steps are kept
 
-  // sure: `xs[i]` (also as what's assigned to), `a / b`, `a % b`, `pop(xs)`, `slice(xs, a, b)` and `code(s)` that can't fail whenever they run.
-  // within(e, steady, w): for another `xs[i]`, the smallest and largest that i can be, worked out from numbers that are `steady`: { lo, hi }, or null.
+  // sure: `xs[i]` (also as what's assigned to), `a / b`, `a % b`, `pop(xs)`, `slice(xs, a, b)`, `code(s)` and what reads or writes numbers in bytes,
+  // if it can't fail whenever it runs.
+  // within(p, steady, w): for another place p (see looksUp), the smallest and largest that it can be, worked out from numbers that are `steady`: { lo, hi }, or null.
   // body: a function's block, or a list of statements. R: how small and how large each whole number can get (V.ranges).
   function find(body, R, fn) {
     const marked = new Map(), near = new Map(), result = { sure: new Set(), within: () => null }, top = Array.isArray(body) ? new Set(body) : null;
@@ -274,18 +281,20 @@
       }
       return [yes, no];
     }
+    // This place isn't sure, but may be known to lie between certain sums: `within` can ask. (Kept by the index, because copy_bytes looks up two places.)
+    const close = (s, obj, idx, most, low) => { if (obj.kind === 'Ident' && (loops.length || tries || again)) page.near.set(idx, { s: copy(s), most, low }); };
     function place(e, s) {     // after its list and its index were worked out: the check itself
       const p = isList(e.obj) ? pathOf(e.obj) : null; if (p === null || !still(e.idx)) { mark(e, false); return; }
       const len = one('#' + p), most = ends(s, e.idx, true), low = ends(s, e.idx, false);
       const ok = most.some((m) => holds(s, m, len, -1)) && low.some((m) => holds(s, num(0), m, 0)); mark(e, ok);
-      if (!ok && e.obj.kind === 'Ident' && (loops.length || tries || again)) page.near.set(e, { s: copy(s), most, low });
+      if (!ok) close(s, e.obj, e.idx, most, low);
       const m = sum(e.idx); if (m) { learn(s, num(0), m, 0); learn(s, m, len, -1); }
     }
     // A place that something is written to, or that's handed over with &. What leads to it (the last list on the way, and the index into
     // it) is worked out in its turn; the place itself is looked up later, when what comes after it is known too.
     const lead = (e, s) => { if (e.kind === 'Ref') lead(e.e, s); else if (e.kind === 'Field' && !e.modRec) lead(e.obj, s); else if (e.kind === 'Index') { ex(e.obj, s); ex(e.idx, s); } else ex(e, s); };
     const there = (e) => { while (e.kind === 'Ref' || (e.kind === 'Field' && !e.modRec)) e = e.kind === 'Ref' ? e.e : e.obj; return e.kind === 'Index' && e.obj.ty && e.obj.ty.k !== 'map' ? e : null; };
-    const arrive = (x, after, s) => { if (touches(after, x)) { mark(x, false); page.near.delete(x); } else place(x, s); };
+    const arrive = (x, after, s) => { if (touches(after, x)) { mark(x, false); page.near.delete(x.idx); } else place(x, s); };
     // A value: worked out, and handed over (`to`) at each of the places it can come from
     function value(e, s, to) {
       switch (e.kind) {
@@ -349,8 +358,15 @@
           if (c.name === 'push') { if (moved) return; grow(s, e.args[0], 1); }
           if (c.name === 'pop') { mark(e, !!len && holds(s, num(1), len, 0)); if (len) learn(s, num(1), len, 0); grow(s, e.args[0], -1); }
           if (c.name === 'slice') { const a = len && still(e) && sum(e.args[1]), b = a && sum(e.args[2]); mark(e, !!b && holds(s, num(0), a, 0) && holds(s, a, b, 0) && holds(s, b, len, 0)); if (b) { learn(s, num(0), a, 0); learn(s, a, b, 0); learn(s, b, len, 0); } }
-          const wide = V.FROM_BYTES.get(c.name) || V.INTO_BYTES.get(c.name);
-          if (wide) { const a = len && still(e.args[1]) && sum(e.args[1]), end = a && plus(a, num(wide)); mark(e, !!a && holds(s, num(0), a, 0) && holds(s, end, len, 0)); if (a) { learn(s, num(0), a, 0); learn(s, end, len, 0); } }
+          // (these look their bytes up when all that's in the brackets is known: `moved` says that they're still the ones, and still(e) that the numbers are)
+          const pieces = V.FROM_BYTES.has(c.name) || V.INTO_BYTES.has(c.name) ? looksUp(e) : [];
+          if (pieces.length) mark(e, pieces.map((p) => {
+            const q = !moved && isList(p.obj) ? pathOf(p.obj) : null; if (q === null || !still(p.idx) || (typeof p.wide === 'object' && !still(p.wide))) return false;
+            const long = one('#' + q), fixed = typeof p.wide === 'number', low = ends(s, p.idx, false), wide = fixed ? [num(p.wide)] : ends(s, p.wide, true).slice(0, 2), room = fixed || atLeast(s, p.wide, 0);
+            const most = ends(s, p.idx, true).flatMap((m) => wide.map((k) => plus(m, k))).filter(fine);       // where the first one after them would be, at most
+            const ok = room && most.some((m) => holds(s, m, long, 0)) && low.some((m) => holds(s, num(0), m, 0)); if (!ok && room) close(s, p.obj, p.idx, most.map((m) => plus(m, num(-1))), low);
+            const a = sum(p.idx), k = fixed ? num(p.wide) : sum(p.wide); if (a) { learn(s, num(0), a, 0); if (k) learn(s, plus(a, k), long, 0); } return ok;
+          }).every(Boolean));
           if (c.name === 'code') { const x = e.args[0]; mark(e, (x.kind === 'Index' && !!x.obj.ty && x.obj.ty.k === 'str') || (!!len && holds(s, num(1), len, 0))); }
           return;
         }
@@ -453,9 +469,10 @@
       return out.filter((x) => fine(x.m));
     }
     // steady(variable, len): does it keep its value, or its length? w: gives start(variable) and len(variable), op(o, a, b) that's exact, and atLeast0(v) (see fastloops.js)
-    // owner: a try that e is in, when it's asked what has to hold just before it. What variables were then may be used too: steady(variable, false, true).
-    result.within = (e, steady, owner) => {
-      const x = near.get(e); if (!x) return null;
+    // (hi: where the last of them is, if it's more than one place.)
+    // owner: a try that p is in, when it's asked what has to hold just before it. What variables were then may be used too: steady(variable, false, true).
+    result.within = (p, steady, owner) => {
+      const x = near.get(p.idx); if (!x) return null;
       const known = new Map(), end = owner && begins.has(owner) ? begins.get(owner).end : null, firm = (a) => { if (!known.has(a)) known.set(a, /^[v#]\d+$/.test(a) ? steady(recs[+a.slice(1)], a[0] === '#') : end !== null && a.endsWith(end) && steady(recs[parseInt(a.slice(1), 10)], false, true)); return known.get(a); };
       const get = (l, up) => { try { work = 0; return l.flatMap((m) => bound(x.s, m, up, firm)).slice(0, 4); } catch (err) { if (err !== TOO_MUCH) throw err; return []; } };
       const lo = get(x.low, false), hi = get(x.most, true); if (!lo.length || !hi.length) return null;
@@ -471,6 +488,7 @@
     };
     return result;
   }
+  V.looksUp = looksUp;
   // Could running this make a list longer or shorter? (Undoing that in a `try` is part of running it.)
   V.resizes = (node) => {
     let hit = false;

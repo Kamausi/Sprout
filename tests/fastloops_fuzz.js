@@ -1,4 +1,4 @@
-// Random nested loops over arrays: native and WebAssembly against JavaScript. Both run loops as an
+// Random nested loops over arrays and bytes: native and WebAssembly against JavaScript. Both run loops as an
 // unchecked copy when one test up front shows it's safe (fastloops.js); indexes here often go out of range, the same array is often
 // passed under two names, and many calls fail and must be rolled back. Native needs clang; NATIVE=0 leaves it out.
 //   node tests/fastloops_fuzz.js [programs] [seed]        (each program holds 30 functions)
@@ -8,16 +8,22 @@ const N = +(process.argv[2] || 40); let seed = +(process.argv[3] || 1);
 const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; };
 const pick = (a) => a[rnd(a.length)];
 let id = 0;
-let rich = false;              // a rich function also works on an array of bools and one of structs
+let rich = false;              // a rich function also works on an array of bools and one of structs, and one in two of those on numbers in bytes
+let raw = false;
 let tame = false;               // a tame function's indexes are nearly always in range
 function ix(vars, d = 1) {
   if (tame && rnd(40)) return vars.length ? pick([pick(vars), pick(vars), `n - 1 - ${pick(vars)}`, String(rnd(5)), String(rnd(5))]) : String(rnd(3));
   const k = rnd(12), v = () => (vars.length ? pick(vars) : 'n - 1');
   if (k < 5) return v(); if (k === 5) return `${v()} + ${rnd(3)}`; if (k === 6) return `${v()} - ${rnd(3)}`;
+  if (d && !rnd(14)) return `${pick(['a', 'b', 'c', 'd'])}[${ix(vars, 0)}]`;      // a place that what's at another place says
   if (k === 7) return String(rnd(6)); if (k === 8) return `n - 1 - ${v()}`;
   if (k === 9 && d) return `${v()} * w + ${v()}`; if (k === 10) return `(${v()}) * ${1 + rnd(3)}`; return `k0 + ${v()}`;
 }
 const at = (vars) => `${pick(['a', 'b', 'c', 'd'])}[${ix(vars)}]`;
+// numbers in bytes: 4 or 8 of them, somewhere near where they're there
+const bx = (vars, wide) => (!rnd(9) ? at(vars) : rnd(3) ? `${wide} * (${ix(vars, 0)})${rnd(5) ? '' : ` + ${rnd(6)}`}` : ix(vars, 0));
+const inBytes = (vars) => { const r = pick(['r', 'r', 'o']), v = () => val(vars); return pick([() => `write_i32(${r}, ${bx(vars, 4)}, ${v()})`, () => `write_f32(${r}, ${bx(vars, 4)}, float(${v()}) * 0.25)`, () => `write_f64(${r}, ${bx(vars, pick([4, 8]))}, float(${v()}))`, () => `${r}[${ix(vars)}] ${pick(['=', '+=', '='])} ${v()}`,
+  () => `t = (t + ${r}[${ix(vars)}]) % 1000003`, () => `t = (t + read_i32(${r}, ${bx(vars, 4)})) % 1000003`, () => `if read_f32(${r}, ${bx(vars, 4)}) > 2.0 { t += 5 }`, () => `copy_bytes(${r}, ${bx(vars, 4)}, ${pick(['r', 'o', 'o'])}, ${bx(vars, 4)}, ${pick(['4', '4', '8', '3', '0', 'w', ...(vars.length ? [vars[0]] : [])])})`])(); };
 const val = (vars) => pick([() => at(vars), () => `(${at(vars)} + ${rnd(9)})`, () => `(${at(vars)} or ${rnd(9)})`, () => `(${at(vars)} - ${at(vars)})`, () => String(rnd(50)), () => (vars.length ? pick(vars) : '1'), () => `(${at(vars)} * 3 % 1009)`])();
 const bound = (vars) => tame && rnd(30) ? pick(['n', 'n', 'len(a)', ...vars]) : pick(['n', 'n', 'n', 'n - 1', 'n + 1', 'len(a)', 'len(b)', 'w', ...(vars.length ? [vars[0], `${vars[0]} + 1`] : [])]);
 const start = (vars) => tame && rnd(20) ? pick(['0', '0', '1', ...vars]) : pick(['0', '0', '0', '1', 'k0', ...(vars.length ? [vars[vars.length - 1], `${vars[vars.length - 1]} + 1`] : [])]);
@@ -25,6 +31,7 @@ function stmts(vars, d) {
   return Array.from({ length: 1 + rnd(3) }, () => {
     if (!rnd(60)) return pick([`if len(a) + len(d) < 200 { push(${pick(['a', 'd'])}, ${rnd(9)}) }`, `d = ${pick(['a', 'b', 'c'])}`, `d = [${rnd(5)}, 2]`]);   // an array that moves or changes size
     if (!rnd(20)) { const l = 'l' + id++; return `var ${l} = ${rnd(3)}; ${pick([`${l} = ${val(vars)}`, `if t % 2 == 0 { ${l} = ${val(vars)} }`, `${l} += ${val(vars)}`])}; ${pick(['t += ', 'a[0] = ', 'b[1] += '])}${pick(['a', 'b', 'c', 'd'])}[${l}]`; }
+    if (raw && !rnd(3)) return inBytes(vars);
     if (rich && !rnd(3)) return pick([() => `m[${ix(vars)}] = ${val(vars)} % 2 == 0`, () => `if m[${ix(vars)}] { t += 3 } else { m[${ix(vars)}] = f }`, () => `s[${ix(vars)}].x ${pick(['=', '+='])} ${val(vars)} % 977`, () => `s[${ix(vars)}].y ${pick(['=', '+=', '*='])} 0.5`,
       () => `t = (t + s[${ix(vars)}].x) % 1000003`, () => `s[${ix(vars)}] = P { x: ${val(vars)} % 31, y: 1.5 }`, () => `for q in a { t = (t + q) % 1000003; if q > 90000 { break } }`, () => `for q in s { t = (t + q.x) % 1000003 }`, () => `one.x = ${val(vars)} % 97; ${at(vars)} = one.x`])();
     const k = rnd(d > 0 ? 12 : 9);
@@ -52,13 +59,13 @@ function loop(vars, d) {
     return `var ${v} = ${from}\n    var g${v} = 0\n    while ${cond}${rnd(3) ? '' : ' && t < 900000'} {\n    g${v} += 1; if g${v} > 40 { break }\n    ${body}${odd}\n    ${v} ${up ? '+=' : '-='} ${step}\n  }${rnd(5) ? '' : `; t = (t + a[${v}]) % 1000003`}`;
   } return `for ${v} in ${start(vars)}..${bound(vars)} {\n    ${stmts([...vars, v], d)}\n  }`; }
 function program() {
-  const out = ['struct P { x: int, y: float }'];
+  const out = ['struct P { x: int, y: float }', 'fn filled(n: int) -> bytes { let b = new_bytes(n); for i in 0..n { try { b[i] = i * 37 } else { } }; b }'];
   for (let k = 0; k < 30; k++) {
-    tame = rnd(3) > 0; rich = !rnd(3); const l = loop([], 2);
+    tame = rnd(3) > 0; rich = !rnd(3); raw = !rnd(3); const l = loop([], 2);
     const body = rnd(8) ? l : `try { ${l}\n  if t % 3 == 0 { fail } } else { t += 1000 }`;      // writes that may have to be undone
-    out.push(`fn f${k}(a: [int], b: [int], c: [int], n: int, w: int, k0: int${rich ? ', m: [bool], s: [P]' : ''}) -> int <fails> {\n  var t = 0\n  var f = true\n  var d = b\n  ${rich ? 'var one = P { x: 1, y: 2.0 }\n  ' : ''}${body}\n  t + (if f { 0 } else { 1 })\n}`);
+    out.push(`fn f${k}(a: [int], b: [int], c: [int], n: int, w: int, k0: int${rich ? ', m: [bool], s: [P]' : ''}${raw ? ', r: bytes, o: bytes' : ''}) -> int <fails> {\n  var t = 0\n  var f = true\n  var d = b\n  ${rich ? 'var one = P { x: 1, y: 2.0 }\n  ' : ''}${body}\n  t + (if f { 0 } else { 1 })\n}`);
     const A = ['p', 'q', 'r'], args = rnd(3) ? A : [pick(A), pick(A), pick(A)], n = tame ? pick([6, 6, 5, 1, 7]) : pick([0, 1, 5, 6, 6, 7]);
-    const run = `f${k}(${args.join(', ')}, ${n}, ${rnd(12) ? 1 + rnd(3) : -rnd(2)}, ${pick([0, 0, 1, 2, -1, '9223372036854775807', '9007199254740991'])}${rich ? ', bs, ss' : ''})`, more = rich ? '\n  var bs = array(6, true)\n  var ss = [P { x: 1, y: 1.0 }, P { x: 2, y: 2.0 }, P { x: 3, y: 3.0 }, P { x: 4, y: 4.0 }, P { x: 5, y: 5.0 }, P { x: 6, y: 6.0 }]' : '', show = `print(p, q, r${rich ? ', bs, ss' : ''})`;
+    const run = `f${k}(${args.join(', ')}, ${n}, ${rnd(12) ? 1 + rnd(3) : -rnd(2)}, ${pick([0, 0, 1, 2, -1, '9223372036854775807', '9007199254740991'])}${rich ? ', bs, ss' : ''}${raw ? `, ${pick(['u, v', 'u, v', 'v, u'])}` : ''})`, more = (raw ? `\n  let u = filled(${pick([24, 24, 32, 48, 48, 7, 200])})\n  let v = ${pick(['filled(24)', 'filled(48)', 'filled(32)', 'u', 'slice(u, len(u) / 3, len(u)) or u', 'slice(u, 0, len(u) / 2) or u'])}` : '') + (rich ? '\n  var bs = array(6, true)\n  var ss = [P { x: 1, y: 1.0 }, P { x: 2, y: 2.0 }, P { x: 3, y: 3.0 }, P { x: 4, y: 4.0 }, P { x: 5, y: 5.0 }, P { x: 6, y: 6.0 }]' : ''), show = `print(p, q, r${rich ? ', bs, ss' : ''}${raw ? ', u, v' : ''})`;
     if (rnd(2)) {     // arrays made inside the attempt need no undo log: loops that write them may run unchecked
       out.push(`fn go${k}() -> int <fails> {\n  var p = [1, 2, 3, 4, 5, 6]\n  var q = [9, 8, 7, 6, 5, 4]\n  var r = array(${tame ? pick([6, 6, 6, 20, 5]) : pick([6, 6, 20, 3])}, 2)${more}\n  let x = ${run}\n  print(${k}, x)\n  ${show}\n  x\n}\nprint(go${k}() or -77)`); continue;
     }
@@ -69,6 +76,7 @@ function program() {
 // One small program for each thing that keeps the unchecked copy honest: without that condition, it gives a wrong answer.
 const call = (f, a) => `fn go() -> int <fails> { ${a} }\nprint(go() or -77)`;
 const CASES = {
+  'a place that what is at another place says': `fn f(a: [int], b: [int]) -> int {\n  var t = 0\n  for i in 0..len(a) { try { t += b[a[i]] * 2 } else { t -= 7 } }\n  for x in a { t = t * 3 + (b[a[x]] or 5) }\n  t\n}\nprint(f([0, 2, 3, -1, 1, 9223372036854775807, 100000], [5, 6, 7]))`,
   'an index that wraps around to a good one': `fn f(a: [int], n: int, k: int) -> int <fails> {\n  var t = 0\n  for i in 1..n { t += a[i * k * k] }\n  t\n}\n${call('f', 'f([7, 8, 9], 3, 4294967296)')}`,
   'arithmetic outside the indexes': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 9007199254740990\n  for i in 0..n { t += a[i]; a[i] = i }\n  t\n}\n${call('f', 'f([1, 1, 1], 3)')}`,
   'a step backwards': `fn f(a: [int], n: int, w: int) -> int <fails> {\n  var i = 1\n  var t = 0\n  var c = 0\n  while i < n { c += 1; if c > 3 { break }; t += a[i] + 1; i += w }\n  t\n}\n${call('f', 'f([1, 1, 1], 3, -1)')}`,
@@ -113,11 +121,23 @@ const CASES = {
   'a guard with an amount taken away that varies': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { for y in 0..3 { if x - y >= 0 { t += a[x - 2] + 1 } } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
   'a guard against something that varies': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  for x in 0..n { for y in 0..3 { if x > y { t += a[x - 3] + 1 } } }\n  t\n}\n${call('f', 'f([1, 2, 3], 3)')}`,
   'guards that hold': `fn f(a: [int], b: [int], w: int, h: int) -> int <fails> {\n  var t = 0\n  for y in 0..h { for x in 0..w { let i = y * w + x; var s = a[i]; if x > 0 { s += a[i - 1] }; if x < w - 1 { s += a[i + 1] }; if !(y <= 0) { s += a[i - w] }; if h > y + 1 { s += a[i + w] }; if x == 0 || a[i - 1] > 3 { s += 1 }; let q = x * 3 - 4; if q >= 0 && q < len(a) { s += a[q] }; b[i] = s } }; for v in b { t = t * 3 % 1000003 + v }\n  t\n}\n${call('f', 'f([1, 2, 3, 4, 5, 6], [0, 0, 0, 0, 0, 0], 3, 2)')}`,
+  'the last of four bytes': `fn filled(n: int) -> bytes { let b = new_bytes(n); for i in 0..n { try { b[i] = i * 37 } else { } }; b }\nfn f(b: bytes, n: int) -> int <fails> {\n  var t = 0\n  for i in 0..n { write_i32(b, i, 7 + i); t += read_i32(b, n - 1 - i) % 100 }\n  t\n}\nfn go() -> int <fails> { let b = filled(10); let x = f(b, 7); print(b, x); f(b, 8) }\nprint(go() or -77)`,
+  'the last of eight bytes': `fn filled(n: int) -> bytes { let b = new_bytes(n); for i in 0..n { try { b[i] = i * 37 } else { } }; b }\nfn f(b: bytes, n: int) -> float <fails> {\n  var t = 0.0\n  for i in 0..n { write_f64(b, 8 * i, float(i) + 0.5); t += read_f64(b, 8 * (n - 1 - i)) }\n  t\n}\nfn go() -> int <fails> { let b = filled(31); print(f(b, 3), b); let x = f(b, 4); 1 }\nprint(go() or -77)`,
+  'both places of a copy': `fn filled(n: int) -> bytes { let b = new_bytes(n); for i in 0..n { try { b[i] = i * 37 } else { } }; b }\nfn f(b: bytes, c: bytes, n: int, k: int) -> int <fails> {\n  for i in 0..n { copy_bytes(b, 4 * i, c, 4 * i + k, 4) }\n  n\n}\nfn go() -> int <fails> { let b = filled(16); let c = filled(16); print(f(b, c, 3, 4), b, f(b, c, 4, 0), b, f(c, b, 4, 1) or 5, f(b, c, 4, -1) or 6, f(b, slice(c, 0, 8), 3, 0) or 7, f(slice(b, 0, 8), c, 3, 0) or 8); print(b, c); 1 }\nprint(go() or -77)`,
+  'how many a copy takes': `fn filled(n: int) -> bytes { let b = new_bytes(n); for i in 0..n { try { b[i] = i * 37 } else { } }; b }\nfn f(b: bytes, c: bytes, n: int, k: int) -> int <fails> {\n  for i in 0..n { copy_bytes(b, i, c, 2 * i, k) }\n  n\n}\nfn go() -> int <fails> { let b = filled(16); let c = filled(20); print(f(b, c, 8, 6), b, f(b, c, 8, 0), f(b, c, 8, 9) or 5, f(b, c, 8, -1) or 6, f(b, c, 10, 2), f(b, c, 10, 3) or 7, f(b, c, 16, -3) or 8, f(b, c, 11, 0), f(b, c, 12, 0) or 9, b); 1 }\nprint(go() or -77)`,
+  'slices that share some bytes': `fn filled(n: int) -> bytes { let b = new_bytes(n); for i in 0..n { try { b[i] = i * 37 } else { } }; b }\nfn f(b: bytes, c: bytes, n: int) -> int <fails> {\n  var t = 0\n  for i in 0..n { write_i32(b, 4 * i, t + i); t += read_i32(c, 4 * i) + 1 }\n  t\n}\nfn go() -> int <fails> { let b = filled(64); let x = f(slice(b, 4, 64), slice(b, 0, 60), 15); print(x, b); let y = f(slice(b, 0, 60), slice(b, 4, 64), 15); print(y, b); let z = f(slice(b, 0, 32), slice(b, 32, 64), 8); print(z, b); f(b, b, 16) }\nprint(go() or -77)`,
+  'bytes and a list side by side': `fn filled(n: int) -> bytes { let b = new_bytes(n); for i in 0..n { try { b[i] = i * 37 } else { } }; b }\nfn f(b: bytes, xs: [int], n: int) -> int <fails> {\n  var t = 0\n  for i in 0..n { xs[i] = read_i32(b, 4 * i) % 1000; write_i32(b, 4 * (n - 1 - i), xs[i] + t); t += xs[i] }\n  t\n}\nfn go() -> int <fails> { let b = filled(40); let xs = array(10, 0); let x = f(b, xs, 10); print(x, b, xs); f(b, xs, 11) }\nprint(go() or -77)`,
+  'a name for other bytes': `fn filled(n: int) -> bytes { let b = new_bytes(n); for i in 0..n { try { b[i] = i * 37 } else { } }; b }\nfn f(b: bytes, c: bytes, n: int) -> int <fails> {\n  var d = b\n  for i in 0..n { write_i32(d, 4 * i, i); if i == 1 { d = c } }\n  n\n}\nfn go() -> int <fails> { let b = filled(16); let c = filled(8); print(f(b, filled(16), 4), b); f(b, c, 4) }\nprint(go() or -77)`,
+  'bytes that are undone': `fn filled(n: int) -> bytes { let b = new_bytes(n); for i in 0..n { try { b[i] = i * 37 } else { } }; b }\nfn f(b: bytes, n: int) -> int <fails> {\n  try { for i in 0..n { write_i32(b, 4 * i, i); b[4 * i + 3] = 9 }; if n > 2 { fail } } else { return 5 }\n  6\n}\nfn go() -> int <fails> { let b = filled(1000); print(f(b, 2), f(b, 3), f(b, 250), f(b, 251)); print(b[0], b[4], b[8], b[999], read_i32(b, 996)); let s = slice(b, 8, 40); print(f(s, 8), f(s, 2), f(s, 9), s, b[8], b[47]); 1 }\nprint(go() or -77)`,
+  'undone, though only some are written each round': `fn filled(n: int) -> bytes { let b = new_bytes(n); for i in 0..n { try { b[i] = i * 37 } else { } }; b }\nfn f(b: bytes, c: bytes, n: int) -> int {\n  var t = 0\n  for k in 0..4 { try { for i in 0..n { copy_bytes(b, 16 * i, c, 16 * (n - 1 - i), 16); b[i] = k }; if k % 2 == 0 { fail }; t += 1 } else { t += 10 } }\n  t\n}\nfn go() -> int <fails> { let b = filled(160); let c = filled(160); print(f(b, c, 10), b[0], b[9], b[16], b[159], f(b, slice(b, 16, 160), 9), b[0], b[9], b[16], b[159]); f(b, c, 11) }\nprint(go() or -77)`,
+  'a copy from a place that only a list knows': `fn filled(n: int) -> bytes { let b = new_bytes(n); for i in 0..n { try { b[i] = i * 37 } else { } }; b }\nfn f(b: bytes, c: bytes, at: [int], n: int) -> int <fails> {\n  for i in 0..n { copy_bytes(b, 4 * i, c, at[i], 4); b[at[i]] = i }\n  n\n}\nfn go() -> int <fails> { let b = filled(16); let c = filled(16); print(f(b, c, [12, 3, 8, 0], 4), b, f(b, c, [12, 13, 8, 0], 4) or 5, f(b, c, [1, -1, 8, 0], 4) or 6, b); f(c, b, [1, 2, 3, 16], 4) }\nprint(go() or -77)`,
+  'slices one number apart': `fn filled(n: int) -> bytes { let b = new_bytes(n); for i in 0..n { try { b[i] = i * 37 } else { } }; b }\nfn f(b: bytes, c: bytes, n: int) -> int <fails> {\n  for i in 0..n { write_i32(b, 4 * i, read_i32(c, 4 * i) + 1) }\n  n\n}\nfn g(b: bytes, c: bytes, n: int) -> int <fails> {\n  for i in 0..n { b[i] = c[i] + 1 }\n  n\n}\nfn go() -> int <fails> { let b = filled(400); let x = f(slice(b, 4, 400), slice(b, 0, 396), 99); print(b[4], b[396], read_i32(b, 200)); let y = g(slice(b, 1, 400), slice(b, 0, 399), 399); print(b[1], b[100], b[399]); let z = g(slice(b, 0, 399), slice(b, 1, 400), 399); print(b[0], b[100], b[398]); g(b, slice(b, 200, 400), 200) }\nprint(go() or -77)`,
+  'bytes that are undone, when some rounds may be left out': `fn filled(n: int) -> bytes { let b = new_bytes(n); for i in 0..n { try { b[i] = i * 37 } else { } }; b }\nfn f(b: bytes, n: int, k: int) -> int <fails> {\n  try { for i in 0..n { if i == k { break }; write_i32(b, 4 * i, i); b[4 * i + 3] = 9 }; if n > 2 { fail } } else { return 5 }\n  6\n}\nfn go() -> int <fails> { let b = filled(1000); print(f(b, 2, 9), f(b, 3, 9), f(b, 250, 200), f(b, 250, 250), f(b, 251, 300), f(b, 251, 240)); print(b[0], b[4], b[8], b[999], read_i32(b, 996), read_i32(b, 960)); let s = slice(b, 8, 40); print(f(s, 8, 9), f(s, 2, 1), f(s, 9, 3), s, b[8], b[47]); 1 }\nprint(go() or -77)`,
   'writes that are undone': `fn f(a: [int], n: int) -> int <fails> {\n  var t = 0\n  try { for i in 0..n { a[i] = 9 }; if n > 2 { fail } } else { t = 1 }\n  for i in 0..n { t += a[i] }\n  t\n}\n${call('f', 'var a = [1, 2, 3]; f(a, 3)')}`,
 };
 (async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fastloops-')), exe = path.join(dir, 'p'); let bad = 0, done = 0, skipped = 0, copies = 0, undone = 0, ran = 0, wfast = 0, wnests = 0, wruns = 0, wfns = 0; const useNative = process.env.NATIVE !== '0';
-  const cases = Object.entries(CASES);
+  const cases = Object.entries(CASES).filter(([name]) => !process.env.ONLY || new RegExp(process.env.ONLY).test(name));
   while (cases.length || done < N) {
     // keep only functions that compile, so one bad draw doesn't waste a program
     const one = cases.shift(); let src = one ? one[1] : program(); if (one) { const e = S.compile(src, { official: true }).errors; if (e.length) { console.log(`the case '${one[0]}' doesn't compile: ${e[0].message}`); process.exit(1); } }

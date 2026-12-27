@@ -1,6 +1,6 @@
-// What the compiler knows about places in lists (src/places.js: "this one is always there") and about failures (src/undo.js: "nobody
+// What the compiler knows about places in lists and bytes (src/places.js: "this one is always there") and about failures (src/undo.js: "nobody
 // looks at this list any more"). Random programs full of indexes that are nearly always right, lists under two names, lists that grow and
-// shrink, and `try`s that fail halfway. Every claim is checked as the program runs as JavaScript; WebAssembly and native must then print the same.
+// shrink, numbers in bytes, and `try`s that fail halfway. Every claim is checked as the program runs as JavaScript; WebAssembly and native must then print the same.
 //   node tests/places_fuzz.js [programs] [seed]                 NATIVE=0 leaves native out, VALGRIND=1 also checks memory
 //   node tests/places_fuzz.js fails_fuzz 40 7                   checks the claims about another tester's programs (tests/fails_fuzz.js 40 7)
 //   node tests/places_fuzz.js examples/life.sp                  or about one file
@@ -11,7 +11,7 @@ const S = require('../src/load.js'), fs = require('fs'), os = require('os'), pat
 const HELP = `const $wrong = (what) => { throw new Error('places.js was wrong: ' + what); };
 const $must = (f, at) => (...a) => { try { return f(...a); } catch (e) { if (e === $FAIL) $wrong(at + ' failed'); throw e; } };
 const $big = (a) => BigInt(a), $most = (a, b) => (a > b ? a : b), $least = (a, b) => (a < b ? a : b);
-const $near = (f, at, w) => (a, i) => { const x = w(); if (x && !($big(i) >= x[0] && $big(i) <= x[1])) $wrong(at + ' is ' + i + ', not between ' + x[0] + ' and ' + x[1]); if (x && x.length > 2 && $big(a.length) !== x[2]) $wrong(at + ': the list has another length than before the try'); return f(a, i); };
+const $near = (f, at, w, o, n) => (...a) => { if (o && !(a[1] >= 0 && $big(a[1]) + $big(a[4]) <= $big(a[0].length))) return f(...a); const x = w(), i = $big(a[o + 1]), last = i + $big(n < 0 ? a[4] : n) - 1n; if (x && !(i >= x[0] && last <= x[1])) $wrong(at + ' is ' + i + ' to ' + last + ', not between ' + x[0] + ' and ' + x[1]); if (x && x.length > 2 && $big(a[o].length) !== x[2]) $wrong(at + ': the list has another length than before the try'); return f(...a); };
 const $begin = (l) => { const all = l.every((x) => x && x[0] >= 0n && x[1] < x[2]); globalThis.$tries[all ? 0 : 1]++; return l; };\n`;
 const seen = { whole: 0, sure: 0, near: 0, other: 0, own: 0, lost: 0, tries: 0 }; globalThis.$tries = [0, 0];
 let dice = 7; const chance = (n) => { dice = (dice * 48271) % 2147483647; return dice % n; };
@@ -30,20 +30,23 @@ const checked = (ast, steps) => {
   const emitter = (ok) => ({ start: (r) => `$big(${r.js})`, len: (r) => `$big(${r.js}.length)`, op: (o, a, b) => (o === 'max' ? `$most($big(${a}), $big(${b}))` : o === 'min' ? `$least($big(${a}), $big(${b}))` : `($big(${a}) ${o} $big(${b}))`), atLeast0: (v) => ok.push(`$big(${v}) >= 0n`) });
   const before = (e, p) => {
     const plan = S.planTry(e, { risks: (owner, node, sure) => ({ mem: !sure, maps: false }), sure: () => false, within: p.within, fixed: (r) => !!r.js && !r.byRef && !r.inout }); if (!plan) return '';
-    const name = `$try${++seen.tries}`; plan.known.forEach(({ n }, k) => { if (!planned.has(n)) planned.set(n, []); planned.get(n).push(`${name}[${k}]`); });
-    return `const ${name} = $begin([${plan.known.map(({ n, lo, hi }) => { const ok = [], W = emitter(ok), a = lo(W), b = hi(W); return both(ok, `[$big(${a}), $big(${b}), ${W.len(n.obj.rec)}]`); }).join(', ')}]);`;
+    const name = `$try${++seen.tries}`; const nth = new Map(); plan.known.forEach(({ n }, k) => { if (!planned.has(n)) planned.set(n, []); const i = nth.get(n) || 0; nth.set(n, i + 1); planned.get(n).push([`${name}[${k}]`, i]); });
+    return `const ${name} = $begin([${plan.known.map(({ rec, lo, hi }) => { const ok = [], W = emitter(ok), a = lo(W), b = hi(W); return both(ok, `[$big(${a}), $big(${b}), ${W.len(rec)}]`); }).join(', ')}]);`;
   };
   S.mustHold = (e, f) => {
     const p = about.get(e), at = JSON.stringify(`line ${e.line}, column ${e.col || '?'}`); if (!p) return f;
     if (e.kind === 'Try') return before(e, p);
-    for (const x of planned.get(e) || []) f = `$near(${f}, ${at}, () => ${x})`;
+    const places = S.looksUp(e), near = (f, x, i) => `$near(${f}, ${at}, () => ${x}, ${2 * i}, ${typeof places[i].wide === 'number' ? places[i].wide : -1})`;       // (copy_bytes looks up two places. What's said about the second counts if the first is there)
+    for (const [x, i] of planned.get(e) || []) f = near(f, x, i);
     if (p.sure.has(e)) { seen.sure++; return `$must(${f}, ${at})`; }
-    if (e.kind !== 'Index' || !e.obj.ty || e.obj.ty.k === 'map') return f;
-    for (let k = 0; k < 4; k++) {          // from any of the variables: what's known holds whichever are used
-      const kept = new Map(), w = p.within(e, (r) => { if (!kept.has(r)) kept.set(r, chance(4) < k); return kept.get(r); }); if (!w) continue;
-      const ok = [], W = emitter(ok), lo = w.lo(W), hi = w.hi(W); seen.near++; return `$near(${f}, ${at}, () => ${both(ok, `[$big(${lo}), $big(${hi})]`)})`;
-    }
-    seen.other++; return f;
+    places.forEach((q, i) => {
+      for (let k = 0; k < 4; k++) {          // from any of the variables: what's known holds whichever are used
+        const kept = new Map(), w = p.within(q, (r) => { if (!kept.has(r)) kept.set(r, chance(4) < k); return kept.get(r); }); if (!w) continue;
+        const ok = [], W = emitter(ok), lo = w.lo(W), hi = w.hi(W); seen.near++; f = near(f, both(ok, `[$big(${lo}), $big(${hi})]`), i); return;
+      }
+      seen.other++;
+    });
+    return f;
   };
   try { return HELP + toJS(ast, steps); } finally { S.mustHold = null; }
 };
@@ -157,6 +160,14 @@ inLoop([1, 2, 1, 1], zs, 4); print(zs)
 print(field(), text(0), text(5), global())
 print(changedGlobal([1, 2]), changedStruct([1, 2]), laterPop([4, 5]), otherList([4, 5]), goesOn([1, 2]), stops([1, 2]), growsInside([1, 2], 2), growsInside([1, 2], 5), shrinksInside([1, 2], []), failedCond([1, 2], [0], 5, 9))
 let l1 = [1, 2, 3]
+# numbers in bytes that are always there, or nearly
+fn four(b: bytes, k: int) -> int { if len(b) >= 4 { try { write_i32(b, 0, k); b[3] = 1 } else { } }; if len(b) >= 3 { try { write_i32(b, 0, k); 1 } else { 0 } } else { 2 } }
+fn some(b: bytes, c: bytes, k: int) -> int { if k <= 4 && len(b) >= 4 && len(c) >= 5 { try { copy_bytes(b, 0, c, 1, k); 1 } else { 0 } } else { 2 } }
+fn others(b: bytes, c: bytes) -> int { var d = b; if len(d) >= 4 { try { write_i32(d, 0, { d = c; 5 }); write_i32(d, 0, 6); 1 } else { 0 } } else { 2 } }
+fn later(b: bytes, k: int) -> int { var i = k; if i >= 0 && i + 4 <= len(b) { try { write_i32(b, i, { i += 1; i }); read_i32(b, i) } else { -1 } } else { -2 } }
+let b3 = new_bytes(3)
+let b5 = bytes_from([1, 2, 3, 4, 5])
+print(four(b3, 5), b3, four(b5, 7), b5, some(b5, b5, 4), b5, some(b5, b5, -1), some(b5, b5, 0), b5, others(b5, b3), b5, b3, others(b3, b5), later(b5, 1), later(b5, 0), b5)
 let l2 = [1, 2]
 let l5 = [1, 2, 3, 4, 5]
 let vs = [V { x: 1, y: 1 }, V { x: 2, y: 2 }, V { x: 3, y: 3 }]
@@ -184,7 +195,14 @@ fn gives(xs: [int], i: int, j: int) -> int { let r = try { xs[i] = 1; xs[j] = 2;
 fn leaves(xs: [int], i: int, j: int) -> int { try { xs[i] = 1; xs[j] = 2; return 5 } else { }; 6 }
 fn stopsEarly(xs: [int], n: int) -> int { var r = 0; for k in 0..n { try { xs[k] = 1; if k == 2 { break }; xs[k + 1] = 2 } else { r += 1 } }; r }
 fn flags(n: int, i: int, j: int) -> int { let on = array(n, false); try { on[i] = true; on[j] = true } else { }; var c = 0; for x in on { if x { c += 1 } }; c }
+fn copied(b: bytes, c: bytes, at: [int], i: int) -> int { try { b[0] = 9; copy_bytes(b, 4, c, at[i], 4); 1 } else { 0 } }
+fn copiedTo(b: bytes, c: bytes, at: [int], i: int) -> int { try { b[0] = 9; copy_bytes(b, at[i], c, 4, 4); 1 } else { 0 } }
+fn numbers(b: bytes, i: int, x: float) -> int { try { write_f32(b, i, x); write_f32(b, i + 4, x); 1 } else { 0 } }
+fn many(b: bytes, c: bytes, k: int) -> int { try { b[0] = 7; copy_bytes(b, 1, c, 2, k); 1 } else { 0 } }
 fn never(xs: [int], i: int) -> int { try { xs[i] = 5; if i == 1 { fail }; xs[i + 1] = 6; 1 } else { 0 } }
+fn through(xs: [int], ys: [int], zs: [int], i: int) -> int { try { let k = ys[xs[i]]; zs[i] = k; zs[i + 1] = 3; 1 } else { 0 } }
+fn throughOr(xs: [int], ys: [int], zs: [int], i: int) -> int { try { zs[i] = ys[xs[i]] or 7; zs[i + 1] = 3; 1 } else { 0 } }
+fn throughBytes(b: bytes, ys: [int], zs: [int], i: int) -> int { try { zs[i] = (ys[b[i]] or 7) * 100 + (ys[read_i32(b, i)] or 8); zs[i + 1] = 3; 1 } else { 0 } }
 fn fresh() -> [int] { [1, 2, 3] }
 let a = fresh()
 print(twoPlaces(a, 1, 2), a, twoPlaces(a, 0, 3), a, twoPlaces(a, 0, -1), a)
@@ -204,6 +222,16 @@ print(byText(b, d, "abc"), b, d, byText([1], d, "\\u{1}\\u{0}\\u{0}"), d)
 print(below(b, 1), b, below(b, 0), b, below(b, 3), b)
 print(gives(a, 0, 2), a, gives(a, 0, 3), a, leaves(a, 1, 2), a, leaves(a, 1, 3), a)
 print(stopsEarly(fresh(), 5), stopsEarly([1, 2], 5), flags(5, 1, 2), flags(5, 1, 5), never(fresh(), 0), never(fresh(), 1), never(fresh(), 2))
+let far = [2, 3, 99, 1, -1, 9223372036854775807, 0]
+let g = [0, 0, 0, 0, 0, 0, 0]
+print(through(far, a, g, 0), g, through(far, a, g, 1), g, through(far, a, g, 2), g, through(far, a, g, 3), g, through(far, a, g, 4), g, through(far, a, g, 5), g, through(far, a, g, 6), g)
+for i in 0..7 { print(throughOr(far, a, g, i), g) }
+for i in 0..7 { print(throughBytes(bytes_from([1, 0, 0, 0, 3, 200, 0, 0, 0, 1]), a, g, i), g) }
+let p = new_bytes(8)
+let q = bytes_from([1, 2, 3, 4, 5, 6, 7, 8])
+print(copied(p, q, [0, 4, 5, -1], 1), p, copied(p, q, [0, 4, 5, -1], 2), p, copied(p, q, [0, 4, 5, -1], 3), p, copied(p, q, [2], 1), p)
+print(copiedTo(p, q, [0, 4, 5, -1], 1), p, copiedTo(p, q, [0, 4, 5, -1], 2), p, copiedTo(p, q, [0, 4, 5, -1], 3), p)
+print(numbers(p, 0, 2.5), p, numbers(p, 1, 3.5), p, numbers(p, -1, 3.5), p, many(p, q, 6), p, many(p, q, 7), p, many(p, q, 0), p, many(p, q, -1), p)
 `; }
 
 // The same for calls that write to the lists they're handed (undo.js: `into`): a failure has to put them back only if somebody looks at them again
@@ -289,14 +317,18 @@ function main() {
   const v = () => pick(ints), xs = () => pick(lists), num = () => pick(['0', '1', '1', '2', '3']);
   // a number that's likely to be a place in list l
   const ix = (l, d = 1) => pick([v, v, v, () => `${v()} - 1`, () => `${v()} + 1`, () => `len(${l}) - ${pick(['1', '1', '2'])}`, () => `(${v()} + ${v()}) / 2`, () => `${v()} / 2`, num, () => `len(${l}) - 1 - ${v()}`,
-    ...(d ? [() => `${v()} * ${pick(['w', 'g.w', 'n'])} + ${v()}`, () => `2 * ${v()} + 1`, () => `min(${ix(l, 0)}, len(${l}) - 1)`, () => `max(${ix(l, 0)}, 0)`, () => `(${ix(l, 0)}) % ${pick([`max(len(${l}), 1)`, '3', v()])}`, () => `(if ${v()} == 0 { ${ix(l, 0)} } else { ${ix(l, 0)} })`, () => `(${v()} + ${v()} - ${v()})`, () => `(${ix(l, 0)}) >> 1`] : [])])();
+    ...(d ? [() => `${v()} * ${pick(['w', 'g.w', 'n'])} + ${v()}`, () => `2 * ${v()} + 1`, () => `min(${ix(l, 0)}, len(${l}) - 1)`, () => `max(${ix(l, 0)}, 0)`, () => `(${ix(l, 0)}) % ${pick([`max(len(${l}), 1)`, '3', v()])}`, () => `(if ${v()} == 0 { ${ix(l, 0)} } else { ${ix(l, 0)} })`, () => `(${v()} + ${v()} - ${v()})`, () => `(${ix(l, 0)}) >> 1`, () => `${xs()}[${v()}]`, () => `(${xs()}[${ix(l, 0)}] or ${num()})`] : [])])();
   const cond = (d = 1) => { const l = xs(); return pick([() => `${v()} < len(${l})`, () => `${v()} < ${v()}`, () => `${v()} > 0`, () => `${v()} >= 0`, () => `${v()} + 1 < len(${l})`, () => `${v()} != ${v()}`, () => `${v()} <= ${v()}`, () => `len(${l}) > ${num()}`, () => `${v()} == ${num()}`, () => `len(${l}) == len(${xs()})`, () => `t % 3 == ${num()}`, () => `${v()} >= ${v()} - 1`,
     ...(d ? [() => `${cond(0)} && ${cond(0)}`, () => `${cond(0)} || ${cond(0)}`, () => `!(${cond(0)})`, () => { const a = v(), b = xs(); return `${a} >= 0 && ${a} < len(${b})${rnd(2) ? ` && ${b}[${a}] ${pick(['>', '<', '!='])} ${num()}` : ''}`; }, () => { const a = v(), b = xs(); return `${a} > 0 && ${b}[${a} - 1] > ${num()}`; }] : [])])(); };
   const val = () => { const l = xs(); return pick([() => `${l}[${ix(l)}]`, () => `${l}[${ix(l)}]`, () => `(${l}[${ix(l)}] or ${num()})`, v, () => `t % 10`, () => `len(${l})`, () => String(rnd(9)), () => (before.length ? `(${call()} or ${num()})` : '1')])(); };
-  const call = () => { const f = pick(before); return `${f.name}(${xs()}, ${xs()}, ${v()}, ${pick([v(), 'w', '2'])}, &${pick(structs)})`; };
+  const call = () => { const f = pick(before); return `${f.name}(${xs()}, ${xs()}, ${raw()}, ${raw()}, ${v()}, ${pick([v(), 'w', '2'])}, &${pick(structs)})`; };
   const sum = (e) => `t = (t * 3 + ${e}) % 10007`;
   // code that uses a place once it's known to be one
   const uses = (l, i) => pick([() => sum(`${l}[${i}]`), () => `${l}[${i}] = ${val()} % 100`, () => `${l}[${i}] += ${num()}`, () => { const j = ix(l); return `${sum(`${l}[${i}]`)}; ${l}[${j}] = ${l}[${i}]`; }, () => { const a = name('a'); return `let ${a} = ${l}[${i}]; ${l}[${i}] = ${l}[${ix(l)}]; ${l}[${ix(l)}] = ${a}`; }])();
+  // numbers in bytes: places that are likely to be there, with room for `wide` bytes
+  const raw = () => pick(['bs', 'cs']), bx = (b, wide = 1) => pick([() => `${wide > 1 ? `${wide} * ` : ''}${v()}`, () => `${wide > 1 ? `${wide} * ` : ''}${v()}`, () => `4 * ${v()} + ${rnd(5)}`, () => `len(${b}) - ${wide}`, () => `len(${b}) - ${wide} - ${v()}`, () => `len(${b}) - ${wide - 1 || 2}`, () => `(${v()} + ${v()}) * 2`, num, () => `${v()} - ${num()}`, () => `${xs()}[${v()}]`])();
+  const bytes = (b = raw(), at = bx) => { const c = raw(); return pick([() => `write_i32(${b}, ${at(b, 4)}, ${val()})`, () => `write_f32(${b}, ${at(b, 4)}, float(${v()}) / 4.0)`, () => `write_f64(${b}, ${at(b, 8)}, float(${val()}))`, () => `${b}[${at(b)}] = ${val()}`, () => `${b}[${at(b)}] += ${num()}`, () => sum(`${b}[${at(b)}]`), () => sum(`read_i32(${b}, ${at(b, 4)})`),
+    () => sum(`(if read_f32(${b}, ${at(b, 4)}) > 1.0 { 1 } else { 2 })`), ...Array(2).fill(() => { const n = pick(['4', '4', '8', '16', '1', '0', v(), `${v()} - 1`, `len(${c}) / 2`]); return `copy_bytes(${b}, ${at(b, +n || 4)}, ${c}, ${at(c, +n || 4)}, ${n})`; })])(); };
   const newInt = (kind, e) => { const a = name(kind === 'let' ? 'i' : 'k'); const s = `${kind} ${a} = ${e}`; ints.push(a); if (kind === 'var') vars.push(a); return s; };
   const newList = () => {
     const a = name('l'), n = pick(['n', 'n', 'len(xs)', 'w * 3', 'n + 1', '4', v()]), kind = pick(['let', 'var', 'var']);
@@ -305,10 +337,11 @@ function main() {
   };
   const block = (d, n = 1 + rnd(3), more) => within(() => { const l = []; for (let k = 0; k < n; k++) l.push(act(d)); if (more) l.push(more()); return l.join('\n'); });
   // what a `try` does that a test in front of it can often vouch for: places worked out from numbers that are known when it begins
-  const easy = () => { const l = xs(); return `${l}[${pick([v, v, v, () => `${v()} + 1`, () => `${v()} - 1`, num, () => `len(${l}) - 1`, () => `${v()} + ${v()}`, () => `${v()} * 2`])()}]`; };
+  const easy = () => { const l = xs(); return `${l}[${pick([v, v, v, () => `${v()} + 1`, () => `${v()} - 1`, num, () => `len(${l}) - 1`, () => `${v()} + ${v()}`, () => `${v()} * 2`, () => `${xs()}[${v()}]`])()}]`; };
   const steps = (d, n = 2 + rnd(3)) => within(() => Array.from({ length: n }, () => pick([() => `${easy()} = ${pick([num(), v(), 't % 10'])}`, () => `${easy()} = ${easy()}`, () => `${easy()} += 1`, () => { const a = easy(), b = easy(), c = name('a'); return `let ${c} = ${a}; ${a} = ${b}; ${b} = ${c}`; }, () => sum(easy()),
-    () => (vars.length ? `${pick(vars)} ${pick(['+=', '-=', '='])} ${pick(['1', '1', '2', v()])}` : 't += 1'), () => newInt('var', pick([v(), num()])), () => `if ${v()} ${pick(['<', '>', '==', '>='])} ${pick([v(), num(), `len(${xs()})`])} { ${steps(0, 1)} }`, () => `if ${v()} == ${num()} { ${leave()} }`,
-    ...(d ? [() => { const a = name('i'), l = xs(); return within(() => { ints.push(a); inLoop = true; return `for ${a} in ${pick(['0', '0', '1'])}..${pick(['n', `len(${l})`, `len(${l}) - 1`, v()])} { ${steps(d - 1, 1 + rnd(2))}; ${l}[${pick([a, a, `${a} - 1`])}] = ${easy()} }`; }); },
+    () => (vars.length ? `${pick(vars)} ${pick(['+=', '-=', '='])} ${pick(['1', '1', '2', v()])}` : 't += 1'), () => newInt('var', pick([v(), num()])), () => `if ${v()} ${pick(['<', '>', '==', '>='])} ${pick([v(), num(), `len(${xs()})`])} { ${steps(0, 1)} }`, () => `if ${v()} == ${num()} { ${leave()} }`, ...Array(2).fill(() => bytes(undefined, (b, wide = 1) => pick([() => `${wide} * ${v()}`, () => `${wide} * (${v()} + 1)`, num, () => `len(${b}) - ${wide}`, () => `${v()} + ${v()}`, v])())),
+    ...(d ? [() => { const a = name('i'), b = raw(), w = pick([1, 4, 4, 8]); return within(() => { ints.push(a); inLoop = true; return `for ${a} in ${pick(['0', '0', '1'])}..${pick(['n', `len(${b}) / ${w}`, `len(${b}) / ${w}`, `len(${b}) - ${w - 1}`, v()])} { ${steps(0, 1)}; ${bytes(b, (c, wide) => pick([`${w} * ${a}`, `${w} * ${a}`, a, `${w} * ${a} + ${rnd(4)}`]))} }`; }); },
+      () => { const a = name('i'), l = xs(); return within(() => { ints.push(a); inLoop = true; return `for ${a} in ${pick(['0', '0', '1'])}..${pick(['n', `len(${l})`, `len(${l}) - 1`, v()])} { ${steps(d - 1, 1 + rnd(2))}; ${l}[${pick([a, a, `${a} - 1`])}] = ${easy()} }`; }); },
       () => { const a = name('k'), l = xs(); return `var ${a} = ${pick([v(), '0', `len(${l}) - 1`])}\nwhile ${a} > 0 {\nlet up${a} = (${a} - 1) / 2\nif ${l}[up${a}] <= ${l}[${a}] { break }\nlet x${a} = ${l}[up${a}]; ${l}[up${a}] = ${l}[${a}]; ${l}[${a}] = x${a}\n${a} = up${a}\n}`; },
       () => { const a = name('k'), l = xs(); return `var ${a} = ${pick(['0', '0', v()])}\nwhile true {\nvar c${a} = 2 * ${a} + 1\nif c${a} >= len(${l}) { break }\nif c${a} + 1 < len(${l}) && ${l}[c${a} + 1] < ${l}[c${a}] { c${a} += 1 }\nif ${l}[${a}] <= ${l}[c${a}] { break }\nlet x${a} = ${l}[c${a}]; ${l}[c${a}] = ${l}[${a}]; ${l}[${a}] = x${a}\n${a} = c${a}\n}`; },
       () => `try {\n${steps(d - 1)}\n} else { ${steps(0, 1)} }`] : [])])()).join('\n'));
@@ -325,8 +358,10 @@ function main() {
       ...Array(3).fill(() => { const was = canFail; canFail = true; const b = block(d - 1, 2 + rnd(3), rnd(2) ? null : () => `if ${cond()} { fail }`); canFail = was; return `try {\n${b}\n} else {\n${block(d - 1, 1)}\n}`; }),
       ...Array(2).fill(() => `try {\n${steps(d - 1)}\n} else {\n${steps(0, 1)}\n}`),
       () => { const a = name('i'); return `if let ${a} = ${l}[${ix(l)}] {\n${within(() => { ints.push(a); return block(d - 1); })}\n} else {\n${block(d - 1, 1)}\n}`; },
+      ...Array(2).fill(() => { const a = name('i'), b = raw(), w = pick([1, 4, 4, 8]), more = () => bytes(b, (c, wide) => pick([`${w} * ${a}`, `${w} * ${a}`, a, `${w} * ${a} + ${rnd(4)}`, `len(${c}) - ${wide || 1} - ${a}`])); return within(() => { ints.push(a); inLoop = true; return `for ${a} in ${pick(['0', '0', '0', '1', v()])}..${pick(['n', `len(${b}) / ${w}`, `len(${b}) / ${w}`, `len(${b}) - ${w - 1}`, `len(${b})`, v()])} {\n${rnd(2) ? more() : block(d - 1, 1 + rnd(2), more)}\n}`; }); }),
+      () => { const a = v(), b = raw(), w = pick([1, 4, 8]); return `if ${a} >= 0 && ${pick([`${a} + ${w} <= len(${b})`, `${a} < len(${b}) - ${w - 1}`, `${w} * ${a} + ${w} <= len(${b})`])} {\n${bytes(b, () => pick([a, a, `${w} * ${a}`, `${a} + 1`]))}\n}`; },
     ] : [];
-    return pick([() => uses(l, ix(l)), () => uses(l, ix(l)), () => uses(l, i), () => sum(val()), () => newInt('let', rnd(3) ? ix(l) : `len(${l}) - 1`), () => newInt('var', rnd(3) ? ix(l) : `len(${l})`), newList, newList,
+    return pick([...Array(3).fill(() => bytes()), () => uses(l, ix(l)), () => uses(l, ix(l)), () => uses(l, i), () => sum(val()), () => newInt('let', rnd(3) ? ix(l) : `len(${l}) - 1`), () => newInt('var', rnd(3) ? ix(l) : `len(${l})`), newList, newList,
       () => (vars.length ? `${pick(vars)} ${pick(['+=', '-=', '='])} ${pick(['1', '1', v(), num()])}` : 't += 1'), () => (vars.length ? `${pick(vars)} = ${ix(l)}` : 't += 1'), () => (owned.length ? `${pick(owned)} = ${xs()}` : 't += 2'), () => { if (owned.length < 2) return 't += 3'; const a = pick(owned), b = pick(owned), c = name('l'); return `let ${c} = ${a}; ${a} = ${b}; ${b} = ${c}`; },
       () => `if len(${l}) < 40 { push(${l}, ${val()} % 50) }`, () => `if let x = pop(${l}) { ${sum('x')} }`, () => `t += pop(${l})`, () => `if ${cond()} { ${leave()} }`, () => `if ${v()} >= len(${l}) { ${leave()} }`, () => `if len(${l}) == 0 { ${leave()} }`,
       ...Array(2).fill(() => {       // lists that grow and shrink in the middle of an expression
@@ -344,12 +379,12 @@ function main() {
       ints = ['i', 'n', 'w', 'g.w', 'g.h', 't']; vars = []; lists = ['xs', 'ys', 'xs', 'ys']; owned = []; structs = ['g']; inLoop = false; canFail = true;
       wild = !rnd(4); const body = Array.from({ length: 2 + rnd(3) }, () => act(3));
       if (rnd(3)) { const a = name('l'), m = pick(['n', 'len(xs)', 'w * n', '5']); body.unshift(`let ${a} = array(max(${m}, 1), 0)`); }
-      src.push(`fn f${k}(xs: [int], ys: [int], n: int, w: int, g: inout G) -> int <fails> {\nvar t = 0\nvar fuel = 60\nlet i = ${pick(['0', 'n - 1', 'w', 'len(xs) / 2'])}\n${body.join('\n')}\n${pick(['t', 't', 't + len(xs)', 'xs[0] + t', 't + g.w'])}\n}`); before.push({ name: `f${k}` });
+      src.push(`fn f${k}(xs: [int], ys: [int], bs: bytes, cs: bytes, n: int, w: int, g: inout G) -> int <fails> {\nvar t = 0\nvar fuel = 60\nlet i = ${pick(['0', 'n - 1', 'w', 'len(xs) / 2'])}\n${body.join('\n')}\n${pick(['t', 't', 't + len(xs)', 'xs[0] + t', 't + g.w'])}\n}`); before.push({ name: `f${k}` });
     }
-    src.push('fn show(a: [int], b: [int], g: G) { print(a, b, g.w, g.h, keep, box.xs, all, cur) }');
+    src.push('fn show(a: [int], b: [int], c: bytes, d: bytes, g: G) { print(a, b, c, d, g.w, g.h, keep, box.xs, all, cur) }', 'fn filled(n: int) -> bytes { let b = new_bytes(n); for i in 0..n { try { b[i] = i * 37 } else { } }; b }');
     for (let k = 0; k < 6; k++) for (let j = 0; j < 4; j++) {
       const len = () => pick([0, 1, 2, 3, 4, 5, 6, 8]), list = () => `[${Array.from({ length: len() }, () => rnd(7)).join(', ')}]`, n = pick(['len(a)', 'len(a)', 'min(len(a), len(b))', '2', '0', '4']), same = !rnd(6);
-      src.push(`fn go${k}_${j}() {\nvar a: [int] = ${list()}\nvar b: [int] = ${same ? 'a' : list()}\nvar g = G { w: ${rnd(4)}, h: ${rnd(4)} }\nprint("f${k}", f${k}(a, b, ${n}, ${pick(['1', '2', 'len(b)'])}, &g) or -1)\nshow(a, b, g)\nkeep = [1, 2, 3]\nbox.xs = [4, 5]\nall = [[1], [2, 3]]\ncur = 1\n}\ngo${k}_${j}()`);
+      src.push(`fn go${k}_${j}() {\nvar a: [int] = ${list()}\nvar b: [int] = ${same ? 'a' : list()}\nlet c = filled(${pick([0, 3, 4, 8, 16, 20, 33])})\nlet d = ${pick(['c', `filled(${pick([4, 8, 16, 24])})`, `filled(${pick([4, 8, 16, 24])})`, 'slice(c, len(c) / 4, len(c)) or c', 'slice(c, 0, len(c) / 2) or c'])}\nvar g = G { w: ${rnd(4)}, h: ${rnd(4)} }\nprint("f${k}", f${k}(a, b, ${pick(['c, d', 'c, d', 'd, c'])}, ${n}, ${pick(['1', '2', 'len(b)'])}, &g) or -1)\nshow(a, b, c, d, g)\nkeep = [1, 2, 3]\nbox.xs = [4, 5]\nall = [[1], [2, 3]]\ncur = 1\n}\ngo${k}_${j}()`);
     }
     return src.join('\n');
   }
@@ -361,7 +396,7 @@ function main() {
       // leave out the functions that don't compile (and whatever calls them)
       for (let more = true; more;) { more = false; const c = S.compile(src, { wasm: false }), e = c.errors.filter(tells)[0]; if (!e) break; const at = src.split('\n').slice(0, e.line).join('\n').match(/fn (f\d|go\d_\d)\((?![\s\S]*\nfn )/); if (!at) { console.log(`not a program: ${e.message} (line ${e.line})`); if (process.env.SHOW) console.log(src); src = null; break; }
         const f = at[1].slice(0, at[1][0] === 'f' ? 2 : 9), gone = f[0] === 'f' ? f : f; if (process.env.SHOW) console.log(`${gone}: ${e.message}: ${src.split('\n')[e.line - 1]}`);
-        src = src.split(/\n(?=fn |go\d)/).map((p) => (new RegExp(`^fn ${gone}\\(`).test(p) ? `fn ${gone}(xs: [int], ys: [int], n: int, w: int, g: inout G) -> int <fails> { if n > 2 { xs[n] = 1 }; n }` : p)).join('\n'); skipped++; more = true; }
+        src = src.split(/\n(?=fn |go\d)/).map((p) => (new RegExp(`^fn ${gone}\\(`).test(p) ? `fn ${gone}(xs: [int], ys: [int], bs: bytes, cs: bytes, n: int, w: int, g: inout G) -> int <fails> { if n > 2 { xs[n] = 1 }; n }` : p)).join('\n'); skipped++; more = true; }
       if (!src) continue;
       const run = async (o) => { const L = []; let stop = ''; try { await S.run(src, { ...o, out: (s) => L.push(s) }); } catch (e) { stop = String(e && e.message || e); } return show(L) + '|' + stop; };
       const report = (what, got, want) => { bad++; const file = path.join(os.tmpdir(), `places_${what.replace(/\W/g, '')}_${bad}.sp`); fs.writeFileSync(file, src); if (bad > 6) return; const a = want.split('\n'), b = got.split('\n'), i = a.findIndex((x, j) => x !== b[j]); console.log(`${what}: ${file}\n  JavaScript  ${(a[i] || '').slice(0, 200)}\n  ${what}  ${(b[i] || '').slice(0, 200)}`); };

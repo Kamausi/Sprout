@@ -2,7 +2,7 @@
 
 Written 27 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 467 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 471 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 - **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.sp (its `CLAUDE.md` says how it works). It's a good test for the compiler: see "Newest".
@@ -32,8 +32,15 @@ C that does the same (`node bench/run.js`). At the start C was ahead by 1.7 to 1
 - **Numbers can be written into bytes, and read from them, in place:** `write_f32`, `write_f64`, `write_i32`, `read_i32` and `copy_bytes`. A graphics card wants numbers of 32 bits, and a
   list in Sprout has 64 for each. What's no number is always written the same way, because processors differ there.
 
-What comes next for that, in this order: places in bytes looked at once before a loop, as places in lists are (`fastloops.js`); sines, and loops that write rows of numbers into bytes,
-several rounds at a time; a quicker way to make a list longer by many; then three.sp's frame written anew, with one list for each number and little work for what doesn't move.
+- **Places in bytes are looked at once, before a loop or a `try`,** as places in lists were already (`fastloops.js`, `places.js`): also several in a row, as `write_f32` and `copy_bytes` need
+  them. Writing 50,000 rows of 16 numbers went from 6.3 to 0.36 milliseconds natively. While a loop runs like that, bytes are remembered whole for undoing, where they aren't too long.
+
+- **A mistake that older versions have, natively:** in `ys[xs[i]]`, once a test before a `try` or a loop had shown that `xs[i]` is there, the look-up in `ys` went unchecked too, and read
+  whatever lies next to the list. The compiler kept what's found and what's an index in one list; now they have lists of their own (`fast.ok` and `fast.at`, `vouched` in `llvm.js`).
+  `examples/through_places.sp`; `places_fuzz`, `firm_fuzz` and `fastloops_fuzz` look places up through other places now. JavaScript and WebAssembly were right.
+
+What comes next for that, in this order: sines, and loops that write rows of numbers into bytes, several rounds at a time; a quicker way to make a list longer by many; then three.sp's
+frame written anew, with one list for each number and little work for what doesn't move.
 
 ## Before that: lists in structs
 

@@ -56,6 +56,14 @@ const CASES = {
     r + xs[4] * 2
   }
   ${two}`],
+  'a place that what is at another place says': [true, `fn f(xs: [int], ys: [int], n: int) -> int <fails> {
+    if n <= 0 { return xs[2] }
+    let far = ys[xs[0]] or -4
+    ys[1] = n
+    let r = f(xs, ys, n - 1)
+    r * 10 + far + (xs[ys[0]] or 6)
+  }
+  ${two}`],
   'more than one call': [true, `fn f(xs: [int], ys: [int], n: int) -> int <fails> {
     if n <= 0 { return xs[0] }
     xs[0] = xs[0] + 1; ys[n % 3] = n
@@ -302,13 +310,30 @@ const CASES = {
     r + ys[1]
   }
   fn t(a: int, b: int, z: int) -> str { let ws: [str] = []; for i in 0..a { push(ws, "w" + str(i + z)) }; let ys = list(b, z); let r = f(ws, ys, 4 + z) or -1; str(r) + " " + join(ws, ",") + " " + str(ys) }`],
-  'bytes, which it only looks at': [false, `fn f(u: bytes, ys: [int], n: int) -> int <fails> {
+  'bytes, which it only looks at': [true, `fn f(u: bytes, ys: [int], n: int) -> int <fails> {
     if n <= 0 { return u[1] }
     ys[2] = u[n % 4]
     let r = f(u, ys, n - 1) or -3
     r + ys[1]
   }
   fn t(a: int, b: int, z: int) -> str { let u = new_bytes(a); let ys = list(b, z); let r = f(u, ys, 4 + z) or -1; str(r) + " " + str(ys) }`],
+  'numbers in bytes': [true, `fn f(u: bytes, ys: [int], n: int) -> int <fails> {
+    if n <= 0 { return u[1] }
+    write_i32(u, n % 3, ys[1] * 1000 + n); u[0] = u[0] + 1
+    let r = f(u, ys, n - 1) or -3
+    write_f32(u, 0, float(r)); ys[0] = read_i32(u, 1) % 100
+    r + u[5]
+  }
+  fn t(a: int, b: int, z: int) -> str { let u = new_bytes(a * 2); let ys = list(b, z); let r = f(u, ys, 4 + z) or -1; str(r) + " " + str(u) + " " + str(ys) }`],
+  'bytes copied, as many as a number says': [true, `fn f(u: bytes, v: bytes, k: int, n: int) -> int <fails> {
+    if n <= 0 || k < 0 { return u[1] }
+    v[0] = v[0] + n
+    copy_bytes(u, 1, v, 0, k)
+    let r = f(u, v, k, n - 1) or -3
+    copy_bytes(v, 2, u, 0, 3)
+    r + u[k] * 3
+  }
+  fn t(a: int, b: int, z: int) -> str { let u = new_bytes(6 + z); var r = ""; let v = new_bytes(8 + z); for i in 0..6 { try { v[i] = i + 9 } else { } }; let c = f(u, v, b - 1, a) or -1; r = str(c) + " " + str(u) + " " + str(v); let s = slice(u, 0, a) or u; let d = f(s, u, 2 + z, b) or -1; r + " " + str(d) + " " + str(u) }`],
   'what it is handed comes from itself': [true, `fn f(xs: [int], ys: [int], n: int) -> int <fails> {
     if n <= 0 { return xs[1] }
     xs[n % 4] = n + 20; ys[2] = ys[2] + n
@@ -338,10 +363,10 @@ const CASES = {
 function program() {
   const L = [], ints = ['w', 'k'], lists = ['xs', 'ys'], fails = rnd(8) === 0 ? 1 : 0; let id = 0, odd = false;
   const at = (v) => pick([() => String(rnd(5)), () => `(n % ${1 + rnd(5)})`, () => pick(v.i), () => pick(v.i), () => `(${pick(v.i)} + ${rnd(3)})`, () => `(w - 1 - ${pick(v.i)})`, () => `(${pick(v.i)} / 2)`, () => `(${pick(v.i)} * w + ${pick(v.i)})`, () => `min(${pick(v.i)}, ${rnd(5)})`, () => `(${pick(v.i)} - 1)`])();
-  const spot = (v) => `${pick(lists)}[${at(v)}]`;
+  const raw = rnd(3) === 0, spot = (v) => `${pick(raw ? ['xs', 'ys', 'us'] : lists)}[${at(v)}]`, num = (v) => pick([at(v), at(v), `4 * ${at(v)}`]);
   const E = (v, d) => (d <= 0 ? pick([() => pick(v.i), () => pick(v.n), () => String(rnd(9)), () => spot(v)])() : pick([() => `(${E(v, d - 1)} + ${E(v, d - 1)})`, () => `(${E(v, d - 1)} - ${E(v, d - 1)})`, () => `(${E(v, d - 1)} * 3)`, () => spot(v), () => `(${spot(v)} or ${rnd(9)})`, () => `(${E(v, d - 1)} % 7)`, () => `max(${E(v, d - 1)}, ${rnd(9)})`])());
   const C = (v) => `${E(v, 1)} ${pick(['<', '>', '==', '!=', '<=', '>='])} ${E(v, 0)}`;
-  const me = () => { const same = rnd(5) > 0; if (!same) odd = true; const w = same ? 'w' : pick(['w', 'k', '3', 'w - 1']), k = same ? 'k' : pick(['k', 'w', '1', 'k - 1']), l = rnd(12) ? 'xs, ys' : pick(['ys, xs', 'xs, xs', 'ys, ys']); return `f(${l}, ${w}, ${k}, n - ${1 + rnd(2)}${b ? ', &b' : ''})`; };
+  const me = () => { const same = rnd(5) > 0; if (!same) odd = true; const w = same ? 'w' : pick(['w', 'k', '3', 'w - 1']), k = same ? 'k' : pick(['k', 'w', '1', 'k - 1']), l = rnd(12) ? 'xs, ys' : pick(['ys, xs', 'xs, xs', 'ys, ys']); return `f(${l}, ${w}, ${k}, n - ${1 + rnd(2)}${b ? ', &b' : ''}${raw ? ', us' : ''})`; };
   const b = rnd(3) === 0; let calls = 0;
   const S1 = (v, deep) => pick([
     () => `${spot(v)} = ${E(v, 1)} % 100`, () => `${spot(v)} = ${E(v, 1)} % 100`, () => `${pick(v.s)} = (${E(v, 2)}) % 1000`, () => { const x = `l${id++}`, r = `let ${x} = ${E(v, 1)} % 50`; v.n.push(x); return r; },
@@ -350,14 +375,15 @@ function program() {
     () => { if (deep < 1) return `s = s + ${rnd(5)}`; const i = `i${id++}`; return `for ${i} in 0..${pick(['w', 'w', '4', 'k', '3'])} { ${B({ i: [...v.i, i, i], n: [...v.n, i], s: v.s }, deep - 1)} }`; },
     () => (deep < 1 || rnd(3) ? `s = (s * 3 + ${E(v, 0)}) % 1000` : `try { ${B(v, deep - 1)}${rnd(3) ? '' : `; if ${C(v)} { fail }`} } else { ${B(v, 0)} }`),
     () => (b ? `b.${pick(['n', 'm'])} = (${E(v, 1)}) % 100` : `s = s + 2`), () => (fails ? `if ${C(v)} { fail }` : 's = s + 3'),
+    ...(raw ? some(3, () => () => pick([() => `write_i32(us, ${num(v)}, ${E(v, 1)})`, () => `write_f32(us, ${num(v)}, float(${E(v, 1)}))`, () => `s = (s + read_i32(us, ${num(v)}) % 100) % 1000`, () => `copy_bytes(us, ${num(v)}, us, ${num(v)}, ${pick(['4', '3', 'w', 'k', `${pick(v.i)} - 1`])})`, () => `s = (s + (read_i32(us, ${num(v)}) or 5) % 100) % 1000`])()) : []),
     ...some(3, () => () => { if (calls >= 3) return 's = s + 1'; calls++; return pick([() => `s = (s + ${me()}) % 1000`, () => `s = (s + (${me()} or ${rnd(9)})) % 1000`, () => `if ${me()} > ${rnd(500)} { ${pick(['return s', B(v, 0), 's += 1'])} }`, () => `try { ${B(v, 0)}; s = (s * 2 + ${me()}) % 1000; ${B(v, 0)} } else { ${B(v, 0)} }`])(); }),
   ])();
   function some(n, f) { return Array.from({ length: n }, f); }
   const B = (v, deep) => { const w = { i: [...v.i], n: [...v.n], s: v.s }; return some(1 + rnd(3), () => S1(w, deep)).join('; '); };
   const v = { i: [...ints], n: ['s', 'n', 'w', 'k'], s: ['s'] };
   const text = [`if n <= 0 { return ${pick([spot(v), String(rnd(9)), 'w'])} }`, 'var s = n', B(v, 2), B(v, 2), ...(calls ? [] : [`s = (s + ${me()}) % 1000`]), B(v, 1), 's'];
-  L.push(`fn f(xs: [int], ys: [int], w: int, k: int, n: int${b ? ', b: inout B' : ''}) -> int <fails> {\n${text.join('\n')}\n}`);
-  L.push(`fn t(a: int, b: int, z: int) -> str { let xs = list(a * 2, z); let ys = list(b * 2, z); ${b ? 'var q = B { n: 1, m: 2 }; ' : ''}let r = f(xs, ys, ${1 + rnd(4)} + z, ${rnd(4)} + z, 4 + z${b ? ', &q' : ''}) or -1; str(r) + " " + str(xs) + " " + str(ys)${b ? ' + " " + str(q.n) + " " + str(q.m)' : ''} }`);
+  L.push(`fn f(xs: [int], ys: [int], w: int, k: int, n: int${b ? ', b: inout B' : ''}${raw ? ', us: bytes' : ''}) -> int <fails> {\n${text.join('\n')}\n}`);
+  L.push(`fn t(a: int, b: int, z: int) -> str { let xs = list(a * 2, z); let ys = list(b * 2, z); ${raw ? `let us = new_bytes(${pick(['a * 4', 'b * 4', 'a + 9', '40'])} + z); ` : ''}${b ? 'var q = B { n: 1, m: 2 }; ' : ''}let r = f(xs, ys, ${1 + rnd(4)} + z, ${rnd(4)} + z, 4 + z${b ? ', &q' : ''}${raw ? ', us' : ''}) or -1; str(r) + " " + str(xs) + " " + str(ys)${raw ? ' + " " + str(us)' : ''}${b ? ' + " " + str(q.n) + " " + str(q.m)' : ''} }`);
   return L.join('\n');
 }
 const why = (m) => String(m).replace(/^! /, '').replace(/\n[^]*/, '').replace(/^(contract broken: .* \(line \d+\)) with .*/, '$1').trim(), SIZES = [0, 1, 2, 3, 4, 5, 6];
