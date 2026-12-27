@@ -33,6 +33,8 @@
   //   flat(type)   a struct of this type is plain values: literals and `a[i].x = ...` are fine
   //   fixed(rec)   this variable's value can be read before the loop (default: yes)
   //   within(p, steady)   ends for the place p that can't be worked out here (places.js)
+  //   climbs       also use how far a variable can go up that only ever goes up in the nest (`out[k] = x; k += 1`). The list may well be shorter than that, and long
+  //                enough all the same, so that's for a copy with a test of its own. Then there's only a plan if there's such a place
   //   risks(owner, node, sure)   what a failure in node has to put back (undo.js); sure(e): e can't fail. Without this, no `try`
   //                may be in the nest. With it, the unchecked copy leaves out every `try` that can't fail once its indexes are tested
   // Returns null, or:
@@ -133,6 +135,27 @@
       counters.set(rec, { w, last, up, bound: c.r, open: c.op.length === 1, inside, skips });
     }
     const steady = (rec) => !assigned.has(rec) && !loops.has(rec) && !lets.has(rec) && (!o.fixed || o.fixed(rec));
+    // A variable that only ever goes up, by a fixed number each time (`if near { who[k] = i; k += 1 }`): it's at least what it was when the nest began, and at
+    // most as much more as there are rounds that it can have gone up in. Where it's read before it goes up, the round that's under way doesn't count.
+    const climbs = new Map(), spot = new Map(), climbed = new Set();
+    if (o.climbs) for (const [rec, l] of sets) if (rec.type && rec.type.k === 'int' && !rec.inout && !rec.byRef && !counters.has(rec) && !lets.has(rec) && !loops.has(rec) && (!o.fixed || o.fixed(rec)) && l.every((n) => n.op === '+=' && n.value.kind === 'Num' && Number(n.value.value) >= 0)) climbs.set(rec, l);
+    if (climbs.size) (function stand(n, around) {      // node -> how far down it stands, and the loops around it
+      if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) stand(x, around); return; } if (n.kind) spot.set(n, { at: spot.size, around });
+      for (const k in n) if (!SKIP.has(k) && !CONTRACT.has(k)) stand(n[k], (n.kind === 'For' && k === 'body') || (n.kind === 'While' && k !== 'kind') ? [...around, n] : around);
+    })(s, []);
+    const turns = (l) => {           // at most so many rounds
+      if (l.kind !== 'For') return null; if (l.iter.kind !== 'Range') return l.iter.kind === 'Ident' && isList(l.iter.ty) && steady(l.iter.rec) ? (w) => w.len(l.iter.rec) : null;
+      for (const it of [l.iter, l.iter.says]) { const a = it && range(it.lo, null), b = a && range(it.hi, null); if (b) return (w) => w.op('max', w.op('-', b.hi(w), a.lo(w)), '0'); } return null;
+    };
+    const climb = (rec, node) => {      // (without a node: what it can be when the nest has ended)
+      const here = node && spot.get(node), parts = []; if (node && !here) return null;
+      for (const n of climbs.get(rec)) {
+        const it = spot.get(n), each = it.around.map(turns); if (!each.every(Boolean)) return null; let c = 0; while (here && c < it.around.length && it.around[c] === here.around[c]) c++;
+        parts.push({ by: String(Number(n.value.value)), both: each.slice(0, c), inner: each.slice(c), before: !!here && here.at < it.at });
+      }
+      const all = (w, l) => l.reduce((x, f) => (x === '1' ? f(w) : w.op('*', x, f(w))), '1'), start = startOf(rec).lo;
+      return { lo: start, hi: once((w) => { climbed.add(rec); return parts.reduce((sum, { by, both, inner, before }) => { let x = all(w, both); if (before) x = w.op('-', x, '1'); if (inner.length) x = x === '1' ? all(w, inner) : w.op('*', x, all(w, inner)); return w.op('+', sum, by === '1' ? x : w.op('*', x, by)); }, start(w)); }) };
+    };
     // What the conditions around a piece of code say about ints: `if x > 0 { g[i - 1] }` only reads when
     // x is at least 1. A chain, innermost first: {up, rec, at: where the condition names it, lo, hi}, of
     // functions that give a bound from w, or null. Only of variables that keep their value for a whole
@@ -227,7 +250,7 @@
         }
         return k.range;
       }
-      if (assigned.has(rec)) return null;
+      if (assigned.has(rec)) return climbs.has(rec) ? climb(rec, at) : null;
       if (loops.has(rec)) { const it = loops.get(rec), a = range(it.lo, chain), b = range(it.hi, chain); return a && b && { lo: a.lo, hi: once((w) => w.op('-', b.hi(w), '1')) }; }
       if (lets.has(rec)) return rec.type && rec.type.k === 'int' ? range(lets.get(rec), chain) : null;
       return null;
@@ -241,6 +264,7 @@
       if (e.kind === 'Call' && e.callee.builtin && e.callee.name === 'len' && e.args[0].kind === 'Ident' && isList(e.args[0].ty) && steady(e.args[0].rec)) {
         const v = once((w) => w.len(e.args[0].rec)); return { lo: v, hi: v };
       }
+      if (e.kind === 'Unary' && e.op === '-' && e.ty && e.ty.k === 'int') { const a = range(e.e, chain); return a && { lo: once((w) => w.op('-', '0', a.hi(w))), hi: once((w) => w.op('-', '0', a.lo(w))) }; }
       if (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && e.ty && e.ty.k === 'int') {
         const a = range(e.l, chain), b = range(e.r, chain); if (!a || !b) return null;
         const lo = once((w) => { tested(e, 1, chain); if (e.op === '*') { w.atLeast0(a.lo(w)); w.atLeast0(b.lo(w)); } return w.op(e.op, a.lo(w), e.op === '-' ? b.hi(w) : b.lo(w)); });
@@ -259,6 +283,7 @@
       return { lo: r.lo, hi, exact: true, always: plainly(p.idx, c) && (!many || plainly(p.wide, c)) };
     };
     const known = acc.flatMap(({ n, places }) => { const c = around.get(n) || null, l = places.map((p) => endsOf(p, c)); return l.every(Boolean) ? l.map((r, i) => ({ n, rec: places[i].obj.rec, lo: once(r.lo), hi: once(r.hi), exact: r.exact, always: r.always })) : []; });
+    if (o.climbs && !acc.some(({ n, places }) => known.some((k) => k.n === n) && places.some((p) => [p.idx, p.wide].some((e) => typeof e === 'object' && [...madeOf(e)].some((r) => climbs.has(r)))))) return null;
     let rounds = [], leaves = false;
     walk(s, (n) => { if (['Break', 'Continue', 'Return', 'Fail'].includes(n.kind)) leaves = true; });
     for (let at = s; at && rounds;) {
@@ -271,6 +296,7 @@
       known, nsw, logs, steady, writes: [...writes].filter(steady), wrote: writes.size > 0 || !logs, arrays: [...new Set(acc.flatMap(({ places }) => places.map((p) => p.obj.rec)).filter(steady))],
       finish(w) {
         const moving = new Set();
+        for (const rec of [...climbed]) { climb(rec).hi(w); for (const n of climbs.get(rec)) nsw.add(n); }      // (what it comes to in the end fits, and it's never more on the way)
         for (const k of counters.values()) if (k.steps) { k.steps(w); nsw.add(k.last); if (!k.skips) moving.add(k.w); }   // a continue can skip the step: then it may stand still
         return moving;
       },

@@ -11,7 +11,7 @@
 // Only functions that compile to WebAssembly can be called this way, and the file's top level doesn't run.
 (function (V) {
   // What JavaScript has to know about each type: how many 8-byte slots it takes and what is in them.
-  // { k: 'int' | 'float' | 'bool' | 'str' } | { k: 'arr', of } | { k: 'struct' | 'enum', name, n, ... } | { k: 'js' }
+  // { k: 'int' | 'float' | 'bool' | 'str' | 'bytes' } | { k: 'arr', of } | { k: 'struct' | 'enum', name, n, ... } | { k: 'js' }
   function describe(prog) {
     const list = [], ids = new Map();
     // T: the types as that function sees them. Its strings lie in memory, or are JavaScript's own (see wasm.js).
@@ -23,7 +23,7 @@
       let d;
       if (key === 'void') d = { k: 'void', n: 0 };
       else if (t.k === 'int' || t.k === 'float' || t.k === 'bool') d = { k: t.k, n: 1 };
-      else if (T.isText(t)) d = { k: 'str', n: 1 };
+      else if (T.isText(t) || t.k === 'bytes') d = { k: t.k, n: 1 };
       else if (t.k === 'arr') d = { k: 'arr', n: 1, of: id(t.of, T) };
       else if (t.k === 'struct') d = { k: 'struct', name: t.name, n: T.leaves(t.name).length, fields: fields(T.decls.get(t.name).fields, 0) };
       else if (t.k === 'enum') d = { k: 'enum', name: t.name, n: T.leaves(t.name).length, cases: T.edecls.get(t.name).variants.map((v, vi) => [v.name, fields(v.fields, T.caseRange(t.name, vi).start)]) };
@@ -35,22 +35,21 @@
     const fns = [], out = [];
     for (const f of prog.body) {
       if (f.kind !== 'Fn') continue;
-      const raw = prog.wasm.bytes && f.wasmName && prog.wasm.typesOf(f).anyBytes(f); if (raw) { out.push([f.name, 'it takes or returns bytes']); continue; }
       if (prog.wasm.bytes && f.wasmName) fns.push({ name: f.name, w: f.wasmName, ps: f.params.map((p) => [p.name, id(p.type, prog.wasm.typesOf(f)), p.inout ? 1 : 0]), ret: id(f.sig.ret, prog.wasm.typesOf(f)), fails: f.sig.effects.includes('fails') ? 1 : 0, maps: f.wasmInfo.maps ? 1 : 0 });
       else { const s = [...skipped.values()].find((s) => s.name === f.name); out.push([f.name, s ? s.reason : f.wasmName === null ? V.holdsItself : 'it isn\'t typed']); }
     }
     return { types: list, fns, skipped: out };
   }
 
-  // A line that ends in //@list (or any, struct, enum, str, js, map) is left out of a program whose functions
+  // A line that ends in //@list (or any, struct, enum, str, bytes, js, map) is left out of a program whose functions
   // use nothing of the kind: `any` is a list, struct or enum. A block starts with //@list{ and ends with //@}.
   const RUNTIME = `
 const $live = (D, x) => {
   const T = D.types;
   T.forEach((t) => { if (t.of !== undefined) t.of = T[t.of]; if (t.fields) t.fields.forEach((f) => { f[1] = T[f[1]]; }); if (t.cases) t.cases.forEach((c) => c[1].forEach((f) => { f[1] = T[f[1]]; })); }); //@any
   const size = (t) => t.k === 'bool' ? 1 : t.n * 8;      // bytes an element of a list takes //@list
-  // Where the lists and strings are among a type's slots (for an enum, in every case: an unused slot holds 0).
-  const refs = (t) => t.refs || (t.refs = t.k === 'arr' || t.k === 'str' ? [[0, t]] : (t.fields || (t.cases || []).flatMap((c) => c[1])).flatMap(([, f, at]) => refs(f).map(([o, a]) => [at + o, a]))); //@any
+  // Where the lists, strings and bytes are among a type's slots (for an enum, in every case: an unused slot holds 0).
+  const refs = (t) => t.refs || (t.refs = t.k === 'arr' || t.k === 'str' || t.k === 'bytes' ? [[0, t]] : (t.fields || (t.cases || []).flatMap((c) => c[1])).flatMap(([, f, at]) => refs(f).map(([o, a]) => [at + o, a]))); //@any
   // Which of a type's slots are ints: those are stored as such, every other slot as a float.
   const ints = (t) => t.ints || (t.ints = t.k === 'int' ? [0] : t.k === 'enum' ? [0, ...t.cases.flatMap((c) => c[1]).flatMap(([, f, at]) => ints(f).map((o) => at + o))] : (t.fields || []).flatMap(([, f, at]) => ints(f).map((o) => at + o))); //@any
   // The slots of the element of type t at slot o in memory, as JavaScript numbers.
@@ -84,8 +83,17 @@ const $live = (D, x) => {
       return wrap(e, e.k === 'bool' ? [$wa.U[d + i]] : slots(e, d / 8 + i * e.n), 0);
     }
   }
+  //@bytes{
+  class Bytes extends Kept {
+    get length() { return $wa.view(), $wa.I[this.$v[0] / 4]; }
+    // The bytes themselves, not a copy: valid until the next call, so ask again each frame.
+    view() { $wa.view(); const p = this.$v[0] / 4; return new Uint8Array($wa.buf, $wa.I[p + 2] >>> 0, $wa.I[p]); }
+    at(i) { return this.view()[i]; }
+  }
+  //@}
   const classOf = (t) => {
     if (t.cls) return t.cls;
+    if (t.k === 'bytes') return t.cls = Bytes; //@bytes
     if (t.k !== 'struct') return t.cls = t.k === 'arr' ? List : Kept;
     const C = t.cls = class extends Kept {};
     for (const [name, f, at] of t.fields) Object.defineProperty(C.prototype, name === 'read' ? '$read' : name, {
@@ -96,6 +104,7 @@ const $live = (D, x) => {
   const wrap = (t, S, at) => {
     if (t.k === 'arr' || t.k === 'struct' || t.k === 'enum') return new (classOf(t))(t, Array.from(S.slice(at, at + t.n))); //@any
     if (t.k === 'str') return $wa.str(S[at]); //@str
+    if (t.k === 'bytes') return new (classOf(t))(t, [S[at]]); //@bytes
     return t.k === 'void' ? undefined : t.k === 'bool' ? S[at] !== 0 : S[at];
   };
 
@@ -105,6 +114,7 @@ const $live = (D, x) => {
     if (t.k === 'bool') return S[at] !== 0;
     if (t.k === 'int' || t.k === 'float' || t.k === 'js') return S[at];
     if (t.k === 'str') return $wa.str(S[at]); //@str
+    if (t.k === 'bytes') { const p = S[at] / 4, d = $wa.I[p + 2] >>> 0; let u = seen.get(p); if (!u) { u = $wa.U.slice(d, d + $wa.I[p]); seen.set(p, u); } return u; } //@bytes
     if (t.k === 'struct') { const o = { $s: $nm(t.name) }; for (const [name, f, a] of t.fields) o[name] = out(f, S, at + a, seen); return o; } //@struct
     if (t.k === 'enum') { const [name, fs] = t.cases[S[at]], o = { $s: $nm(t.name), $v: name }; for (const [n, f, a] of fs) o[n] = out(f, S, at + a, seen); return o; } //@enum
   //@list{
@@ -125,6 +135,12 @@ const $live = (D, x) => {
     if (t.k === 'int') { if (!Number.isSafeInteger(v)) bad(t, v, what); s.push(v); return; }
     if (t.k === 'bool') { if (typeof v !== 'boolean') bad(t, v, what); s.push(v ? 1 : 0); return; }
     if (t.k === 'str') { if (typeof v !== 'string') bad(t, v, what); s.push($wa.made(v)); return; } //@str
+  //@bytes{
+    if (t.k === 'bytes') {
+      if (!(v instanceof Uint8Array)) bad(t, v, what); const had = seen.get(v); if (had) { if (had.t !== t) bad(t, v, what); s.push(had.p); return; }
+      const n = v.length, p = x.alloc(16 + n) >>> 0; seen.set(v, { p, t }); $wa.view(); $wa.I[p / 4] = n; $wa.I[p / 4 + 1] = p; $wa.I[p / 4 + 2] = p + 16; $wa.I[p / 4 + 3] = 0; $wa.U.set(v, p + 16); s.push(p); return;
+    }
+  //@}
     if (t.k === 'js') { if (t.map ? !(v instanceof Map) : typeof v !== 'string') bad(t, v, what); s.push(v); return; } //@js
     if (v === null || typeof v !== 'object') bad(t, v, what); //@any
     if (t.k === 'struct') { if (Array.isArray(v) || (v.$s !== undefined && v.$s !== t.name && v.$s !== $nm(t.name))) bad(t, v, what); for (const [name, f] of t.fields) into(f, v[name], s, seen, \`\${what}, field '\${name}',\`); return; } //@struct
@@ -157,6 +173,7 @@ const $live = (D, x) => {
   const collect = () => {
     $wa.view(); sweep();
     let I = $wa.I, F = $wa.F; const blocks = new Map(), todo = [], roots = [];
+    const raws = []; //@bytes                                     // bytes: where each is, and whose they are
     const alone = new Map(), inBlock = []; //@str                 // a part of a long text -> the text of its own it becomes; long texts and the blocks they're in (see text.js)
     const block = (a, n) => { if (!(blocks.get(a) >= n)) blocks.set(a, n); }, met = new Set();
     // (an empty list's data takes no room, so it can have the same address as the block after it)
@@ -170,6 +187,7 @@ const $live = (D, x) => {
         else if (q === p) block(p, 8 + 2 * n); else { block(p, 16); block(q - 8, 16 + 2 * n); inBlock.push(p, q - 8); } //@str
         I = $wa.I; F = $wa.F; return; //@str
       } //@str
+      if (t.k === 'bytes') { const all = I[p / 4 + 1] >>> 0; raws.push(p, all); if (all === p) block(p, 16 + I[p / 4]); else { block(p, 16); reach(all, t); } return; } //@bytes      // (a slice keeps all that it's cut from)
       block(p, 16); block(I[p / 4 + 2] >>> 0, I[p / 4 + 1] * size(t.of)); todo.push(p, t);
     };
     for (const w of kept) { const k = w.deref(); if (k) { roots.push(k); for (const [o, t] of refs(k.$t)) reach(k.$v[o], t); } }
@@ -188,6 +206,7 @@ const $live = (D, x) => {
       if (r.length) for (let i = 0; i < n; i++) for (const [o] of r) F[d + i * e.n + o] = now(F[d + i * e.n + o]);
       I[p / 4 + 2] = to.get(I[p / 4 + 2] >>> 0);
     }
+    for (let i = 0; i < raws.length; i += 2) { const p = raws[i], all = raws[i + 1]; I[p / 4 + 1] = to.get(all); I[p / 4 + 2] = to.get(all) + (I[p / 4 + 2] >>> 0) - all; } //@bytes
     for (const a of order) if (to.get(a) !== a) $wa.U.copyWithin(to.get(a), a, a + blocks.get(a));
     for (const k of roots) for (const [o] of refs(k.$t)) k.$v[o] = now(k.$v[o]);
     x.enter(h); limit = Math.max(h * 2 - $wa.base, h + D.slack);
@@ -251,8 +270,8 @@ return $wasmInit($chars("${V.wasmChars(bytes)}"), ${JSON.stringify(prog.wasm.str
   };
   function runtimeFor(d) {
     const has = new Set(d.types.map((t) => (t.k === 'arr' ? 'list' : t.k)));
-    if (['list', 'struct', 'enum'].some((k) => has.has(k))) has.add('any');
-    if (d.types.some((t) => (t.fields || (t.cases || []).flatMap((c) => c[1])).some((f) => d.types[f[1]].k === 'str'))) has.add('list');   // strings that outlive a call
+    if (['list', 'struct', 'enum', 'bytes'].some((k) => has.has(k))) has.add('any');
+    if (d.types.some((t) => (t.fields || (t.cases || []).flatMap((c) => c[1])).some((f) => d.types[f[1]].k === 'str')) || has.has('bytes')) has.add('list');   // strings or bytes that outlive a call
     if (!has.has('list')) has.add('nolist');
     if (d.fns.some((f) => f.maps)) has.add('map');
     const open = [];

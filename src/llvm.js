@@ -170,12 +170,15 @@
       const inside = ({ rec, lo: from, hi: to }) => { const lo = from(w), hi = to(w); w.atLeast0(lo); need(`${hi}<${len(rec)}`, () => cmp('slt', hi, len(rec))); };
       return { w, and, cmp, len, inside, all: () => ok };
     }
-    function planFast(s) {
-      const plan = V.planFast(s, { plain: (t) => !cnt(t), flat, risks, within: V.places(prog, F.fn, true).within, fixed: (rec) => names.has(rec) || !!rec.global }); if (!plan || (!plan.known.length && plan.s === s)) return null;
+    function planFast(s, climbs) {
+      const plan = V.planFast(s, { plain: (t) => !cnt(t), flat, risks, climbs, within: V.places(prog, F.fn, true).within, fixed: (rec) => names.has(rec) || !!rec.global }); if (!plan || (!plan.known.length && plan.s === s)) return null;
       const { known, nsw, logs, writes: W, arrays: all } = plan, arrs = new Map(), logged = W.filter((rec) => !rec.packed && !quiet(rec)), whole = logs && logged.length && plan.covers && plan.rounds;
-      const arrOf = (rec) => { if (!arrs.has(rec)) { const r = t(); emit(`${r} = load ptr, ptr ${slot(rec, 'ptr')}`); arrs.set(rec, r); } return arrs.get(rec); };
+      const arrOf = (rec) => { if (!arrs.has(rec)) { const r = t(); emit(`${r} = load ptr, ptr ${slot(rec, 'ptr')}`); arrs.set(rec, r); } return arrs.get(rec); }, not = new Set(known.filter((k) => !k.always).map((k) => k.n));
+      const info = (lists, moving) => ({ ok: new Set(known.map((k) => k.n)), at: new Set(indexes(known)), always: new Set(known.filter((k) => k.always).map((k) => k.n.idx)), ever: new Set(known.map((k) => k.n).filter((n) => !not.has(n))), fresh: new Set(logs ? W : []), scopes: W.length ? lists : new Map(), nsw, moving });
       return {
         s: plan.s,
+        // what would be known in the fast copy, with nothing written yet. (Then this plan is used up)
+        dry() { const some = () => '?', w = { start: some, len: some, op: some, atLeast0() {}, atLeast1() {} }; for (const k of known) { k.lo(w); k.hi(w); } return info(new Map(all.map((r) => [r, ''])), plan.finish(w)); },
         // what the fast copy starts with: a failure further out can put all of these lists back
         start() { if (whole) for (const rec of logged) { const a = arrOf(rec); if (rec.type.k === 'bytes') call('void', '@sprout_tx_log_piece', `ptr ${bdata(a)}, ptr ${a}, i64 ${blen(a)}`); else call('void', '@sprout_arr_whole', `ptr ${a}`); } },
         // emit the test; returns the i1 that says the fast copy may run
@@ -209,7 +212,7 @@
             lists.set(r, `, !alias.scope !${mine}` + (rest.length ? `, !noalias !${others}` : ''));
           }
           // `all` may hold two names of one array when neither is written: harmless, reads don't conflict
-          this.info = { ok: new Set(known.map((k) => k.n)), at: new Set(indexes(known)), always: new Set(known.filter((k) => k.always).map((k) => k.n.idx)), fresh: new Set(logs ? W : []), scopes: W.length ? lists : new Map(), nsw, moving };
+          this.info = info(lists, moving);
           return held();
         },
       };
@@ -1680,6 +1683,138 @@
       return head;
     }
 
+    // ---- the same for loops with sines, with rows of numbers that go into bytes, or with something that has to happen in order (see abreast.js) ----
+    // Only where clang doesn't do it by itself: it can't give a function eight numbers, turn columns into rows, or do the start of eight rounds before the rest of them.
+    // (dry: only to see whether there's a plan)
+    function planAhead(s, dry) {
+      if (s.iter.kind !== 'Range' || R.bin('-', s.iter.hi, s.iter.lo)[1] < LANES) return null;
+      const differ = (a, b) => !!fast && fast.scopes.has(a) && fast.scopes.has(b), p = V.planAbreast(s, {
+        fixed: (rec) => dry || names.has(rec) || !!rec.global, there: (e) => !!fast && fast.ever.has(e), writes: (rec) => !!fast && (fast.fresh.has(rec) || quiet(rec)), quiet: (l) => !risks(null, l).fails,
+        exact: (n) => (!!fast && fast.nsw.has(n)) || fits(n.kind === 'Assign' ? R.bin(n.op[0], n.target, n.value) : R.bin(n.op, n.l, n.r)),
+      });
+      if (!p || !p.apart.every(([a, b]) => differ(a, b))) return null;
+      const easy = (l) => l.every((n) => (n.kind === 'Assign' ? n.target.kind === 'Ident' && n.target.ty.k === 'int' && n.op === '+=' : n.kind === 'ExprStmt' && n.expr.kind === 'If' && !n.expr.bind && [n.expr.then, n.expr.else].every((b) => !b || easy(b.kind === 'If' ? [{ kind: 'ExprStmt', expr: b }] : b.stmts))));      // (it does count by itself)
+      return V.abreastAny || p.work.sines || p.rows.some((r) => r.cols.length >= 4) || (p.rest.length && !easy(p.rest) && (p.work.heavy || p.work.sums >= 8)) ? p : null;
+    }
+    // Takes rounds from what's in `iv` on, as long as there are eight. What's left, up to `lim`, is for the loop as written. Returns the label where it goes on once
+    // that's done, if this can give up on eight rounds: when a sine is too far out for the steps written here.
+    function abreast(s, plan, iv, hi, lim) {
+      const W = LANES, { steps, order, bad, lists, rows, first, rest, cells, again } = plan, T = { f: 'double', i: 'i64', b: 'i1' }, vt = (x) => `<${W} x ${x}>`, I1 = vt('i1'), I64 = vt('i64'), F64 = vt('double'), all = Array.from({ length: W }, (_, k) => k);
+      const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, load = (ty0, p) => ins(`load ${ty0}, ptr ${p}`), several = (t0, l) => `<${l.map((c) => `${t0} ${c}`).join(', ')}>`, lit = (t0, c) => several(t0, all.map(() => c));
+      const splat = (t0, v) => (v.startsWith('%') ? ins(`shufflevector ${vt(t0)} ${ins(`insertelement ${vt(t0)} poison, ${t0} ${v}, i64 0`)}, ${vt(t0)} poison, <${W} x i32> zeroinitializer`) : lit(t0, v)), named = (f) => [...f.terms].map(([n, x]) => `${n}*${x.times}`).sort().join('+');
+      const math = (name, ...l) => { const f = `@llvm.${name}.v${W}f64`; laneFns.add(`declare ${F64} ${f}(${l.map(() => F64).join(', ')})`); return ins(`call ${F64} ${f}(${l.map((x) => `${F64} ${x}`).join(', ')})`); };
+      const start = L('abreast.start'), head = L('abreast.head'), body = L('abreast.body'), few = L('abreast.few'), out = L('abreast.out'), end = L('abreast.end'), a0 = load('i64', iv), h0 = load('i64', hi);
+      emit(`store i64 ${h0}, ptr ${lim}`); emit(`br i1 ${ins(`and i1 ${ins(`icmp slt i64 ${a0}, ${h0}`)}, ${ins(`icmp uge i64 ${ins(`sub i64 ${h0}, ${a0}`)}, ${W}`)}`)}, label %${start}, label %${out}`); label(start);
+      // once: what stays the same
+      const kept = new Map(), sums = new Map(), datas = new Map(), keep = (ty0, v) => { const p = alloca(ty0); emit(`store ${ty0} ${v}, ptr ${p}`); return p; }, places = [...order.map((i) => steps[i].place), ...lists.map((x) => x.place), ...rows.map((x) => x.place)].filter(Boolean);
+      // (where a condition says that a sum fits, it may not fit here. It isn't used then, but it has to be some number)
+      const once = (e, ty0) => { const x = expr(e), v = conv(x.v, x.t, ty0, e); let sum = false; V.laneWalk(e, (n) => { if (n.kind === 'Bin' && n.ty.k === 'int') sum = true; }); return sum ? ins(`freeze ${ty0} ${v}`) : v; };
+      for (const i of order) if (steps[i].op === 'same') kept.set(i, keep(vt(T[steps[i].t]), splat(T[steps[i].t], once(steps[i].e, T[steps[i].t]))));
+      for (const f of [...order.map((i) => steps[i].form), ...places.map((p) => p.form)]) if (f && f.terms.size && !sums.has(named(f))) sums.set(named(f), keep('i64', [...f.terms.values()].map(({ e, times }) => { const v = once(e, 'i64'); return times === 1n ? v : ins(`mul i64 ${v}, ${times}`); }).reduce((x, y) => ins(`add i64 ${x}, ${y}`))));
+      for (const p of places) if (!datas.has(p.rec)) { const v = expr(p.node).v; datas.set(p.rec, keep('ptr', p.as === 'list' ? adata(v) : bdata(v))); }
+      const skip = bad.length ? keep('i64', '0') : null; emit(`br label %${head}`); label(head);
+      const a = load('i64', iv), h = load('i64', hi), last = ins(`add i64 ${a}, ${W}`); emit(`br i1 ${ins(`and i1 ${ins(`icmp slt i64 ${a}, ${last}`)}, ${ins(`icmp sle i64 ${last}, ${h}`)}`)}, label %${body}, label %${few}`);
+      label(few); emit(`store i64 ${h}, ptr ${lim}`); emit(`br label %${out}`); label(body);
+      const at = (f, plus = f.plus) => { let v = f.by === 1n ? a : ins(`mul i64 ${a}, ${f.by}`); if (f.terms.size) v = ins(`add i64 ${v}, ${load('i64', sums.get(named(f)))}`); return plus ? ins(`add i64 ${v}, ${plus}`) : v; };
+
+      // ---- places ----
+      const about = (rec) => `, !tbaa !902${(fast && fast.scopes.get(rec)) || ''}`, cell = (p) => (p.as === 'list' ? (p.t === 'b' ? 'i8' : T[p.t]) : { f32: 'float', f64: 'double', i32: 'i32' }[p.as]), unit = (p) => (p.as === 'list' && p.t !== 'b' ? 'i64' : 'i8'), near = (p) => (p.as === 'list' && p.t !== 'b' ? 8 : 1);
+      const spot = (p, i) => ins(`getelementptr ${unit(p)}, ptr ${load('ptr', datas.get(p.rec))}, i64 ${i}`), lane = (p, base, k) => ins(`getelementptr ${unit(p)}, ptr ${base}, i64 ${p.form.by * BigInt(k)}`);
+      const read = (p) => {
+        const c = cell(p), base = spot(p, at(p.form)), tail = `, align ${near(p)}${about(p.rec)}`, wide = BigInt(p.wide), far = p.form.by % wide ? 0n : p.form.by / wide; let v = 'poison';
+        if (far === 1n) v = ins(`load ${vt(c)}, ptr ${base}${tail}`);
+        else if (far > 1n && far <= 4n) { const n = 7 * Number(far) + 1; v = ins(`shufflevector <${n} x ${c}> ${ins(`load <${n} x ${c}>, ptr ${base}${tail}`)}, <${n} x ${c}> poison, <${W} x i32> ${several('i32', all.map((k) => k * Number(far)))}`); }
+        else for (const k of all) v = ins(`insertelement ${vt(c)} ${v}, ${c} ${ins(`load ${c}, ptr ${lane(p, base, k)}${tail}`)}, i64 ${k}`);
+        return c === 'i8' ? ins(`icmp ne ${vt(c)} ${v}, zeroinitializer`) : c === 'float' ? ins(`fpext ${vt(c)} ${v} to ${F64}`) : c === 'i32' ? ins(`sext ${vt(c)} ${v} to ${I64}`) : v;
+      };
+
+      // ---- what the start works out ----
+      const val = new Map(), COMPARE = { '==': ['eq', 'oeq'], '!=': ['ne', 'une'], '<': ['slt', 'olt'], '<=': ['sle', 'ole'], '>': ['sgt', 'ogt'], '>=': ['sge', 'oge'] }, SUM = { '+': ['add', 'fadd'], '-': ['sub', 'fsub'], '*': ['mul', 'fmul'], '/': [null, 'fdiv'] };
+      const calc = (x) => {
+        const ty0 = vt(T[x.t]), [p, q, r] = [x.a, x.b, x.c].map((i) => val.get(i)), bits = (v) => ins(`bitcast ${F64} ${v} to ${I64}`);
+        if (COMPARE[x.op]) return ins(x.of === 'f' ? `fcmp ${COMPARE[x.op][1]} ${F64} ${p}, ${q}` : `icmp ${COMPARE[x.op][0]} ${I64} ${p}, ${q}`); if (SUM[x.op]) return ins(`${SUM[x.op][x.t === 'f' ? 1 : 0]} ${ty0} ${p}, ${q}`);
+        switch (x.op) {
+          case 'num': return lit(T[x.t], x.t === 'f' ? V.SINES.hex(x.v) : String(x.v));
+          case 'count': { const v = splat('i64', at(x.form)); return x.form.by ? ins(`add ${I64} ${v}, ${several('i64', all.map((k) => x.form.by * BigInt(k)))}`) : v; }
+          case 'read': return read(x.place);
+          case 'float': return ins(`sitofp ${I64} ${p} to ${F64}`);
+          case 'neg': return ins(`fneg ${F64} ${p}`);
+          case 'not': return ins(`xor ${I1} ${p}, ${lit('i1', 'true')}`);
+          case 'and': case 'or': return ins(`${x.op} ${I1} ${p}, ${q}`);
+          case 'pick': return ins(`select ${I1} ${p}, ${ty0} ${q}, ${ty0} ${r}`);
+          case 'sqrt': return math('sqrt', p);
+          case 'abs': return math('fabs', p);
+          case 'min': case 'max': {      // (one look is enough if one of them is a number, and not 0)
+            const [y, z] = [x.a, x.b].map((i) => steps[i].op === 'num' && steps[i].v !== 0); if (!y && !z) return math(x.op === 'min' ? 'minimum' : 'maximum', p, q);
+            const [v, n] = z ? [p, q] : [q, p]; return ins(`select ${I1} ${ins(`fcmp ${x.op === 'min' ? 'ogt' : 'olt'} ${F64} ${v}, ${n}`)}, ${F64} ${n}, ${F64} ${v}`);
+          }
+          case 'odd': return ins(`trunc ${I64} ${bits(p)} to ${I1}`);
+          case 'flip': { const n = bits(q), m = ins(`and ${I64} ${x.plus ? ins(`add ${I64} ${n}, ${lit('i64', 1)}`) : n}, ${lit('i64', 2)}`); return ins(`bitcast ${I64} ${ins(`xor ${I64} ${bits(p)}, ${ins(`shl ${I64} ${m}, ${lit('i64', 62)}`)}`)} to ${F64}`); }
+          case 'far': return ins(`fcmp uge ${F64} ${math('fabs', p)}, ${lit('double', V.SINES.hex(V.SINES.FAR))}`);
+        }
+        throw new Error(`internal: ${x.op}`);
+      };
+      for (const i of order) val.set(i, steps[i].op === 'same' ? load(vt(T[steps[i].t]), kept.get(i)) : calc(steps[i]));
+      const bitsOf = (m) => ins(`bitcast ${I1} ${m} to i${W}`);
+      if (bad.length) {
+        const giveUp = L('abreast.stop'), fine = L('abreast.fine'), sk = load('i64', skip); emit(`br i1 ${ins(`icmp ne i${W} ${bitsOf(bad.map((i) => val.get(i)).reduce((x, y) => ins(`or ${I1} ${x}, ${y}`)))}, 0`)}, label %${giveUp}, label %${fine}, !prof !910`);
+        label(giveUp); const left = ins(`sub i64 ${h}, ${last}`); emit(`store i64 ${ins(`select i1 ${ins(`icmp ule i64 ${left}, ${sk}`)}, i64 ${h}, i64 ${ins(`add i64 ${last}, ${sk}`)}`)}, ptr ${lim}`);      // the loop as written does these, and the next 8, 24, 56...
+        emit(`store i64 ${ins(`select i1 ${ins(`icmp ugt i64 ${sk}, 1048576`)}, i64 ${sk}, i64 ${ins(`add i64 ${ins(`shl i64 ${sk}, 1`)}, ${W}`)}`)}, ptr ${skip}`); emit(`br label %${out}`); label(fine); emit(`store i64 ${ins(`lshr i64 ${sk}, 1`)}, ptr ${skip}`);
+      }
+
+      // ---- what it writes ----
+      for (const { place: p, v } of lists) {
+        const c = cell(p), tail = `, align ${near(p)}${about(p.rec)}`, base = spot(p, at(p.form)), x = c === 'i8' ? ins(`zext ${I1} ${val.get(v)} to ${vt(c)}`) : val.get(v);
+        if (p.form.by === 1n) emit(`store ${vt(c)} ${x}, ptr ${base}${tail}`); else for (const k of all) emit(`store ${c} ${ins(`extractelement ${vt(c)} ${x}, i64 ${k}`)}, ptr ${lane(p, base, k)}${tail}`);
+      }
+      const shuffle = (n, el, x, y, mask) => ins(`shufflevector <${n} x ${el}> ${x}, <${n} x ${el}> ${y}, <${mask.length} x i32> <${mask.map((k) => `i32 ${k}`).join(', ')}>`), upTo = (n, from = 0) => Array.from({ length: n }, (_, k) => from + k);
+      for (const { place: p, cols } of rows) {
+        const base = spot(p, at(p.form, 0n)), by = Number(p.form.by), runs = [];
+        for (const c of cols) { const r = runs[runs.length - 1], n = 64 / c.wide; if (r && r.wide === c.wide && r.cols.length < n && c.at === r.at + BigInt(r.cols.length * c.wide)) r.cols.push(c); else runs.push({ at: c.at, wide: c.wide, cols: [c] }); }
+        for (const { at: from, wide, cols: l } of runs) {
+          const el = wide === 4 ? 'float' : 'double', n = l.length, none = lit(el, '0x7FF8000000000000'), col = l.map(({ as, v }) => { const x = val.get(v); return as === 'f64' ? x : as === 'f32' ? ins(`fptrunc ${F64} ${x} to ${vt('float')}`) : ins(`bitcast ${vt('i32')} ${ins(`trunc ${I64} ${x} to ${vt('i32')}`)} to ${vt('float')}`); });
+          const put = (r, x, m) => {      // m numbers for round r and the next ones. (What's no number is written in one way)
+            const ty0 = `<${m} x ${el}>`, isF = upTo(m).map((k) => l[k % n].as !== 'i32'); let v = x;
+            if (isF.includes(true)) { let odd = ins(`fcmp uno ${ty0} ${x}, zeroinitializer`); if (isF.includes(false)) odd = ins(`and <${m} x i1> ${odd}, ${several('i1', isF)}`); v = ins(`select <${m} x i1> ${odd}, ${ty0} ${several(el, isF.map(() => '0x7FF8000000000000'))}, ${ty0} ${x}`); }
+            emit(`store ${ty0} ${v}, ptr ${ins(`getelementptr i8, ptr ${base}, i64 ${from + BigInt(by * r)}`)}, align 1${about(p.rec)}`);
+          };
+          const c = (k) => (k < n ? col[k] : 'poison'), pair = (x, y) => shuffle(W, el, x, y, upTo(2 * W));
+          if (by === n * wide && n <= 4) { put(0, n === 1 ? col[0] : n === 2 ? shuffle(W, el, col[0], col[1], all.flatMap((k) => [k, k + W])) : shuffle(2 * W, el, pair(c(0), c(1)), pair(c(2), c(3)), all.flatMap((k) => upTo(n).map((j) => j * W + k))), n * W); continue; }      // row after row, with nothing in between
+          if (n === 1) { for (const r of all) put(r, ins(`shufflevector ${vt(el)} ${col[0]}, ${vt(el)} poison, <1 x i32> <i32 ${r}>`), 1); continue; }
+          // Pieces of 16 bytes first: four numbers of 4 bytes, or two of 8. piece(r, g): in which vector the g-th piece of row r is, and in which quarter of it
+          let N, piece; const part = 16 / wide, quarter = (q) => upTo(part, q * part), lanes = (N, f) => upTo(N / part).flatMap((q) => f(q * part));
+          if (wide === 4) {
+            const turned = upTo(Math.ceil(n / 8)).map((g) => {
+              N = n > 4 ? 16 : 8; const z = upTo(4, 8 * g).map((k) => (n > 4 ? pair(c(k), c(k + 4)) : c(k))), lo = (x, y) => shuffle(N, el, x, y, lanes(N, (q) => [q, N + q, q + 1, N + q + 1])), hi = (x, y) => shuffle(N, el, x, y, lanes(N, (q) => [q + 2, N + q + 2, q + 3, N + q + 3]));
+              const two = (x, y, k) => shuffle(N, el, x, y, lanes(N, (q) => [q + k, q + k + 1, N + q + k, N + q + k + 1])), [x0, x1, y0, y1] = [lo(z[0], z[1]), hi(z[0], z[1]), lo(z[2], z[3]), hi(z[2], z[3])]; return [two(x0, y0, 0), two(x0, y0, 2), two(x1, y1, 0), two(x1, y1, 2)];
+            });
+            piece = (r, g) => [turned[g >> 1][r % 4], (r >> 2) + 2 * (g % 2)];
+          } else {
+            N = 8; const turned = upTo(Math.ceil(n / 2)).map((g) => [0, 1].map((k) => shuffle(N, el, c(2 * g), c(2 * g + 1), lanes(N, (q) => [q + k, N + q + k]))));
+            if (n <= 4) piece = (r, g) => [turned[g][r % 2], r >> 1];
+            else { const four = [0, 2].map((g) => [0, 1].map((k) => [0, 1].map((up) => shuffle(N, el, turned[g][k], turned[g + 1] ? turned[g + 1][k] : 'poison', [up, up + 2, 4 + up, 6 + up].flatMap(quarter))))); piece = (r, g) => [four[g >> 1][r % 2][(r >> 1) % 2], (r >> 2) + 2 * (g % 2)]; }
+          }
+          const line = (l, m) => { const [x, y = 'poison'] = [...new Set(l.map(([v]) => v))]; return shuffle(N, el, x, y, l.flatMap(([v, q]) => quarter(q + (v === x ? 0 : N / part))).slice(0, m)); }, G = upTo(Math.ceil(n / part));
+          if (by === 32 && n * wide === 32) for (const r of [0, 2, 4, 6]) put(r, line([r, r + 1].flatMap((k) => G.map((g) => piece(k, g))), 2 * n), 2 * n); else for (const r of all) put(r, line(G.map((g) => piece(r, g)), n), n);
+        }
+      }
+
+      // ---- and the rest of each round, in order ----
+      if (rest.length) {
+        const some = first === null ? null : bitsOf(val.get(first)), mine = L('abreast.rest'), one = L('abreast.one'), next = L('abreast.next'), n = alloca(some ? `i${W}` : 'i64');
+        if (some) { emit(`br i1 ${ins(`icmp ne i${W} ${some}, 0`)}, label %${mine}, label %${end}`); label(mine); }
+        const held = [...cells].map(([rec, i]) => { const k = steps[i].t, ty0 = k === 'b' ? 'i8' : T[k]; return { rec, ty0, p: keep(vt(ty0), k === 'b' ? ins(`zext ${I1} ${val.get(i)} to ${vt('i8')}`) : val.get(i)) }; });
+        emit(some ? `store i${W} ${some}, ptr ${n}` : `store i64 0, ptr ${n}`); emit(`br label %${one}`); label(one); let k = load(some ? `i${W}` : 'i64', n);
+        if (some) { laneFns.add(`declare i${W} @llvm.cttz.i${W}(i${W}, i1)`); const w = k; k = ins(`zext i${W} ${ins(`call i${W} @llvm.cttz.i${W}(i${W} ${w}, i1 true)`)} to i64`); emit(`store i${W} ${ins(`and i${W} ${w}, ${ins(`sub i${W} ${w}, 1`)}`)}, ptr ${n}`); }
+        for (const { rec, ty0, p } of held) { const v = load(ty0, ins(`getelementptr ${ty0}, ptr ${p}, i64 ${k}`)), ty1 = ty0 === 'i8' ? 'i1' : ty0; emit(`store ${ty1} ${ty0 === 'i8' ? ins(`trunc i8 ${v} to i1`) : v}, ptr ${slot(rec, ty1)}`); }
+        emit(`store i64 ${ins(`add nsw i64 ${a}, ${k}`)}, ptr ${slot(s.rec, 'i64')}`);
+        F.loops.push({ end: plan.leave, next, region: F.region, arenas: F.arenas.length, live: F.live.length }); for (const x of [...again, ...rest]) stmt(x); F.loops.pop(); if (!F.term) emit(`br label %${next}`); label(next);
+        if (some) emit(`br i1 ${ins(`icmp ne i${W} ${load(`i${W}`, n)}, 0`)}, label %${one}, label %${end}`);
+        else { const m = ins(`add nsw i64 ${load('i64', n)}, 1`); emit(`store i64 ${m}, ptr ${n}`); emit(`br i1 ${ins(`icmp slt i64 ${m}, ${W}`)}, label %${one}, label %${end}`); }
+      } else emit(`br label %${end}`);
+      label(end); emit(`store i64 ${last}, ptr ${iv}`); emit(`br label %${head}`); label(out); return bad.length ? head : null;
+    }
+
     // How far it is from v to the first round that does something, in a loop where only every so-manieth does (see planEvery). As a number without a sign.
     function toCounted({ by, at, up }, v) {
       const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, twos = Number.isInteger(Math.log2(by));
@@ -1978,14 +2113,21 @@
     }
     // Emit a loop nest as a fast and a slow copy, if planFast finds a test for it.
     let ahead = null;                 // the loop whose first part is done already (see splitAhead)
+    let tooFar = null;                // the loop that's being written for when the test of its first copy says no
+    // Is there a loop in here that can do several rounds at once if it's known how far a variable goes up that counts what was found? Then that's a copy with a test of its own
+    function climbing(s) {
+      if (tooFar === s) return null; const seen = (p) => { if (!p) return 0; let n = 0; fast = p.dry(); try { V.laneWalk(p.s, (l) => { if (l.kind === 'For' && planAhead(l, true)) n++; }); } finally { fast = null; } return n; }, inside = (l) => { const r = []; (function look(n) { if (!n || typeof n !== 'object') return; if (n !== l && (n.kind === 'For' || n.kind === 'While')) { r.push(n); return; } for (const x of Array.isArray(n) ? n : n.kind === 'For' || n.kind === 'While' ? n.body.stmts : n.kind === 'ExprStmt' ? [n.expr] : n.kind === 'If' || n.kind === 'Try' ? [n.then, n.body, n.else] : n.kind === 'Block' ? n.stmts : []) look(x); })(l); return r; };
+      const far = seen(planFast(s, true)); if (!far) return null; const without = (l) => { const p = planFast(l); return p ? seen(p) : inside(l).reduce((n, x) => n + Math.max(seen(planFast(x, true)), without(x)), 0); };
+      return far > without(s) ? planFast(s, true) : null;
+    }
     function checkedOnce(s) {
       if (fast || planned || F.arenas.length) return false;
-      const plan = planFast(s); if (!plan) return false;
+      const far = climbing(s), plan = far || planFast(s); if (!plan) return false;
       const f = L('loop.fast'), g = L('loop.slow'), done = L('loop.done');
       const ok = plan.test(); emit(`br i1 ${ok}, label %${f}, label %${g}`);
       label(f); plan.start(); fast = plan.info; try { stmt(plan.s); } finally { fast = null; }
       if (!F.term) emit(`br label %${done}`);
-      label(g); planned = true; try { stmt(s); } finally { planned = false; }
+      label(g); if (far) { const had = tooFar; tooFar = s; try { stmt(s); } finally { tooFar = had; } } else { planned = true; try { stmt(s); } finally { planned = false; } }
       if (!F.term) emit(`br label %${done}`);
       label(done); return true;
     }
@@ -2159,7 +2301,7 @@
         size++; if (['For', 'While', 'If', 'Break', 'Continue', 'Return'].includes(n.kind) || (n.kind === 'Call' && !n.callee.builtin)) plain = false;
         if (n.kind === 'Index') reads++; if (n.kind === 'Assign') { if (n.target.kind === 'Index') { writes++; if (n.op === '=') reads--; } }
       });
-      return plain && writes > 0 && reads > 0 && size < 150 && !sideBySide(s);
+      return plain && writes > 0 && reads > 0 && size < 150 && !sideBySide(s) && !planAhead(s);
     }
     // A stretch of rounds at a time with plain sums (see stretch.js). Where that doesn't work, the loop as written does the rounds, up to
     // `lim`, and then comes back to the label `again`, if any are left. After a stretch that went well, the next starts at `good`.
@@ -2214,7 +2356,7 @@
       const range = s.iter.kind === 'Range', ik = range ? 'range' : s.iter.ty.k;
       const head = L('for.head'), body = L('for.body'), next = L('for.next'), end = L('for.end');
       const moves = ik === 'arr' && V.resizes(s.body);         // the body can make the list longer or shorter: its length is asked for again every round
-      const wide = range && !s.edge && sideBySide(s), every = !wide && !moves && !s.edge && V.planEvery(s), find = !wide && !moves && !s.edge && (range || ik === 'arr') && V.planFind(s), ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, top = find && ins(`load i64, ptr ${hi}`);
+      const wide = range && !s.edge && sideBySide(s), every = !wide && !moves && !s.edge && V.planEvery(s), find = !wide && !moves && !s.edge && (range || ik === 'arr') && V.planFind(s), ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, top = find && ins(`load i64, ptr ${hi}`), ahead = range && !wide && !every && !find && !s.edge && !quick && planAhead(s);      // (ahead: a plan for several rounds at once)
       const take = (a) => {             // the loop's variable, in round a
         const et = ty(s.rec.type, s); const vs = slot(s.rec, isRef(s.rec) ? 'ptr' : et); s.rec.arenaLevel = F.arenas.length;
         if (range) emit(`store i64 ${a}, ptr ${vs}`);
@@ -2230,8 +2372,9 @@
           if (cnt(s.rec.type) && !lent(s.rec)) { setSlot(vs, { v: ev, own }, s.rec.type); declared(s.rec, vs); } else { if (quick && quick.item) quick.look(ev); emit(`store ${et} ${ev}, ptr ${vs}`); }
         }
       };
-      const skip = range && !wide && !find && !s.edge && V.planSkip(s), over = !range && packed(s.iter) && V.planOver(s), plain = !wide && !s.edge && !every && !find && !moves && !skip && !over && !quick && planStretch(s);
-      const lim = wide || plain ? alloca('i64') : find ? findStart(iv, top, false) : hi, more = (wide || find || plain) && L('for.more'), again = wide ? wideLoop(s, wide, iv, hi, lim, end) : plain && L('stretch.again');   // lim: how far the ordinary loop goes
+      const skip = range && !wide && !find && !ahead && !s.edge && V.planSkip(s), over = !range && packed(s.iter) && V.planOver(s), plain = !wide && !ahead && !s.edge && !every && !find && !moves && !skip && !over && !quick && planStretch(s);
+      const lim = wide || plain || ahead ? alloca('i64') : find ? findStart(iv, top, false) : hi, again = wide ? wideLoop(s, wide, iv, hi, lim, end) : ahead ? abreast(s, { ...ahead, leave: end }, iv, hi, lim) : plain && L('stretch.again'), more = (again || find) && L('for.more');   // lim: how far the ordinary loop goes
+      if (ahead && !meta) { const id = scopeId; scopeId += 3; scopeMeta.push(`!${id} = distinct !{!${id}, !${id + 1}, !${id + 2}}`, `!${id + 1} = !{!"llvm.loop.vectorize.width", i32 1}`, `!${id + 2} = !{!"llvm.loop.interleave.count", i32 1}`); meta = `, !llvm.loop !${id}`; }
       if (plain) stretches(s, iv, hi, lim, plain, take, again);
       if (every) {              // to the first round that does something, if there is one
         const v = ins(`load i64, ptr ${iv}`), h = ins(`load i64, ptr ${hi}`), d = toCounted(every, v), some = ins(`and i1 ${ins(`icmp slt i64 ${v}, ${h}`)}, ${ins(`icmp ugt i64 ${ins(`sub i64 ${h}, ${v}`)}, ${d}`)}`);

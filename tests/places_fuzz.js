@@ -42,6 +42,8 @@ const checked = (ast, steps) => {
     places.forEach((q, i) => {
       for (let k = 0; k < 4; k++) {          // from any of the variables: what's known holds whichever are used
         const kept = new Map(), w = p.within(q, (r) => { if (!kept.has(r)) kept.set(r, chance(4) < k); return kept.get(r); }); if (!w) continue;
+        // (at most as much as this very list is long, or more: that's no use as a test, and a loop with such a test before it would never take its quick copy)
+        const says = w.hi({ start: () => 'v', len: (r) => (r === q.obj.rec ? 'own' : 'len'), op: (o, a, b) => `(${a} ${o} ${b})`, atLeast0() {} }); if (/^(own|\(own \+ \d+\))$/.test(says)) throw new Error(`a test that can never hold: line ${e.line} is at most ${says}`);
         const ok = [], W = emitter(ok), lo = w.lo(W), hi = w.hi(W); seen.near++; f = near(f, both(ok, `[$big(${lo}), $big(${hi})]`), i); return;
       }
       seen.other++;

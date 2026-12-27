@@ -251,7 +251,12 @@ fn quarter(l: [Part]) -> [Part] { let r: [Part] = []; for p in l { push(r, Part 
       });
       if (wa.wasmStats.calls !== 2 * tries.length - 10 || wa.wasmStats.bails) wrong(`in and out, ${how}: ${tries.length} tries, but ${JSON.stringify(wa.wasmStats)}`);      // (ten change bytes that lie across each other, though neither is a slice of the other: JavaScript does those)
     }
-    try { const p = await S.open(src); p.fns.back(new Uint8Array(3), new Uint8Array(3), 0); wrong('kept data takes bytes'); } catch (e) { if (!/bytes/.test(e.message)) wrong('kept data: ' + e.message); }
+    // data that stays in WebAssembly between calls: what comes out of it is the same (what goes in is a copy there, so nothing is said about writing)
+    const kept = (await S.open(src)).fns, out = (v) => seen([v && v.read ? v.read() : v]).replace(/<\d+\+-?\d+:/g, '<');      // (`read` copies each of them: which ones share their bytes can't be seen)
+    tries.forEach(([f, args], k) => {
+      if (!['read', 'back', 'two', 'many', 'joined', 'quarter'].includes(f) || (f === 'read' && !args(all()).every((x) => x instanceof Uint8Array))) return;
+      calls++; const x = out(tryit(js.fns[f], ...args(all()))), y = out(tryit(kept[f], ...args(all()))); if (x !== y) wrong(`kept data, ${f}, try ${k}: JavaScript says\n  ${x}\nWebAssembly\n  ${y}`);
+    });
   }
   // ---- JavaScript puts back what WebAssembly wrote ----
   if (!process.env.ONLY) {

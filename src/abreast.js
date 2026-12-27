@@ -1,0 +1,258 @@
+// Loops that do several rounds at once, side by side: eight natively, two in WebAssembly. Shared by both backends.
+//
+//   for j in 0..n {
+//     let a = turn[j] * 0.5                                         The start of a round only works things out, from places of its own in lists and
+//     let s = sin(a); let c = cos(a)                                from what stays the same, and writes to places of its own: that's done for
+//     let near = s * x[j] + c * y[j] > least                        several rounds in one go.
+//     write_f32(rows, 8 * j, s); write_f32(rows, 8 * j + 4, c)
+//     if near { copy_bytes(out, 8 * k, rows, 8 * j, 8); k += 1 }    The rest has to happen in order: one round after the other, once the start of
+//   }                                                               all of them is done.
+//
+// A C compiler does this too for plain sums, but not where there's a sine, a row of numbers that goes into bytes, or something that has to happen
+// in order. Every lane does the very sums that the loop as written does, so each number comes out the same to the last bit.
+//
+// All of it stands on this: a place that anybody writes to belongs to one round. Then it makes no difference that the start of the later rounds is
+// done before the rest of the earlier ones. Places have to be there in every round (a test before the loop has seen to that), and nothing in the
+// start can fail. What's written waits until all of the start is worked out.
+(function (V) {
+  'use strict';
+  const NO = {}, KIND = { float: 'f', int: 'i', bool: 'b' }, kind = (e) => (e && e.ty ? KIND[e.ty.k] : undefined), walk = (n, f) => V.laneWalk(n, f);
+  const ODD = new Set(['Lambda', 'Fn', 'Arena', 'Unsafe', 'Sync', 'Race', 'Rush', 'Branch', 'Spawn', 'Comptime', 'Ref']);
+  const COMPARE = new Set(['==', '!=', '<', '<=', '>', '>=']), PLAIN = ['sqrt', 'abs', 'min', 'max', 'sin', 'cos', 'float'];
+  const isList = (type) => !!type && (type.k === 'bytes' || (type.k === 'arr' && !!type.of && !!KIND[type.of.k])), rootOf = (e) => { while (e.kind === 'Field') e = e.obj; return e; };
+  // `xs[i] or 0.0`, where the place is there
+  const whole = (e) => BigInt(e.raw || e.value), bare = (e) => (e.kind === 'Or' && (e.l.kind === 'Index' || (e.l.kind === 'Call' && e.l.callee.builtin && V.FROM_BYTES.has(e.l.callee.name))) ? e.l : e);
+
+  // What the caller knows:
+  //   fixed(rec)   this variable's value is at hand, and nothing outside the loop changes it while the loop runs
+  //   there(e)     whatever this node looks up is there, in every round, whatever the conditions around it say
+  //   exact(e)     this sum of whole numbers fits
+  //   writes(rec)  writing to this list needs no note for undoing
+  //   quiet(l)     none of these statements can fail
+  // Returns null, or:
+  //   steps    what the start works out, one after the other: { op, t, a, b, c }. t: 'f' a float, 'i' a whole number, 'b' a yes or no. a, b and c are the numbers of
+  //            other steps. op: 'num' (v), 'same' (e: worked out before the loop), 'count' (form), 'read' (place), 'float' (of a whole number), + - * / and
+  //            comparisons (of: what's compared), 'neg', 'not', 'and', 'or', 'pick' (a ? b : c), 'sqrt', 'abs', 'min', 'max', and three for sines (see sines.js):
+  //            'odd' (the last bit of a), 'flip' (a, with the other sign if the second last bit of b + plus is on), 'far' (a is too far out for this)
+  //   bad      steps: if one of these says yes in any lane, nothing of this counts, and the loop as written has to do these rounds
+  //   lists    [{ place, v }]: what's written into lists. rows: [{ place, cols: [{ at, wide, as, v }] }]: what's written into bytes, by where it begins
+  //   first    a step, or null: only the rounds where it says yes have a rest
+  //   rest     statements; cells: Map(variable -> step), what they read of the start; again: `let`s with whole numbers that they need too
+  //   apart    pairs of variables whose lists must not be the same one (or bytes that must not lie in one another)
+  // A form is a whole number that's `by` for each round, plus so many times what stays the same, plus a fixed number: { by, terms: Map(name -> { e, times }), plus }
+  // A place: { rec, node (the list), form, t, wide (in bytes; 1 in a list), as ('list', 'f32', 'f64' or 'i32'), name }
+  function planAbreast(s, o) {
+    if (s.kind !== 'For' || s.iter.kind !== 'Range' || s.byRef || s.edge || (s.invariants || []).length) return null;
+    const changed = new Set(), own = new Set([s.rec]), written = new Set(); let odd = false, size = 0, grows = false, strange = false;
+    walk(s.body, (n) => {
+      size++; if (ODD.has(n.kind) || n.byRef) odd = true;
+      if (n.kind === 'Let' || n.kind === 'For' || n.bind) own.add(n.rec); if (n.kind === 'Match') n.arms.forEach((a) => ((a.pat && a.pat.recs) || []).forEach((r) => own.add(r)));
+      if (n.kind === 'Assign') { const g = rootOf(n.target); if (g.kind === 'Ident') changed.add(g.rec); else if (g.kind === 'Index' && g.obj.kind === 'Ident') written.add(g.obj.rec); else strange = true; }
+      if (n.kind !== 'Call') return; const c = n.callee, b = c.kind === 'Ident' && c.builtin && Object.hasOwn(V.BUILTINS, c.name) ? V.BUILTINS[c.name][2] || [] : null;
+      if (!b || n.args.some((a) => a.ty && a.ty.k === 'fn')) { odd = true; return; }
+      if (c.name === 'push') grows = true; else if (V.INTO_BYTES.has(c.name)) { if (n.args[0].kind === 'Ident') written.add(n.args[0].rec); else strange = true; } else if (c.name !== 'print' && !b.includes('pure')) odd = true;
+    });
+    if (odd || size > 2500 || changed.has(s.rec)) return null;
+    const facts = { changed, own, written, grows, strange };
+    for (const how of [{ early: true, ask: true }, { early: false, ask: true }, { early: true, ask: false }, { early: false, ask: false }]) { const p = attempt(s, o, facts, how); if (p) return p.work ? p : null; }
+    return null;
+  }
+
+  function attempt(s, o, { changed, own, written, grows, strange }, how) {
+    let env = new Map(), mem = new Map(), moved = null; const forms = new Map(), lets = new Map(), steps = [], made = new Map(), ids = new Map();
+    const id = (r) => { if (!ids.has(r)) ids.set(r, ids.size); return ids.get(r); };
+    const make = (x) => {
+      if (x.op === '+' || x.op === '*') { if (x.a > x.b) [x.a, x.b] = [x.b, x.a]; } if (x.op === 'pick' && x.b === x.c) return x.b;
+      const name = [x.op, x.t, x.of, x.a, x.b, x.c, x.plus, x.name].join(); if (!made.has(name)) { made.set(name, steps.length); steps.push(x); } return made.get(name);
+    };
+    const num = (t, v) => make({ op: 'num', t, v, name: Object.is(v, -0) ? '-0' : String(v) });
+
+    // ---- what stays the same ----
+    const stays = (r) => !!r && !r.kind && !!r.type && !r.inout && !r.byRef && !changed.has(r) && !own.has(r) && o.fixed(r);
+    const plain = (e) => e.callee.builtin && PLAIN.includes(e.callee.name);
+    const still = (e) => {
+      e = bare(e); if (!kind(e)) return false;
+      switch (e.kind) {
+        case 'Num': case 'Bool': return true;
+        case 'Ident': return !!(e.constPI || e.constInt) || stays(e.rec);
+        case 'Unary': return (e.op === '!' || kind(e) === 'f' || e.e.kind === 'Num') && still(e.e);
+        case 'Bin': if (e.idiv || e.dyndiv || (kind(e) === 'i' && !(['+', '-', '*'].includes(e.op) && o.exact(e))) || !(kind(e) !== 'f' || ['+', '-', '*', '/'].includes(e.op))) return false; return still(e.l) && still(e.r);
+        case 'Call': return plain(e) && kind(e) === 'f' && e.args.every(still);
+        case 'Index': return e.obj.kind === 'Ident' && isList(e.obj.ty) && e.obj.ty.k === 'arr' && stays(e.obj.rec) && !e.obj.rec.packed && !written.has(e.obj.rec) && !strange && still(e.idx) && o.there(e);
+      }
+      return false;
+    };
+    const key = (e) => {
+      e = bare(e); switch (e.kind) {
+        case 'Num': return kind(e) + (e.raw || e.value); case 'Bool': return String(!!e.value); case 'Ident': return e.rec ? 'v' + id(e.rec) : 'c' + e.name; case 'Unary': return `(${e.op}${key(e.e)})`; case 'Bin': return `(${key(e.l)}${e.op}${key(e.r)})`;
+        case 'Call': return `${e.callee.name}(${e.args.map(key)})`; case 'Index': return `${key(e.obj)}[${key(e.idx)}]`;
+      }
+      throw NO;
+    };
+
+    // ---- whole numbers that go with the counter, and places ----
+    const NONE = { by: 0n, terms: new Map(), plus: 0n };
+    const near = (x) => BigInt.asIntN(64, x), plus = (a, b, k) => {      // a + k * b. (What these sums come to fits, but not every part of them has to. It's the same in the end)
+      const terms = new Map(a.terms); for (const [n, { e, times }] of b.terms) { const m = near((terms.has(n) ? terms.get(n).times : 0n) + k * times); if (m) terms.set(n, { e, times: m }); else terms.delete(n); }
+      return { by: near(a.by + k * b.by), terms, plus: near(a.plus + k * b.plus) };
+    };
+    const form = (e) => {
+      if (kind(e) !== 'i') return null;
+      if (e.kind === 'Num') return { ...NONE, plus: whole(e) }; if (e.kind === 'Unary' && e.op === '-' && e.e.kind === 'Num') return { ...NONE, plus: -whole(e.e) };
+      if (e.kind === 'Ident' && e.rec === s.rec) return { ...NONE, by: 1n };
+      if (e.kind === 'Ident' && forms.has(e.rec)) return forms.get(e.rec);
+      if (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && o.exact(e)) {
+        const a = form(e.l), b = form(e.r), fixed = (f) => !f.by && !f.terms.size;
+        if (a && b) { if (e.op !== '*') return plus(a, b, e.op === '+' ? 1n : -1n); if (fixed(a)) return plus(NONE, b, a.plus); if (fixed(b)) return plus(NONE, a, b.plus); }
+      }
+      return still(e) ? { ...NONE, terms: new Map([[key(e), { e, times: 1n }]]) } : null;
+    };
+    const along = (f) => `${f.by}~${[...f.terms].map(([n, x]) => n + '*' + x.times).sort().join('+')}`;      // (without the fixed number)
+    const place = (node, list, idx, as, wide) => {
+      if (list.kind !== 'Ident' || !isList(list.ty) || !stays(list.rec) || list.rec.packed || !o.there(node) || (moved && moved.has(list.rec))) throw NO; const f = form(idx); if (!f) throw NO;
+      return { rec: list.rec, node: list, form: f, as, wide, t: as === 'list' ? KIND[list.ty.of.k] : as === 'i32' ? 'i' : 'f', name: `${id(list.rec)}:${along(f)}+${f.plus}:${as}` };
+    };
+    const placeOf = (e) => {
+      if (e.kind === 'Index') { if (!isList(e.obj.ty) || e.obj.ty.k !== 'arr') throw NO; return place(e, e.obj, e.idx, 'list', 1); }
+      const n = e.callee.name; return place(e, e.args[0], e.args[1], n.slice(n.indexOf('_') + 1), V.FROM_BYTES.get(n) || V.INTO_BYTES.get(n));
+    };
+    const read = (p) => { if (!mem.has(p.name)) return make({ op: 'read', t: p.t, place: p, name: p.name }); if (p.as === 'f32' || p.as === 'i32') throw NO; return mem.get(p.name).v; };      // (4 bytes don't give back what was put in)
+
+    // ---- values ----
+    // (Whatever this takes can't fail: so an `or` never comes to its other side, and a condition never says no because something in it failed.)
+    const float = (e) => {
+      e = bare(e); if (kind(e) === 'f') return val(e); if (kind(e) !== 'i') throw NO; if (e.kind === 'Num') return num('f', Number(e.value));
+      return still(e) ? make({ op: 'same', t: 'f', e, name: key(e) }) : make({ op: 'float', t: 'f', a: val(e) });
+    };
+    const as = (t, e) => { if (t === 'f') return float(e); if (kind(e) !== t) throw NO; return val(e); };
+    const sine = (x, cos) => {
+      const S = V.SINES, run = (l, known) => S.follow(l, known, (v) => num('f', v), (op, a, b) => make({ op, t: 'f', a, b })), k = run(S.FIRST, { x }), si = run(S.SINE, { y: k.y, more: k.more }).sin, co = run(S.COSINE, { y: k.y, more: k.more }).cos;
+      const odd = make({ op: 'odd', t: 'b', a: k.t }); return make({ op: 'flip', t: 'f', a: make({ op: 'pick', t: 'f', a: odd, b: cos ? si : co, c: cos ? co : si }), b: k.t, plus: cos ? 1 : 0, far: make({ op: 'far', t: 'b', a: x }) });
+    };
+    const side = (t, b) => {      // what a block that gives a value comes to
+      if (b.kind !== 'Block') return as(t, b); const last = b.stmts[b.stmts.length - 1]; if (!last || last.kind !== 'ExprStmt') throw NO;
+      for (const n of b.stmts.slice(0, -1)) { if (n.kind !== 'Let') throw NO; run(n); } return as(t, last.expr);
+    };
+    const val = (e) => {
+      e = bare(e); const t = kind(e); if (!t) throw NO;
+      if (still(e)) return e.kind === 'Num' ? num(t, t === 'i' ? whole(e) : Number(e.value)) : e.kind === 'Bool' ? num('b', !!e.value) : make({ op: 'same', t, e, name: key(e) });
+      const f = form(e); if (f) return make({ op: 'count', t, form: f, name: `${along(f)}+${f.plus}` });
+      switch (e.kind) {
+        case 'Ident': if (!env.has(e.rec) || (moved && moved.has(e.rec))) throw NO; return env.get(e.rec);
+        case 'Unary': if (e.op === '!') return make({ op: 'not', t, a: val(e.e) }); if (e.op !== '-' || t !== 'f') throw NO; return make({ op: 'neg', t, a: float(e.e) });
+        case 'Index': return read(placeOf(e));
+        case 'If': { if (e.bind || !e.else) throw NO; const c = val(e.cond); return make({ op: 'pick', t, a: c, b: side(t, e.then), c: side(t, e.else) }); }
+        case 'Block': return side(t, e);
+        case 'Or': return val(e.l);
+        case 'Call': {
+          const n = e.callee.name; if (!e.callee.builtin) throw NO; if (V.FROM_BYTES.has(n)) return read(placeOf(e)); if (!plain(e)) throw NO;
+          if (t === 'i' && (n === 'min' || n === 'max')) { const a = val(e.args[0]), b = val(e.args[1]); return make({ op: 'pick', t, a: make({ op: n === 'min' ? '<' : '>', t: 'b', of: 'i', a, b }), b: a, c: b }); }
+          if (t !== 'f') throw NO; const l = e.args.map(float); return n === 'float' ? l[0] : n === 'sin' || n === 'cos' ? sine(l[0], n === 'cos') : make({ op: n, t, a: l[0], b: l[1] });
+        }
+        case 'Bin': {
+          if (e.op === '&&' || e.op === '||') return make({ op: e.op === '&&' ? 'and' : 'or', t, a: val(e.l), b: val(e.r) });
+          if (COMPARE.has(e.op)) { const of = [e.l, e.r].some((x) => kind(x) === 'f') ? 'f' : 'i'; return make({ op: e.op, t, of, a: as(of, e.l), b: as(of, e.r) }); }
+          return sum(e, e.op, t, as(t, e.l), as(t, e.r));
+        }
+      }
+      throw NO;
+    };
+    const sum = (e, op, t, a, b) => { if (e.idiv || e.dyndiv || !(t === 'f' ? ['+', '-', '*', '/'] : ['+', '-', '*']).includes(op) || t === 'b' || (t === 'i' && !o.exact(e))) throw NO; return make({ op, t, a, b }); };
+
+    // ---- statements of the start ----
+    function run(n) {
+      if (n.kind === 'Let') {
+        const r = n.rec, t = r && r.type && KIND[r.type.k]; if (!t || r.global) throw NO; const f = t === 'i' && !changed.has(r) ? form(n.value) : null;
+        if (f) { forms.set(r, f); lets.set(r, n); } else env.set(r, as(t, n.value)); return;
+      }
+      if (n.kind === 'Assign') {
+        const g = n.target, op = n.op === '=' ? null : n.op.slice(0, -1);
+        if (g.kind === 'Ident') { if (!env.has(g.rec)) throw NO; const t = KIND[g.rec.type.k], v = as(t, n.value); env.set(g.rec, op ? sum(n, op, t, env.get(g.rec), v) : v); return; }
+        if (g.kind !== 'Index') throw NO; const p = placeOf(g), v = as(p.t, n.value); if (!o.writes(p.rec)) throw NO; mem.set(p.name, { place: p, v: op ? sum(n, op, p.t, read(p), v) : v }); return;
+      }
+      if (n.kind !== 'ExprStmt') throw NO; const e = n.expr;
+      if (e.kind === 'Block') { e.stmts.forEach(run); return; }
+      if (e.kind === 'Call' && e.callee.builtin && V.INTO_BYTES.get(e.callee.name)) { const p = placeOf(e); if (!o.writes(p.rec)) throw NO; mem.set(p.name, { place: p, v: as(p.t, e.args[2]) }); return; }
+      if (e.kind !== 'If' || e.bind) throw NO;
+      const c = val(e.cond), had = env, held = mem, go = (b) => { env = new Map(had); mem = new Map(held); if (b) (b.kind === 'If' ? [{ kind: 'ExprStmt', expr: b }] : b.stmts).forEach(run); return [env, mem]; }, [e1, m1] = go(e.then), [e2, m2] = go(e.else);
+      env = new Map(); for (const r of had.keys()) env.set(r, make({ op: 'pick', t: KIND[r.type.k], a: c, b: e1.get(r), c: e2.get(r) }));
+      mem = held; const both = new Map(); for (const [k, x] of [...m1, ...m2]) if (!both.has(k)) {      // written on one side only: what's there is written once more
+        const v = [m1, m2].map((m) => { if (m.has(k)) return m.get(k).v; if (x.place.as !== 'list') throw NO; return read(x.place); }); both.set(k, { place: x.place, v: make({ op: 'pick', t: x.place.t, a: c, b: v[0], c: v[1] }) });
+      }
+      mem = new Map([...held, ...both]);
+    }
+    const all = s.body.stmts; let n = 0;
+    const trying = (f) => {
+      const was = [new Map(env), new Map(mem)], had = new Set(lets.keys());
+      try { f(); return true; } catch (x) { if (x !== NO) throw x; [env, mem] = was; for (const r of [...lets.keys()]) if (!had.has(r)) { lets.delete(r); forms.delete(r); } return false; }
+    };
+    while (n < all.length && trying(() => run(all[n]))) n++;
+
+    // ---- the rest ----
+    // It makes no difference whether this is worked out: a sum that's too large would stop the program
+    const calm = (c) => { let ok = true; walk(c, (x) => { if (!(['Num', 'Bool', 'Ident', 'Index', 'Or'].includes(x.kind) || (x.kind === 'Unary' && kind(x) !== 'i') || (x.kind === 'Bin' && !x.idiv && !x.dyndiv && (kind(x) === 'i' ? ['+', '-', '*'].includes(x.op) && o.exact(x) : kind(x) === 'b' || ['+', '-', '*', '/'].includes(x.op))) || (x.kind === 'Call' && plain(x) && kind(x) === 'f'))) ok = false; }); return ok; };
+    let rest = all.slice(n), first = null;
+    if (how.ask && rest.length === 1 && rest[0].kind === 'ExprStmt' && rest[0].expr.kind === 'If' && !rest[0].expr.bind && !rest[0].expr.else) {
+      const e = rest[0].expr, split = (c) => (c.kind === 'Bin' && c.op === '&&' ? [...split(c.l), ...split(c.r)] : [c]), left = [];
+      for (const c of split(e.cond)) if (!left.every(calm) || !trying(() => { const v = val(c); first = first === null ? v : make({ op: 'and', t: 'b', a: first, b: v }); })) left.push(c);
+      if (first !== null) rest = [{ ...rest[0], expr: left.length ? { ...e, cond: left.reduce((l, r) => ({ ...e.cond, kind: 'Bin', op: '&&', l, r })) } : e.then }];
+    }
+    // Of what has to happen in order, the sums that don't: for `total += sin(x) * y`, the start works out sin(x) * y, and only adding it is left.
+    // (moved: what the rest gives a new value, or writes to. That's not as it was at the start.)
+    if (how.early) { moved = new Set(); walk(rest, (x) => { if (x.kind === 'Assign') { const g = rootOf(x.target), y = g.kind === 'Index' ? g.obj : g; if (y.rec) moved.add(y.rec); } if (x.kind === 'Call' && V.INTO_BYTES.has(x.callee.name) && x.args[0].rec) moved.add(x.args[0].rec); }); }
+    const early = (e) => {
+      if (kind(e) !== 'f' && kind(e) !== 'b') return e; if (still(e) || e.kind === 'Ident') return e; let v = null;
+      if (trying(() => { v = val(e); }) && steps[v].op !== 'read') { const rec = { name: 'early', type: e.ty }; env.set(rec, v); return { kind: 'Ident', name: 'early', rec, ty: e.ty, line: e.line }; }
+      const as = (o) => (Object.keys(o).every((k) => (Array.isArray(o[k]) ? o[k].every((x, i) => x === e[k][i]) : o[k] === e[k])) ? e : { ...e, ...o });      // (what's known about a piece of code belongs to that very piece)
+      if (e.kind === 'Bin' && e.op !== '&&' && e.op !== '||') return as({ l: early(e.l), r: early(e.r) }); if (e.kind === 'Unary') return as({ e: early(e.e) });
+      return e.kind === 'Call' && plain(e) ? as({ args: e.args.map(early) }) : e;
+    };
+    if (how.early) rest = rest.map((x) => {
+      if (x.kind === 'Let' || x.kind === 'Assign') { const v = early(x.value); return v === x.value ? x : { ...x, value: v }; } if (x.kind !== 'ExprStmt') return x; const e = x.expr;
+      if (e.kind === 'If' && !e.bind) { const c = early(e.cond); return c === e.cond ? x : { ...x, expr: { ...e, cond: c } }; }
+      if (e.kind !== 'Call' || !e.callee.builtin || e.callee.name !== 'push') return x; const v = early(e.args[1]); return v === e.args[1] ? x : { ...x, expr: { ...e, args: [e.args[0], v] } };
+    });
+    moved = null;
+    const cells = new Map(), needs = new Set();
+    const uses = (x) => walk(x, (y) => { if (y.kind !== 'Ident' || !y.rec) return; if (forms.has(y.rec)) { if (!needs.has(y.rec)) { needs.add(y.rec); uses(lets.get(y.rec).value); } } else if (env.has(y.rec)) cells.set(y.rec, env.get(y.rec)); }); rest.forEach(uses);
+    const again = [...lets.values()].filter((l) => needs.has(l.rec));
+
+    // ---- what of all that is needed, and what it touches ----
+    const live = new Set(), mark = (i) => { if (i === undefined || i === null || live.has(i)) return; live.add(i); const x = steps[i]; [x.a, x.b, x.c, x.far].forEach(mark); };
+    for (const x of mem.values()) mark(x.v); for (const v of cells.values()) mark(v); mark(first);
+    const places = [...mem.values()].map((x) => x.place), begins = new Set(places.map((p) => p.rec)), touched = new Set(begins);
+    for (const i of live) { const x = steps[i], look = (e) => walk(e, (y) => { if (y.kind === 'Index') touched.add(y.obj.rec); }); if (x.op === 'read') { places.push(x.place); touched.add(x.place.rec); } if (x.e) look(x.e); if (x.form) for (const { e } of x.form.terms.values()) look(e); }
+    for (const p of places) for (const { e } of p.form.terms.values()) walk(e, (y) => { if (y.kind === 'Index') touched.add(y.obj.rec); });
+    if (touched.size && (grows || strange)) return null;
+    // the rest's own places, and the lists it uses in any other way
+    const late = [], named = new Map(), fine = new Set(); let unknown = false, leaves = false;
+    walk(rest, (y) => {
+      if (['Break', 'Return', 'Fail'].includes(y.kind)) leaves = true; if (y.kind === 'Call' && y.callee.builtin && y.callee.name === 'len') fine.add(y.args[0]);
+      for (const p of y.kind === 'Index' || y.kind === 'Call' ? V.looksUp(y) : []) {
+        if (p.obj.kind !== 'Ident' || !stays(p.obj.rec)) { unknown = true; continue; } fine.add(p.obj); const w = typeof p.wide === 'number' ? p.wide : p.wide.kind === 'Num' ? Number(p.wide.value) : null;
+        late.push({ rec: p.obj.rec, form: w === null ? null : form(p.idx), wide: w });
+      }
+    });
+    walk(rest, (y) => { if (y.kind !== 'Ident' || !y.rec || !isList(y.ty)) return; if (!stays(y.rec)) unknown = true; else { named.set(y.rec, true); if (!fine.has(y) && begins.has(y.rec)) unknown = true; } });
+    if (unknown && touched.size && (begins.size || written.size)) return null;
+    if (begins.size && (leaves || !o.quiet(rest))) return null;
+    // a list that somebody writes to: all its places move by the same number each round, and lie closer together than that
+    for (const rec of touched) {
+      if (!written.has(rec)) continue; const mine = [...places, ...late].filter((p) => p.rec === rec); if (mine.some((p) => !p.form)) return null;
+      const [p0] = mine, by = p0.form.by < 0n ? -p0.form.by : p0.form.by, low = mine.reduce((m, p) => (p.form.plus < m ? p.form.plus : m), p0.form.plus);
+      if (!by || mine.some((p) => along(p.form) !== along(p0.form) || p.form.plus + BigInt(p.wide) > low + by)) return null;
+      const start = places.filter((p) => p.rec === rec); if (start.some((p) => start.some((q) => p.name !== q.name && p.form.plus < q.form.plus + BigInt(q.wide) && q.form.plus < p.form.plus + BigInt(p.wide)))) return null;      // two places in one
+    }
+    const apart = [], lists = [...new Set([...touched, ...named.keys()])], like = (a, b) => a.type.k === b.type.k && (a.type.k === 'bytes' || a.type.of.k === b.type.of.k);
+    lists.forEach((a, i) => lists.slice(i + 1).forEach((b) => { if (like(a, b) && (written.has(a) || written.has(b)) && (touched.has(a) || touched.has(b))) apart.push([a, b]); }));
+
+    // ---- in the end ----
+    const order = [...live].sort((a, b) => a - b), rows = new Map(), work = { sums: 0, heavy: 0, sines: 0, cols: 0, reads: 0 };
+    for (const i of order) { const { op, t } = steps[i]; if (op === 'flip') work.sines++; else if (op === 'read') work.reads++; else if (!['num', 'same', 'count', 'odd', 'far', 'float'].includes(op) && (t !== 'i' || op === 'pick')) work.sums++; if (op === '/' || op === 'sqrt') work.heavy++; }
+    for (const { place: p, v } of mem.values()) if (p.as !== 'list') { const name = `${id(p.rec)}:${along(p.form)}`; if (!rows.has(name)) rows.set(name, { place: p, cols: [] }); rows.get(name).cols.push({ at: p.form.plus, wide: p.wide, as: p.as, v }); work.cols++; }
+    for (const r of rows.values()) r.cols.sort((a, b) => (a.at < b.at ? -1 : 1));
+    if (!work.sums && !work.sines && !work.cols) return { work: null };
+    return { steps, order, bad: [...new Set(order.map((i) => steps[i].far).filter((x) => x !== undefined))], lists: [...mem.values()].filter((x) => x.place.as === 'list'), rows: [...rows.values()], first, rest, cells, again, apart, work };
+  }
+  V.planAbreast = planAbreast;
+})(globalThis.Sprout = globalThis.Sprout || {});

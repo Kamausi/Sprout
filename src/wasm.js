@@ -410,7 +410,7 @@
     }
     return { bytes, imports, skipped, fns: list.map(f => f.name),
       only: (names) => pack([...shims, ...glue].filter(([nm]) => names.has(nm))),   // a smaller one: these exports and no others
-      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: anyText ? inMemory.size : 0, memory: list.filter((f) => inMemory.has(f)).map((f) => f.name), pairs: env.pairs || 0, rows: env.rows || 0, wide: env.wide || 0, stretches: env.stretches || 0, fast: env.fast || 0, turns: env.turns ? env.turns.size : 0, firms: env.firms || 0, words: list.reduce((n, f) => n + wordVars(f, env.R).size, 0), nests: env.nests || 0, small: env.small ? env.small.size : 0 };
+      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: anyText ? inMemory.size : 0, memory: list.filter((f) => inMemory.has(f)).map((f) => f.name), pairs: env.pairs || 0, rows: env.rows || 0, abreast: env.abreast || [], wide: env.wide || 0, stretches: env.stretches || 0, fast: env.fast || 0, turns: env.turns ? env.turns.size : 0, firms: env.firms || 0, words: list.reduce((n, f) => n + wordVars(f, env.R).size, 0), nests: env.nests || 0, small: env.small ? env.small.size : 0 };
   }
 
   // Is this top-level name ever assigned? (A `let` can't be, but check anyway: a constant must stay one.)
@@ -1971,11 +1971,30 @@
       };
       return { ok, w, and, put, inside };
     }
-    const NONE = new Set();
+    const NONE = new Set(), fastPlan = (s, climbs) => V.planFast(s, { plain: () => true, flat: () => true, risks, climbs, within: V.places(env.prog, whose()).within, fixed: (rec) => !!rec.wasmConst || (!rec.byRef && slot.has(rec) && !!slot.get(rec).locals) });
+    // Is there a loop in here that can do two rounds at once if it's known how far a variable goes up that counts what was found? Then that's a copy with a test
+    // of its own. (As in llvm.js)
+    let tooFar = null;                // the loop that's being written for when the test of its first copy says no
+    const always = (known) => { const not = new Set(known.filter((k) => !k.always).map((k) => k.n)); return new Set(known.map((k) => k.n).filter((n) => !not.has(n))); };
+    const atHand = (plan) => (rec) => plan.steady(rec) && slot.has(rec) && !!slot.get(rec).locals;
+    function climbing(s) {
+      if (tooFar === s || bopts.noSimd || !hasSimd()) return null;
+      const seen = (p) => {           // so many of them, with what p's test would see to. (Then p is used up)
+        if (!p) return 0; const some = () => '?', w = { start: some, len: some, op: some, atLeast0() {}, atLeast1() {} }; for (const k of p.known) { k.lo(w); k.hi(w); } p.finish(w);
+        const lists = new Set(p.arrays), known = { arrays: lists, ever: always(p.known), sure: new Set(p.known.map((k) => k.n)), nsw: p.nsw, steady: atHand(p) }; let n = 0; V.laneWalk(p.s, (l) => { if (l.kind === 'For' && abreastPlan(l, known)) n++; }); return n;
+      };
+      const inside = (l) => {         // the loops right inside of it
+        const r = []; (function look(n) {
+          if (!n || typeof n !== 'object') return; if (n !== l && (n.kind === 'For' || n.kind === 'While')) { r.push(n); return; }
+          for (const x of Array.isArray(n) ? n : n.kind === 'For' || n.kind === 'While' ? n.body.stmts : n.kind === 'ExprStmt' ? [n.expr] : n.kind === 'If' || n.kind === 'Try' ? [n.then, n.body, n.else] : n.kind === 'Block' ? n.stmts : []) look(x);
+        })(l); return r;
+      };
+      const far = seen(fastPlan(s, true)); if (!far) return null; const without = (l) => { const p = fastPlan(l); return p ? seen(p) : inside(l).reduce((n, x) => n + Math.max(seen(fastPlan(x, true)), without(x)), 0); };
+      return far > without(s) ? fastPlan(s, true) : null;
+    }
     function checkedOnce(s) {
       if (nest || bopts.noFast) return false;
-      const plan = V.planFast(s, { plain: () => true, flat: () => true, risks, within: V.places(env.prog, whose()).within, fixed: (rec) => !!rec.wasmConst || (!rec.byRef && slot.has(rec) && !!slot.get(rec).locals) });
-      if (!plan) return false;
+      const far = climbing(s), plan = far || fastPlan(s); if (!plan) return false;
       const writes = plan.writes.filter((rec) => !rec.packed && !quiet(rec)), wrote = plan.wrote && !(plan.covers && !writes.length);   // (a write to a packed list never has to be undone)
       const arrays = new Map(), at = (rec) => {
         if (!arrays.has(rec)) {
@@ -2025,13 +2044,22 @@
         if (!two) return; const apart = ask.length ? newLocal(I32) : null; ask.forEach(([a, b], i) => { get(arrays.get(a).data); get(arrays.get(b).data); op(0x47); if (i) op(0x71); }); if (apart !== null) set(apart);
         rows.set(n, { ...p, pairs: two.plan, clear: apart }); p.loops.forEach((l) => taken.add(l));
       });
+      const abreast = new Map(), ever = always(plan.known);      // ... and those that then do the rest of both in order
+      V.laneWalk(plan.s, (n) => {
+        const p = n.kind === 'For' && !pairs.has(n) && !taken.has(n) && abreastPlan(n, { arrays, ever, sure, nsw: plan.nsw, steady: atHand(plan) }); if (!p) return; p.apart.flat().forEach(at);
+        let apart = null; const far = (l) => { get(l); op(0xad); }, hd = (r) => arrays.get(r); if (p.apart.length) apart = newLocal(I32);
+        p.apart.forEach(([a, b], i) => {      // (two slices may be about the same bytes)
+          if (!isBytes(a.type)) { get(hd(a).data); get(hd(b).data); op(0x47); } else [[a, b], [b, a]].forEach(([x, y], k) => { far(hd(x).data); get(hd(x).len); op(0x7c); far(hd(y).data); op(0x57); if (k) op(0x72); }); if (i) op(0x71);
+        });
+        if (apart !== null) set(apart); abreast.set(n, { plan: p, apart });
+      });
       env.fast = (env.fast || 0) + 1;
       get(ok); op(0x04, EMPTY); labels.push(null);
       if (whole) {
         writes.forEach(rec => { unnoted(at(rec).head, at(rec).data); op(0x45, 0x04, EMPTY); labels.push(null); get(at(rec).head); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); end(); });
       }
-      emitWith({ arrays, ok: sure, always: new Set(plan.known.filter((k) => k.always).map((k) => k.n)), nsw: plan.nsw, moving, noLog: true, pairs, rows }, plan.s);
-      op(0x05); emitWith({ ...slow, second: true }); end();
+      emitWith({ arrays, ok: sure, always: new Set(plan.known.filter((k) => k.always).map((k) => k.n)), nsw: plan.nsw, moving, noLog: true, pairs, rows, abreast }, plan.s);
+      op(0x05); if (far) { const had = tooFar; tooFar = s; try { stmt(s); } finally { tooFar = had; } } else emitWith({ ...slow, second: true }); end();
       return true;
     }
     // ---- loops: the part before the first round (run once), and the rounds (re-enterable: all
@@ -2060,9 +2088,12 @@
           }
         }
         const rows = !ctx.wide && nest && nest.rows && nest.rows.get(s); if (rows) { rowsStart(ctx, rows); return ctx; }
+        const two = ctx.wide || leftBehind(s) ? null : nest ? nest.abreast && nest.abreast.get(s) : ((p) => p && { plan: p, apart: null })(abreastPlan(s, null));
+        const plain = two && !two.plan.work.sines && !two.plan.rows.length && !two.plan.rest.length && !V.planSkip(s) && farPlan(s);      // (that's quicker, where it can)
+        if (two && !plain) { ctx.abreast = two; ctx.lim = newLocal(I64); ctx.skip = newLocal(I64); get(v); if (two.apart !== null) { get(h); get(two.apart); op(0x1b); } set(ctx.lim); op(0x42, 0); set(ctx.skip); return ctx; }
         ctx.every = !ctx.wide && V.planEvery(s); if (ctx.every) toCounted(ctx.every, v, s.iter.lo);
         const find = !ctx.wide && findPlan(s); if (find) findStart(ctx, find, v, () => get(h));
-        const far = !ctx.wide && !ctx.every && !find && !(nest && nest.pairs && nest.pairs.get(s)) && !V.planSkip(s) && farPlan(s); if (far) farStart(ctx, far, v, () => get(h));
+        const far = plain || (!ctx.wide && !ctx.every && !find && !(nest && nest.pairs && nest.pairs.get(s)) && !V.planSkip(s) && farPlan(s)); if (far) farStart(ctx, far, v, () => get(h));
         return ctx;
       }
       if (packed(s.iter)) { const v = newLocal(I64); op(0x42, 0); set(v); return { v, h: flagLen(s.iter.rec), over: V.planOver(s) || {} }; }
@@ -2312,7 +2343,7 @@
           const { v, h } = ctx;
           const again = {}, two = !ctx.wide && nest && nest.pairs && nest.pairs.get(s);
           block([], 'brk'); if (two) pairRounds(s, two, ctx, outer); if (ctx.rows) rowsAhead(ctx, outer);
-          const hop = ctx.find || ctx.far; if (hop) findOpen(ctx); op(0x03, EMPTY); labels.push(again); tidyRound(ctx);
+          const hop = ctx.find || ctx.far; if (hop) findOpen(ctx); op(0x03, EMPTY); labels.push(again); tidyRound(ctx); if (ctx.abreast) abreastRounds(s, ctx, outer);
           if (hop) findTest(ctx, v); else { get(v); get(h); op(0x59, 0x0d, 1); }
           if (ctx.wide) wideRounds(s, ctx, outer, again);
           const skip = !ctx.wide && !ctx.find && V.planSkip(s); if (skip) skipAhead(skip, v, () => get(h), again);
@@ -2428,6 +2459,152 @@
       if (budget) { get(budget.B); op(0x41, 1, 0x6b); set(budget.B); }
       get(v); get(h); op(0x53); if (budget && outer) { get(budget.B); op(0x41, 0, 0x4e, 0x71); } op(0x0d, 0); end();
       for (const [p, l] of sums) { get(nest.arrays.get(p.rec).data); expr(p.node.idx); op(0xa7, 0x41, 3, 0x74, 0x6a); get(l); op(0x39, 3, 0); }
+      backEdge(outer); end();
+    }
+    // Two rounds of a loop at once, as far as they don't have to be done in order: see planAbreast in abreast.js. (`abreast` in llvm.js does eight.)
+    // known: what the test before the nest has seen to, or null for a loop that uses no list
+    function abreastPlan(n, known) {
+      if (bopts.noSimd || !hasSimd() || n.kind !== 'For' || n.iter.kind !== 'Range' || V.planLanes(n) || V.planEvery(n) || V.planFind(n)) return null;
+      const memory = (t) => T.isArr(t) || isBytes(t), fits = (e) => size(e.kind === 'Assign' ? env.R.bin(e.op[0], e.target, e.value) : env.R.bin(e.op, e.l, e.r)) < SAFE, small = (f, by) => { const x = Number(f) * by; return Math.abs(x) < 2 ** 24; };
+      const p = V.planAbreast(n, {
+        fixed: (rec) => !!rec.wasmConst || (!rec.byRef && !rec.inout && !rec.global && (memory(rec.type) ? !!known && (known.arrays.has(rec) || known.steady(rec)) : T.tys(rec.type).length === 1)),
+        there: (e) => !!known && known.ever.has(e), exact: (e) => (!!known && known.nsw.has(e)) || fits(e), writes: () => !!known, quiet: (l) => !risks(null, l, known && ((e) => known.sure.has(e))).fails,
+      });
+      if (!p) return null; let after = 0; V.laneWalk(p.rest, () => { after++; }); if (after > 150) return null;      // (it's written once for each of the two)
+      const { steps, order, lists, rows, work } = p, unit = (at) => (at.as === 'list' ? arrStride(at.rec.type) : 1), places = [...order.map((i) => steps[i].place), ...lists.map((x) => x.place), ...rows.map((x) => x.place)].filter(Boolean);
+      if (!places.every((at) => small(at.form.by, unit(at)) && small(at.form.plus, unit(at))) || !rows.every((r) => r.cols.every((c) => small(c.at, 1)))) return null;
+      if (!order.some((i) => steps[i].of === 'f' || (steps[i].t === 'f' && !['num', 'same', 'read'].includes(steps[i].op))) && !rows.length) return null;      // (whole numbers: see stretch.js)
+      return V.abreastAny || work.sines || work.cols || work.sums >= (p.rest.length ? 8 : 2) ? p : null;
+    }
+    // It goes on as long as there are two rounds left. Where a sine is too far out for the steps written here, or a row would get what's no number (that has to
+    // be written in one way), the loop as written does those two, and the next 2, 6, 14...: until the counter is at ctx.lim.
+    function abreastRounds(s, { v, h, lim, skip, keep, abreast: { plan } }, outer) {
+      const { steps, order, bad, lists, rows, first, rest, cells, again } = plan, sd = (n, ...imm) => op(0xfd, ...uleb(n), ...imm), out = {}, setup = [], last = newLocal(I64), from = newLocal(I64);
+      const AND = 78, OR = 80, NOT = 77, XOR = 81, SELECT = 82, once = (type, make) => { const l = newLocal(type); setup.push(() => { make(); set(l); }); return l; }, into = (make) => { const l = newLocal(V128); make(); set(l); return l; };
+      const lanes = (...l) => sd(13, ...l.flatMap((k) => [0, 1, 2, 3].map((b) => 4 * k + b))), ints = (x) => { op(0x42, ...sleb64(x)); sd(18); }, floats = (x) => sd(12, ...f64(x), ...f64(x)), named = (f) => [...f.terms].map(([n, x]) => `${n}*${x.times}`).sort().join('+');
+      (env.abreast = env.abreast || []).push(f.name);
+      // ---- once: what stays the same ----
+      const fixed = new Map(), steady = (i) => steps[i].op === 'num' || steps[i].op === 'same', constant = (key, make) => { if (!fixed.has(key)) fixed.set(key, once(V128, make)); return fixed.get(key); };
+      const stays = (i) => {
+        const { op: o, t, v: x, e } = steps[i]; return constant(i, () => {
+          if (o === 'num') { if (t === 'f') floats(x); else ints(t === 'b' ? (x ? -1 : 0) : x); return; }
+          if (t === 'f') { as(e, F64); sd(20); } else if (t === 'i') { expr(e); sd(18); } else { op(0x42, 0); expr(e); op(0xad, 0x7d); sd(18); }
+        });
+      };
+      const one = () => constant('one', () => ints(1)), sums = new Map();
+      const terms = (f) => { let some = false; for (const { e, times } of f.terms.values()) { expr(e); if (times !== 1n) op(0x42, ...sleb64(times), 0x7e); if (some) op(0x7c); some = true; } if (!some) op(0x42, 0); };
+      const value = (f) => {      // of a form, in the first of the two rounds: on the stack, in 64 bits
+        get(v); if (f.by !== 1n) op(0x42, ...sleb64(f.by), 0x7e); if (f.terms.size) { const n = named(f); if (!sums.has(n)) sums.set(n, once(I64, () => terms(f))); get(sums.get(n)); op(0x7c); } if (f.plus) op(0x42, ...sleb64(f.plus), 0x7c);
+      };
+      // ---- places ----
+      // Those that move alike in one list share an address: `low` bytes before where the first of them is, never after it. So the rest of the way is a fixed number of bytes.
+      const unit = (p) => (p.as === 'list' ? arrStride(p.rec.type) : 1), groups = new Map(), moves = new Map(), ids = new Map();
+      const along = (p) => { if (!ids.has(p.rec)) ids.set(p.rec, ids.size); return `${ids.get(p.rec)}:${p.form.by}:${named(p.form)}`; }, spots = [...order.map((i) => steps[i].place).filter(Boolean).map((p) => [p, p.form.plus]), ...lists.map(({ place: p }) => [p, p.form.plus]), ...rows.flatMap(({ place: p, cols }) => cols.map((c) => [p, c.at]))];
+      for (const [p, plus] of spots) { const k = along(p), u = unit(p), step = Number(p.form.by) * u; if (!groups.has(k)) groups.set(k, { p, u, step, low: 0, at: newLocal(I32) }); const g = groups.get(k); g.low = Math.min(g.low, Number(plus) * u, Number(plus) * u + step); }
+      for (const g of groups.values()) {
+        const { p, u, low } = g, hd = nest.arrays.get(p.rec); g.base = !low && !p.form.terms.size ? hd.data : once(I32, () => { get(hd.data); if (p.form.terms.size) { terms(p.form); op(0xa7); if (u !== 1) op(0x41, ...sleb(u), 0x6c); op(0x6a); } if (low) op(0x41, ...sleb(low), 0x6a); });
+        if (g.step && !moves.has(g.step)) moves.set(g.step, newLocal(I32));
+      }
+      const place = (p, k = 0, plus = p.form.plus) => { const g = groups.get(along(p)); return { g, off: uleb(Number(plus) * g.u + k * g.step - g.low), at: () => get(g.at) }; };
+      const read = (p) => {      // one place for each of the two rounds
+        const [a, b] = [place(p), place(p, 1)], S = a.g.step, al = p.as === 'list' ? 3 : 0;
+        if (p.t === 'b') { a.at(); op(0x31, 0, ...a.off); sd(18); b.at(); op(0x31, 0, ...b.off); sd(30, 1); sd(193); return; }
+        if (p.as === 'f32') { if (S === 4) { a.at(); sd(93, 0, ...a.off); } else { b.at(); a.at(); sd(92, 0, ...a.off); sd(86, 0, ...b.off, 1); } sd(95); return; }
+        if (p.as === 'i32') { a.at(); if (S === 4) sd(5, 0, ...a.off); else { op(0x34, 0, ...a.off); sd(18); b.at(); op(0x34, 0, ...b.off); sd(30, 1); } return; }
+        if (S === 8) { a.at(); sd(0, al, ...a.off); } else if (!S) { a.at(); sd(10, al, ...a.off); } else { b.at(); a.at(); sd(93, al, ...a.off); sd(87, al, ...b.off, 1); }
+      };
+      // ---- what the start works out ----
+      const uses = new Map(), ends = new Set([...lists.map((x) => x.v), ...rows.flatMap((r) => r.cols.map((c) => c.v)), ...cells.values(), ...(first === null ? [] : [first])]), held = new Map(), asks = new Set(bad);
+      for (const i of order) for (const j of [steps[i].a, steps[i].b, steps[i].c]) if (j !== undefined) uses.set(j, (uses.get(j) || 0) + 1);
+      const push = (i) => { if (steady(i)) get(stays(i)); else if (held.has(i)) get(held.get(i)); else calc(i); }, isNum = (i) => steps[i].op === 'num' && steps[i].v !== 0;
+      const COMPARE = { '==': [214, 71], '!=': [215, 72], '<': [216, 73], '>': [217, 74], '<=': [218, 75], '>=': [219, 76] }, SUM = { '+': [206, 240], '-': [209, 241], '*': [213, 242], '/': [0, 243] };
+      const calc = (i) => {
+        const x = steps[i], { a, b, c } = x, two = () => { push(a); push(b); };
+        if (COMPARE[x.op]) { two(); sd(COMPARE[x.op][x.of === 'f' ? 1 : 0]); return; } if (SUM[x.op]) { two(); sd(SUM[x.op][x.t === 'f' ? 1 : 0]); return; }
+        switch (x.op) {
+          case 'count': value(x.form); sd(18); if (x.form.by) { get(constant(`by ${x.form.by}`, () => { op(0x42, 0); sd(18); op(0x42, ...sleb64(x.form.by)); sd(30, 1); })); sd(206); } return;
+          case 'read': read(x.place); return;
+          case 'float': {      // (no whole number here is beyond 2^53)
+            const y = steps[a]; if (y.op === 'count') { value(y.form); op(0xb9); sd(20); if (y.form.by) { get(constant(`float ${y.form.by}`, () => sd(12, ...f64(0), ...f64(Number(y.form.by))))); sd(240); } return; }
+            const l = newLocal(V128); push(a); tee(l); sd(29, 0); op(0xb9); sd(20); get(l); sd(29, 1); op(0xb9); sd(34, 1); return;
+          }
+          case 'neg': push(a); sd(237); return;
+          case 'not': push(a); sd(NOT); return;
+          case 'and': two(); sd(AND); return;
+          case 'or': two(); sd(OR); return;
+          case 'pick': push(b); push(c); push(a); sd(SELECT); return;
+          case 'sqrt': push(a); sd(239); return;
+          case 'abs': push(a); sd(236); return;
+          case 'min': case 'max': {      // (one look is enough if one of them is a number, and not 0: that has to come second)
+            const low = x.op === 'min'; if (isNum(b)) { two(); sd(low ? 246 : 247); } else if (isNum(a)) { push(b); push(a); sd(low ? 246 : 247); } else { two(); sd(low ? 244 : 245); } return;
+          }
+          case 'odd': push(a); get(one()); sd(AND); get(one()); sd(214); return;
+          case 'flip': push(a); push(b); if (x.plus) { get(one()); sd(206); } get(constant('two', () => ints(2))); sd(AND); op(0x41, ...sleb(62)); sd(203); sd(XOR); return;
+        }
+        throw new Error(`internal: ${x.op}`);
+      };
+      // ---- rows: columns of two rounds become pieces of rows ----
+      const stores = [], tests = { f32: [], f64: [] }, NAN32 = 0x7fc00000;
+      const put = (p, plus, size, l, k, lane) => stores.push(() => { const { off, at } = place(p, k, plus); at(); get(l); if (size === 16) sd(11, 0, ...off); else sd(size === 8 ? 91 : 90, 0, ...off, lane); });
+      const row = ({ place: p, cols }) => {
+        const by = Number(p.form.by), runs = []; for (const c of cols) { const r = runs[runs.length - 1]; if (r && r[0].wide === c.wide && c.at === r[r.length - 1].at + BigInt(c.wide)) r.push(c); else runs.push([c]); }
+        // a column in the first two of four places of 4 bytes: one for each round
+        const half = ({ as: how, v: i }) => (how === 'i32' ? (steady(i) ? constant(`i32 ${i}`, ((l) => () => { get(l); get(l); lanes(0, 2, 0, 2); })(stays(i))) : into(() => { push(i); push(i); lanes(0, 2, 0, 2); }))
+          : steady(i) ? constant(`f32 ${i}`, ((l) => () => { const x = newLocal(V128); get(l); sd(94); set(x); get(x); op(0x41, ...sleb(NAN32)); sd(17); get(x); get(x); sd(65); sd(SELECT); })(stays(i))) : into(() => { push(i); sd(94); }));
+        const full = ({ v: i }) => (steady(i) ? constant(`f64 ${i}`, ((l) => () => { get(l); op(0x42, ...sleb64(0x7ff8000000000000n)); sd(18); get(l); get(l); sd(71); sd(SELECT); })(stays(i))) : held.get(i));
+        const both = (a, b, all, make) => (all ? constant(`${a} ${b} ${make}`, () => { get(a); get(b); make(); }) : into(() => { get(a); get(b); make(); }));
+        const LOW = () => lanes(0, 4, 1, 5), ONE = () => lanes(0, 1, 4, 5), TWO = () => lanes(2, 3, 6, 7);
+        for (const run of runs) for (let at = 0; at < run.length;) {
+          const wide = run[at].wide, l = run.slice(at, at + 16 / wide), n = l.length, plus = l[0].at, same = l.map((c) => steady(c.v)), all = same.every(Boolean); at += n;
+          if (wide === 8) {
+            const x = l.map(full); l.forEach((c, i) => { if (!same[i]) tests.f64.push(x[i]); });
+            if (n === 1) { if (by === 8) put(p, plus, 16, x[0], 0); else for (const k of [0, 1]) put(p, plus, 8, x[0], k, k); } else { put(p, plus, 16, both(x[0], x[1], all, ONE), 0); put(p, plus, 16, both(x[0], x[1], all, TWO), 1); } continue;
+          }
+          const x = l.map(half), check = (...ls) => { if (all) return; if (l.every((c) => c.as === 'f32')) tests.f32.push(...ls); else l.forEach((c, i) => { if (c.as === 'f32' && !same[i]) tests.f32.push(x[i]); }); };
+          if (n === 1) { check(x[0]); if (by === 4) put(p, plus, 8, x[0], 0, 0); else for (const k of [0, 1]) put(p, plus, 4, x[0], k, k); continue; }
+          const y = both(x[0], x[1], same[0] && same[1], LOW); if (n < 4) { check(y, ...x.slice(2)); if (n === 2 && by === 8) put(p, plus, 16, y, 0); else for (const k of [0, 1]) { put(p, plus, 8, y, k, k); if (n === 3) put(p, plus + 8n, 4, x[2], k, k); } continue; }
+          const z = both(x[2], x[3], same[2] && same[3], LOW), r = [both(y, z, all, ONE), both(y, z, all, TWO)]; check(...r); r.forEach((l, k) => put(p, plus, 16, l, k));
+        }
+      };
+
+      // ---- the rounds ----
+      block([], out); const leave = () => op(0x0d, ...uleb(depthTo(out)));
+      get(v); get(lim); op(0x53); leave();
+      get(h); get(v); op(0x7d, 0x42, 2, 0x53, 0x04, EMPTY); labels.push(null); get(h); set(lim); op(0x0c, ...uleb(depthTo(out))); end();
+      get(v); set(from);
+      const was = code; code = []; op(0x03, EMPTY); labels.push(null);
+      get(v); op(0x42, 2, 0x7c); set(last);
+      for (const [step, l] of moves) { get(v); op(0xa7); if (step !== 1) op(0x41, ...sleb(step), 0x6c); set(l); }
+      for (const g of groups.values()) { get(g.base); if (g.step) { get(moves.get(g.step)); op(0x6a); } set(g.at); }
+      for (const i of order) if (!steady(i) && !asks.has(i) && (uses.get(i) > 1 || ends.has(i))) held.set(i, into(() => calc(i)));
+      rows.forEach(row);
+      const sum = (l, add) => { if (l.length === 1) { get(l[0]); return; } const half = l.length >> 1; sum(l.slice(0, half), add); sum(l.slice(half), add); sd(add); };
+      const fine = [...bad.map((i) => () => { push(steps[i].a); sd(236); get(constant('far', () => floats(V.SINES.FAR))); sd(73); }), ...[['f32', 228, 65], ['f64', 240, 71]].filter(([k]) => tests[k].length).map(([k, add, eq]) => () => { const x = newLocal(V128); sum(tests[k], add); tee(x); get(x); sd(eq); })];
+      if (fine.length) {
+        fine.forEach((f, i) => { f(); if (i) sd(AND); }); sd(100); op(0x41, ...sleb(0xffff), 0x47, 0x04, EMPTY); labels.push(null);
+        get(v); get(from); op(0x7d); get(skip); op(0x55, 0x04, EMPTY); labels.push(null); op(0x42, 0); set(skip); end();      // (it went well for longer than the last wait)
+        get(last); get(skip); op(0x7c); set(lim); get(skip); op(0x42, ...sleb64(2 ** 20), 0x53, 0x04, EMPTY); labels.push(null); get(skip); op(0x42, 1, 0x86, 0x42, 2, 0x7c); set(skip); end();
+        op(0x0c, ...uleb(depthTo(out))); end();
+      }
+      for (const { place: p, v: i } of lists) {
+        const a = place(p), b = place(p, 1); if (p.t === 'b') { for (const [k, x] of [a, b].entries()) { x.at(); push(i); sd(29, k); op(0xa7, 0x41, 1, 0x71, 0x3a, 0, ...x.off); } continue; }
+        if (a.g.step === 8) { a.at(); push(i); sd(11, 3, ...a.off); } else for (const [k, x] of [a, b].entries()) { x.at(); push(i); sd(91, 3, ...x.off, k); }
+      }
+      stores.forEach((f) => f());
+      if (rest.length) {
+        const some = first === null ? null : newLocal(I32); if (some !== null) { push(first); sd(196); tee(some); op(0x04, EMPTY); labels.push(null); }
+        for (const k of [0, 1]) {
+          if (some !== null) { get(some); op(0x41, 1 + k, 0x71, 0x04, EMPTY); labels.push(null); }
+          if (k) { get(last); op(0x42, 1, 0x7d); set(v); }
+          for (const [rec, i] of cells) { push(i); const t = steps[i].t; sd(t === 'f' ? 33 : 29, k); if (t === 'b') op(0xa7, 0x41, 1, 0x71); set(recSlot(rec).locals[0]); }
+          block([], 'cont'); loopCtx.push([jsDepth, memDepth, keep]); for (const x of [...again, ...rest]) stmt(x); loopCtx.pop(); end();
+          if (some !== null) end();
+        }
+        if (some !== null) end();
+      }
+      get(last); set(v); if (budget) { get(budget.B); op(0x41, 1, 0x6b); set(budget.B); }
+      get(h); get(v); op(0x7d, 0x42, 2, 0x59); if (budget && outer) { get(budget.B); op(0x41, 0, 0x4e, 0x71); } op(0x0d, 0); end();
+      const made = code; code = was; for (const f of setup) f(); for (const x of made) code.push(x);
       backEdge(outer); end();
     }
     // Loops that add to a whole row again and again (see rows.js): four rounds of the one that adds to the same row, and two rows if there's a

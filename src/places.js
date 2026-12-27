@@ -475,7 +475,9 @@
       const x = near.get(p.idx); if (!x) return null;
       const known = new Map(), end = owner && begins.has(owner) ? begins.get(owner).end : null, firm = (a) => { if (!known.has(a)) known.set(a, /^[v#]\d+$/.test(a) ? steady(recs[+a.slice(1)], a[0] === '#') : end !== null && a.endsWith(end) && steady(recs[parseInt(a.slice(1), 10)], false, true)); return known.get(a); };
       const get = (l, up) => { try { work = 0; return l.flatMap((m) => bound(x.s, m, up, firm)).slice(0, 4); } catch (err) { if (err !== TOO_MUCH) throw err; return []; } };
-      const lo = get(x.low, false), hi = get(x.most, true); if (!lo.length || !hi.length) return null;
+      // (What never holds is no use as a test: at most as much as the list is long, as after `out[k] = x; k += 1`, also where that length has another name; or at least a number below 0.)
+      const own = '#' + recs.indexOf(p.obj.rec), c = (m) => m.get('') || 0;
+      const lo = get(x.low, false).filter(({ m }) => !(c(m) < 0 && [...m.keys()].every((y) => y === ''))), hi = get(x.most, true).filter(({ m }) => { const [k, more] = [...m.keys()].filter((y) => y !== ''); return !(k && more === undefined && m.get(k) === 1 && !k.includes('*') && gap(x.s, atomTerm(own), atomTerm(k)) <= c(m)); }); if (!lo.length || !hi.length) return null;
       const total = (w, m) => {
         let r = null; for (const [k, c] of m) {
           if (k === '') continue; let v = k.split('*').map((a) => (a[0] === '#' ? w.len(recs[+a.slice(1)]) : w.start(recs[parseInt(a.slice(1), 10)]))).reduce((a, b) => w.op('*', a, b)); if (Math.abs(c) !== 1) v = w.op('*', v, String(Math.abs(c)));

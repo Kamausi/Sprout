@@ -1,0 +1,27 @@
+0 dots, 0 kept, the last one is -1 and -1 comes to 0.0
+  the odd one lies at 0.0 0.0
+1 dots, 0 kept, the last one is -1 and -1 comes to 0.0
+  the odd one lies at -3.981570243835449 -13.570080757141113
+2 dots, 0 kept, the last one is -1 and -1 comes to 0.0
+  the odd one lies at -4.071024417877197 1.1944711208343506
+7 dots, 2 kept, the last one is 5 and -1 comes to 6.130936980247498
+  the odd one lies at -12.213072776794434 3.5834131240844727
+8 dots, 3 kept, the last one is 7 and -1 comes to 8.621125191450119
+  the odd one lies at -2.7140161991119385 0.7963140606880188
+9 dots, 3 kept, the last one is 7 and -1 comes to 8.621125191450119
+  the odd one lies at -2.7140161991119385 0.7963140606880188
+30 dots, 10 kept, the last one is 27 and -1 comes to 117.51661282777786
+  the odd one lies at -6.785040378570557 1.9907851219177246
+41 dots, 14 kept, the last one is 39 and -1 comes to 177.49424076080322
+  the odd one lies at -3.981570243835449 -13.570080757141113
+30 dots, 11 kept, the last one is 27 and -1 comes to 159.6184811592102
+  the odd one lies at 5.959336757659912 3.8060879707336426
+30 dots, 10 kept, the last one is 27 and -1 comes to 117.51661282777786
+  the odd one lies at -4.883920192718506 5.113445281982422
+30 dots, 10 kept, the last one is 27 and -1 comes to 117.51661282777786
+  the odd one lies at NaN NaN
+30 dots, 10 kept, the last one is 27 and -1 comes to 117.51661282777786
+  the odd one lies at NaN NaN
+[0.5, 2.229425538604203, 0.5408319423529659, 3.2648493778253656, 0.8770551293293491, 1.8938592118708288, 1.4482674858539712, 2.9925027285235677, 3.148538214939499, 1.493054494493425]
+0.285402216152864 0.7071067811865476 0.0
+[true, false, true, true, true, false, false, true, true, false] [0, -0.6120333642492337, 0.08166388470593189, 5.529698755650731, 0.7541102586586983, -0.31747247955088687, 0.12222247695605272, 4.985005457047135, 5.297076429878998, 0.0776635467119445]

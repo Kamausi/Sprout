@@ -2,7 +2,7 @@
 
 Written 27 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 471 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 475 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 - **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.sp (its `CLAUDE.md` says how it works). It's a good test for the compiler: see "Newest".
@@ -21,14 +21,28 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 | sort | 52 | 85 | 466 | 89 (Rust) |
 | words | 31 | 81 | 133 | 118 (C++) |
 
-## Newest: Sprout's own sine, and numbers in bytes
+## Newest: loops that do eight rounds at once, whatever is in them
 
 Blake wants three.sp to be faster than C, C++, C# and Objective-C, natively and in the browser. `bench/` over there measures it: eight kinds of work with 50,000 things, against careful
-C that does the same (`node bench/run.js`). At the start C was ahead by 1.7 to 13 times. What the compiler needed first is here now:
+C that does the same (`node bench/run.js`). At the start C was ahead by 1.7 to 13 times. This is the compiler's half of the answer (`src/abreast.js`, `tests/abreast_fuzz.js`):
+
+- **A loop whose rounds start with sums of their own does that start for eight rounds at once natively, and for two in WebAssembly:** sines and cosines, conditions, rows of numbers that go
+  into bytes. Then comes whatever has to happen in order, one round after the other: adding up, copying what's in view. C compilers can't do that where there's a sine, a row or an order. Every
+  number is the same to the last bit. A frame in which 50,000 things turn, are looked at and copied takes 0.75 milliseconds natively when it's written as one such loop, where C needs 1.3; in
+  WebAssembly 1.6, where C needs 2.5.
+- **A variable that only ever goes up** (`if near { out[k] = i; k += 1 }`) no longer keeps a loop from being checked once, before it begins (`climbs` in `fastloops.js`).
+- **A test that could never pass** stood before nearly every loop that collects what it finds, so such a loop never took its quick copy: at most as many as the list is long isn't less than that.
+  `within` in `places.js` leaves such limits out now. Merging two sorted lists went from 92 to 82 milliseconds, as fast as C.
+- **`min` and `max` with a fixed number** are one instruction in WebAssembly: 1.05 to 0.25 nanoseconds a round.
+- **Bytes stay in WebAssembly's memory between calls**, as lists did (`Sprout.open`, `sprout build --web`): `view()`, `read()`, `at(i)`. That's what a graphics card gets its numbers from.
+
+What comes next for three.sp, in this order: natively, keep memory in place of giving it back to the system and asking again; a quicker way to make a list longer by many; then its frame written
+anew, with one list for each number and little work for what doesn't move.
+
+## Before that: Sprout's own sine, and numbers in bytes
 
 - **Sine and cosine are worked out by Sprout itself** (`src/sines.js`), with the same plain sums everywhere, so a number has the same last digit in a browser, in Node and natively. They were
   the C library's natively and V8's elsewhere, and those differ now and then. At most 0.8 of a step from the true ones (`tests/sines.js`).
-  Because they're plain sums, several can be worked out side by side; that's to come.
 - **Numbers can be written into bytes, and read from them, in place:** `write_f32`, `write_f64`, `write_i32`, `read_i32` and `copy_bytes`. A graphics card wants numbers of 32 bits, and a
   list in Sprout has 64 for each. What's no number is always written the same way, because processors differ there.
 
@@ -38,9 +52,6 @@ C that does the same (`node bench/run.js`). At the start C was ahead by 1.7 to 1
 - **A mistake that older versions have, natively:** in `ys[xs[i]]`, once a test before a `try` or a loop had shown that `xs[i]` is there, the look-up in `ys` went unchecked too, and read
   whatever lies next to the list. The compiler kept what's found and what's an index in one list; now they have lists of their own (`fast.ok` and `fast.at`, `vouched` in `llvm.js`).
   `examples/through_places.sp`; `places_fuzz`, `firm_fuzz` and `fastloops_fuzz` look places up through other places now. JavaScript and WebAssembly were right.
-
-What comes next for that, in this order: sines, and loops that write rows of numbers into bytes, several rounds at a time; a quicker way to make a list longer by many; then three.sp's
-frame written anew, with one list for each number and little work for what doesn't move.
 
 ## Before that: lists in structs
 

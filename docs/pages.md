@@ -85,6 +85,9 @@ console.log(sky.stars.view().length)   // 3000
 `device.queue.writeBuffer(buffer, 0, Float32Array.from(sky.stars.view()))`. Ask for it again after each call.
 `read()` gives an ordinary JavaScript copy.
 
+Graphics cards mostly want numbers of 32 bits. A function that writes them into `bytes` with `write_f32` saves that last step: `view()`
+of bytes is a `Uint8Array` that goes to the card as it is.
+
 Only functions that are typed all the way can be called like this; `sprout build` says which ones it left out, and why.
 From Node, `await Sprout.open(source)` gives the same. [`examples/web/`](../examples/web) is a whole page made this way: a
 town, its map, a crowd and a small WebGPU renderer (`node examples/web/build.js`).

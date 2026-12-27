@@ -198,7 +198,8 @@
         case 'Field': get(wide(e)); return;
         case 'Unary': if (e.op === '-' && e.e.kind === 'Num') { get(num(-Number(e.e.value), 'float')); return; } raw(e.e); sd(e.op === '!' ? NOT : FNEG); return;
         case 'If': either(e, modeOf(e.ty)); return;
-        case 'Call': { const f = e.callee.name; for (const a of e.args) value(a, 'D'); if (e.args.length > 1) sd(f === 'min' ? FMIN : FMAX); else if (f === 'sqrt') sd(SQRT); else if (f === 'abs') sd(FABS); return; }
+        case 'Call': { const f = e.callee.name, number = (x) => (x.kind === 'Unary' && x.op === '-' ? number(x.e) : x.kind === 'Num' && x.value !== 0), quick = e.args.length > 1 && [0, 1].find((i) => number(e.args[1 - i])); if (quick !== undefined && quick !== false) { value(e.args[quick], 'D'); value(e.args[1 - quick], 'D'); sd(f === 'min' ? PMIN : PMAX); return; }      // (one look is enough if one of them is a number, and not 0: that has to come second)
+          for (const a of e.args) value(a, 'D'); if (e.args.length > 1) sd(f === 'min' ? FMIN : FMAX); else if (f === 'sqrt') sd(SQRT); else if (f === 'abs') sd(FABS); return; }
         case 'Bin': break;
         default: through(e, modeOf(e.ty)); return;
       }

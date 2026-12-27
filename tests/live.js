@@ -36,7 +36,7 @@ fn part(e: E) -> int { match e { None => 0, Some(at, ys) => at + len(ys), Flag(o
 // Called from outside, a kept call that fails is undone; for JavaScript that takes a try.
 const tries = [['add', 'i: int, x: int', 'i, x'], ['change', 'i: int, x: float', 'i, x'], ['drop', '', ''], ['share', 'i: int, row: [int]', 'i, row']]
   .map(([f, ps, as]) => `fn try_${f}(w: W${ps && ', ' + ps}) -> bool { try { ${f}(w${as && ', ' + as}); true } else { false } }`).join('\n');
-const plain = (v) => JSON.stringify(v, (k, x) => k === '$tx' ? undefined : x);   // ($tx: JavaScript's undo log's own mark)
+const plain = (v) => JSON.stringify(v, (k, x) => k === '$tx' || k === '$of' ? undefined : x);   // ($tx: JavaScript's undo log's own mark, $of: what a slice of bytes is cut from)
 const wrong = (what, got, want) => { bad++; if (bad < 6) console.log(`WRONG ${what}\nwant ${String(want).slice(0, 600)}\ngot  ${String(got).slice(0, 600)}`); };
 const same = (what, got, want) => { done++; if (got !== want) wrong(what, got, want); };
 const fails = (what, f, re) => { done++; try { f(); } catch (e) { if (!re.test(e.message || String(e))) wrong(what, e.message, re); return; } wrong(what, 'no error', re); };
@@ -124,6 +124,34 @@ fn seen(l: L) -> int {
         if (rnd(2)) same(`seen, after ${log.join(' ')}`, f.seen(b), j.seen(a)); if (rnd(3) === 0) same(`long texts, after ${log.join(' ')}`, plain(b.read()), plain(a));
         if (bad > 5) process.exit(1);
       }
+    } }
+  // bytes: kept, cut into slices that share them (also those that only JavaScript still holds), and moved when memory is cleaned up
+  { const text = `struct B { own: bytes, cuts: [bytes], old: [bytes], n: int }
+fn make(n: int) -> B { B { own: new_bytes(n), cuts: [], old: [], n: n } }
+fn put(b: B, i: int, x: int) <fails> { write_i32(b.own, i, x); if x % 7 == 3 { fail }; write_f32(b.own, i + 5, float(x) / 8.0) }
+fn cut(b: B, i: int, j: int) <fails> { push(b.cuts, slice(b.own, i, j)) }
+fn again(b: B, k: int, i: int, j: int) <fails> { push(b.cuts, slice(b.cuts[k], i, j)) }
+fn grow(b: inout B, k: int) <fails> { push(b.old, b.own); b.own = concat(b.own, b.cuts[k]); if k % 5 == 4 { fail } }
+fn move(b: B, k: int, i: int, j: int, n: int) <fails> { copy_bytes(b.cuts[k], i, b.own, j, n) }
+fn piece(b: B, i: int, j: int) -> bytes <fails> { slice(b.own, i, j) }
+fn poke(p: bytes, i: int, x: int) -> int <fails> { let was = p[i]; p[i] = x; was * 1000 + len(p) }
+fn sum(ps: [bytes]) -> int { var t = 0; for p in ps { for x in p { t = t * 3 % 1000003 + x } }; t }
+fn junk(n: int) -> int { let l: [bytes] = []; for i in 0..n { push(l, new_bytes(i)) }; len(l) }`, how = [['put', 'b: B, i: int, x: int', 'b, i, x'], ['cut', 'b: B, i: int, j: int', 'b, i, j'], ['again', 'b: B, k: int, i: int, j: int', 'b, k, i, j'], ['grow', 'b: inout B, k: int', '&b, k'], ['move', 'b: B, k: int, i: int, j: int, n: int', 'b, k, i, j, n'], ['piece', 'b: B, i: int, j: int', 'b, i, j'], ['poke', 'p: bytes, i: int, x: int', 'p, i, x']];
+    const j = (await S.load(text + how.map(([n, ps, as]) => `\nfn try_${n}(${ps}) -> bool { try { ${n}(${as}); true } else { false } }`).join(''), { wasm: false })).fns;
+    for (let r = 0; r < 10; r++) {
+      const p = await S.open(text, { slack: r % 2 ? 0 : 3000 }), f = p.fns, n = rnd(40), b = f.make(n), log = [`make(${n})`], a = j.make(n), held = [];
+      if (r === 0) same('nothing left out', plain(p.skipped), '[]');
+      const both = (name, A, B, ...as) => { log.push(`${name}(${as.join()})`); calls++; let u = true, v = true, x, y; const probe = j['try_' + name]; if (name === 'piece' || name === 'poke') { try { x = j[name](A, ...as); } catch (e) { u = false; } } else u = probe(A, ...as); try { y = f[name](B, ...as); } catch (e) { v = false; } failed += !v; same(`${name} works, after ${log.join(' ')}`, v, u); return [x, y]; };
+      for (let i = 0; i < 70; i++) {
+        const k = rnd(12), m = a.own.length + 2, c = rnd(a.cuts.length + 1);
+        if (k < 4) both('put', a, b, rnd(m), rnd(2 ** 30)); else if (k < 6) both('cut', a, b, rnd(m), rnd(m)); else if (k === 6) both('again', a, b, c, rnd(8), rnd(8)); else if (k === 7 && a.own.length < 4000) both('grow', a, b, c); else if (k === 8) both('move', a, b, c, rnd(6), rnd(m), rnd(12));
+        else if (k === 9) { const [x, y] = both('piece', a, b, rnd(m), rnd(m)); if (x && y) held.push([x, y]); } else if (held.length) { const [x, y] = held[rnd(held.length)]; const [s, t] = both('poke', x, y, rnd(x.length + 1), rnd(256)); same(`poke, after ${log.join(' ')}`, t, s); }
+        f.junk(rnd(20)); if (rnd(3) === 0) { cleaned += p.collect() > 0; log.push('clean'); } if (held.length > 6) held.shift();
+        same(`bytes, after ${log.join(' ')}`, plain(b.read()), plain({ $s: 'B', own: a.own, cuts: a.cuts, old: a.old, n: a.n })); for (const [x, y] of held) same(`a slice, after ${log.join(' ')}`, plain([...y.view(), y.length, y.at(1)]), plain([...x, x.length, x[1]]));
+        same('sums', f.sum(b.cuts), j.sum(a.cuts)); if (bad > 5) process.exit(1);
+      }
+      const u = new Uint8Array([5, 6, 7]); same('bytes in and out', plain([f.sum([u, u]), f.poke(u, 1, 9), [...u]]), plain([j.sum([u, u]), 6003, [5, 6, 7]])); b.own = u; p.collect(); same('a field set', plain(b.own.read()), plain(u)); fails('a list for bytes', () => f.poke([1], 0, 1), /takes bytes/);
+      b.own.view()[0] = 200; same('writing in place', b.own.at(0), 200); same('past the end', b.own.at(3), undefined);
     } }
   // arrays from JavaScript: typed ones too, and one array passed twice is one list
   { const f = (await S.open(src)).fns; same('typed array', f.total(new Float32Array([1, 2.5]), [true, false]), 4.5);
