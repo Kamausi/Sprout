@@ -12,8 +12,9 @@ const HELP = `const $wrong = (what) => { throw new Error('places.js was wrong: '
 const $must = (f, at) => (...a) => { try { return f(...a); } catch (e) { if (e === $FAIL) $wrong(at + ' failed'); throw e; } };
 const $big = (a) => BigInt(a), $most = (a, b) => (a > b ? a : b), $least = (a, b) => (a < b ? a : b);
 const $near = (f, at, w, o, n) => (...a) => { if (o && !(a[1] >= 0 && $big(a[1]) + $big(a[4]) <= $big(a[0].length))) return f(...a); const x = w(), i = $big(a[o + 1]), last = i + $big(n < 0 ? a[4] : n) - 1n; if (x && !(i >= x[0] && last <= x[1])) $wrong(at + ' is ' + i + ' to ' + last + ', not between ' + x[0] + ' and ' + x[1]); if (x && x.length > 2 && $big(a[o].length) !== x[2]) $wrong(at + ': the list has another length than before the try'); return f(...a); };
+const $there = (f, at, o, n) => (...a) => { if (o && !(a[1] >= 0 && $big(a[1]) + $big(a[4]) <= $big(a[0].length))) return f(...a); const i = $big(a[o + 1]), w = $big(n < 0 ? a[4] : n); if (!(w >= 0n && i >= 0n && i + w <= $big(a[o].length))) $wrong(at + ': place ' + (o / 2 + 1) + ' is not there'); return f(...a); };
 const $begin = (l) => { const all = l.every((x) => x && x[0] >= 0n && x[1] < x[2]); globalThis.$tries[all ? 0 : 1]++; return l; };\n`;
-const seen = { whole: 0, sure: 0, near: 0, other: 0, own: 0, lost: 0, tries: 0 }; globalThis.$tries = [0, 0];
+const seen = { whole: 0, sure: 0, placed: 0, near: 0, other: 0, own: 0, lost: 0, tries: 0 }; globalThis.$tries = [0, 0];
 let dice = 7; const chance = (n) => { dice = (dice * 48271) % 2147483647; return dice % n; };
 const toJS = S.toJS; S.toJS = (ast, steps) => (!ast.structs && !ast.body ? toJS(ast, steps) : S.withMiddles(ast, () => checked(ast, steps)));       // (in the backends, a loop that asks about its edges is in parts: middle.js)
 const checked = (ast, steps) => {
@@ -29,8 +30,8 @@ const checked = (ast, steps) => {
   const planned = new Map(), both = (ok, x) => (ok.length ? `!(${ok.join(' && ')}) ? null : ${x}` : x);
   const emitter = (ok) => ({ start: (r) => `$big(${r.js})`, len: (r) => `$big(${r.js}.length)`, op: (o, a, b) => (o === 'max' ? `$most($big(${a}), $big(${b}))` : o === 'min' ? `$least($big(${a}), $big(${b}))` : o === '>>' || o === '&' ? `(BigInt.asIntN(32, $big(${a})) ${o} $big(${b}))` : `($big(${a}) ${o} $big(${b}))`), atLeast0: (v) => ok.push(`$big(${v}) >= 0n`) });
   const before = (e, p) => {
-    const plan = S.planTry(e, { risks: (owner, node, sure) => ({ mem: !sure, maps: false }), sure: () => false, within: p.within, fixed: (r) => !!r.js && !r.byRef && !r.inout }); if (!plan) return '';
-    const name = `$try${++seen.tries}`; const nth = new Map(); plan.known.forEach(({ n }, k) => { if (!planned.has(n)) planned.set(n, []); const i = nth.get(n) || 0; nth.set(n, i + 1); planned.get(n).push([`${name}[${k}]`, i]); });
+    const plan = S.planTry(e, { risks: (owner, node, sure) => ({ mem: !sure, maps: false }), sure: () => false, within: p.within, placed: p.placed, fixed: (r) => !!r.js && !r.byRef && !r.inout }); if (!plan) return '';
+    const name = `$try${++seen.tries}`; plan.known.forEach(({ n, p }, k) => { if (!planned.has(n)) planned.set(n, []); planned.get(n).push([`${name}[${k}]`, S.looksUp(n).findIndex((q) => q.idx === p.idx)]); });
     return `const ${name} = $begin([${plan.known.map(({ rec, lo, hi }) => { const ok = [], W = emitter(ok), a = lo(W), b = hi(W); return both(ok, `[$big(${a}), $big(${b}), ${W.len(rec)}]`); }).join(', ')}]);`;
   };
   S.mustHold = (e, f) => {
@@ -40,6 +41,7 @@ const checked = (ast, steps) => {
     for (const [x, i] of planned.get(e) || []) f = near(f, x, i);
     if (p.sure.has(e)) { seen.sure++; return `$must(${f}, ${at})`; }
     places.forEach((q, i) => {
+      if (p.placed(q)) { seen.placed++; f = `$there(${f}, ${at}, ${2 * i}, ${typeof q.wide === 'number' ? q.wide : -1})`; }      // (one of two: the other one may well not be)
       for (let k = 0; k < 4; k++) {          // from any of the variables: what's known holds whichever are used
         const kept = new Map(), w = p.within(q, (r) => { if (!kept.has(r)) kept.set(r, chance(4) < k); return kept.get(r); }); if (!w) continue;
         // (at most as much as this very list is long, or more: that's no use as a test, and a loop with such a test before it would never take its quick copy)
@@ -52,7 +54,7 @@ const checked = (ast, steps) => {
   };
   try { return HELP + toJS(ast, steps); } finally { S.mustHold = null; }
 };
-const say = () => console.log(`claims: ${seen.sure} places that are always there, ${seen.near} between two bounds, ${seen.other} neither (${seen.whole} functions as part of a whole program); ${seen.own} lists of a function's own, ${seen.lost} times one that a failure leaves alone; ${seen.tries} \`try\`s that a test can vouch for: it held ${globalThis.$tries[0]} times, and ${globalThis.$tries[1]} times it didn't`);
+const say = () => console.log(`claims: ${seen.sure} places that are always there, and ${seen.placed} times one of two is, ${seen.near} between two bounds, ${seen.other} neither (${seen.whole} functions as part of a whole program); ${seen.own} lists of a function's own, ${seen.lost} times one that a failure leaves alone; ${seen.tries} \`try\`s that a test can vouch for: it held ${globalThis.$tries[0]} times, and ${globalThis.$tries[1]} times it didn't`);
 
 const arg = process.argv[2] || '';
 if (/[a-z]/.test(arg)) {
@@ -199,6 +201,11 @@ fn stopsEarly(xs: [int], n: int) -> int { var r = 0; for k in 0..n { try { xs[k]
 fn flags(n: int, i: int, j: int) -> int { let on = array(n, false); try { on[i] = true; on[j] = true } else { }; var c = 0; for x in on { if x { c += 1 } }; c }
 fn copied(b: bytes, c: bytes, at: [int], i: int) -> int { try { b[0] = 9; copy_bytes(b, 4, c, at[i], 4); 1 } else { 0 } }
 fn copiedTo(b: bytes, c: bytes, at: [int], i: int) -> int { try { b[0] = 9; copy_bytes(b, at[i], c, 4, 4); 1 } else { 0 } }
+fn copiedTwice(d: bytes, r: bytes, s: bytes, at: [int], i: int, j: int) -> int { try { let to = at[i]; copy_bytes(d, to, r, 4 * j, 4); copy_bytes(d, to + 1, s, 2 * j, 2); 1 } else { 0 } }
+fn copiedTwiceFrom(d: bytes, r: bytes, at: [int], i: int, j: int) -> int { try { let to = at[i]; copy_bytes(d, 1, r, to, 4); copy_bytes(d, j, r, to + 2, 2); 1 } else { 0 } }
+fn copiedInto(d: bytes, r: bytes, s: bytes, at: [int], i: int) -> int { var b = d; try { let to = at[i]; copy_bytes(b, to, r, 0, 4); b = s; copy_bytes(b, to, r, 0, 2); 1 } else { 0 } }
+fn copiedPast(d: bytes, r: bytes, at: [int], i: int, j: int) -> int { try { let to = at[i]; copy_bytes(d, to, r, 0, 4); copy_bytes(d, to + 3, r, j, 2); 1 } else { 0 } }
+fn copiedSome(d: bytes, r: bytes, at: [int], i: int, k: int) -> int { try { let to = at[i]; copy_bytes(d, to, r, 0, 4); copy_bytes(d, to, r, 0, k); 1 } else { 0 } }
 fn numbers(b: bytes, i: int, x: float) -> int { try { write_f32(b, i, x); write_f32(b, i + 4, x); 1 } else { 0 } }
 fn many(b: bytes, c: bytes, k: int) -> int { try { b[0] = 7; copy_bytes(b, 1, c, 2, k); 1 } else { 0 } }
 fn never(xs: [int], i: int) -> int { try { xs[i] = 5; if i == 1 { fail }; xs[i + 1] = 6; 1 } else { 0 } }
@@ -251,6 +258,10 @@ let p = new_bytes(8)
 let q = bytes_from([1, 2, 3, 4, 5, 6, 7, 8])
 print(copied(p, q, [0, 4, 5, -1], 1), p, copied(p, q, [0, 4, 5, -1], 2), p, copied(p, q, [0, 4, 5, -1], 3), p, copied(p, q, [2], 1), p)
 print(copiedTo(p, q, [0, 4, 5, -1], 1), p, copiedTo(p, q, [0, 4, 5, -1], 2), p, copiedTo(p, q, [0, 4, 5, -1], 3), p)
+let r = bytes_from([11, 12, 13, 14, 15, 16, 17, 18])
+let to = [0, 4, 3, 5, -1]
+for i in 0..5 { for j in 0..3 { print(i, j, copiedTwice(p, q, r, to, i, j), p, copiedTwice(p, q, bytes_from([91, 92, 93]), to, i, j), p, copiedTwiceFrom(p, q, to, i, 3 * j), p, copiedInto(p, q, r, to, i), p, r, copiedInto(p, q, bytes_from([1, 2, 3, 4, 5]), to, i), p) } }
+for i in 0..5 { for j in -1..8 { print(i, j, copiedPast(p, q, to, i, j), p, copiedSome(p, r, to, i, j), p) } }
 print(numbers(p, 0, 2.5), p, numbers(p, 1, 3.5), p, numbers(p, -1, 3.5), p, many(p, q, 6), p, many(p, q, 7), p, many(p, q, 0), p, many(p, q, -1), p)
 `; }
 
@@ -410,7 +421,9 @@ function main() {
   }
   (async () => {
     const native = process.env.NATIVE !== '0', memory = !!process.env.VALGRIND, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'places-')), exe = path.join(dir, 'p'), show = (l) => l.join('\n').trim();
-    let bad = 0, skipped = 0, fine = 0, failed = 0, onWasm = 0, off = 0, long = 0, tests = 0; const planTry = S.planTry; S.planTry = (e, o) => { const p = planTry(e, o); if (p && !S.mustHold) tests++; return p; };
+    let bad = 0, skipped = 0, fine = 0, failed = 0, onWasm = 0, off = 0, long = 0, tests = 0; const planTry = S.planTry, vouched = new Set(); S.planTry = (e, o) => { const p = planTry(e, o); if (p && !S.mustHold) { tests++; vouched.add(e.line); } return p; };
+    // (where only one of a copy's two places needs a test, there has to be one)
+    const ahead = (k, src, what) => { if (k !== -2) return; for (const f of ['twoPlaces', 'copiedTwice', 'copiedTwiceFrom']) if (!vouched.has(src.split('\n').findIndex((l) => l.startsWith(`fn ${f}(`)) + 1)) { bad++; console.log(`no test in front of the \`try\` in ${f} (${what})`); } vouched.clear(); };
     for (let k = -3; k < N; k++) {
       let src = k === -3 ? handed() : k === -2 ? tested() : k < 0 ? fixed() : program(); const tells = (e) => !!e && !/declared but never used/.test(e.message);
       // leave out the functions that don't compile (and whatever calls them)
@@ -426,10 +439,10 @@ function main() {
       if (stop === 'too long') { long++; if (process.env.SHOW) console.log('too long:', L.slice(-1)[0], src); continue; }
       const want = show(L) + '|' + stop; if (/places\.js was wrong/.test(want)) { report('claim', want.slice(want.lastIndexOf('\n', want.lastIndexOf('|')) + 1), ''); continue; }
       fine += (want.match(/^f\d (?!-1$)/gm) || []).length; failed += (want.match(/^f\d -1$/gm) || []).length;
-      const w = S.compile(src, { wasm: 'always' }).wasm; if (w.error) { report('generator', w.error, ''); continue; } onWasm += w.fns.length; off += w.skipped.length; if (process.env.SHOW) for (const s of w.skipped) console.log('on JavaScript:', s.name || s, s.reason || '');
+      vouched.clear(); const w = S.compile(src, { wasm: 'always' }).wasm; ahead(k, src, 'WebAssembly'); if (w.error) { report('generator', w.error, ''); continue; } onWasm += w.fns.length; off += w.skipped.length; if (process.env.SHOW) for (const s of w.skipped) console.log('on JavaScript:', s.name || s, s.reason || '');
       const got = await run({ wasm: 'always' }); if (got !== want) report('WebAssembly', got, want);
       if (!native) continue;
-      const rep = S.nativeReport(S.compile(src, { wasm: false }).ast); if (!rep.ok) { report('native', rep.reason, ''); continue; }
+      const rep = S.nativeReport(S.compile(src, { wasm: false }).ast); ahead(k, src, 'native'); if (!rep.ok) { report('native', rep.reason, ''); continue; }
       buildNative(S, rep, exe, { portable: memory, check: memory });
       const x = memory ? cp.spawnSync('valgrind', ['-q', '--error-exitcode=9', '--leak-check=full', exe], { encoding: 'utf8' }) : cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000 });
       const out = x.stdout.trim() + '|' + (memory && x.status === 9 ? 'memory: ' : '') + x.stderr.trim(); if (out !== want) report('native', out, want);

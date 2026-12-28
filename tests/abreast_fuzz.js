@@ -30,6 +30,8 @@ fn half(v: float, i: int, n: int) -> float requires inside(i, n) { v * 0.5 }
 fn set(xs: [float], i: int, v: float) requires i >= 0 && i < len(xs) { try { xs[i] = v } else { } }
 fn over(i: int, n: int) -> bool requires i > n { i > 2 * n }
 fn above(v: float, low: float) -> float requires v > low { v - low }
+fn other(i: int, n: int) -> bool requires i != n { i > 2 * n }
+fn but(v: float, i: int, n: int) -> float requires i != n { v * 0.5 }
 `;
 const ARGS = 'x: [float], y: [float], z: [float], w: [float], m: [int], on: [bool], b: bytes, d: bytes, n: int, r: int, u: float';
 // One loop for each thing that has to hold: [the code, which lists it's handed, the sizes (n, r, odd), whether it's done several rounds at once, and in WebAssembly if that's something else]
@@ -175,7 +177,7 @@ const CASES = {
   'a division of what may be below nothing': no('for j in 0..n { z[j] = float((j - r) % 10) * u }'),
   'a division by a power of two, of what may be below nothing': no('for j in 0..n { z[j] = float((j - r) / 8) * u }'),
   'a division of any number': no('for j in 0..n { z[j] = float(max(m[j], 0) % 10) * u }'),
-  'a division of what goes down': no('for j in 0..n { z[j] = float((1000 - j) % 100) * u }'),
+  'a division of what goes down': no('for j in 0..min(n, 1000) { z[j] = float((1000 - j) % 100) * u }'),
   'a division by a number that nobody knows': no('for j in 0..n { z[j] = float(j % (r + 9)) * u }'),
   'a division, and groups that do not count': only('for j in 0..n { z[j] = sin(x[j]) * float(j % 10) + float((7 * j + 1) / 90) }'),
   'a division in an index': no('for j in 0..n { z[j] = x[j % 10] * u }'),
@@ -184,7 +186,9 @@ const CASES = {
   'a length in a condition': only('for j in 0..n { z[j] = if 5 * j + 58 < len(y) { x[j] * u } else { y[j] - u } }'),
   'a length in an index': only('for j in 0..n { z[j] = x[len(y) - 1 - j] * u }'),
   'a length of what grows': no('var more = [1.5]; for j in 0..n { let a = sin(x[j]); s += a * float(len(more)); if a > 0.5 { push(more, a) } }'),
+  'comparisons at the ends of what a number can be': only('for j in 0..n { let q = j % 10; z[j] = (if q < 9 { 1.0 } else { 0.0 }) + (if q < 10 { 2.0 } else { 0.0 }) + (if q <= 8 { 4.0 } else { 0.0 }) + (if q <= 9 { 8.0 } else { 0.0 }) + (if q > 0 { 16.0 } else { 0.0 }) + (if q > -1 { 32.0 } else { 0.0 }) + (if q >= 1 { 64.0 } else { 0.0 }) + (if q >= 0 { 128.0 } else { 0.0 }) + (if 9 > q { 256.0 } else { 0.0 }) + (if 10 > q { 512.0 } else { 0.0 }) + (if 8 >= q { 1024.0 } else { 0.0 }) + (if 9 >= q { 2048.0 } else { 0.0 }) + (if 0 < q { 4096.0 } else { 0.0 }) + (if -1 < q { 8192.0 } else { 0.0 }) + (if 1 <= q { 16384.0 } else { 0.0 }) + (if 0 <= q { 32768.0 } else { 0.0 }) + (if q < 0 { 65536.0 } else { 0.0 }) + (if q > 9 { 131072.0 } else { 0.0 }) + (if q <= -1 { 262144.0 } else { 0.0 }) + (if q >= 10 { 524288.0 } else { 0.0 }) + (if q < 1 { 1048576.0 } else { 0.0 }) + (if q > 8 { 2097152.0 } else { 0.0 }) + (if q <= 0 { 4194304.0 } else { 0.0 }) + (if q >= 9 { 8388608.0 } else { 0.0 }) }'),
   // whole numbers as floats
+  'whole numbers beyond 2^51 as floats': only('for j in 0..n { z[j] = float(if on[j] { 4000000000000001 } else { -4000000000000003 }) * u + float(if on[j + 1] { 2251799813685248 } else { -2251799813685248 }) }'),
   'large whole numbers as floats': only('for j in 0..n { m[j] = m[j] * 70368744177664 + j }; for j in 0..n { z[j] = float(m[j]) * u + x[j] }'),
   'small whole numbers as floats': only('for j in 0..n { z[j] = float(max(min(m[j], 30), -30)) * u + x[j] }'),
   'counters as floats': only('for j in 0..n { z[j] = float(7 * j - 1000) * u + float(5 - 3 * j) * x[j] }'),
@@ -195,6 +199,8 @@ const CASES = {
   'a contract about a length': only('for j in 0..n { assert j < len(z); z[j] = x[j] * u - y[j] }'),
   'a contract in a small function': only('for j in 0..n { z[j] = half(x[j], j, n) - y[j] }'),
   'contracts in small functions that write': only('for j in 0..n { set(z, j, x[j] * u); set(w, 2 * j, y[j] - u) }'),
+  'a contract, and whole numbers that are written': only('for j in 0..n { assert j < n + r; m[j] = j * 2 - r }'),
+  'a contract, and yes or no is written': only('for j in 0..n { assert j < n + r; on[j] = j % 3 == 1 }'),
   'contracts in small functions that only write': only('for j in 0..n { set(z, j, x[j]); set(w, j, y[j]) }'),
   'a contract that some rounds come to': only('for j in 0..n { let p = on[j]; if p { assert p && j >= 0; z[j] = sin(x[j]) } }'),
   'a contract that the other rounds come to': only('for j in 0..n { let p = on[j]; if p { z[j] = sin(x[j]) } else { assert !p; z[j] = 0.5 } }'),
@@ -208,6 +214,7 @@ const CASES = {
   'a contract that no round comes to': only('for j in 0..n { let p = on[j]; if p && !p { assert j < 0; z[j] = 1.5 }; w[j] = sin(x[j]) }'),
   'a contract that never holds, and no round comes to it': only('for j in 0..n { if j > n { assert n < 0; z[j] = 1.5 }; w[j] = sin(x[j]) }'),
   'a comparison that always says yes, of a place that is not there': only('let c = array(n, 5); for j in 0..n { if c[j + 3] < 100 { z[j] = sin(x[j]) } }'),
+  'a comparison that always says yes, of a place from a list': no('let c = array(n, 5); for j in 0..n { if c[m[j] + 9] < 100 { z[j] = sin(x[j]) } }'),
   // something in order at the end
   'adding up what is large': only('for j in 0..n { if x[j] * x[j] > y[j] { s += x[j]; k += 1 } }'),
   'copying what is large': only('for j in 0..n { write_f32(b, 8 * j, x[j]); write_f32(b, 8 * j + 4, y[j] * u); if x[j] + y[j] > 0.5 { copy_bytes(d, 8 * k, b, 8 * j, 8); k += 1 } }'),
@@ -319,6 +326,13 @@ const STOPS = {
   'a contract in a value breaks': only('for j in 0..n { let a = float(j); let c = float(r); z[j] = if a > c { above(a, c + 4.0) * u } else { y[j] } }', ALL, [[40, 40, 0], [40, 17, 0]]),
   'a contract behind an and breaks': only('for j in 0..n { let p = j > 4 && over(j, r); z[j] = if p { x[j] * u } else { y[j] } }', ALL, [[40, 4, 0], [40, 5, 0]]),
   'a contract behind an or breaks': only('for j in 0..n { let p = j <= 4 || over(j, r); z[j] = if p { x[j] * u } else { y[j] } }', ALL, [[40, 4, 0], [40, 5, 0]]),
+  // (These hold in all rounds but one, and that one is on the side that's named)
+  'a contract in the first value breaks, in one round': only('for j in 0..n { z[j] = (if on[j] { but(x[j], j, r) } else { y[j] }) * u }', ALL, [[40, 14, 0], [40, 15, 0]]),
+  'a contract in the other value breaks, in one round': only('for j in 0..n { z[j] = (if on[j] { y[j] } else { but(x[j], j, r) }) * u }', ALL, [[40, 15, 0], [40, 14, 0]]),
+  'a contract behind an and breaks, in one round': only('for j in 0..n { let p = on[j] && other(j, r); z[j] = if p { x[j] * u } else { y[j] } }', ALL, [[40, 14, 0], [40, 15, 0]]),
+  'a contract behind an or breaks, in one round': only('for j in 0..n { let p = on[j] || other(j, r); z[j] = if p { x[j] * u } else { y[j] } }', ALL, [[40, 15, 0], [40, 14, 0]]),
+  'a contract that can never hold': only('for j in 0..n { assert j < 0; z[j] = sin(x[j]) }', ALL, [[0, 0, 0], [40, 0, 0]]),
+  'a contract that can never hold, on one side': only('for j in 0..n { if x[j] > float(r) { assert j < 0; z[j] = y[j] * u } }', ALL, [[40, 90, 0], [40, 0, 0]]),
   'a contract at the end breaks': only('for j in 0..n { let a = sin(x[j]); if j > 4 && over(j, r) && a > 0.0 { s = s * 0.5 + a } }', ALL, [[40, 4, 0], [40, 5, 0]]),
   'a contract about a length breaks': only('for j in 0..n { assert j * r < len(z); z[j] = x[j] * u - y[j] }', ALL, [[40, 1, 0], [40, 12, 0]]),
   'a contract about what a division leaves breaks': only('for j in 0..n { assert j % 10 != r; z[j] = x[j] * u - y[j] }', ALL, [[40, 12, 0], [40, 9, 0]]),

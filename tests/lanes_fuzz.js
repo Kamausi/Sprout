@@ -114,13 +114,15 @@ function program() {
     }
     if (said.some((x) => x !== said[0]) || /^none|only then/.test(name) !== !/never ends/.test(said[0])) { bad++; console.log(`WRONG (${name}): JavaScript, mixed, WebAssembly and native say\n  ${said.join('\n  ')}`); }
   }
-  // Whole numbers that are multiplied in such a loop: past 2^53, and past 64 bits
+  // Whole numbers that are multiplied in such a loop: past 2^53, and past 64 bits. And large ones that become floats
   for (const [name, body] of Object.entries({
     'multiplied in there': 'var x = 1.0 + float(i); var k = i; while x < 1e6 { x = x * 1.5; k *= 3 }; t += x + float(k % 1000)', 'multiplied by another': 'var x = 1.0 + float(i); var k = 1; while x < 1e6 { x = x * 1.5; k *= m }; t += x + float(k % 1000)',
+    'as floats, beyond 2^51': 'var x = 1.0 + float(i); var k = i * 1000000 * 100000001; while x < 1e6 { x = x * 1.5 + float(k) * 0.0000000000001; k += 1 }; t += x', 'as floats, below -2^51': 'var x = 1.0 + float(i); var k = i * 1000000 * -100000001; while x < 1e6 { x = x * 1.5 + abs(float(k)) * 0.0000000000001; k -= 1 }; t += x', 'as floats, a small counter': 'var x = 1.0 + float(i); for k in -3..9 { if x > 90.0 { break }; x = abs(x * 1.5 + float(k) * 0.1) + 0.5 }; t += x',
     'too large': 'var x = 1.0 + float(i); var k = i; while x < 1e30 { x = x * 1.5; k *= 3 }; t += x + float(k % 1000)', 'not that large': 'var x = 1.0 + float(i); var k = i; while x < 1e3 { x = x * 1.5; k *= 3 }; t += x + float(k % 1000)',
   })) {
     const src = `fn f(n: int, m: int) -> float { var t = 0.0; for i in 1..n { ${body} }; t }\nprint(f(41, 3))`, c = S.compile(src, {}), said = []; if (c.errors.length) { bad++; console.log(`not a program (${name}): ${c.errors[0].message}`); continue; }
     for (const o of [{ wasm: false }, {}, { wasm: 'always' }]) { const L = []; let stop = ''; try { await S.run(src, { ...o, out: (x) => L.push(x) }); } catch (e) { stop = e.message; } said.push(L.join('\n').trim() + '|' + stop); }
+    if (/^as floats/.test(name) && (!c.wasm || !c.wasm.wide)) { bad++; console.log(`${name}: not several at a time in WebAssembly, that tests something else`); }
     if (process.env.NATIVE !== '0') { const rep = S.nativeReport(c.ast); buildNative(S, rep, exe, {}); const x = cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000 }); said.push(x.stdout.trim() + '|' + x.stderr.trim()); }
     if (said.some((x) => x !== said[0]) || (name === 'too large') !== /overflow/.test(said[0])) { bad++; console.log(`WRONG (${name}): JavaScript, mixed, WebAssembly and native say\n  ${said.join('\n  ')}`); }
   }

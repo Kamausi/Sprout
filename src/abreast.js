@@ -169,7 +169,7 @@
     };
     const val = (e) => {
       e = bare(e); const t = kind(e); if (!t) throw NO;
-      if (still(e)) return e.kind === 'Num' ? num(t, t === 'i' ? whole(e) : Number(e.value)) : e.kind === 'Bool' ? num('b', !!e.value) : make({ op: 'same', t, e, name: key(e) });
+      if (still(e)) return e.kind === 'Num' ? num(t, t === 'i' ? whole(e) : Number(e.value)) : t === 'f' && e.kind === 'Unary' && e.e.kind === 'Num' ? num(t, -Number(e.e.value)) : e.kind === 'Bool' ? num('b', !!e.value) : make({ op: 'same', t, e, name: key(e) });
       const f = form(e); if (f) return make({ op: 'count', t, form: f, name: `${along(f)}+${f.plus}` });
       switch (e.kind) {
         case 'Ident': if (!env.has(e.rec) || (moved && moved.has(e.rec))) throw NO; return env.get(e.rec);

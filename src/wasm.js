@@ -3522,13 +3522,12 @@
         get(3); i32(-NOTES_LEAST); op(0x4c, 0x04, EMPTY); get(0); op(0x28, 2, 0); get(2); op(0x6c); tee(2); i32(0); get(3); op(0x6b); i32(NOTES_WORTH); op(0x74, 0x4d); get(2); i32(WHOLE_MOST); op(0x4d, 0x71, 0x04, EMPTY);
         get(0); get(2); get(0); op(0x28, 2, 0, 0x6e); call(H.logall); op(0x0f, 0x0b, 0x0b);
         get(1); call(name === 'note8' ? H.log8 : H.log64); break;
-      case 'notes8': {  // (header of bytes, address, how many): the same for some of them, eight in a note. Once all are remembered, no more notes are needed. (Two pieces of
-        // the same bytes can overlap: of eight, the first ones may be in the block that's remembered already, and the last ones not. Then it's one by one)
-        locals = [I32]; const held = (plus) => { get(1); if (plus) { i32(plus); op(0x6a); } i32(0); op(0x28, 2, HELD, 0x6b); i32(0); op(0x28, 2, HELD_LEN, 0x49); };
+      case 'notes8':    // (header of bytes, address, how many): the same for some of them, eight in a note. Once all are remembered, no more notes are needed
+        // (slices share the header of the bytes they're of, so what's remembered is always the whole of it: never only a part of the eight)
+        locals = [I32];   // 3: how many this time
         op(0x02, EMPTY, 0x03, EMPTY); get(2); op(0x45, 0x0d, 1); get(0); op(0x28, 2, NOTED); gget(G_SINCE); op(0x4e, 0x0d, 1);
-        get(2); i32(8); op(0x4f); held(0); held(7); op(0x46, 0x71, 0x04, I32); get(0); get(1); i32(1); call(H.note64); i32(8); op(0x05); get(0); get(1); i32(1); call(H.note8); i32(1); op(0x0b); set(3);
+        get(2); i32(8); op(0x4f, 0x04, I32); get(0); get(1); i32(1); call(H.note64); i32(8); op(0x05); get(0); get(1); i32(1); call(H.note8); i32(1); op(0x0b); set(3);
         get(1); get(3); op(0x6a); set(1); get(2); get(3); op(0x6b); set(2); op(0x0c, 0, 0x0b, 0x0b); break;
-      }
       case 'log64': case 'log32': case 'log8': {   // (address): remember what's there before it changes
         get(0); i32(0); op(0x28, 2, HELD, 0x6b); i32(0); op(0x28, 2, HELD_LEN, 0x49, 0x04, EMPTY, 0x0f, 0x0b);
         gget(G_LOG); i32(0); op(0x28, 2, LOG_TO, 0x4f, 0x04, EMPTY); gget(G_LOG); gget(G_NEW); call(IMP.full); gset(G_LOG); lost(); op(0x0b);

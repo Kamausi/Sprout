@@ -328,12 +328,12 @@
       },
     };
   }
-  // The places in here that a test beforehand can vouch for: [{ n, rec, lo(w), hi(w) }], as for a loop
+  // The places in here that a test beforehand can vouch for: [{ n, p (which of its places), rec, lo(w), hi(w) }], as for a loop
   function askBefore(body, o, steady, owner) {
     const once = (f) => { let v = null; return (w) => (v === null ? (v = f(w)) : v); }, known = [];
     walk(body, (n) => {
       const every = placesOf(n), places = every && !o.sure(n) ? open(every, o) : null; if (!places || !places.every((p) => steady(p.obj.rec, true))) return;
-      const l = places.map((p) => o.within(p, steady, owner)); if (l.every(Boolean)) l.forEach((r, i) => known.push({ n, rec: places[i].obj.rec, lo: once(r.lo), hi: once(r.hi), than: r.than || null }));
+      const l = places.map((p) => o.within(p, steady, owner)); if (l.every(Boolean)) l.forEach((r, i) => known.push({ n, p: places[i], rec: places[i].obj.rec, lo: once(r.lo), hi: once(r.hi), than: r.than || null }));
     });
     return circles(known);
   }
