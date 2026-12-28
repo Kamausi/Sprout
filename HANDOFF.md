@@ -7,6 +7,8 @@ Written 28 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work;
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 - **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.sp (its `CLAUDE.md` says how it works). It's a good test for the compiler: see "Newest".
 
+**On this branch only:** unfinished work, saved before a break. [wip/README.md](wip/README.md) says what it is, what's tested and what's left. `main` is the last release.
+
 ## Speed today
 
 Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`), Node's start of 20 ms included in the WebAssembly column. *Best other* is the fastest of the 23 other languages. Machines differ, so compare across a row, not with old tables:

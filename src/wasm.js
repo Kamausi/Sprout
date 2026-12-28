@@ -378,9 +378,12 @@
     const strs = new Map();
     const texts = new Map(); let textEnd = HEAP0;   // the text in the program -> where it lies
     const textAt = (s) => { if (!texts.has(s)) { texts.set(s, { at: textEnd, bytes: V.wasmText.constant(s) }); textEnd += texts.get(s).bytes.length; } return texts.get(s).at; };
+    // Numbers that loops need in both halves of a register lie there too, by their 64 bits. (Written in the code, V8 makes them anew in every round that may leave the loop before it
+    // comes to them, in three steps each. A sine alone has 26)
+    const numAt = (bits) => { if (!texts.has(bits)) { texts.set(bits, { at: textEnd, bytes: [...new Uint8Array(new BigInt64Array([bits]).buffer)] }); textEnd += 8; } return texts.get(bits).at; };
     // what's known about a function's code: places that are always there (places.js), and what a failure has to put back (undo.js)
     const known = new Map(), about = (g) => { if (!known.has(g)) known.set(g, { sure: (e) => V.places(prog, g).sure.has(e), maps: TOf(g).text }); return known.get(g); };
-    const env = { TOf, about, deeds: V.callDeeds(about), R: V.ranges(prog), simd: opts.simd !== false && hasSimd(), anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, needs, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
+    const env = { TOf, about, deeds: V.callDeeds(about), R: V.ranges(prog), simd: opts.simd !== false && hasSimd(), anyText: inMemory.size > 0, textAt, numAt, index, H, typeOf, sigOf, needs, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
     const helperTypes = {
       alloc: [[I32], [I32]], room: [[], []], least: [[I32], []], tidyfrom: [[I32], [I32]], tidynext: [[I32], [I32]], tidymove: [[I32, I32], [I32]], tidydone: [[], []], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], newzero: [[I32, I32], [I32]], refill: [[I32, I32, I32], []], log64: [[I32], []], log32: [[I32], []],
       unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], note64: [[I32, I32, I32], []], note8: [[I32, I32, I32], []], notes8: [[I32, I32, I32], []], logall: [[I32, I32], []], hold: [[I32, I32], [I32]], top: [[], [I32]], guard: [[], []],
@@ -391,7 +394,7 @@
     // One that calls itself, and only fails where a place isn't in a list that it was handed: a test, and then a copy that can't fail (V.planFirm)
     const whole = (f) => {
       const o = { noChunk: !!opts.noChunk, noSimd: opts.simd === false }, { sure } = about(f), cant = (e) => ({ ...env.deeds(e), fails: false, dirty: false });
-      const plan = V.planFirm(f, { sure, within: V.places(prog, f).within, risks: (there, calls) => V.risks(f.body, { ...about(f), sure: (e) => sure(e) || there(e), calls: (e) => (calls.has(e) ? cant(e) : env.deeds(e)) }) });
+      const plan = V.planFirm(f, { sure, within: V.places(prog, f).within, placed: V.places(prog, f).placed, risks: (there, calls) => V.risks(f.body, { ...about(f), sure: (e) => sure(e) || there(e), calls: (e) => (calls.has(e) ? cant(e) : env.deeds(e)) }) });
       if (!plan) return body(f, env, o);
       const s = sigOf(f), copy = { ...plan, index: env.outlinedBase + env.outlined.length, type: typeOf(s.params, sent(s.results)) }; env.outlined.push(copy); env.firms = (env.firms || 0) + 1;
       copy.bytes = body(f, env, { ...o, firm: copy }); return body(f, env, { ...o, ask: copy });
@@ -1861,7 +1864,7 @@
     }
     // If a test before it shows that nothing in it can fail once it wrote something, a copy of it runs that needs no undo log.
     function tryx(e, ts) {
-      const plan = bopts.noFast ? null : V.planTry(e, { risks, sure: (n) => surely(n) || vouched.has(n) || (!!nest && nest.ok.has(n)), within: V.places(env.prog, whose()).within, fixed: (rec) => !!rec.wasmConst || (!rec.byRef && slot.has(rec) && !!slot.get(rec).locals) });
+      const plan = bopts.noFast ? null : V.planTry(e, { risks, sure: (n) => surely(n) || vouched.has(n) || (!!nest && nest.ok.has(n)), within: V.places(env.prog, whose()).within, placed: V.places(env.prog, whose()).placed, fixed: (rec) => !!rec.wasmConst || (!rec.byRef && slot.has(rec) && !!slot.get(rec).locals) });
       if (!plan) { tryAs(e, ts); return; }
       const lens = new Map(), test = tester((rec) => {
         const hd = nest && nest.arrays.get(rec); if (hd) return hd.len; if (rec.packed) return flagLen(rec);
@@ -2033,7 +2036,7 @@
       };
       const asks = V.testing(w); return { w: asks.w, and, put: (v) => put(asks.real(v)), places: asks.places, done() { asks.done(); set(ok); return ok; } };
     }
-    const NONE = new Set(), fastPlan = (s, climbs) => V.planFast(s, { plain: () => true, flat: () => true, risks, climbs, within: V.places(env.prog, whose()).within, fixed: (rec) => !!rec.wasmConst || (!rec.byRef && slot.has(rec) && !!slot.get(rec).locals) });
+    const NONE = new Set(), fastPlan = (s, climbs) => V.planFast(s, { plain: () => true, flat: () => true, risks, climbs, within: V.places(env.prog, whose()).within, placed: V.places(env.prog, whose()).placed, fixed: (rec) => !!rec.wasmConst || (!rec.byRef && slot.has(rec) && !!slot.get(rec).locals) });
     // Is there a loop in here that can do two rounds at once if it's known how far a variable goes up that counts what was found? Then that's a copy with a test
     // of its own. (As in llvm.js)
     let tooFar = null;                // the loop that's being written for when the test of its first copy says no
@@ -2531,6 +2534,16 @@
       for (const [p, l] of sums) { get(nest.arrays.get(p.rec).data); expr(p.node.idx); op(0xa7, 0x41, 3, 0x74, 0x6a); get(l); op(0x39, 3, 0); }
       backEdge(outer); end();
     }
+    const twice = (type, x) => op(0x41, 0, 0xfd, 10, 3, ...uleb(env.numAt(type === F64 ? new BigInt64Array(new Float64Array([Number(x)]).buffer)[0] : BigInt(x))));      // a number, in both halves of a register
+    const nearly = (e) => { const [lo, hi] = env.R.of(e); return lo >= -(2 ** 51) && hi <= 2 ** 51; };
+    // Two whole numbers on the stack become floats. near: they're within 2^51, and then the bits of 1.5 * 2^52 with such a number added are the bits of that sum. Any others in two
+    // parts, the upper 32 bits and the lower. (V8 turns a whole number into a float with a register that other things leave something in: if every round of a loop did that, each
+    // would wait for the one before to be done.) fixed(type, x): puts a number in both halves of a register
+    function toFloats(near, fixed) {
+      const sd = (n, ...imm) => op(0xfd, ...uleb(n), ...imm); if (near) { fixed(F64, 1.5 * 2 ** 52); sd(206); fixed(F64, 1.5 * 2 ** 52); sd(241); return; }
+      const l = newLocal(V128); tee(l); get(l); sd(13, 4, 5, 6, 7, 12, 13, 14, 15, 0, 1, 2, 3, 0, 1, 2, 3); sd(254); fixed(F64, 2 ** 32); sd(242);
+      get(l); fixed(I64, 0xffffffff); sd(78); fixed(F64, 2 ** 52); sd(80); fixed(F64, 2 ** 52); sd(241); sd(240);
+    }
     // Two rounds of a loop at once, as far as they don't have to be done in order: see planAbreast in abreast.js. (`abreast` in llvm.js does eight.)
     // known: what the test before the nest has seen to, or null for a loop that uses no list
     function abreastPlan(n, known) {
@@ -2539,19 +2552,20 @@
       const p = V.planAbreast(n, {
         fixed: (rec) => !!rec.wasmConst || (!rec.byRef && !rec.inout && !rec.global && (memory(rec.type) ? !!known && (known.arrays.has(rec) || known.steady(rec)) : T.tys(rec.type).length === 1)),
         there: (e) => !!known && known.ever.has(e), exact: (e) => (!!known && known.nsw.has(e)) || fits(e), writes: () => !!known, quiet: (l) => !risks(null, l, known && ((e) => known.sure.has(e))).fails,
+        range: (e) => env.R.of(e), many: 2,
       });
       if (!p) return null; let after = 0; V.laneWalk(p.rest, () => { after++; }); if (after > 150) return null;      // (it's written once for each of the two)
       const { steps, order, lists, rows, work } = p, unit = (at) => (at.as === 'list' ? arrStride(at.rec.type) : 1), places = [...order.map((i) => steps[i].place), ...lists.map((x) => x.place), ...rows.map((x) => x.place)].filter(Boolean);
       if (!places.every((at) => small(at.form.by, unit(at)) && small(at.form.plus, unit(at))) || !rows.every((r) => r.cols.every((c) => small(c.at, 1)))) return null;
-      if (!order.some((i) => steps[i].of === 'f' || (steps[i].t === 'f' && !['num', 'same', 'read'].includes(steps[i].op))) && !rows.length) return null;      // (whole numbers: see stretch.js)
-      return V.abreastAny || work.sines || work.cols || work.sums >= (p.rest.length ? 8 : 2) ? p : null;
+      if (!order.some((i) => steps[i].of === 'f' || (steps[i].t === 'f' && !['num', 'same', 'read'].includes(steps[i].op))) && !rows.length && !(work.must && lists.length)) return null;      // (whole numbers: see stretch.js)
+      return V.abreastAny || work.sines || work.cols || (work.must && lists.length) || work.sums >= (p.rest.length ? 8 : 2) ? p : null;
     }
     // It goes on as long as there are two rounds left. Where a sine is too far out for the steps written here, or a row would get what's no number (that has to
     // be written in one way), the loop as written does those two, and the next 2, 6, 14...: until the counter is at ctx.lim.
     function abreastRounds(s, { v, h, lim, skip, keep, abreast: { plan } }, outer) {
-      const { steps, order, bad, lists, rows, first, rest, cells, again } = plan, sd = (n, ...imm) => op(0xfd, ...uleb(n), ...imm), out = {}, setup = [], last = newLocal(I64), from = newLocal(I64);
+      const { steps, order, bad, must, lists, rows, first, rest, cells, again } = plan, sd = (n, ...imm) => op(0xfd, ...uleb(n), ...imm), out = {}, setup = [], last = newLocal(I64), from = newLocal(I64);
       const AND = 78, OR = 80, NOT = 77, XOR = 81, SELECT = 82, once = (type, make) => { const l = newLocal(type); setup.push(() => { make(); set(l); }); return l; }, into = (make) => { const l = newLocal(V128); make(); set(l); return l; };
-      const lanes = (...l) => sd(13, ...l.flatMap((k) => [0, 1, 2, 3].map((b) => 4 * k + b))), ints = (x) => { op(0x42, ...sleb64(x)); sd(18); }, floats = (x) => sd(12, ...f64(x), ...f64(x)), named = (f) => [...f.terms].map(([n, x]) => `${n}*${x.times}`).sort().join('+');
+      const lanes = (...l) => sd(13, ...l.flatMap((k) => [0, 1, 2, 3].map((b) => 4 * k + b))), ints = (x) => twice(I64, x), floats = (x) => twice(F64, x), named = (f) => [...f.terms].map(([n, x]) => `${n}*${x.times}`).sort().join('+');
       (env.abreast = env.abreast || []).push(f.name);
       // ---- once: what stays the same ----
       const fixed = new Map(), steady = (i) => steps[i].op === 'num' || steps[i].op === 'same', constant = (key, make) => { if (!fixed.has(key)) fixed.set(key, once(V128, make)); return fixed.get(key); };
@@ -2563,8 +2577,21 @@
       };
       const one = () => constant('one', () => ints(1)), sums = new Map();
       const terms = (f) => { let some = false; for (const { e, times } of f.terms.values()) { expr(e); if (times !== 1n) op(0x42, ...sleb64(times), 0x7e); if (some) op(0x7c); some = true; } if (!some) op(0x42, 0); };
+      const same = (f) => { const n = named(f); if (f.terms.size && !sums.has(n)) sums.set(n, once(I64, () => terms(f))); return sums.get(n); };      // (what's worked out before the loop from this has to come after it there)
       const value = (f) => {      // of a form, in the first of the two rounds: on the stack, in 64 bits
-        get(v); if (f.by !== 1n) op(0x42, ...sleb64(f.by), 0x7e); if (f.terms.size) { const n = named(f); if (!sums.has(n)) sums.set(n, once(I64, () => terms(f))); get(sums.get(n)); op(0x7c); } if (f.plus) op(0x42, ...sleb64(f.plus), 0x7c);
+        get(v); if (f.by !== 1n) op(0x42, ...sleb64(f.by), 0x7e); if (f.terms.size) { get(same(f)); op(0x7c); } if (f.plus) op(0x42, ...sleb64(f.plus), 0x7c);
+      };
+      // Floats that go along with the counter, and what a division of it leaves, are numbers of their own, each a step further after every two rounds.
+      const running = new Map(), along2 = (f, key, start, step) => { if (!running.has(key)) { same(f); running.set(key, { l: once(V128, start), step }); } return running.get(key).l; };
+      const pair = (type, x) => { x(0); if (type === F64) { op(0xb9); sd(20); } else sd(18); x(1); if (type === F64) { op(0xb9); sd(34, 1); } else sd(30, 1); }, fixedOf = (type, x) => (type === F64 ? constant(`float ${x}`, () => floats(Number(x))) : constant(`int ${x}`, () => ints(x)));
+      const inRound = (f, k) => { value(f); if (k) op(0x42, ...sleb64(f.by), 0x7c); }, nameOf = (f) => `${f.by}~${named(f)}~${f.plus}`, isF = (type) => type === F64;
+      const counted = (f) => along2(f, `f ${nameOf(f)}`, () => pair(F64, (k) => inRound(f, k)), (l) => { get(l); get(fixedOf(F64, 2n * f.by)); sd(240); set(l); });
+      const wrapped = ({ form: f, plus: n, of }, type) => {
+        const key = `${type} ${nameOf(f)} ${n}`, left = along2(f, `${key} %`, () => pair(type, (k) => { inRound(f, k); op(0x42, ...sleb64(n), 0x82); }), (l) => {
+          const past = newLocal(V128), q = running.get(`${key} /`); get(l); get(fixedOf(type, 2n * f.by)); sd(isF(type) ? 240 : 206); tee(l); get(fixedOf(type, n)); sd(isF(type) ? 76 : 219); set(past);
+          get(l); get(past); get(fixedOf(type, n)); sd(AND); sd(isF(type) ? 241 : 209); set(l); if (q) { get(q.l); get(past); if (isF(type)) { get(fixedOf(F64, 1n)); sd(AND); sd(240); } else sd(209); set(q.l); }
+        });
+        return of === '%' ? left : along2(f, `${key} /`, () => pair(type, (k) => { inRound(f, k); op(0x42, ...sleb64(n), 0x80); }), () => {});
       };
       // ---- places ----
       // Those that move alike in one list share an address: `low` bytes before where the first of them is, never after it. So the rest of the way is a fixed number of bytes.
@@ -2584,9 +2611,9 @@
         if (S === 8) { a.at(); sd(0, al, ...a.off); } else if (!S) { a.at(); sd(10, al, ...a.off); } else { b.at(); a.at(); sd(93, al, ...a.off); sd(87, al, ...b.off, 1); }
       };
       // ---- what the start works out ----
-      const uses = new Map(), ends = new Set([...lists.map((x) => x.v), ...rows.flatMap((r) => r.cols.map((c) => c.v)), ...cells.values(), ...(first === null ? [] : [first])]), held = new Map(), asks = new Set(bad);
+      const uses = new Map(), ends = new Set([...lists.map((x) => x.v), ...rows.flatMap((r) => r.cols.map((c) => c.v)), ...cells.values(), ...(first === null ? [] : [first]), ...must]), held = new Map(), asks = new Set(bad);
       for (const i of order) for (const j of [steps[i].a, steps[i].b, steps[i].c]) if (j !== undefined) uses.set(j, (uses.get(j) || 0) + 1);
-      const push = (i) => { if (steady(i)) get(stays(i)); else if (held.has(i)) get(held.get(i)); else calc(i); }, isNum = (i) => steps[i].op === 'num' && steps[i].v !== 0;
+      const push = (i) => { if (steady(i)) get(stays(i)); else if (held.has(i)) get(held.get(i)); else calc(i); };
       const COMPARE = { '==': [214, 71], '!=': [215, 72], '<': [216, 73], '>': [217, 74], '<=': [218, 75], '>=': [219, 76] }, SUM = { '+': [206, 240], '-': [209, 241], '*': [213, 242], '/': [0, 243] };
       const calc = (i) => {
         const x = steps[i], { a, b, c } = x, two = () => { push(a); push(b); };
@@ -2595,8 +2622,8 @@
           case 'count': value(x.form); sd(18); if (x.form.by) { get(constant(`by ${x.form.by}`, () => { op(0x42, 0); sd(18); op(0x42, ...sleb64(x.form.by)); sd(30, 1); })); sd(206); } return;
           case 'read': read(x.place); return;
           case 'float': {      // (no whole number here is beyond 2^53)
-            const y = steps[a]; if (y.op === 'count') { value(y.form); op(0xb9); sd(20); if (y.form.by) { get(constant(`float ${y.form.by}`, () => sd(12, ...f64(0), ...f64(Number(y.form.by))))); sd(240); } return; }
-            const l = newLocal(V128); push(a); tee(l); sd(29, 0); op(0xb9); sd(20); get(l); sd(29, 1); op(0xb9); sd(34, 1); return;
+            const y = steps[a]; if (y.op === 'count') { get(counted(y.form)); return; } if (y.op === 'wrap') { get(wrapped(y, F64)); return; }
+            push(a); toFloats(x.near, (type, v) => get(fixedOf(type, v))); return;
           }
           case 'neg': push(a); sd(237); return;
           case 'not': push(a); sd(NOT); return;
@@ -2605,9 +2632,10 @@
           case 'pick': push(b); push(c); push(a); sd(SELECT); return;
           case 'sqrt': push(a); sd(239); return;
           case 'abs': push(a); sd(236); return;
-          case 'min': case 'max': {      // (one look is enough if one of them is a number, and not 0: that has to come second)
-            const low = x.op === 'min'; if (isNum(b)) { two(); sd(low ? 246 : 247); } else if (isNum(a)) { push(b); push(a); sd(low ? 246 : 247); } else { two(); sd(low ? 244 : 245); } return;
-          }
+          case 'min': case 'max': two(); sd((x.op === 'min' ? 244 : 245) + (x.once ? 2 : 0)); return;
+          case 'mask': push(a); get(fixedOf(I64, x.plus)); sd(AND); return;
+          case 'shift': push(a); op(0x41, ...sleb(Number(x.plus))); sd(205); return;
+          case 'wrap': get(wrapped(x, I64)); return;
           case 'odd': push(a); get(one()); sd(AND); get(one()); sd(214); return;
           case 'flip': push(a); push(b); if (x.plus) { get(one()); sd(206); } get(constant('two', () => ints(2))); sd(AND); op(0x41, ...sleb(62)); sd(203); sd(XOR); return;
         }
@@ -2649,7 +2677,7 @@
       for (const i of order) if (!steady(i) && !asks.has(i) && (uses.get(i) > 1 || ends.has(i))) held.set(i, into(() => calc(i)));
       rows.forEach(row);
       const sum = (l, add) => { if (l.length === 1) { get(l[0]); return; } const half = l.length >> 1; sum(l.slice(0, half), add); sum(l.slice(half), add); sd(add); };
-      const fine = [...bad.map((i) => () => { push(steps[i].a); sd(236); get(constant('far', () => floats(V.SINES.FAR))); sd(73); }), ...[['f32', 228, 65], ['f64', 240, 71]].filter(([k]) => tests[k].length).map(([k, add, eq]) => () => { const x = newLocal(V128); sum(tests[k], add); tee(x); get(x); sd(eq); })];
+      const fine = [...must.map((i) => () => push(i)), ...bad.map((i) => () => { push(steps[i].a); sd(236); get(constant('far', () => floats(V.SINES.FAR))); sd(73); }), ...[['f32', 228, 65], ['f64', 240, 71]].filter(([k]) => tests[k].length).map(([k, add, eq]) => () => { const x = newLocal(V128); sum(tests[k], add); tee(x); get(x); sd(eq); })];
       if (fine.length) {
         fine.forEach((f, i) => { f(); if (i) sd(AND); }); sd(100); op(0x41, ...sleb(0xffff), 0x47, 0x04, EMPTY); labels.push(null);
         get(v); get(from); op(0x7d); get(skip); op(0x55, 0x04, EMPTY); labels.push(null); op(0x42, 0); set(skip); end();      // (it went well for longer than the last wait)
@@ -2672,7 +2700,7 @@
         }
         if (some !== null) end();
       }
-      get(last); set(v); if (budget) { get(budget.B); op(0x41, 1, 0x6b); set(budget.B); }
+      get(last); set(v); for (const { l, step } of running.values()) step(l); if (budget) { get(budget.B); op(0x41, 1, 0x6b); set(budget.B); }
       get(h); get(v); op(0x7d, 0x42, 2, 0x59); if (budget && outer) { get(budget.B); op(0x41, 0, 0x4e, 0x71); } op(0x0d, 0); end();
       const made = code; code = was; for (const f of setup) f(); for (const x of made) code.push(x);
       backEdge(outer); end();
@@ -2802,7 +2830,7 @@
       // what is the same in every lane and every round is put in a vector once, before the lanes start
       const reads = new Set(), writes = new Set(), read = (l) => { reads.add(l); get(l); };
       const steady = (key, make) => { if (!fixed.has(key)) fixed.set(key, { l: newLocal(V128), make }); read(fixed.get(key).l); };
-      const num = (v, t) => steady(t + ':' + v, t === F64 ? () => { op(0x44, ...f64(v)); sd(20); } : () => { op(0x42, ...sleb64(v)); sd(18); });
+      const num = (v, t) => steady(t + ':' + v, () => twice(t, v)), floats = (near) => toFloats(near, (t, v) => num(v, t));
       const typeOfRec = (r) => T.tys(r.type)[0], recKeys = ctx.wide.keys = ctx.wide.keys || new Map(), idOf = (r) => { if (!recKeys.has(r)) recKeys.set(r, recKeys.size); return recKeys.get(r); };
       const slotOf = (rec, id) => { if (!slots.has(rec)) { slots.set(rec, { l: hs.map(() => newLocal(V128)), t: typeOfRec(rec) }); home.set(rec, id); } return slots.get(rec); };
       const only = (b) => (b.kind === 'If' ? b : b.stmts[0].expr);
@@ -2812,10 +2840,10 @@
       function vD(e, h, m) {          // as a float
         if (kind(e) === F64) { ve(e, h, m); return; }
         if (e.kind === 'Num') { num(Number(e.value), F64); return; }
-        if (e.kind === 'Ident' && even.has(e.rec)) { get(even.get(e.rec)); op(0xb9); sd(20); return; }
+        if (e.kind === 'Ident' && even.has(e.rec)) { get(even.get(e.rec)); sd(18); floats(nearly(e)); return; }
         if (e.kind === 'Ident' && e.rec === s.rec) { get(ctx.v); op(0xb9); sd(20); sd(12, ...f64(2 * h), ...f64(2 * h + 1)); sd(240); return; }     // exact: no int here is beyond 2^53
         if (e.kind === 'Ident' && !slots.has(e.rec)) { steady('f' + (e.rec ? idOf(e.rec) : e.name), () => { as(e, F64); sd(20); }); return; }
-        const x = tmp(); ve(e, h, m); set(x); get(x); sd(29, 0); op(0xb9); sd(20); get(x); sd(29, 1); op(0xb9); sd(34, 1); pool.push(x);
+        ve(e, h, m); floats(nearly(e));
       }
       const checked = (r, m) => { get(r); sd(192); num(SAFE, I64); sd(217); if (m) { get(m); sd(AND); } get(bad); sd(OR); set(bad); checks = true; };
       function vInt(o, left, right, m) {
@@ -3494,9 +3522,13 @@
         get(3); i32(-NOTES_LEAST); op(0x4c, 0x04, EMPTY); get(0); op(0x28, 2, 0); get(2); op(0x6c); tee(2); i32(0); get(3); op(0x6b); i32(NOTES_WORTH); op(0x74, 0x4d); get(2); i32(WHOLE_MOST); op(0x4d, 0x71, 0x04, EMPTY);
         get(0); get(2); get(0); op(0x28, 2, 0, 0x6e); call(H.logall); op(0x0f, 0x0b, 0x0b);
         get(1); call(name === 'note8' ? H.log8 : H.log64); break;
-      case 'notes8':    // (header of bytes, address, how many): the same for some of them. Once all are remembered, no more notes are needed
-        op(0x02, EMPTY, 0x03, EMPTY); get(2); op(0x45, 0x0d, 1); get(0); op(0x28, 2, NOTED); gget(G_SINCE); op(0x4e, 0x0d, 1); get(0); get(1); i32(1); call(H.note8);
-        get(1); i32(1); op(0x6a); set(1); get(2); i32(1); op(0x6b); set(2); op(0x0c, 0, 0x0b, 0x0b); break;
+      case 'notes8': {  // (header of bytes, address, how many): the same for some of them, eight in a note. Once all are remembered, no more notes are needed. (Two pieces of
+        // the same bytes can overlap: of eight, the first ones may be in the block that's remembered already, and the last ones not. Then it's one by one)
+        locals = [I32]; const held = (plus) => { get(1); if (plus) { i32(plus); op(0x6a); } i32(0); op(0x28, 2, HELD, 0x6b); i32(0); op(0x28, 2, HELD_LEN, 0x49); };
+        op(0x02, EMPTY, 0x03, EMPTY); get(2); op(0x45, 0x0d, 1); get(0); op(0x28, 2, NOTED); gget(G_SINCE); op(0x4e, 0x0d, 1);
+        get(2); i32(8); op(0x4f); held(0); held(7); op(0x46, 0x71, 0x04, I32); get(0); get(1); i32(1); call(H.note64); i32(8); op(0x05); get(0); get(1); i32(1); call(H.note8); i32(1); op(0x0b); set(3);
+        get(1); get(3); op(0x6a); set(1); get(2); get(3); op(0x6b); set(2); op(0x0c, 0, 0x0b, 0x0b); break;
+      }
       case 'log64': case 'log32': case 'log8': {   // (address): remember what's there before it changes
         get(0); i32(0); op(0x28, 2, HELD, 0x6b); i32(0); op(0x28, 2, HELD_LEN, 0x49, 0x04, EMPTY, 0x0f, 0x0b);
         gget(G_LOG); i32(0); op(0x28, 2, LOG_TO, 0x4f, 0x04, EMPTY); gget(G_LOG); gget(G_NEW); call(IMP.full); gset(G_LOG); lost(); op(0x0b);

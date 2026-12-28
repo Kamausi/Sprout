@@ -45,10 +45,11 @@
 
   // sure: `xs[i]` (also as what's assigned to), `a / b`, `a % b`, `pop(xs)`, `slice(xs, a, b)`, `code(s)` and what reads or writes numbers in bytes,
   // if it can't fail whenever it runs.
+  // placed(p): the same for one place, of several that a node looks up (`copy_bytes`).
   // within(p, steady, w): for another place p (see looksUp), the smallest and largest that it can be, worked out from numbers that are `steady`: { lo, hi }, or null.
   // body: a function's block, or a list of statements. R: how small and how large each whole number can get (V.ranges).
   function find(body, R, fn) {
-    const marked = new Map(), near = new Map(), result = { sure: new Set(), within: () => null }, top = Array.isArray(body) ? new Set(body) : null;
+    const marked = new Map(), near = new Map(), result = { sure: new Set(), placed: () => false, within: () => null }, top = Array.isArray(body) ? new Set(body) : null;
     let odd = false; walk(top ? body.filter((x) => x.kind !== 'Fn' && x.kind !== 'Import') : body, (n) => { if (isOdd(n)) odd = true; }); if (odd) return result;
     const alone = fn ? V.ownLists(fn) : null;               // the lists that only this function can see (undo.js)
     let work = 0; const spend = (k) => { if ((work += k) > BUDGET) throw TOO_MUCH; };
@@ -274,10 +275,10 @@
 
     // ---- going through the code ----
     const again = !!fn && (fn.effects || []).includes('fails') && !!V.selfCalls(fn);      // (V.planFirm asks about these)
-    let page = { marked, near }, tries = 0; const loops = [], heads = new Map();
-    const mark = (e, ok) => { page.marked.set(e, ok && page.marked.get(e) !== false); };
-    const apart = (f) => { const was = page, mine = page = { marked: new Map(), near: new Map() }; try { f(); } finally { page = was; } return mine; };      // what f marks doesn't count, unless it's kept
-    const keep = (x) => { for (const [e, ok] of x.marked) page.marked.set(e, ok); for (const [e, n] of x.near) page.near.set(e, n); };
+    const placed = new Map(); let page = { marked, near, placed }, tries = 0; const loops = [], heads = new Map();
+    const put = (m, e, ok) => { m.set(e, ok && m.get(e) !== false); }, mark = (e, ok) => put(page.marked, e, ok);
+    const apart = (f) => { const was = page, mine = page = { marked: new Map(), near: new Map(), placed: new Map() }; try { f(); } finally { page = was; } return mine; };      // what f marks doesn't count, unless it's kept
+    const keep = (x) => { for (const [e, ok] of x.marked) page.marked.set(e, ok); for (const [e, n] of x.near) page.near.set(e, n); for (const [e, ok] of x.placed) page.placed.set(e, ok); };
     function test(e, s) {      // a condition: what holds if it's true, and if it's false
       if (e.kind === 'Unary' && e.op === '!') { const [y, n] = test(e.e, s); return [n, y]; }
       if (e.kind === 'Bin' && (e.op === '&&' || e.op === '||')) {
@@ -374,13 +375,14 @@
           if (c.name === 'slice') { const a = len && still(e) && sum(e.args[1]), b = a && sum(e.args[2]); mark(e, !!b && holds(s, num(0), a, 0) && holds(s, a, b, 0) && holds(s, b, len, 0)); if (b) { learn(s, num(0), a, 0); learn(s, a, b, 0); learn(s, b, len, 0); } }
           // (these look their bytes up when all that's in the brackets is known: `moved` says that they're still the ones, and still(e) that the numbers are)
           const pieces = V.FROM_BYTES.has(c.name) || V.INTO_BYTES.has(c.name) ? looksUp(e) : [];
-          if (pieces.length) mark(e, pieces.map((p) => {
+          const each = pieces.map((p) => {
             const q = !moved && isList(p.obj) ? pathOf(p.obj) : null; if (q === null || !still(p.idx) || (typeof p.wide === 'object' && !still(p.wide))) return false;
             const long = one('#' + q), fixed = typeof p.wide === 'number', low = ends(s, p.idx, false), wide = fixed ? [num(p.wide)] : ends(s, p.wide, true).slice(0, 2), room = fixed || atLeast(s, p.wide, 0);
             const most = ends(s, p.idx, true).flatMap((m) => wide.map((k) => plus(m, k))).filter(fine);       // where the first one after them would be, at most
             const ok = room && most.some((m) => holds(s, m, long, 0)) && low.some((m) => holds(s, num(0), m, 0)); if (!ok && room) close(s, p.obj, p.idx, most.map((m) => plus(m, num(-1))), low);
             const a = sum(p.idx), k = fixed ? num(p.wide) : sum(p.wide); if (a) { learn(s, num(0), a, 0); if (k) learn(s, plus(a, k), long, 0); } return ok;
-          }).every(Boolean));
+          });
+          if (pieces.length) mark(e, each.every(Boolean)); if (pieces.length > 1) pieces.forEach((p, i) => put(page.placed, p.idx, each[i]));      // (by the index, as in `near`)
           if (c.name === 'code') { const x = e.args[0]; mark(e, (x.kind === 'Index' && !!x.obj.ty && x.obj.ty.k === 'str') || (!!len && holds(s, num(1), len, 0))); }
           return;
         }
@@ -464,7 +466,7 @@
 
     const s = fresh();
     try { if (fn) given(fn.requires, s); if (top) for (const x of body) st(x, s); else run(body, s, fn ? () => {} : null); } catch (e) { if (e !== TOO_MUCH) throw e; return result; }
-    for (const [e, ok] of marked) if (ok) result.sure.add(e);
+    for (const [e, ok] of marked) if (ok) result.sure.add(e); result.placed = (p) => placed.get(p.idx) === true;
 
     // ---- places that a test before a loop can vouch for ----
     // m, or something larger (up) or smaller, in atoms that are steady: [{ m, pos: sums that must be at least 0 for it to hold }]

@@ -33,6 +33,7 @@
   //   flat(type)   a struct of this type is plain values: literals and `a[i].x = ...` are fine
   //   fixed(rec)   this variable's value can be read before the loop (default: yes)
   //   within(p, steady)   ends for the place p that can't be worked out here (places.js)
+  //   placed(p)    this place is always there, whatever the others are that its node looks up (places.js)
   //   climbs       also use how far a variable can go up that only ever goes up in the nest (`out[k] = x; k += 1`). The list may well be shorter than that, and long
   //                enough all the same, so that's for a copy with a test of its own. Then there's only a plan if there's such a place
   //   risks(owner, node, sure)   what a failure in node has to put back (undo.js); sure(e): e can't fail. Without this, no `try`
@@ -52,6 +53,8 @@
   const isList = (type) => !!type && (type.k === 'arr' || type.k === 'bytes');
   // The places that n looks up in lists and bytes with names of their own: null if there are none, or if one of them is in another
   const placesOf = (n) => { const l = n.kind === 'Index' || n.kind === 'Call' ? V.looksUp(n) : []; return l.length && l.every((p) => p.obj.kind === 'Ident' && isList(p.obj.ty)) ? l : null; };
+  // Those that a test has to vouch for. (If one of two is there anyway, because it was looked up before, only the other one matters. None left: then the node is sure)
+  const open = (l, o) => { const left = l.length > 1 && o.placed ? l.filter((p) => !o.placed(p)) : l; return left.length && left.length < l.length ? left : l; };
   // The loops directly inside s, and the variables made between the two.
   function directly(s) {
     const loops = [], recs = new Set(), add = (r) => { if (r) recs.add(r); };
@@ -116,7 +119,7 @@
         }
         case 'StructLit': case 'EnumLit': if (!o.flat || !o.flat(n.ty)) throw NO; break;
         case 'Or': if (!readOnly(n.l)) throw NO; break;
-        case 'If': if (!readOnly(n.cond)) throw NO; if (n.bind) assigned.add(n.rec); break;   // `if let x`: a new x each time
+        case 'If': if ((n.bind || n.condFails) && !readOnly(n.cond)) throw NO; if (n.bind) assigned.add(n.rec); break;   // `if let x`: a new x each time
         case 'Let': if (!n.rec) throw NO; lets.set(n.rec, n.value); break;
         case 'For': if (n.byRef) throw NO; if (n.iter.kind === 'Range') loops.set(n.rec, n.iter.says || n.iter); else assigned.add(n.rec); break;
         case 'Assign': {
@@ -305,7 +308,7 @@
       const hi = many ? (w) => { w.atLeast0(many.lo(w)); return w.op('-', w.op('+', r.hi(w), many.hi(w)), '1'); } : p.wide > 1 ? (w) => w.op('+', r.hi(w), String(p.wide - 1)) : r.hi;
       return { lo: r.lo, hi, exact: true, always: plainly(p.idx, c) && (!many || plainly(p.wide, c)) };
     };
-    const known = circles(acc.flatMap(({ n, places }) => { const c = around.get(n) || null, l = places.map((p) => endsOf(p, c)); return l.every(Boolean) ? l.map((r, i) => ({ n, rec: places[i].obj.rec, lo: once(r.lo), hi: once(r.hi), exact: r.exact, always: r.always, than: r.than || null })) : []; }));
+    const known = circles(acc.flatMap(({ n, places: every }) => { const c = around.get(n) || null, places = open(every, o), l = places.map((p) => endsOf(p, c)); return l.every(Boolean) ? l.map((r, i) => ({ n, rec: places[i].obj.rec, lo: once(r.lo), hi: once(r.hi), exact: r.exact, always: r.always && places === every, than: r.than || null })) : []; }));
     if (o.climbs && !acc.some(({ n, places }) => known.some((k) => k.n === n) && places.some((p) => [p.idx, p.wide].some((e) => typeof e === 'object' && [...madeOf(e)].some((r) => climbs.has(r)))))) return null;
     let rounds = [], leaves = false;
     walk(s, (n) => { if (['Break', 'Continue', 'Return', 'Fail'].includes(n.kind)) leaves = true; });
@@ -329,7 +332,7 @@
   function askBefore(body, o, steady, owner) {
     const once = (f) => { let v = null; return (w) => (v === null ? (v = f(w)) : v); }, known = [];
     walk(body, (n) => {
-      const places = placesOf(n); if (!places || o.sure(n) || !places.every((p) => steady(p.obj.rec, true))) return;
+      const every = placesOf(n), places = every && !o.sure(n) ? open(every, o) : null; if (!places || !places.every((p) => steady(p.obj.rec, true))) return;
       const l = places.map((p) => o.within(p, steady, owner)); if (l.every(Boolean)) l.forEach((r, i) => known.push({ n, rec: places[i].obj.rec, lo: once(r.lo), hi: once(r.hi), than: r.than || null }));
     });
     return circles(known);

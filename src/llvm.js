@@ -169,7 +169,7 @@
       const asks = V.testing(w); return { w: asks.w, and, cmp, len: asks.w.len, real: asks.real, places: asks.places, all() { asks.done(); return ok; } };
     }
     function planFast(s, climbs) {
-      const plan = V.planFast(s, { plain: (t) => !cnt(t), flat, risks, climbs, within: V.places(prog, F.fn, true).within, fixed: (rec) => names.has(rec) || !!rec.global }); if (!plan || (!plan.known.length && plan.s === s)) return null;
+      const plan = V.planFast(s, { plain: (t) => !cnt(t), flat, risks, climbs, within: V.places(prog, F.fn, true).within, placed: V.places(prog, F.fn, true).placed, fixed: (rec) => names.has(rec) || !!rec.global }); if (!plan || (!plan.known.length && plan.s === s)) return null;
       const { known, nsw, logs, writes: W, arrays: all } = plan, arrs = new Map(), logged = W.filter((rec) => !rec.packed && !quiet(rec)), whole = logs && logged.length && plan.covers && plan.rounds;
       const arrOf = (rec) => { if (!arrs.has(rec)) { const r = t(); emit(`${r} = load ptr, ptr ${slot(rec, 'ptr')}`); arrs.set(rec, r); } return arrs.get(rec); }, not = new Set(known.filter((k) => !k.always).map((k) => k.n));
       const info = (lists, moving) => ({ ok: new Set(known.map((k) => k.n)), at: new Set(indexes(known)), always: new Set(known.filter((k) => k.always).map((k) => k.n.idx)), ever: new Set(known.map((k) => k.n).filter((n) => !not.has(n))), fresh: new Set(logs ? W : []), scopes: W.length ? lists : new Map(), nsw, moving });
@@ -1434,7 +1434,7 @@
     // If a test before it shows that nothing in it can fail once it wrote something, a copy of it runs that needs no undo log.
     function tryStmt(e, into, rt) {
       if (quick) { if (into) blockInto(e.body, into, rt); else block(e.body); return; }       // nothing in there can fail
-      const plan = F.arenas.length ? null : V.planTry(e, { risks, sure: finds, within: V.places(prog, F.fn, true).within, fixed: (rec) => !isRef(rec) && (names.has(rec) || !!rec.global) });
+      const plan = F.arenas.length ? null : V.planTry(e, { risks, sure: finds, within: V.places(prog, F.fn, true).within, placed: V.places(prog, F.fn, true).placed, fixed: (rec) => !isRef(rec) && (names.has(rec) || !!rec.global) });
       if (!plan) { tryAs(e, into, rt); return; }
       const arrs = new Map(), arrOf = (rec) => { if (!arrs.has(rec)) { const r = t(); emit(`${r} = load ptr, ptr ${slot(rec, 'ptr')}`); arrs.set(rec, r); } return arrs.get(rec); };
       const test = tester(arrOf), f = L('try.quick'), g = L('try.whole'), done = L('try.done'); test.places(plan.known);
@@ -1688,16 +1688,17 @@
       if (s.iter.kind !== 'Range' || R.bin('-', s.iter.hi, s.iter.lo)[1] < LANES) return null;
       const differ = (a, b) => !!fast && fast.scopes.has(a) && fast.scopes.has(b), p = V.planAbreast(s, {
         fixed: (rec) => dry || names.has(rec) || !!rec.global, there: (e) => !!fast && fast.ever.has(e), writes: (rec) => !!fast && (fast.fresh.has(rec) || quiet(rec)), quiet: (l) => !risks(null, l).fails,
-        exact: (n) => (!!fast && fast.nsw.has(n)) || fits(n.kind === 'Assign' ? R.bin(n.op[0], n.target, n.value) : R.bin(n.op, n.l, n.r)),
+        exact: (n) => (!!fast && fast.nsw.has(n)) || fits(n.kind === 'Assign' ? R.bin(n.op[0], n.target, n.value) : R.bin(n.op, n.l, n.r)), range: (e) => R.of(e), many: LANES,
       });
       if (!p || !p.apart.every(([a, b]) => differ(a, b))) return null;
       const easy = (l) => l.every((n) => (n.kind === 'Assign' ? n.target.kind === 'Ident' && n.target.ty.k === 'int' && n.op === '+=' : n.kind === 'ExprStmt' && n.expr.kind === 'If' && !n.expr.bind && [n.expr.then, n.expr.else].every((b) => !b || easy(b.kind === 'If' ? [{ kind: 'ExprStmt', expr: b }] : b.stmts))));      // (it does count by itself)
-      return V.abreastAny || p.work.sines || p.rows.some((r) => r.cols.length >= 4) || (p.rest.length && !easy(p.rest) && (p.work.heavy || p.work.sums >= 8)) ? p : null;
+      // (nor where a round asks what a contract does: that's a way out of the loop)
+      return V.abreastAny || p.work.sines || (p.work.must && (p.lists.length || p.rows.length)) || p.rows.some((r) => r.cols.length >= 4) || (p.rest.length && !easy(p.rest) && (p.work.heavy || p.work.sums >= 8)) ? p : null;
     }
     // Takes rounds from what's in `iv` on, as long as there are eight. What's left, up to `lim`, is for the loop as written. Returns the label where it goes on once
-    // that's done, if this can give up on eight rounds: when a sine is too far out for the steps written here.
+    // that's done, if this can give up on eight rounds: when a sine is too far out for the steps written here, or something isn't as a contract asks for.
     function abreast(s, plan, iv, hi, lim) {
-      const W = LANES, { steps, order, bad, lists, rows, first, rest, cells, again } = plan, T = { f: 'double', i: 'i64', b: 'i1' }, vt = (x) => `<${W} x ${x}>`, I1 = vt('i1'), I64 = vt('i64'), F64 = vt('double'), all = Array.from({ length: W }, (_, k) => k);
+      const W = LANES, { steps, order, bad, must, lists, rows, first, rest, cells, again } = plan, T = { f: 'double', i: 'i64', b: 'i1' }, vt = (x) => `<${W} x ${x}>`, I1 = vt('i1'), I64 = vt('i64'), F64 = vt('double'), all = Array.from({ length: W }, (_, k) => k);
       const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, load = (ty0, p) => ins(`load ${ty0}, ptr ${p}`), several = (t0, l) => `<${l.map((c) => `${t0} ${c}`).join(', ')}>`, lit = (t0, c) => several(t0, all.map(() => c));
       const splat = (t0, v) => (v.startsWith('%') ? ins(`shufflevector ${vt(t0)} ${ins(`insertelement ${vt(t0)} poison, ${t0} ${v}, i64 0`)}, ${vt(t0)} poison, <${W} x i32> zeroinitializer`) : lit(t0, v)), named = (f) => [...f.terms].map(([n, x]) => `${n}*${x.times}`).sort().join('+');
       const math = (name, ...l) => { const f = `@llvm.${name}.v${W}f64`; laneFns.add(`declare ${F64} ${f}(${l.map(() => F64).join(', ')})`); return ins(`call ${F64} ${f}(${l.map((x) => `${F64} ${x}`).join(', ')})`); };
@@ -1713,7 +1714,7 @@
       for (const i of order) if (steps[i].op === 'same') kept.set(i, keep(vt(T[steps[i].t]), splat(T[steps[i].t], once(steps[i].e, T[steps[i].t]))));
       for (const f of [...order.map((i) => steps[i].form), ...places.map((p) => p.form)]) if (f && f.terms.size && !sums.has(named(f))) sums.set(named(f), keep('i64', [...f.terms.values()].map(({ e, times }) => { const v = once(e, 'i64'); return times === 1n ? v : ins(`mul i64 ${v}, ${times}`); }).reduce((x, y) => ins(`add i64 ${x}, ${y}`))));
       for (const p of places) if (!datas.has(p.rec)) { const v = expr(p.node).v; datas.set(p.rec, keep('ptr', p.as === 'list' ? adata(v) : bdata(v))); }
-      const skip = bad.length ? keep('i64', '0') : null; emit(`br label %${head}`); label(head);
+      const odd = [...bad, ...must], skip = odd.length ? keep('i64', '0') : null; emit(`br label %${head}`); label(head);
       const a = load('i64', iv), h = load('i64', hi), last = ins(`add i64 ${a}, ${W}`); emit(`br i1 ${ins(`and i1 ${ins(`icmp slt i64 ${a}, ${last}`)}, ${ins(`icmp sle i64 ${last}, ${h}`)}`)}, label %${body}, label %${few}`);
       label(few); emit(`store i64 ${h}, ptr ${lim}`); emit(`br label %${out}`); label(body);
       const at = (f, plus = f.plus) => { let v = f.by === 1n ? a : ins(`mul i64 ${a}, ${f.by}`); if (f.terms.size) v = ins(`add i64 ${v}, ${load('i64', sums.get(named(f)))}`); return plus ? ins(`add i64 ${v}, ${plus}`) : v; };
@@ -1745,9 +1746,12 @@
           case 'pick': return ins(`select ${I1} ${p}, ${ty0} ${q}, ${ty0} ${r}`);
           case 'sqrt': return math('sqrt', p);
           case 'abs': return math('fabs', p);
-          case 'min': case 'max': {      // (one look is enough if one of them is a number, and not 0)
-            const [y, z] = [x.a, x.b].map((i) => steps[i].op === 'num' && steps[i].v !== 0); if (!y && !z) return math(x.op === 'min' ? 'minimum' : 'maximum', p, q);
-            const [v, n] = z ? [p, q] : [q, p]; return ins(`select ${I1} ${ins(`fcmp ${x.op === 'min' ? 'ogt' : 'olt'} ${F64} ${v}, ${n}`)}, ${F64} ${n}, ${F64} ${v}`);
+          case 'min': case 'max': return x.once ? ins(`select ${I1} ${ins(`fcmp ${x.op === 'min' ? 'ogt' : 'olt'} ${F64} ${p}, ${q}`)}, ${F64} ${q}, ${F64} ${p}`) : math(x.op === 'min' ? 'minimum' : 'maximum', p, q);
+          case 'mask': return ins(`and ${I64} ${p}, ${lit('i64', x.plus)}`);
+          case 'shift': return ins(`lshr ${I64} ${p}, ${lit('i64', x.plus)}`);
+          case 'wrap': {
+            const n = x.plus, from = at(x.form), q = ins(`udiv i64 ${from}, ${n}`), l = ins(`add ${I64} ${splat('i64', ins(`sub i64 ${from}, ${ins(`mul i64 ${q}, ${n}`)}`))}, ${several('i64', all.map((k) => x.form.by * BigInt(k)))}`), past = ins(`icmp uge ${I64} ${l}, ${lit('i64', n)}`);
+            return x.of === '%' ? ins(`select ${I1} ${past}, ${I64} ${ins(`sub ${I64} ${l}, ${lit('i64', n)}`)}, ${I64} ${l}`) : ins(`add ${I64} ${splat('i64', q)}, ${ins(`zext ${I1} ${past} to ${I64}`)}`);
           }
           case 'odd': return ins(`trunc ${I64} ${bits(p)} to ${I1}`);
           case 'flip': { const n = bits(q), m = ins(`and ${I64} ${x.plus ? ins(`add ${I64} ${n}, ${lit('i64', 1)}`) : n}, ${lit('i64', 2)}`); return ins(`bitcast ${I64} ${ins(`xor ${I64} ${bits(p)}, ${ins(`shl ${I64} ${m}, ${lit('i64', 62)}`)}`)} to ${F64}`); }
@@ -1757,8 +1761,8 @@
       };
       for (const i of order) val.set(i, steps[i].op === 'same' ? load(vt(T[steps[i].t]), kept.get(i)) : calc(steps[i]));
       const bitsOf = (m) => ins(`bitcast ${I1} ${m} to i${W}`);
-      if (bad.length) {
-        const giveUp = L('abreast.stop'), fine = L('abreast.fine'), sk = load('i64', skip); emit(`br i1 ${ins(`icmp ne i${W} ${bitsOf(bad.map((i) => val.get(i)).reduce((x, y) => ins(`or ${I1} ${x}, ${y}`)))}, 0`)}, label %${giveUp}, label %${fine}, !prof !910`);
+      if (odd.length) {
+        const giveUp = L('abreast.stop'), fine = L('abreast.fine'), sk = load('i64', skip); emit(`br i1 ${ins(`icmp ne i${W} ${bitsOf([...bad.map((i) => val.get(i)), ...must.map((i) => ins(`xor ${I1} ${val.get(i)}, ${lit('i1', 'true')}`))].reduce((x, y) => ins(`or ${I1} ${x}, ${y}`)))}, 0`)}, label %${giveUp}, label %${fine}, !prof !910`);
         label(giveUp); const left = ins(`sub i64 ${h}, ${last}`); emit(`store i64 ${ins(`select i1 ${ins(`icmp ule i64 ${left}, ${sk}`)}, i64 ${h}, i64 ${ins(`add i64 ${last}, ${sk}`)}`)}, ptr ${lim}`);      // the loop as written does these, and the next 8, 24, 56...
         emit(`store i64 ${ins(`select i1 ${ins(`icmp ugt i64 ${sk}, 1048576`)}, i64 ${sk}, i64 ${ins(`add i64 ${ins(`shl i64 ${sk}, 1`)}, ${W}`)}`)}, ptr ${skip}`); emit(`br label %${out}`); label(fine); emit(`store i64 ${ins(`lshr i64 ${sk}, 1`)}, ptr ${skip}`);
       }
@@ -1813,7 +1817,7 @@
         if (some) emit(`br i1 ${ins(`icmp ne i${W} ${load(`i${W}`, n)}, 0`)}, label %${one}, label %${end}`);
         else { const m = ins(`add nsw i64 ${load('i64', n)}, 1`); emit(`store i64 ${m}, ptr ${n}`); emit(`br i1 ${ins(`icmp slt i64 ${m}, ${W}`)}, label %${one}, label %${end}`); }
       } else emit(`br label %${end}`);
-      label(end); emit(`store i64 ${last}, ptr ${iv}`); emit(`br label %${head}`); label(out); return bad.length ? head : null;
+      label(end); emit(`store i64 ${last}, ptr ${iv}`); emit(`br label %${head}`); label(out); return odd.length ? head : null;
     }
 
     // How far it is from v to the first round that does something, in a loop where only every so-manieth does (see planEvery). As a number without a sign.
@@ -2731,7 +2735,7 @@
       freeing.set(f, ok); return ok;
     }
     function fnDef(f) {
-      const sure = (e) => about(f).sure(e), firm = V.planFirm(f, { sure, within: V.places(prog, f, true).within, risks: (there, calls) => V.risks(f.body, { ...about(f), sure: (e) => sure(e) || there(e), calls: (e) => (calls.has(e) ? cant(e) : allDeeds(e)) }) });
+      const sure = (e) => about(f).sure(e), firm = V.planFirm(f, { sure, within: V.places(prog, f, true).within, placed: V.places(prog, f, true).placed, risks: (there, calls) => V.risks(f.body, { ...about(f), sure: (e) => sure(e) || there(e), calls: (e) => (calls.has(e) ? cant(e) : allDeeds(e)) }) });
       if (!firm) { define(f, null); return; }
       const before = new Set(names.keys()); fns.push(fnText(f, null, null, firm).join('\n')); for (const [rec, name] of names) if (name[0] === '%' && !before.has(rec)) names.delete(rec);
       define(f, firm);
@@ -2837,7 +2841,7 @@
       for (const { s: sl, c } of [...F.counted, ...countedGlobals]) { if (c === HELD) { letGo(sl, c); continue; } const v = t(); emit(`${v} = load ptr, ptr ${sl}`); call('void', '@sprout_release', `ptr ${v}, i8 ${c}`); }
       emit('ret i32 0');
     }
-    fns.push(['define i32 @main() {', 'entry:', ...F.entry, ...F.body, '}'].join('\n'));
+    fns.push(['define i32 @main() {', 'entry:', '  call void @sprout_start()', ...F.entry, ...F.body, '}'].join('\n'));
 
     const rt = [
       '%VB = type { i64, ptr, i64, ptr }', '%VA = type { i64, i64, ptr }', '%VAF = type { i64, i64, ptr, i64, ptr, i64, i64 }', '%VBF = type { i64, ptr, i64, ptr, i64 }', '%MAP = type { i64, i64, i64, ptr, ptr, i64, i64, ptr, i64, i64 }',
@@ -2889,7 +2893,7 @@ end:
 }`, 'declare void @sprout_str_gone(ptr) nounwind',
       'declare void @sprout_contract_fail(ptr) noreturn cold', 'declare void @sprout_overflow(i32, i64, i64, i64) noreturn cold', 'declare void @sprout_no_int(i32, double, i64) noreturn cold',
       'declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)', 'declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)', 'declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)', 'declare void @sprout_print_i(i64)', 'declare void @sprout_print_f(double)', 'declare void @sprout_print_b(i1)',
-      'declare void @sprout_print_s(ptr)', 'declare void @sprout_print_bytes(ptr)', 'declare void @sprout_print_arr(ptr, ptr)', 'declare void @sprout_sp()', 'declare void @sprout_nl()',
+      'declare void @sprout_start()', 'declare void @sprout_print_s(ptr)', 'declare void @sprout_print_bytes(ptr)', 'declare void @sprout_print_arr(ptr, ptr)', 'declare void @sprout_sp()', 'declare void @sprout_nl()',
       'declare ptr @sprout_str_concat(ptr, ptr)', 'declare ptr @sprout_str_cat(i64, ptr, i64)', 'declare ptr @sprout_str_cat_int(ptr, i64)', 'declare i64 @sprout_put_int(ptr, i64)', 'declare void @sprout_put_text(ptr, ptr, i64)', 'declare ptr @sprout_str_from(ptr, i64, i64)', 'declare i32 @sprout_str_cmp(ptr, ptr)',
       'declare ptr @sprout_str_of_int(i64)', 'declare ptr @sprout_str_of_float(double)', 'declare ptr @sprout_str_of_bool(i1)',
       'declare ptr @sprout_str_slice(ptr, i64, i64)', 'declare ptr @sprout_ptr_str(ptr)', 'declare ptr @sprout_ptr_cell(ptr)',
@@ -4864,6 +4868,14 @@ static void print_map(struct sprout_map *m, const char *d){
   sprout_emit("}", 1);
 }
 __attribute__((constructor)) static void sprout_init_locale(void){ setlocale(LC_CTYPE, "C.UTF-8"); }
+/* The first thing a program does (not a library in somebody else's program). Linux's malloc gives large blocks back to the system as soon as they're free, and then every page of
+   the next one has to be handed out and cleared again: a program that makes the same lists in every round spends a third of its time on that. So blocks below 32 MB stay, up to 64 MB of them. */
+#ifdef __GLIBC__
+#include <malloc.h>
+void sprout_start(void){ mallopt(M_MMAP_THRESHOLD, 32 << 20); mallopt(M_TRIM_THRESHOLD, 64 << 20); }
+#else
+void sprout_start(void){}
+#endif
 /* concat and slice on arrays: new arrays, like the JS backend; structs are copied, other counted elements shared (retained) */
 static VA *sprout_arr_share(VA *r, VA *from){
   if (from->ed && *from->ed == 'S') { r->ed = from->ed; for (int64_t i = 0; i < r->len; i++) r->data[i] = (int64_t)(intptr_t)sprout_struct_lift((int64_t *)(intptr_t)r->data[i]); }

@@ -1,0 +1,286 @@
+--- a/three.sp
++++ b/three.sp
+@@ -91,7 +91,9 @@
+   # Things (meshes and groups), one after the other: which kind (see `kinds`; -1 is a group), its place in its group, and how far from there its corners can be
+   # (below nothing: it isn't drawn). `kind` is as long as there are things; whatever else there is about them is made for 1024 at a time.
+   kind: [int], px: [float], py: [float], pz: [float], reach: [float],
+-  rows: [bytes],                         # 64 bytes for each, just as the graphics card gets them: its matrix, its place (in the world) and its tint; 1024 things in each piece
++  # What the graphics card gets of each, 64 bytes: its matrix, its place (in the world) and its tint; 1024 things in each piece. As long as nobody turns, sizes, tints or
++  # groups anything in a piece, that's empty: then `bare` is the row of all of them, but for the 16 bytes from 32 on. Those are in `places`: a 1 and its place.
++  rows: [bytes], places: [bytes], bare: bytes,
+   # For every 64 things: did one of them move since the last frame, or turn or get another size? How they're turned: 0 not at all, 1 by three angles,
+   # 2 by the four numbers of a `Turn`.
+   moved: [int], bent: [int], turns: [int],
+@@ -113,12 +115,14 @@
+   look: [float], flags: [int],
+   mouse: [float], keys: [int],
+   # what there is to draw this frame
+-  drawn: [bytes], runs: [int], spots: [int], clear: [int], near: [int], who: [int], near2: [int], who2: [int], ones: [float]
++  drawn: [bytes], runs: [int], spots: [int], clear: [int], near: [int], near2: [int], ones: [float]
+ }
+ 
+ fn world() -> World {
++  let bare = new_bytes(64)
++  row_ones(bare, 0)
+   World {
+-    kind: [], px: [], py: [], pz: [], reach: [], rows: [], moved: [], bent: [], turns: [],
++    kind: [], px: [], py: [], pz: [], reach: [], rows: [], places: [], bare: bare, moved: [], bent: [], turns: [],
+     tx: [], ty: [], tz: [], tw: [], sx: [], sy: [], sz: [], hidden: [], parent: [],
+     holders: [], hold: [], stirred: [0], up: [], wx: [], wy: [], wz: [], wr: [], parts: [],
+     verts: [], tris: [], shapes: [], balls: [], faces: [], paints: [], pictures: [], pixels: [], kinds: [], many: [], far: [], first: [], next: [], lights: [],
+@@ -129,7 +133,7 @@
+     look: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+     flags: [0, 0, 0],                      # does who holds whom have to be worked out again; how many things there were when it was; is it new
+     mouse: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0], keys: array(256, 0),
+-    drawn: [], runs: [], spots: [], clear: [], near: [], who: [], near2: [], who2: [], ones: array(1024, 1.0)
++    drawn: [], runs: [], spots: [], clear: [], near: [], near2: [], ones: array(1024, 1.0)
+   }
+ }
+ 
+@@ -151,17 +155,23 @@
+   let b = n / 64
+   fill(w.px, n, 0.0); fill(w.py, n, 0.0); fill(w.pz, n, 0.0); fill(w.reach, n, 0.0)
+   fill_ints(w.moved, b, 0); fill_ints(w.bent, b, 0); fill_ints(w.turns, b, 0)
+-  let r = new_bytes(65536)
+-  for i in 0..1024 { try {
+-    let o = 64 * i
+-    write_f32(r, o, 1.0); write_f32(r, o + 16, 1.0); write_f32(r, o + 32, 1.0)
+-    write_f32(r, o + 48, 1.0); write_f32(r, o + 52, 1.0); write_f32(r, o + 56, 1.0)
+-  } else { } }
+-  push(w.rows, r)
++  push(w.rows, new_bytes(0)); push(w.places, new_bytes(16384))
+   if len(w.sx) > 0 { room_for_sizes(w) }
+   if len(w.hidden) > 0 { fill_ints(w.hidden, n, 0) }
+   if len(w.parent) > 0 { room_for_groups(w) }
+ }
++# The row of a thing that isn't turned, is as large as its shape, and has no tint of its own.
++fn row_ones(r: bytes, q: int) {
++  try { write_f32(r, q, 1.0); write_f32(r, q + 16, 1.0); write_f32(r, q + 32, 1.0); write_f32(r, q + 48, 1.0); write_f32(r, q + 52, 1.0); write_f32(r, q + 56, 1.0) } else { }
++}
++# From now on, the things of piece i have rows of their own.
++fn make_rows(w: World, i: int) {
++  let r = new_bytes(65536)
++  for j in 0..1024 { row_ones(r, 64 * j) }
++  try { w.rows[i] = r; w.places[i] = new_bytes(0) } else { }
++  for b in 16 * i..16 * i + 16 { try { w.moved[b] = 1 } else { } }
++}
++fn has_rows(w: World, i: int) -> bool { if let r = w.rows[i] { len(r) > 0 } else { false } }
+ fn room_for_turns(w: World) { let n = len(w.px); fill(w.tx, n, 0.0); fill(w.ty, n, 0.0); fill(w.tz, n, 0.0) }
+ fn room_for_sizes(w: World) { let n = len(w.px); fill(w.sx, n, 1.0); fill(w.sy, n, 1.0); fill(w.sz, n, 1.0) }
+ fn room_for_groups(w: World) {
+@@ -183,7 +193,12 @@
+   thing(w, k, at(w.far, k))
+ }
+ 
++# Most often it's the kind that was made last with this paint.
+ fn kind_of(w: World, shape: int, paint: int) -> int {
++  let k = w.first[paint] or -1
++  if k >= 0 && (w.kinds[2 * k] or 0) == shape { k } else { other_kind(w, shape, paint) }
++}
++fn other_kind(w: World, shape: int, paint: int) -> int {
+   let last = w.first[paint] or -1
+   var k = last
+   while k >= 0 { if (w.kinds[2 * k] or 0) == shape { return k }; k = w.next[k] or -1 }
+@@ -306,6 +321,7 @@
+ # A colour for this thing alone: its paint's colour is multiplied by it. Things with different tints are still drawn in one go.
+ fn tint(w: World, id: int, color: int) requires is_thing(w, id) {
+   let c = color_of(color)
++  if !has_rows(w, id >> 10) { make_rows(w, id >> 10) }
+   try { let r = w.rows[id >> 10]; let o = 64 * (id & 1023) + 48; write_f32(r, o, c.x); write_f32(r, o + 4, c.y); write_f32(r, o + 8, c.z) } else { }
+ }
+ 
+@@ -960,17 +976,30 @@
+ 
+ # Brings the rows of everything that has changed up to date, and for things in groups their places in the world.
+ fn settle(w: World) {
+-  let n = len(w.kind)
+-  if len(w.parent) == 0 {
+-    var a = 0
+-    while a < n { let m = min(1024, n - a); stretch(w, a, m, 0); a += m }
+-  } else {
+-    if (w.flags[0] or 0) != 0 || (w.flags[1] or 0) != n { arrange(w) }
+-    frames(w)
+-    for i in 0..len(w.parts) / 3 { stretch(w, w.parts[3 * i] or 0, w.parts[3 * i + 1] or 0, w.parts[3 * i + 2] or 0) }
+-  }
+-  for b in 0..len(w.moved) { try { w.moved[b] = 0; w.bent[b] = 0 } else { } }
++  groups(w)
++  var part = 0
++  for i in 0..len(w.rows) { part = settle_piece(w, i, part) }
++  settled(w)
++}
++fn groups(w: World) {
++  if len(w.parent) == 0 { return }
++  if (w.flags[0] or 0) != 0 || (w.flags[1] or 0) != len(w.kind) { arrange(w) }
++  frames(w)
++}
++# The rows of piece i: 1024 things, or what there is. `part`: the first of `parts` that isn't done yet; the next one is given back.
++fn settle_piece(w: World, i: int, part: int) -> int {
++  if !has_rows(w, i) && wants_rows(w, i) { make_rows(w, i) }
++  if len(w.parent) == 0 { stretch(w, 1024 * i, min(1024, len(w.kind) - 1024 * i), 0); return part }
++  var p = part
++  while (w.parts[3 * p] or 1024 * i + 1024) < 1024 * i + 1024 { stretch(w, w.parts[3 * p] or 0, w.parts[3 * p + 1] or 0, w.parts[3 * p + 2] or 0); p += 1 }
++  p
++}
++fn wants_rows(w: World, i: int) -> bool {
++  if len(w.parent) > 0 { return true }
++  for b in 16 * i..16 * i + 16 { if (w.bent[b] or 0) != 0 { return true } }
++  false
+ }
++fn settled(w: World) { for b in 0..len(w.moved) { try { w.moved[b] = 0; w.bent[b] = 0 } else { } } }
+ 
+ # Works out who holds whom: the things that hold others, the outermost first, and which things next to each other are in the same one.
+ fn arrange(w: World) {
+@@ -1065,13 +1094,20 @@
+   let sy = if sized { w.sy } else { w.ones }
+   let sz = if sized { w.sz } else { w.ones }
+   if let r = w.rows[a >> 10] {
+-    if what == 1 { row_places(r, w.px, w.py, w.pz, a, o, n) }
++    if len(r) == 0 { bare_places(w.places[a >> 10] or r, w.px, w.py, w.pz, a, o, n) }
++    else if what == 1 { row_places(r, w.px, w.py, w.pz, a, o, n) }
+     else if what == 4 { row_numbers(r, w.px, w.py, w.pz, w.tx, w.ty, w.tz, w.tw, sx, sy, sz, a, s, o, n) }
+     else if what == 3 { row_angles(r, w.px, w.py, w.pz, w.tx, w.ty, w.tz, sx, sy, sz, a, s, o, n) }
+     else { row_sizes(r, w.px, w.py, w.pz, sx, sy, sz, a, s, o, n) }
+   }
+   if len(w.parent) > 0 { for i in a..a + n { try { w.wx[i] = w.px[i]; w.wy[i] = w.py[i]; w.wz[i] = w.pz[i]; w.wr[i] = w.reach[i] } else { } } }
+ }
++fn bare_places(r: bytes, x: [float], y: [float], z: [float], a: int, o: int, n: int) {
++  for j in 0..n { try {
++    let q = 16 * (o + j)
++    write_f32(r, q, 1.0); write_f32(r, q + 4, x[a + j]); write_f32(r, q + 8, y[a + j]); write_f32(r, q + 12, z[a + j])
++  } else { } }
++}
+ fn row_places(r: bytes, x: [float], y: [float], z: [float], a: int, o: int, n: int) {
+   for j in 0..n { try {
+     let q = 64 * (o + j)
+@@ -1220,7 +1256,7 @@
+ # Everything there is to draw goes into `drawn`, 64 bytes for each thing (its matrix and its tint), and into `runs`:
+ # where its corners are, how many, lines or not, which paint, from which thing on, how many things,
+ # and when: 0 for the shadows, 1 first, 2 last because it's not solid.
+-fn prepare(w: World) { settle(w); aim(w); choose(w) }
++fn prepare(w: World) { groups(w); aim(w); choose(w); settled(w) }
+ 
+ fn choose(w: World) {
+   let kinds = len(w.many)
+@@ -1239,8 +1275,9 @@
+   let then = if solids > 0 { first + all } else { first }
+   room(w, then + glass)
+   if let d = w.drawn[0] {
+-    if shadow { gather(w, d, sun_walls(w), 0, 0) }
+-    if solids > 0 { gather(w, d, w.planes, first, 1) }
++    if shadow { gather(w, d, sun_walls(w), 0, 0, true) }
++    if solids > 0 { gather(w, d, w.planes, first, 1, !shadow) }
++    if !shadow && solids == 0 { var part = 0; for i in 0..len(w.rows) { part = settle_piece(w, i, part) } }
+     if glass > 0 { glassy(w, d, then) }
+   }
+ }
+@@ -1251,7 +1288,7 @@
+ 
+ # What's in view, by kind. Every kind has a part of the list to itself, as long as if all its things were in view.
+ # (Glass goes there too, if there's any, but isn't drawn from there.)
+-fn gather(w: World, d: bytes, walls: [float], from: int, when: int) {
++fn gather(w: World, d: bytes, walls: [float], from: int, when: int, new: bool) {
+   var to = from
+   for k in 0..len(w.many) { try { w.spots[k] = to } else { }; to += w.many[k] or 0 }
+   let held = len(w.parent) > 0
+@@ -1259,7 +1296,16 @@
+   let y = if held { w.wy } else { w.py }
+   let z = if held { w.wz } else { w.pz }
+   let reach = if held { w.wr } else { w.reach }
+-  for i in 0..len(w.rows) { if let r = w.rows[i] { see(x, y, z, reach, walls, w.kind, w.spots, r, d, 1024 * i, min(1024, len(w.kind) - 1024 * i)) } }
++  var part = 0
++  for i in 0..len(w.rows) {
++    if new { part = settle_piece(w, i, part) }
++    let a = 1024 * i
++    let n = min(1024, len(w.kind) - a)
++    if let r = w.rows[i] {
++      if len(r) > 0 { see(x, y, z, reach, walls, w.kind, w.spots, r, 64, r, d, a, n) }
++      else if let s = w.places[i] { see(x, y, z, reach, walls, w.kind, w.spots, w.bare, 0, s, d, a, n) }
++    }
++  }
+   to = from
+   for k in 0..len(w.many) {
+     let n = (w.spots[k] or 0) - to
+@@ -1268,8 +1314,9 @@
+     to += w.many[k] or 0
+   }
+ }
+-# A ball is out of view if all of it is on the outer side of one of six walls.
+-fn see(x: [float], y: [float], z: [float], reach: [float], p: [float], kind: [int], spots: [int], r: bytes, d: bytes, a: int, n: int) {
++# A ball is out of view if all of it is on the outer side of one of six walls. The row of thing j is at byte step * j of r. If they all have the same one (step is 0),
++# the 16 bytes with its place are in s.
++fn see(x: [float], y: [float], z: [float], reach: [float], p: [float], kind: [int], spots: [int], r: bytes, step: int, s: bytes, d: bytes, a: int, n: int) {
+   for j in 0..n {
+     let px = x[a + j] or 0.0
+     let py = y[a + j] or 0.0
+@@ -1278,7 +1325,7 @@
+     if (p[0] or 0.0) * px + (p[1] or 0.0) * py + (p[2] or 0.0) * pz + (p[3] or 0.0) >= out && (p[4] or 0.0) * px + (p[5] or 0.0) * py + (p[6] or 0.0) * pz + (p[7] or 0.0) >= out
+       && (p[8] or 0.0) * px + (p[9] or 0.0) * py + (p[10] or 0.0) * pz + (p[11] or 0.0) >= out && (p[12] or 0.0) * px + (p[13] or 0.0) * py + (p[14] or 0.0) * pz + (p[15] or 0.0) >= out
+       && (p[16] or 0.0) * px + (p[17] or 0.0) * py + (p[18] or 0.0) * pz + (p[19] or 0.0) >= out && (p[20] or 0.0) * px + (p[21] or 0.0) * py + (p[22] or 0.0) * pz + (p[23] or 0.0) >= out {
+-        try { let k = kind[a + j]; let to = spots[k]; copy_bytes(d, 64 * to, r, 64 * j, 64); spots[k] = to + 1 } else { }
++        try { let k = kind[a + j]; let to = spots[k]; copy_bytes(d, 64 * to, r, step * j, 64); if step == 0 { copy_bytes(d, 64 * to + 32, s, 16 * j, 16) }; spots[k] = to + 1 } else { }
+       }
+   }
+ }
+@@ -1303,23 +1350,26 @@
+ # What isn't solid comes last, the furthest first: how far each thing is, as a number of 24 bits, sorted in two rounds of 12 bits.
+ fn glassy(w: World, d: bytes, from: int) {
+   let n = len(w.kind)
+-  for xs in [w.near, w.who, w.near2, w.who2] { fill_ints(xs, n, 0) }
++  fill_ints(w.near, n, 0); fill_ints(w.near2, n, 0)
+   let held = len(w.parent) > 0
+   let x = if held { w.wx } else { w.px }
+   let y = if held { w.wy } else { w.py }
+   let z = if held { w.wz } else { w.pz }
+   let reach = if held { w.wr } else { w.reach }
+-  let m = see_glass(x, y, z, reach, w.planes, w.view, 1.0 / max(0.000001, at(w.camera, 11)), w.kind, w.clear, w.near, w.who, n)
++  let m = see_glass(x, y, z, reach, w.planes, w.view, 1.0 / max(0.000001, at(w.camera, 11)), w.kind, w.clear, w.near, n)
+   let low = array(4096, 0)
+   let high = array(4096, 0)
+   count_keys(w.near, low, high, m)
+-  move_keys(w.near, w.who, w.near2, w.who2, low, m, 0)
+-  move_keys(w.near2, w.who2, w.near, w.who, high, m, 12)
++  move_keys(w.near, w.near2, low, m, 0)
++  move_keys(w.near2, w.near, high, m, 12)
+   var was = -1
+   var start = from
+   for j in 0..m {
+-    let i = w.who[j] or 0
+-    try { copy_bytes(d, 64 * (from + j), w.rows[i >> 10], 64 * (i & 1023), 64) } else { }
++    let i = (w.near[j] or 0) / 16777216
++    if let r = w.rows[i >> 10] {
++      if len(r) > 0 { one_row(d, 64 * (from + j), r, 64 * (i & 1023), r, 64 * (i & 1023) + 32) }
++      else if let s = w.places[i >> 10] { one_row(d, 64 * (from + j), w.bare, 0, s, 16 * (i & 1023)) }
++    }
+     let k = w.kind[i] or 0
+     if k != was {
+       if was >= 0 { run(w, was, start, from + j - start, 2) }
+@@ -1329,7 +1379,8 @@
+   }
+   if m > 0 { run(w, was, start, from + m - start, 2) }
+ }
+-fn see_glass(x: [float], y: [float], z: [float], reach: [float], p: [float], v: [float], far: float, kind: [int], clear: [int], near: [int], who: [int], n: int) -> int {
++fn one_row(d: bytes, to: int, r: bytes, q: int, s: bytes, p: int) { try { copy_bytes(d, to, r, q, 64); copy_bytes(d, to + 32, s, p, 16) } else { } }
++fn see_glass(x: [float], y: [float], z: [float], reach: [float], p: [float], v: [float], far: float, kind: [int], clear: [int], near: [int], n: int) -> int {
+   var m = 0
+   for i in 0..n {
+     let px = x[i] or 0.0
+@@ -1341,7 +1392,7 @@
+     if (p[0] or 0.0) * px + (p[1] or 0.0) * py + (p[2] or 0.0) * pz + (p[3] or 0.0) >= out && (p[4] or 0.0) * px + (p[5] or 0.0) * py + (p[6] or 0.0) * pz + (p[7] or 0.0) >= out
+       && (p[8] or 0.0) * px + (p[9] or 0.0) * py + (p[10] or 0.0) * pz + (p[11] or 0.0) >= out && (p[12] or 0.0) * px + (p[13] or 0.0) * py + (p[14] or 0.0) * pz + (p[15] or 0.0) >= out
+       && (p[16] or 0.0) * px + (p[17] or 0.0) * py + (p[18] or 0.0) * pz + (p[19] or 0.0) >= out && (p[20] or 0.0) * px + (p[21] or 0.0) * py + (p[22] or 0.0) * pz + (p[23] or 0.0) >= out {
+-        try { if clear[kind[i]] == 1 { near[m] = floor(key); who[m] = i; m += 1 } } else { }
++        try { if clear[kind[i]] == 1 { near[m] = i * 16777216 + floor(key); m += 1 } } else { }
+       }
+   }
+   m
+@@ -1352,8 +1403,8 @@
+   var h = 0
+   for i in 0..4096 { try { let a = low[i]; let b = high[i]; low[i] = l; high[i] = h; l += a; h += b } else { } }
+ }
+-fn move_keys(near: [int], who: [int], near2: [int], who2: [int], spots: [int], m: int, by: int) {
+-  for j in 0..m { try { let k = near[j]; let s = (k >> by) & 4095; let to = spots[s]; near2[to] = k; who2[to] = who[j]; spots[s] = to + 1 } else { } }
++fn move_keys(near: [int], near2: [int], spots: [int], m: int, by: int) {
++  for j in 0..m { try { let k = near[j]; let s = (k >> by) & 4095; let to = spots[s]; near2[to] = k; spots[s] = to + 1 } else { } }
+ }
+ 
+ # ---- what's under the finger ----
