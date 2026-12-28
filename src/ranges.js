@@ -73,7 +73,7 @@
         case 'Call': {
           const c = e.callee, a = e.args; if (!c.builtin) { const f = called(c); return f && f.kind === 'fn' ? pot(f) : LOST; }
           if (c.name === 'array' || c.name === 'dict' || c.name === 'keys' || c.name === 'split') return pot(e);
-          if (c.name === 'slice' || c.name === 'values') return potOf(a[0]);
+          if (c.name === 'slice' || c.name === 'values' || c.name === '$room') return potOf(a[0]);
           if (c.name === 'concat') return join(potOf(a[0]), potOf(a[1]));
           if (c.name === 'pop') return inside(potOf(a[0]));
         }
@@ -89,7 +89,7 @@
       for (const f of (prog.structs.get(t.name) || { fields: [] }).fields) { if (isInt(f.type)) give(`${t.name}.${f.name}`, { e: null, fixed: [0, 0] }); zero(f.type); }
     };
     // These only look at the lists they're given
-    const LOOKS = new Set(['print', 'str', 'len', 'keys', 'has', 'remove', 'sort', 'join', 'bytes_from', 'slice', 'values', 'concat', 'pop', ...V.INTO_BYTES.keys()]);
+    const LOOKS = new Set(['print', 'str', 'len', 'keys', 'has', 'remove', 'sort', 'join', 'bytes_from', 'slice', 'values', 'concat', 'pop', '$room', '$longer', '$same', ...V.INTO_BYTES.keys()]);
     const changed = (n) => (n.op === '=' ? { e: n.value } : { e: { kind: 'Bin', op: n.op.slice(0, -1), l: n.target, r: n.value, idiv: true, ty: n.target.ty } });
     function also(n, fn) {
       if (isList(n.ty)) potOf(n);      // (`(a or b)[0]`: that's one of two lists, so these are together, also if it's only read)

@@ -32,7 +32,7 @@
       if (isOdd(n)) out.longer = out.shorter = out.odd = true;
       if (n.kind === 'Assign') gives(n.target); if (n.kind === 'Ref') gives(n.e);
       if (n.kind !== 'Call') return;
-      if (n.callee.builtin) { if (n.callee.name === 'push') out.longer = true; if (n.callee.name === 'pop') out.shorter = true; if (['push', 'pop'].includes(n.callee.name)) out.kinds.add(V.showType(n.args[0].ty)); return; }
+      if (n.callee.builtin) { const up = V.GROWS.has(n.callee.name), down = n.callee.name === 'pop'; if (up) out.longer = true; if (down) out.shorter = true; if (up || down) out.kinds.add(V.showType(n.args[0].ty)); return; }
       const g = ownFn(n.callee); if (g && !seen.has(g)) { seen.add(g); todo.push(g); }
     });
     deeds.set(fn, out); return out;
@@ -188,7 +188,7 @@
         if (n.kind === 'Assign' || n.kind === 'Ref') { const r = root(n.kind === 'Assign' ? n.target : n.e); if (r && (of.has(r) || ((r.inout || r.byRef) && [...of].some((x) => x.global || x.inout || x.byRef)))) hit = true; }      // (what a reference leads to isn't a variable of this function)
         if (n.kind === 'Call') {
           const g = ownFn(n.callee), d = g && doesTo(g); if (d) for (const r of of) if (r.global && (d.odd || d.globals.has(r))) hit = true;
-          if (long && (d ? d.longer || d.shorter : n.callee.name === 'push' || n.callee.name === 'pop')) hit = true;
+          if (long && (d ? d.longer || d.shorter : V.GROWS.has(n.callee.name) || n.callee.name === 'pop')) hit = true;
         }
       }); return hit;
     };
@@ -299,6 +299,7 @@
     // This place isn't sure, but may be known to lie between certain sums: `within` can ask. (Kept by the index, because copy_bytes looks up two places.)
     const close = (s, obj, idx, most, low) => { if (obj.kind === 'Ident' && (loops.length || tries || again)) page.near.set(idx, { s: copy(s), most, low }); };
     function place(e, s) {     // after its list and its index were worked out: the check itself
+      if (e.there) { mark(e, true); return; }      // (longer.js saw to it)
       const p = isList(e.obj) ? pathOf(e.obj) : null; if (p === null || !still(e.idx)) { mark(e, false); return; }
       const len = one('#' + p), most = ends(s, e.idx, true), low = ends(s, e.idx, false);
       const ok = most.some((m) => holds(s, m, len, -1)) && low.some((m) => holds(s, num(0), m, 0)); mark(e, ok);
@@ -374,6 +375,7 @@
           if (!c.builtin) { called(s, e); return; }
           const p = !moved && e.args.length && isList(e.args[0]) ? pathOf(e.args[0]) : null, len = p !== null && one('#' + p);
           if (c.name === 'push') { if (moved) return; grow(s, e.args[0], 1); }
+          if (c.name === '$longer') resize(s, (t) => maybe(t, e.args[0]), true, false, Infinity);
           if (c.name === 'pop') { mark(e, !!len && holds(s, num(1), len, 0)); if (len) learn(s, num(1), len, 0); grow(s, e.args[0], -1); }
           if (c.name === 'slice') { const a = len && still(e) && sum(e.args[1]), b = a && sum(e.args[2]); mark(e, !!b && holds(s, num(0), a, 0) && holds(s, a, b, 0) && holds(s, b, len, 0)); if (b) { learn(s, num(0), a, 0); learn(s, a, b, 0); learn(s, b, len, 0); } }
           // (these look their bytes up when all that's in the brackets is known: `moved` says that they're still the ones, and still(e) that the numbers are)
@@ -526,7 +528,7 @@
       if (n.kind === 'Assign' && n.target.kind === 'Ident') not.add(n.target.rec); if (n.kind === 'Ref') not.add(root(n.e));
       if (n.kind === 'Call') {
         if (!n.callee.builtin) { const d = doesTo(ownFn(n.callee)); if (d.odd) { odd = true; return; } for (const k of d.kinds) kinds.add(k); }
-        else if (n.callee.name === 'push' && here && n.args[0].kind === 'Ident' && n.args[0].rec) found.add(n.args[0].rec); else if (['push', 'pop'].includes(n.callee.name)) kinds.add(V.showType(n.args[0].ty));
+        else if (n.callee.name === 'push' && here && n.args[0].kind === 'Ident' && n.args[0].rec) found.add(n.args[0].rec); else if (V.GROWS.has(n.callee.name) || n.callee.name === 'pop') kinds.add(V.showType(n.args[0].ty));
       }
       for (const k in n) if (!SKIP.has(k)) look(n[k], here && !((n.kind === 'Try' && k === 'body') || (n.kind === 'Or' && k === 'l') || (n.kind === 'If' && k === 'cond' && (n.bind || n.condFails))));
     })(s, true);
@@ -539,7 +541,7 @@
     let hit = false;
     walk(node, (n) => {
       if (isOdd(n)) hit = true; if (n.kind !== 'Call') return;
-      if (n.callee.builtin) { if (n.callee.name === 'push' || n.callee.name === 'pop') hit = true; return; }
+      if (n.callee.builtin) { if (V.GROWS.has(n.callee.name) || n.callee.name === 'pop') hit = true; return; }
       const g = ownFn(n.callee), d = g && doesTo(g); if (d && (d.longer || d.shorter)) hit = true;
     });
     return hit;

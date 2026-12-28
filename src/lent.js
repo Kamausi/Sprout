@@ -37,7 +37,7 @@
       if (n.kind === 'Call' && n.callee.builtin) {
         const t = n.args[0] && n.args[0].ty, fx = effects(n.callee), name = n.callee.name;
         if (name === 'pop') return inside(t && t.of); if (name === 'remove') return new Set(['str', ...inside(t && t.of)]);
-        return !fx || fx.includes('suspends') || fx.includes('unsafe') || (fx.includes('mut') && name !== 'push' && name !== 'sort' && !V.INTO_BYTES.has(name)) ? ALL : NONE;
+        return !fx || fx.includes('suspends') || fx.includes('unsafe') || (fx.includes('mut') && !V.GROWS.has(name) && name !== '$room' && name !== 'sort' && !V.INTO_BYTES.has(name)) ? ALL : NONE;
       }
       return (n.kind === 'Call' && !ownFn(n)) || ODD.has(n.kind) ? ALL : NONE;
     }

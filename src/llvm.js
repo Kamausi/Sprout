@@ -350,7 +350,7 @@
     // In the copy of a function that can't fail, its calls to that copy can't either (V.planFirm)
     const firmly = (e) => !!F.firm && F.firm.calls.has(e), cant = (e) => ({ ...allDeeds(e), fails: false, dirty: false }), deeds = (e) => (firmly(e) ? cant(e) : allDeeds(e));
     // A variable that needs no reference of its own (lent.js): what it stands for is somebody else's
-    const lentOf = V.lentVars({ counted: (type) => !!cnt(type), structs: structDefs, enums: enumDefs }), lent = (rec) => !!F.borrowed && F.borrowed.has(rec);
+    const lentOf = V.lentVars({ counted: (type) => !!cnt(type), structs: structDefs, enums: enumDefs }), lent = (rec) => !!rec && (!!rec.view || (!!F.borrowed && F.borrowed.has(rec)));      // (view: see $room)
     // a variable gets its value where it's declared
     const begin = (rec, sl, x) => { if (!cnt(rec.type) || lent(rec)) { emit(`store ptr ${x.v}, ptr ${sl}`); return; } setSlot(sl, x, rec.type); declared(rec, sl); };
     // owner: the `try`, `or` or `if` that takes over when something in `node` fails
@@ -1226,6 +1226,19 @@
           if (ec || !(e.args[0].kind === 'Ident' && quiet(e.args[0].rec, true))) txLog(4, a.v, 0, ec ? cc(e.args[0].ty.of) : 0);   // length + the slot a pop may have left
           if (ec) call('void', '@sprout_arr_set_desc', `ptr ${a.v}, ptr ${strConst(desc(e.args[0].ty.of))}`);
           call('void', boolArr(e.args[0].ty) ? '@sprout_arr_push_b' : '@sprout_arr_push', `ptr ${a.v}, i64 ${toBits(conv(x.v, x.t, et, e), et)}`); return { v: null, t: 'void' };
+        }
+        // A loop that makes a list longer, a block of its rounds at a time (longer.js). `$room`: a list whose place number `from` is where the first of the block's numbers goes. Only its header is one
+        // of its own, and LLVM takes that apart
+        case '$same': { const x = A(0), y = A(1), r = t(); emit(`${r} = icmp eq ptr ${x.v}, ${y.v}`); return { v: r, t: 'i1' }; }
+        case '$room': {
+          const a = A(0), from = A(1), n = A(2), noted = !(e.args[0].kind === 'Ident' && quiet(e.args[0].rec, true)), apart = e.args[4].value ? Number(e.args[3].value) : -1, ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; };
+          const p = call('ptr', '@sprout_arr_ahead', `ptr ${a.v}, i64 ${n.v}, i64 ${apart}, i1 zeroext ${noted}`), at = alloca('%VAF'), len = ins(`add i64 ${from.v}, ${n.v}`), data = ins(`getelementptr i64, ptr ${p}, i64 ${ins(`sub i64 0, ${from.v}`)}`);
+          [`i64 ${len}`, `i64 ${len}`, `ptr ${data}`, null, null, `i64 ${2n ** 62n}`].forEach((v, k) => { if (v) emit(`store ${v}, ptr ${ins(`getelementptr %VAF, ptr ${at}, i32 0, i32 ${k}`)}`); }); return { v: at, t: 'ptr' };
+        }
+        case '$longer': {
+          const a = A(0), v = A(1), from = A(2), n = A(3), ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; };
+          if (e.args[4].value) { call('void', '@sprout_arr_added', `ptr ${a.v}, ptr ${ins(`getelementptr i64, ptr ${adata(v.v)}, i64 ${from.v}`)}, i64 ${n.v}, i1 zeroext ${!(e.args[0].kind === 'Ident' && quiet(e.args[0].rec, true))}`); return { v: null, t: 'void' }; }
+          emit(`store i64 ${ins(`add i64 ${alen(a.v)}, ${n.v}`)}, ptr ${ins(`getelementptr %VA, ptr ${a.v}, i32 0, i32 0`)}`); return { v: null, t: 'void' };
         }
         case 'pop': {
           if (K(0) !== 'arr') no('pop from non-arrays isn\'t native', e);
@@ -2908,7 +2921,7 @@ end:
       'declare i64 @sprout_arena_enter()', 'declare void @sprout_arena_exit(i64)', 'declare ptr @sprout_arena_keep(ptr, i8, i1)', 'declare void @sprout_field_init(ptr, i64, ptr, i8, i1)', 'declare void @sprout_set_out(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged_keep(ptr, ptr, i8, i1, ptr)',
       'declare void @sprout_retain(ptr, i8)', 'declare void @sprout_release(ptr, i8)', 'declare void @sprout_set(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged(ptr, ptr, i8, i1, ptr)',
       'declare void @sprout_set_elem(ptr, i64, ptr, i8, i1)', 'declare void @sprout_arr_set_desc(ptr, ptr)', 'declare ptr @sprout_arr_fill_c(i64, ptr, ptr)', 'declare i64 @sprout_arr_pop_c(ptr, i8)', 'declare ptr @sprout_arr_new(i64)', 'declare ptr @sprout_arr_fill(i64, i64)', 'declare void @sprout_arr_push(ptr, i64)',
-      'declare ptr @sprout_arr_new_w(i64, i64)', 'declare ptr @sprout_arr_fill_w(i64, i64, i64)', 'declare void @sprout_arr_push_b(ptr, i64)', 'declare void @sprout_arr_room(ptr, i64)', 'declare ptr @sprout_arr_fill_n(i64, ptr, i64)', 'declare i64 @sprout_bits_fill(ptr, i64, i64, i64, i1 zeroext)', 'declare ptr @sprout_bits_open(ptr, i64)', 'declare ptr @sprout_arr_as_bools(ptr)',
+      'declare ptr @sprout_arr_new_w(i64, i64)', 'declare ptr @sprout_arr_fill_w(i64, i64, i64)', 'declare void @sprout_arr_push_b(ptr, i64)', 'declare void @sprout_arr_room(ptr, i64)', 'declare ptr @sprout_arr_ahead(ptr, i64, i64, i1 zeroext)', 'declare void @sprout_arr_added(ptr, ptr, i64, i1 zeroext)', 'declare ptr @sprout_arr_fill_n(i64, ptr, i64)', 'declare i64 @sprout_bits_fill(ptr, i64, i64, i64, i1 zeroext)', 'declare ptr @sprout_bits_open(ptr, i64)', 'declare ptr @sprout_arr_as_bools(ptr)',
       '@sprout_tx_depth = external global i64', '@sprout_tx_inner = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_arr_whole(ptr)', 'declare void @sprout_tx_log(i32, ptr, i64, i8) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_bytes(ptr, ptr, i64) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_piece(ptr, ptr, i64)', 'declare void @sprout_tx_log_slots(i32, ptr, i64, i64) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_push(ptr, i64) memory(read, inaccessiblemem: readwrite) nounwind',
       'declare i64 @sprout_to_int(ptr, ptr)', 'declare double @sprout_to_float(ptr, ptr)',
       // strings, maps, text of values (the text runtime)
@@ -3669,6 +3682,32 @@ void sprout_tx_log_push(VA *a, int64_t k){
   if (!sprout_tx_depth || VA_FRESH(a)) return;
   if (a->len < a->cap) sprout_tx_log_slots(2, a, a->len * k, k);
   sprout_tx_log(3, a, 0, 0);
+}
+/* A loop that makes a list of numbers longer goes a block of its rounds at a time (src/longer.js). Before each there's room made for all that it can add: where does the first of those go? apart is -1 if the
+   block adds that many for sure. Otherwise nobody knows how long the list will get, and this is a number for it. If there isn't enough room then, or a failure would have to put back what's there now, the
+   numbers go to a place apart first. */
+static int64_t sprout_apart[${V.AHEAD.lists}][${V.AHEAD.few}];
+static void sprout_arr_least(VA *a, int64_t n){      /* room for n numbers in all, or more */
+  size_t was = (size_t)a->cap * 8, w; if (!a->cap) a->w = 8; a->cap = a->cap ? a->cap * 2 : 4; if (a->cap < n) a->cap = n; w = (size_t)a->cap * 8;
+  if (was <= SPROUT_SMALL) { int64_t *d = sprout_take(w); if (was) { memcpy(d, a->data, was); sprout_give(a->data, was); } a->data = d; return; }
+  a->data = realloc(a->data, w + 16); if (!a->data) sprout_no_memory();
+  sprout_huge(a->data, w);
+}
+int64_t *sprout_arr_ahead(VA *a, int64_t n, int64_t apart, _Bool noted){
+  int64_t room = a->cap - a->len; _Bool note = noted && TXD && !VA_FRESH(a);
+  if (apart >= 0 && (note || room < n)) return sprout_apart[apart];
+  if (note) { sprout_tx_log_slots(2, a, a->len, room < n ? room : n); sprout_tx_log(3, a, 0, 0); }      /* (a pop may have left something there: see sprout_tx_log_push) */
+  if (room < n) sprout_arr_least(a, a->len + n);
+  return a->data + a->len;
+}
+/* and that's how many the block added */
+void sprout_arr_added(VA *a, int64_t *at, int64_t n, _Bool noted){
+  if (!n) return;
+  if (at < sprout_apart[0] || at >= sprout_apart[0] + sizeof sprout_apart / 8) { a->len += n; return; }
+  int64_t room = a->cap - a->len;
+  if (noted && TXD && !VA_FRESH(a)) { sprout_tx_log_slots(2, a, a->len, room < n ? room : n); sprout_tx_log(3, a, 0, 0); }
+  if (room < n) sprout_arr_least(a, a->len + n);
+  memcpy(a->data + a->len, at, (size_t)n * 8); a->len += n;
 }
 static char utx_code(const char *ed){ return ed && counted_desc(ed) ? *ed : 0; }
 /* A list as it is now, in a block: when it was made, how long and how wide it is, how many places come along, and what's in them. */

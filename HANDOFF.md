@@ -7,6 +7,10 @@ Written 28 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work;
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 - **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.sp (its `CLAUDE.md` says how it works). It's a good test for the compiler: see "Newest". How it compares with C and with other engines is in its README.
 
+**On this branch only:** unfinished work, saved while it goes on. Loops that make a list longer go block by block (`src/longer.js`, `tests/longer_fuzz.js`): room first, then plain writing, so that everything that
+makes a loop fast works for them too. All 84 cases of its tester and a few random programs agree on every backend. Still to do: break each of its rules on purpose, all the other testers (`push_fuzz`'s
+cases about `growing` have to switch it off with `V.noLonger`), timings, rows in `CLAUDE.md`. `main` is the last release. Take this paragraph out before anything goes there.
+
 ## Speed today
 
 Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`), Node's start of 20 ms included in the WebAssembly column. *Best other* is the fastest of the 23 other languages. Machines differ, so compare across a row, not with old tables:
@@ -37,7 +41,7 @@ Blake wants three.sp to beat C, its relatives and the other 3D engines. This is 
 - **A mistake that older versions have, natively:** what the compiler knew about the variable of an `if let` or a `match` could still be used after that was over, in a test before a loop, though
   the variable may never have got a value.
 
-All 41 benchmark programs print the same with the old compiler and the new one. Lists that a loop makes longer come next: filled in blocks, length first (on the development branch, in `wip/`).
+All 41 benchmark programs print the same with the old compiler and the new one. Lists that a loop makes longer come next: filled in blocks, length first (on the development branch).
 
 ## Before that: small functions in loops, and web files half as large
 

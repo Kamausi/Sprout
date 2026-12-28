@@ -17,7 +17,7 @@
   // A list made by a function, that's never stored anywhere, nor handed to a function that keeps it: only the function's own
   // variables lead to it. Variables that may stand for the same list are one group. Bytes count as a list, and a slice of them is
   // the same bytes.
-  const NEW = new Set(['array', 'split', 'keys', 'values', 'concat', 'slice', 'new_bytes', 'bytes_of', 'bytes_from', 'f32_bytes', 'f64_bytes', 'read_file']);      // these give back a new list, or new bytes
+  const NEW = new Set(['array', 'split', 'keys', 'values', 'concat', 'slice', 'new_bytes', 'bytes_of', 'bytes_from', 'f32_bytes', 'f64_bytes', 'read_file', '$room']);      // these give back a new list, or new bytes
   // function -> { kept: which parameters it keeps (or gives back), own: variable -> its group, from: for a variable whose list the function made, or was
   // handed: the numbers of the parameters it may be }
   const facts = new WeakMap();
