@@ -18,12 +18,15 @@ const seen = { whole: 0, sure: 0, placed: 0, near: 0, other: 0, own: 0, lost: 0,
 let dice = 7; const chance = (n) => { dice = (dice * 48271) % 2147483647; return dice % n; };
 const toJS = S.toJS; S.toJS = (ast, steps) => (!ast.structs && !ast.body ? toJS(ast, steps) : S.withMiddles(ast, () => checked(ast, steps)));       // (in the backends, a loop that asks about its edges is in parts: middle.js)
 const checked = (ast, steps) => {
-  const about = new Map(), fns = [];
+  const about = new Map(), meanwhile = new Map(), fns = [];
   const walk = (n, f) => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) walk(x, f); return; } if (n.kind) f(n); for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee', 'stuck'].includes(k)) walk(n[k], f); };
   for (const x of ast.body) { if (x.kind === 'Fn') fns.push(x); if (x.kind === 'Import' && x.module) for (const y of x.module.body) if (y.kind === 'Fn' && y.rec && y.rec.reachable) fns.push(y); }
+  // (`xs[i] += v` looks xs[i] up twice, before v is worked out and after it. What's said about such a place is about one of the two, so it can't be about a length or a variable that v changes: whoever
+  // uses this in the compiler only asks about what stays the same anyway)
+  const changes = (v) => { const given = S.givenByCalls(v), lists = S.resizes(v); if (given) walk(v, (n) => { let x = n.kind === 'Assign' ? n.target : null; while (x && x.kind === 'Field') x = x.obj; if (x && x.kind === 'Ident') given.add(x.rec); }); return (r, len) => (len && lists) || !given || given.has(r); };
   S.withOwn(ast, () => { for (const fn of [...fns, S.mainOf(ast)]) {          // (natively, the code outside functions is one too)
     // (natively it also counts what numbers the whole program ever puts in lists and fields and hands to functions: only if nobody calls one from outside)
-    const whole = !ast.exportFns && chance(3) > 0, p = S.places(ast, fn, whole); if (whole) seen.whole++; walk(fn.body, (n) => { if (['Index', 'Bin', 'Call', 'Try'].includes(n.kind)) about.set(n, p); });
+    const whole = !ast.exportFns && chance(3) > 0, p = S.places(ast, fn, whole); if (whole) seen.whole++; walk(fn.body, (n) => { if (['Index', 'Bin', 'Call', 'Try'].includes(n.kind)) about.set(n, p); if (n.kind === 'Assign' && n.op !== '=' && n.target.kind === 'Index') meanwhile.set(n.target, changes(n.value)); });
     seen.own += new Set(S.ownLists(fn).values()).size; for (const l of S.lostLists(fn).values()) seen.lost += l.size;
   } });
   // What has to hold before a `try` for the places in it to be there (planTry in fastloops.js): worked out when it begins, looked at in each of those places
@@ -43,7 +46,7 @@ const checked = (ast, steps) => {
     places.forEach((q, i) => {
       if (p.placed(q)) { seen.placed++; f = `$there(${f}, ${at}, ${2 * i}, ${typeof q.wide === 'number' ? q.wide : -1})`; }      // (one of two: the other one may well not be)
       for (let k = 0; k < 4; k++) {          // from any of the variables: what's known holds whichever are used
-        const kept = new Map(), w = p.within(q, (r) => { if (!kept.has(r)) kept.set(r, chance(4) < k); return kept.get(r); }); if (!w) continue;
+        const kept = new Map(), off = meanwhile.get(e), w = p.within(q, (r, len) => { if (off && off(r, len)) return false; if (!kept.has(r)) kept.set(r, chance(4) < k); return kept.get(r); }); if (!w) continue;
         // (at most as much as this very list is long, or more: that's no use as a test, and a loop with such a test before it would never take its quick copy)
         const says = w.hi({ start: () => 'v', len: (r) => (r === q.obj.rec ? 'own' : 'len'), op: (o, a, b) => `(${a} ${o} ${b})`, atLeast0() {} }); if (/^(own|\(own \+ \d+\))$/.test(says)) throw new Error(`a test that can never hold: line ${e.line} is at most ${says}`);
         const ok = [], W = emitter(ok), lo = w.lo(W), hi = w.hi(W); seen.near++; f = near(f, both(ok, `[$big(${lo}), $big(${hi})]`), i); return;
@@ -145,7 +148,22 @@ fn boundThenPush(xs: [int], ys: [int]) -> int { if len(xs) < 1 || len(ys) < 1 { 
 
 let ys = [0, 0, 0, 0]
 secondRound([1, 2, 3], ys); print(ys)
+# what's known about a variable of an 'if' or a 'match' that's over: nobody may use it, because natively it may never have got a value
+enum Way { Nothing, Some(v: int) }
+fn goneIf(xs: [int], ys: [int], w: int) -> int <fails> {
+  var t = 0
+  if let i = ys[7] { t = xs[i % 4] } else { t = 1 }
+  if w >= 0 { for j in 0..3 { t += ys[w] + xs[w + j] * 2 }; for j in 0..2 { t += xs[w] - ys[j * 2 + w] }; t += try { ys[w] + xs[w + 1] + xs[w] } else { 5 } }
+  t
+}
+fn goneMatch(q: Way, xs: [int], ys: [int], w: int) -> int <fails> {
+  var t = 0
+  match q { Some(i) => { t = xs[i % 4] }, Nothing => { t = 1 } }
+  if w >= 0 { for j in 0..3 { t += ys[w] + xs[w + j] * 2 }; for j in 0..2 { t += xs[w] - ys[j * 2 + w] }; t += try { ys[w] + xs[w + 1] + xs[w] } else { 5 } }
+  t
+}
 print(division(ys, 0), ys, builtin(ys, []), ys, callFails(ys, 0), ys)
+for w in -1..5 { print(goneIf([1, 2, 3, 4, 5], [5, 6, 7, 8, 9], w) or -1, goneIf([1, 2, 3, 4, 5], [5, 6, 7, 8, 9, 1, 2, 3, 4], w) or -1, goneMatch(Way.Some(6), [1, 2, 3, 4, 5], [5, 6, 7, 8, 9], w) or -1, goneMatch(Way.Nothing, [1, 2, 3, 4, 5], [5, 6, 7, 8, 9], w) or -1) }
 let bs = [V { x: 1, y: 1 }, V { x: 2, y: 2 }]
 lookedUp(bs, ys); print(bs, ys)
 print(handedOver(bs, ys), bs, ys)

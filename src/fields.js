@@ -5,7 +5,7 @@
 // fast (one look before it starts whether all places are there, several rounds at a time, a `try` that needs no notes) is about lists that
 // have a name of their own. So while the backends are at work, such a loop has them: `let x = w.x` and `let vx = w.vx` stand just before
 // it, and the loop uses those. The same goes for a number (`w.width`), which would be read from memory in every round, for what stands
-// outside all functions, and for a `try` that writes to such a list.
+// outside all functions, and for a `try` that writes to such a list, or to such bytes.
 //
 // That's only right for what stays the same for as long as the loop runs. A parameter or a `let` is a value, so whatever is in it does.
 // A `var`, or what was handed over as `&place`, does if nothing in the loop, nor in a function that's called there, writes to such a field.
@@ -47,9 +47,10 @@
     // What's taken out of the loop or `try` s (at `code`): the `let`s that go before it. id: the function it's in
     function before(s, code, loop, id) {
       const made = new Set(), found = new Map(); let writes = false;      // made: variables that are only there inside
-      (function walk(n, owner, key, how) {      // how: 'set' for what gets another value, 'into' for the list that a place in it is written to
+      (function walk(n, owner, key, how) {      // how: 'set' for what gets another value, 'into' for the list that a place in it is written to; bytes are written to by functions
         if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { n.forEach((x, i) => walk(x, n, i, null)); return; } if (ODD.has(n.kind)) return;
         if (n.kind === 'Let' || n.kind === 'For' || n.bind) made.add(n.rec); if (n.kind === 'Match') for (const a of n.arms) for (const r of (a.pat && a.pat.recs) || []) made.add(r);
+        if (n.kind === 'Call' && n.callee.builtin && (n.callee.name === 'copy_bytes' || V.INTO_BYTES.has(n.callee.name)) && place(n.args[0])) writes = true;
         const p = how !== 'set' && (n.kind === 'Field' || n.kind === 'Ident') && n.ty && KEPT.has(n.ty.k) ? place(n) : null;
         if (p) {
           if (!p.path.length && (numbers.has(p.rec) || !mentioned.has(p.rec))) return; let m = found.get(p.rec); if (!m) found.set(p.rec, m = new Map());

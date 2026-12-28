@@ -317,7 +317,7 @@
           let yes, no; const was = copy(s);       // (a condition that fails has changed nothing)
           if (e.bind) { yes = copy(s); value(e.cond, yes, (x, w) => { if (e.rec) give(w, id(e.rec), x, e.rec.type); }); no = was; }
           else { [yes, no] = test(e.cond, s); if (e.condFails) no = both(no, was); }
-          yes = copy(yes); no = copy(no); run(e.then, yes, to); if (e.else) run(e.else, no, to);
+          yes = copy(yes); no = copy(no); run(e.then, yes, to); if (e.bind && e.rec) forget(yes, id(e.rec)); if (e.else) run(e.else, no, to);      // (its variable is gone by then: natively it may never have got a value)
           become(s, both(yes, no)); return;
         }
         case 'Or': case 'Try': {
@@ -325,7 +325,10 @@
           run(e.kind === 'Or' ? e.r : e.else, b, to); become(s, both(copy(s), b)); return;
         }
         case 'Block': run(e, s, to); return;
-        case 'Match': { ex(e.subj, s); const ways = e.arms.map((a) => { const w = copy(s); for (const r of (a.pat && a.pat.recs) || []) if (r) forget(w, id(r)); run(a.body, w, to); return w; }); become(s, all(ways) || s); return; }
+        case 'Match': {
+          ex(e.subj, s); const ways = e.arms.map((a) => { const w = copy(s), own = () => { for (const r of (a.pat && a.pat.recs) || []) if (r) forget(w, id(r)); }; own(); run(a.body, w, to); own(); return w; });
+          become(s, all(ways) || s); return;
+        }
       }
       ex(e, s); if (to && !s.dead) to(e, s);
     }

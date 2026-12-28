@@ -102,6 +102,8 @@ const BUMP = 'fn bump_(w: inout World) { w.n += 1 }\n', CASES = [
   ['a try that writes', 'w.k w.xs w.ys', 'try { w.xs[0] = 5; w.ys[1] = w.xs[0] + w.k; w.xs[q % 9] = 6; w.ys[q % 11] = 7 } else { h += 3 }\n  h = mix(h, w.xs[0] or 1)'],
   ['a try that writes, as a value', 'w.xs w.ys', 'let z = try { w.xs[0] = 5; w.xs[q % 9] = 6; w.ys[0] } else { 3 }\n  h = mix(h, z)\n  h += try { w.ys[q % 7] = 1; w.xs[0] = 9; 4 } else { 8 }'],
   ['a try that is what the function gives', 'w.xs', 'h += last_(&w, q)', 'fn last_(w: inout World, q: int) -> int { try { w.xs[0] = 5; w.xs[q % 9] = 6; 1 } else { 2 } }'],
+  ['a try that writes to bytes', 'w.k w.raw', 'try { write_i32(w.raw, 4, w.k); copy_bytes(w.raw, q % 9, w.raw, q % 5, 4) } else { h += 3 }\n  h = mix(h, w.raw[5] or 1)'],
+  ['a try that only reads such bytes', '', 'let r = new_bytes(8)\n  try { copy_bytes(r, 0, w.raw, q % 9, 4) } else { h += 3 }\n  h = mix(h, r[1] or 1)'],
   ['a list that is replaced in a try', 'w.ys', 'try { w.xs[0] = 5; w.xs = w.ys; w.xs[1] = 7; if q % 2 == 0 { fail } } else { h += w.xs[0] or 3 }\n  h = mix(h, w.xs[1] or 4)'],
   ['a list that is replaced where the else is', 'w.xs', 'try { w.xs[0] = 5; w.xs[q % 9] = 6 } else { w.pack.xs = w.xs; h += w.pack.xs[0] or 3 }'],
   ['a list that is replaced before the try begins', '', 'let zs = [1, 2, 3]\n  try { zs[shift_(&w)] = try { w.xs[0] = 5; 1 } else { 2 } } else { h += 1 }\n  h = sum(h, zs)', 'fn shift_(w: inout World) -> int { w.xs = w.ys; 1 }'],
