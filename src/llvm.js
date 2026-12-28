@@ -3451,10 +3451,23 @@ int64_t sprout_arr_pop_c(VA *a, char c){
 }
 ${V.SINES.farC()}
 double sprout_now(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+#ifndef SPROUT_KEEP
+#define SPROUT_KEEP 128
+#endif
+static int sprout_keeps = 1; static size_t sprout_asked;
 /* Memory for a long list: ask for 2 MB pages, which take a fraction of the time to hand out and to look up.
    Only a hint, and only for whole pages inside the block. */
 static void *sprout_huge(void *p, size_t n){
   sprout_fresh += (int64_t)n;
+#ifdef __GLIBC__
+  /* Linux's malloc gives large blocks back to the system as soon as they're free, and then every page of the next one has to be handed out and cleared again: a program that makes
+     the same lists in every round spends a third of its time on that. So once it has asked for a lot, blocks below 32 MB stay, up to 64 MB of them. (Not from the start:
+     a list that grows moves without being copied as long as its block is the system's.) */
+  if (n >= 1u << 17 && !sprout_keeps && (sprout_asked += n) > (size_t)SPROUT_KEEP << 20) { sprout_keeps = 1; mallopt(M_MMAP_THRESHOLD, 32 << 20); mallopt(M_TRIM_THRESHOLD, 64 << 20); }
+#endif
 #ifdef MADV_HUGEPAGE
   if (n >= 1u << 22 && p) { uintptr_t a = ((uintptr_t)p + 4095) & ~(uintptr_t)4095, e = ((uintptr_t)p + n) & ~(uintptr_t)4095; madvise((void *)a, e - a, MADV_HUGEPAGE); }
 #endif
@@ -4868,14 +4881,8 @@ static void print_map(struct sprout_map *m, const char *d){
   sprout_emit("}", 1);
 }
 __attribute__((constructor)) static void sprout_init_locale(void){ setlocale(LC_CTYPE, "C.UTF-8"); }
-/* The first thing a program does (not a library in somebody else's program). Linux's malloc gives large blocks back to the system as soon as they're free, and then every page of
-   the next one has to be handed out and cleared again: a program that makes the same lists in every round spends a third of its time on that. So blocks below 32 MB stay, up to 64 MB of them. */
-#ifdef __GLIBC__
-#include <malloc.h>
-void sprout_start(void){ mallopt(M_MMAP_THRESHOLD, 32 << 20); mallopt(M_TRIM_THRESHOLD, 64 << 20); }
-#else
-void sprout_start(void){}
-#endif
+/* The first thing a program does (not a library in somebody else's program): see sprout_huge */
+void sprout_start(void){ sprout_keeps = 0; }
 /* concat and slice on arrays: new arrays, like the JS backend; structs are copied, other counted elements shared (retained) */
 static VA *sprout_arr_share(VA *r, VA *from){
   if (from->ed && *from->ed == 'S') { r->ed = from->ed; for (int64_t i = 0; i < r->len; i++) r->data[i] = (int64_t)(intptr_t)sprout_struct_lift((int64_t *)(intptr_t)r->data[i]); }
