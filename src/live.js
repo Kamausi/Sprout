@@ -7,6 +7,7 @@
 //   const world = p.fns.make(1000)              // a kept struct
 //   p.fns.step(world, 0.016)                    // changed in place
 //   world.positions.view()                      // Float64Array over WebAssembly memory (ints: BigInt64Array)
+//   world.free()                                // nobody needs it any more: its memory can be used again right away
 //
 // Only functions that compile to WebAssembly can be called this way, and the file's top level doesn't run.
 (function (V) {
@@ -59,14 +60,16 @@ const $live = (D, x) => {
   // Kept values. $v holds the slots: for a list, its address. Weakly held here, so one JavaScript no
   // longer uses stops keeping its memory.
   //@any{
-  let kept = [], limit = 0;
+  let kept = [], limit = 0, freed = false; const gone = new WeakSet();
   const places = (t, v) => { for (const [o] of refs(t)) v[o] >>>= 0; return v; };      // (an address beyond 2 GB is below 0 when it comes from WebAssembly)
   class Kept {
-    constructor(t, v) { Object.defineProperties(this, { $t: { value: t }, $v: { value: places(t, v) } }); if (refs(t).length) { kept.push(new WeakRef(this)); if (kept.length > 4096 && kept.length > kept.live * 2) sweep(); } }
+    constructor(t, v) { Object.defineProperties(this, { $t: { value: t }, $v: { value: places(t, v), configurable: true } }); if (refs(t).length) { kept.push(new WeakRef(this)); if (kept.length > 4096 && kept.length > kept.live * 2) sweep(); } }
     read() { $wa.view(); return out(this.$t, this.$v, 0, new Map()); }     // a plain JavaScript copy
+    // Says that nobody needs this any more. JavaScript finds that out by itself too, but only now and then, and never while a script goes on without a pause.
+    free() { const show = this.$t.show; if (gone.has(this)) return; gone.add(this); freed = true; Object.defineProperty(this, '$v', { get() { throw new TypeError(\`this \${show} is gone: free() was called for it\`); } }); }
   }
   kept.live = 0;
-  const sweep = () => { const on = kept.filter((w) => w.deref() !== undefined); on.live = on.length; kept = on; };
+  const sweep = () => { const on = kept.filter((w) => { const k = w.deref(); return k !== undefined && !gone.has(k); }); on.live = on.length; kept = on; };
   class List extends Kept {
     get length() { return $wa.view(), $wa.I[this.$v[0] / 4]; }
     get stride() { return this.$t.of.n; }                                // numbers per element in view()
@@ -96,7 +99,7 @@ const $live = (D, x) => {
     if (t.k === 'bytes') return t.cls = Bytes; //@bytes
     if (t.k !== 'struct') return t.cls = t.k === 'arr' ? List : Kept;
     const C = t.cls = class extends Kept {};
-    for (const [name, f, at] of t.fields) Object.defineProperty(C.prototype, name === 'read' ? '$read' : name, {
+    for (const [name, f, at] of t.fields) Object.defineProperty(C.prototype, name === 'read' || name === 'free' ? '$' + name : name, {
       get() { return wrap(f, this.$v, at); }, set(v) { const s = []; into(f, v, s, new Map(), \`\${t.name}.\${name}\`); for (let i = 0; i < s.length; i++) this.$v[at + i] = s[i]; }, enumerable: true });
     return C;
   };
@@ -224,6 +227,7 @@ const $live = (D, x) => {
       if (a.length !== ps.length) throw new TypeError(\`\${f.name} takes \${ps.length} value\${ps.length === 1 ? '' : 's'}, not \${a.length}\`);
       f.ps.forEach((p, i) => { if (p[2] && !(a[i] instanceof Kept)) throw new TypeError(\`\${f.name} changes '\${p[0]}', so it takes a kept \${ps[i].show}\`); }); //@any
       for (const i of changed) for (const j of changed) if (i < j && a[i] === a[j]) throw new TypeError(\`\${f.name} changes '\${f.ps[i][0]}' and '\${f.ps[j][0]}', so they can't be the same \${ps[i].show}\`); //@any
+      if (freed) { freed = false; sweep(); if (!kept.length) { x.enter($wa.base); limit = $wa.base + D.slack; } } //@list      // (nobody has anything any more)
       if (x.top() >>> 0 > limit) collect(); //@list
       x.enter(x.top()); //@list                               // a fresh undo log
       x.enter($wa.base); //@nolist                            // (nothing outlives a call)
@@ -266,7 +270,7 @@ const $live = (D, x) => {
     if (d.types.some((t) => t.k === 'str') || needs.some((n) => n.startsWith('x_'))) names.add('tnew').add('tflat');   // what $wa.made and $wa.str call
     const { bytes, imports } = prog.wasm.only(names);
     return V.shrink(`${V.JS_RUNTIME}\n${V.WASM_RUNTIME}\n${live}
-return $wasmInit($chars("${V.wasmChars(bytes)}"), ${JSON.stringify(prog.wasm.strs || [])}${prog.wasm.base ? `, ${prog.wasm.base}` : ''}).then((x) => { if (!x) throw new Error('this device has no WebAssembly'); return $live(${JSON.stringify(d)}, x); });`, imports);
+return $wasmInit($chars(${V.wasmChars(bytes)}), ${JSON.stringify(prog.wasm.strs || [])}${prog.wasm.base ? `, ${prog.wasm.base}` : ''}).then((x) => { if (!x) throw new Error('this device has no WebAssembly'); return $live(${JSON.stringify(d)}, x); });`, imports);
   };
   function runtimeFor(d) {
     const has = new Set(d.types.map((t) => (t.k === 'arr' ? 'list' : t.k)));

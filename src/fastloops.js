@@ -65,6 +65,22 @@
     })(s);
     return { loops, recs };
   }
+  // Tests that never hold together: `near[m] = x; who[m] = i; m += 1` finds all its places if who is as long as near, and near longer than who (that's how
+  // far m got in the round before). Then the one that asks for the most is left out, and that place is checked as ever. (With three lists, each has to be longer
+  // than one of the two others.)
+  function circles(known) {
+    const together = (asks) => {      // could all of these hold? Then no list has to be longer than so many steps from one to the next
+      const far = new Map(); let step = 1, more = true; for (const k of asks) { far.set(k.rec, 0); for (const t of k.than) { far.set(t.rec, 0); step = Math.max(step, t.by + 1); } }
+      for (let i = 0; more && i < 500; i++) {
+        more = false; for (const k of asks) { const n = Math.min(...k.than.map((t) => far.get(t.rec) + t.by + 1)); if (n > far.size * step) return false; if (n > far.get(k.rec)) { far.set(k.rec, n); more = true; } }
+      }
+      return true;
+    };
+    for (;;) {
+      const asks = known.filter((k) => k.than), much = (k) => Math.min(...k.than.map((t) => t.by)); if (together(asks)) return known;
+      const l = asks.slice().sort((a, b) => much(b) - much(a)), out = l.find((x) => together(asks.filter((k) => k.n !== x.n))) || l[0]; known = known.filter((k) => k.n !== out.n);
+    }
+  }
   // A loop that gives its lists other names every round (`let t = prev; prev = cur; cur = t`) can promise nothing about them,
   // but the loops inside it can. Where those know more of their own indexes, there's no plan for the loop around them. An index worked out
   // from numbers as they are when the loop starts (`exact`) counts for more than one that's only known to lie between certain bounds
@@ -271,6 +287,13 @@
         const hi = once((w) => { tested(e, 2, chain); if (e.op === '*') { w.atLeast0(a.lo(w)); w.atLeast0(b.lo(w)); } return w.op(e.op, a.hi(w), e.op === '-' ? b.lo(w) : b.hi(w)); });
         return { lo, hi };
       }
+      if (e.kind === 'Bin' && isInt(e) && isInt(e.l) && e.r.kind === 'Num' && !e.r.isFloat) {      // by a fixed number
+        const c = Number(e.r.value), n = String(c); if (e.op === '&') return c >= 0 && c < 2 ** 31 ? { lo: () => '0', hi: () => n } : null;
+        if (!(e.op === '>>' ? c >= 0 && c < 32 : ['/', '%'].includes(e.op) && c >= 1 && c <= 2 ** 31)) return null; const a = range(e.l, chain); if (!a) return null;
+        if (e.op === '%') return { lo: once((w) => { w.atLeast0(a.lo(w)); return '0'; }), hi: once((w) => w.op('min', a.hi(w), String(c - 1))) };
+        const fits = (w) => { if (e.op === '>>') { w.atLeast0(w.op('+', a.lo(w), '2147483648')); w.atLeast0(w.op('-', '2147483647', a.hi(w))); } };      // (only the lowest 32 bits of a number count there)
+        return { lo: once((w) => { fits(w); return w.op(e.op, a.lo(w), n); }), hi: once((w) => { fits(w); return w.op(e.op, a.hi(w), n); }) };
+      }
       return null;
     }
     const firm = (rec, len) => steady(rec) && !!rec.type && (len ? isList(rec.type) : rec.type.k === 'int');
@@ -282,7 +305,7 @@
       const hi = many ? (w) => { w.atLeast0(many.lo(w)); return w.op('-', w.op('+', r.hi(w), many.hi(w)), '1'); } : p.wide > 1 ? (w) => w.op('+', r.hi(w), String(p.wide - 1)) : r.hi;
       return { lo: r.lo, hi, exact: true, always: plainly(p.idx, c) && (!many || plainly(p.wide, c)) };
     };
-    const known = acc.flatMap(({ n, places }) => { const c = around.get(n) || null, l = places.map((p) => endsOf(p, c)); return l.every(Boolean) ? l.map((r, i) => ({ n, rec: places[i].obj.rec, lo: once(r.lo), hi: once(r.hi), exact: r.exact, always: r.always })) : []; });
+    const known = circles(acc.flatMap(({ n, places }) => { const c = around.get(n) || null, l = places.map((p) => endsOf(p, c)); return l.every(Boolean) ? l.map((r, i) => ({ n, rec: places[i].obj.rec, lo: once(r.lo), hi: once(r.hi), exact: r.exact, always: r.always, than: r.than || null })) : []; }));
     if (o.climbs && !acc.some(({ n, places }) => known.some((k) => k.n === n) && places.some((p) => [p.idx, p.wide].some((e) => typeof e === 'object' && [...madeOf(e)].some((r) => climbs.has(r)))))) return null;
     let rounds = [], leaves = false;
     walk(s, (n) => { if (['Break', 'Continue', 'Return', 'Fail'].includes(n.kind)) leaves = true; });
@@ -307,9 +330,9 @@
     const once = (f) => { let v = null; return (w) => (v === null ? (v = f(w)) : v); }, known = [];
     walk(body, (n) => {
       const places = placesOf(n); if (!places || o.sure(n) || !places.every((p) => steady(p.obj.rec, true))) return;
-      const l = places.map((p) => o.within(p, steady, owner)); if (l.every(Boolean)) l.forEach((r, i) => known.push({ n, rec: places[i].obj.rec, lo: once(r.lo), hi: once(r.hi) }));
+      const l = places.map((p) => o.within(p, steady, owner)); if (l.every(Boolean)) l.forEach((r, i) => known.push({ n, rec: places[i].obj.rec, lo: once(r.lo), hi: once(r.hi), than: r.than || null }));
     });
-    return known;
+    return circles(known);
   }
   // A `try` that has to undo what it wrote only because places in lists may not be there. If a test just before it shows that they are,
   // nothing in it can fail after it wrote something: a copy of it then needs no undo log. What the caller gives is as for planFast:
@@ -341,5 +364,65 @@
     if (!known.length || known.length > 40) return null;
     const there = new Set(known.map((k) => k.n)); return o.risks((n) => there.has(n), calls).fails ? null : { known, calls };
   }
-  Object.assign(V, { planFast, planTry, planFirm, readOnly, PURE_KINDS });
+  // Writes such a test. Most places in a loop start with the same sum (`q + 4`, `q + 8`): it's worked out once, and what's added to it isn't worked out at all. That
+  // it fits, and that there's such a place, follows from the lowest and the highest of them. `w` is what a backend writes with: start, len and op as above, and
+  //   add(v, n)      a plain sum
+  //   atLeast(v, n), atMost(v, n), below(v, n, len) (v < len - n), never()      what the test fails without
+  //   least, most    what a whole number can be (BigInts)
+  // Here, a value may also be { of, plus }, a sum that's only worked out if it has to be, or { best: 'max' or 'min', l }.
+  // Returns { w: with the same start, len, op, atLeast0 and atLeast1; places(known); real(v): a value as the backend knows it; done(): asks all that's left }.
+  const NEAR = 2 ** 31;
+  function testing(w) {
+    const made = new Map(), lens = new Set(), lows = new Map(), highs = new Map(), over = new Map(), under = new Map();
+    const num = (v) => typeof v === 'string' && /^-?\d+$/.test(v), key = (v) => typeof v + v, memo = (k, f) => { if (!made.has(k)) made.set(k, f()); return made.get(k); };
+    const split = (v) => (v.of === undefined ? [v, 0] : [v.of, v.plus]), least = (m, k, n) => { if (!m.has(k) || n < m.get(k)) m.set(k, n); }, largest = (m, k, n) => { if (!m.has(k) || n > m.get(k)) m.set(k, n); };
+    const real = (v) => (v.best ? v.l.map(real).reduce((a, b) => (a === b ? a : memo(`${v.best} ${key(a)} ${key(b)}`, () => w.op(v.best, a, b)))) : v.of === undefined ? v : memo(`plus ${key(v.of)} ${v.plus}`, () => w.add(v.of, v.plus)));
+    // v + n, for a small n: whatever comes of it, that it fits is asked in the end
+    const plus = (v, n) => {
+      const [of, was] = split(v.best ? real(v) : v), all = was + n; if (Math.abs(n) >= NEAR || Math.abs(all) >= NEAR) return null;
+      if (all > 0) largest(over, of, all); else if (all < 0) least(under, of, all);
+      return all ? { of, plus: all } : of;
+    };
+    // the largest (or smallest) of all these, without those that never are
+    const best = (o, a, b) => {
+      const l = [], what = (v) => { if (num(v)) return ['', BigInt(v)]; const [of, n] = split(v); return [key(of), BigInt(n)]; };
+      for (const v of [a, b].flatMap((v) => (v.best === o ? v.l : [v.best ? real(v) : v]))) {
+        const [of, n] = what(v), k = l.findIndex((x) => what(x)[0] === of); if (k < 0) l.push(v); else if (o === 'max' ? n > what(l[k])[1] : n < what(l[k])[1]) l[k] = v;
+      }
+      return l.length === 1 ? l[0] : { best: o, l };
+    };
+    const low = (v, n) => {      // v >= n
+      if (v.best === 'min') { v.l.forEach((x) => low(x, n)); return; }
+      if (v.best && v.l.some((x) => num(x) && BigInt(x) >= n)) return;
+      const x = v.best ? real(v) : v; if (num(x)) { if (BigInt(x) < n) w.never(); return; }
+      const [of, at] = split(x); least(lows, of, at - n);
+    };
+    const high = (v, rec) => {   // v < how long rec is (which is only looked up when it's compared: that takes one register at a time)
+      if (v.best === 'max') { v.l.forEach((x) => high(x, rec)); return; }
+      const len = (made.get(rec) || {}).len, less = (of, at) => len !== undefined && of === len && at < 0; if (v.best && v.l.some((x) => less(x.of, x.plus))) return;
+      const x = v.best ? real(v) : v; if (num(x) && Math.abs(Number(x)) >= NEAR) { if (x[0] !== '-') w.never(); return; }
+      const [of, at] = num(x) ? ['0', Number(x)] : split(x); if (less(of, at)) return;
+      if (!highs.has(of)) highs.set(of, new Map()); largest(highs.get(of), rec, at);
+    };
+    const W = {
+      start: (rec) => { const k = made.get(rec) || {}; made.set(rec, k); return k.start === undefined ? (k.start = w.start(rec)) : k.start; },
+      len: (rec) => { const k = made.get(rec) || {}; made.set(rec, k); if (k.len === undefined) lens.add(k.len = w.len(rec)); return k.len; },
+      op(o, a, b) {
+        if (o === 'max' || o === 'min') return best(o, a, b); if (num(a) && num(b)) return w.op(o, a, b);
+        const near = (o === '+' || o === '-') && num(b) ? plus(a, o === '+' ? Number(b) : -Number(b)) : o === '+' && num(a) ? plus(b, Number(a)) : null; if (near !== null) return near;
+        const [x, y] = [real(a), real(b)]; return memo(`${o} ${key(x)} ${key(y)}`, () => w.op(o, x, y));
+      },
+      atLeast0: (v) => low(v, 0), atLeast1: (v) => low(v, 1),
+    };
+    return {
+      w: W, real, places(known) { for (const { rec, lo, hi } of known) { low(lo(W), 0); high(hi(W), rec); } },
+      done() {
+        for (const [of, at] of lows) w.atLeast(of, BigInt(-at)); for (const [of, m] of highs) for (const [rec, at] of m) w.below(of, at, W.len(rec));
+        for (const [of, at] of over) if (!highs.has(of) && !lens.has(of)) w.atMost(of, w.most - BigInt(at)); for (const [of, at] of under) if (!lows.has(of) && !lens.has(of)) w.atLeast(of, w.least - BigInt(at));
+      },
+    };
+  }
+  // `x o y` for numbers that are known while compiling, as BigInts. (Bits: only the lowest 32 of x count.)
+  const exactly = (o, x, y) => { const low = BigInt.asIntN(32, x); return o === '+' ? x + y : o === '-' ? x - y : o === '*' ? x * y : o === '/' ? x / y : o === '%' ? x % y : o === '>>' ? low >> y : low & y; };
+  Object.assign(V, { planFast, planTry, planFirm, readOnly, exactly, testing, PURE_KINDS });
 })(globalThis.Sprout = globalThis.Sprout || {});

@@ -71,6 +71,13 @@ const fails = (what, f, re) => { done++; try { f(); } catch (e) { if (!re.test(e
   }
   // what isn't used any more is let go
   { const p = await S.open(src, { slack: 0 }), f = p.fns; for (let i = 0; i < 2000; i++) { f.make(50); if (i % 200 === 0) await new Promise((r) => setTimeout(r)); } await new Promise((r) => setTimeout(r)); if (global.gc) global.gc(); done++; if (global.gc && p.collect() > 200000) wrong('memory let go', p.memory.used, 'little'); }
+  // ... and right away if somebody says so, also while nothing else gets its turn
+  { const p = await S.open(src), f = p.fns; let a = f.make(5); for (let i = 0; i < 3000; i++) { a.free(); a = f.make(300); } same('memory of freed ones', p.memory.used < 200000 && p.memory.size < 2 ** 21, true); same('the last one', a.ns.length, 300);
+    for (let i = 0; i < 3000; i++) { const b = f.make(300); a.free(); a = b; } same('memory if the next one is there already', p.memory.size < 2 ** 25, true); same('the last one', a.ns.length, 300);
+    const b = f.make(4), ns = a.ns, before = plain(ns.read()); a.free(); a.free(); f.busy(3000); f.make(50); p.collect(); f.make(50); same('a list out of a freed one', plain(ns.read()), before); same('another one', plain(b.read()), plain(js.make(4)));
+    fails('a field of a freed one', () => a.ns, /^this W is gone: free\(\) was called for it$/); fails('a copy of a freed one', () => a.read(), /this W is gone/); fails('a freed one handed over', () => f.sorted(a), /this W is gone/); ns.free(); fails('a freed list', () => ns.view(), /this \[int\] is gone/); fails('its length', () => ns.length, /this \[int\] is gone/);
+    b.ps.free(); f.busy(10); same('its owner', plain(b.read()), plain(js.make(4))); b.free(); f.make(1).free(); f.busy(1); same('nothing left', p.memory.used < 100000, true); }
+  { const q = (await S.open('struct F { free: [int], read: int }\nfn pool() -> F { F { free: [1, 2], read: 3 } }')).fns.pool(); same('fields with those names', plain([q.$free.read(), q.$read]), plain([[1, 2], 3])); }
   // strings: in lists, structs and enums, put together from pieces, and moved when memory is cleaned up
   { const text = `struct P { name: str, tags: [str], n: int }
 enum E { None, Named(s: str), Both(a: str, xs: [int]) }
@@ -168,6 +175,11 @@ fn sum(qs: [Q]) -> int { var t = 0; for q in qs { t += q.a }; t }`)).fns;
     same('ints out', plain(r.read()), plain(both)); same('ints in place', plain([...r.view()].map(Number)), plain(both)); same('int at', plain(both.map((_, i) => r.at(i))), plain(both));
     same('ints in structs', plain(q.read()), plain(both.map((x) => ({ $s: 'Q', a: x, f: 0.5 })))); same('one struct', plain(both.map((_, i) => q.at(i).a)), plain(both)); same('structs in', f.sum(q.read()), 0);
     same('typed ints in', plain(f.ints(new Int32Array([-5, 6])).read()), plain([-5, 5, 6, -6])); fails('view of a mix', () => q.view(), /has ints in it/); fails('not whole', () => f.ints([1, 2.5]), /takes int/); }
+  // how bytes are written into such a file: whatever they are, they come out again, and nothing in it could end a text or a script
+  { const text = S.webModule(src, { name: 'm.sp' }).text, back = new Function(`${text.match(/^const \$chars=.*$/m)[0]} return $chars;`)(); let r = 7; const rnd = (n) => (r = (r * 48271) % 2147483647) % n;
+    const kinds = [[], [0], [34, 60, 92, 127, 255], Array.from({ length: 256 }, (_, b) => b), Array.from({ length: 5000 }, () => rnd(256)), Array.from({ length: 5000 }, () => 128 + rnd(100)), new Array(5000).fill(0), Array.from({ length: 9000 }, (_, i) => i % 95 + 32)];
+    for (let k = 0; k < 40; k++) { const some = Array.from({ length: 1 + rnd(200) }, () => rnd(256)); kinds.push(Array.from({ length: rnd(6000) }, () => (rnd(8) ? some[Math.floor(some.length * (rnd(1000) / 1000) ** 3)] : rnd(256)))); }
+    kinds.forEach((bytes, k) => { const s = S.wasmChars(Uint8Array.from(bytes)), parts = new Function(`return [${s}]`)(); same(`bytes as letters ${k}`, back(...parts).join(), bytes.join()); if (parts.some((x) => /[^ !#-;=-[\]-~\u0100-\u01ff]/.test(x))) same(`bytes as letters ${k}`, 'a letter that shouldn\'t be there', ''); }); }
   // the same thing as a file for a web page
   { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'live-')), file = path.join(d, 'm.mjs'); fs.writeFileSync(file, S.webModule(src, { name: 'm.sp' }).text);
     const m = await (await import(require('url').pathToFileURL(file).href)).default(); same('web module', plain(m.fns.make(4).read()), plain(js.make(4))); fs.rmSync(d, { recursive: true, force: true }); }

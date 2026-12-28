@@ -26,13 +26,13 @@
   const deeds = new WeakMap();
   function doesTo(fn) {
     if (deeds.has(fn)) return deeds.get(fn);
-    const out = { longer: false, shorter: false, globals: new Set(), odd: false }, seen = new Set([fn]), todo = [fn];
+    const out = { longer: false, shorter: false, globals: new Set(), odd: false, kinds: new Set() }, seen = new Set([fn]), todo = [fn];      // (kinds: the types of the lists that it makes longer or shorter)
     const gives = (e) => { const r = root(e); if (r && r.global) out.globals.add(r); };
     while (todo.length) walk(todo.pop().body, (n) => {
       if (isOdd(n)) out.longer = out.shorter = out.odd = true;
       if (n.kind === 'Assign') gives(n.target); if (n.kind === 'Ref') gives(n.e);
       if (n.kind !== 'Call') return;
-      if (n.callee.builtin) { if (n.callee.name === 'push') out.longer = true; if (n.callee.name === 'pop') out.shorter = true; return; }
+      if (n.callee.builtin) { if (n.callee.name === 'push') out.longer = true; if (n.callee.name === 'pop') out.shorter = true; if (['push', 'pop'].includes(n.callee.name)) out.kinds.add(V.showType(n.args[0].ty)); return; }
       const g = ownFn(n.callee); if (g && !seen.has(g)) { seen.add(g); todo.push(g); }
     });
     deeds.set(fn, out); return out;
@@ -40,6 +40,7 @@
 
   const LISTS = new Set(['arr', 'bytes', 'str']), isInt = (e) => !!e && !!e.ty && e.ty.k === 'int', isList = (e) => !!e && !!e.ty && LISTS.has(e.ty.k);
   const FAR = 2 ** 41, NONE = [-Infinity, Infinity], TOO_MUCH = {};
+  const PART = /\.[^\w.*]/, STEPS = { '>>': [0, 31], '&': [0, 2 ** 31 - 1], '/': [1, 2 ** 31], '%': [1, 2 ** 31] };      // `x >> 6` and so on, by a fixed number between these: that can't fail
   const BUDGET = 60000, ROOM = 140;      // how much work a function may take before this gives up on it, and how many steps are kept
 
   // sure: `xs[i]` (also as what's assigned to), `a / b`, `a % b`, `pop(xs)`, `slice(xs, a, b)`, `code(s)` and what reads or writes numbers in bytes,
@@ -55,12 +56,17 @@
     // ---- names for numbers ----
     // A variable, or a field of one, is a path: '3' or '3.width'. An atom: 'v' and a path (its value), or '#' and a path (its length).
     // ('v3@0': what variable 3 was just before try 0, for as long as that try runs.)
+    // ('v3.>>6', 'v3.width.%4': what's left of it after `>> 6` or `% 4`. It's named like a field, because it's another number whenever that one is.)
     // A sum: Map of products of atoms -> how many times; '' holds the constant. A term: the name of a sum without its constant.
     const ids = new Map(), recs = [], id = (r) => { if (!ids.has(r)) { ids.set(r, recs.length); recs.push(r); } return String(ids.get(r)); };
     const pathOf = (e) => {
       if (e.kind === 'Ident') return e.rec && !e.rec.kind && !e.rec.byRef && !e.rec.inout && !e.constPI && !e.constInt ? id(e.rec) : null;
       if (e.kind !== 'Field' || e.modRec || !e.obj.ty || e.obj.ty.k !== 'struct') return null;
       const p = pathOf(e.obj); return p === null ? null : `${p}.${e.name}`;
+    };
+    const partOf = (e) => {
+      if (e.kind !== 'Bin') return pathOf(e); const c = isInt(e) && isInt(e.l) && e.r.kind === 'Num' && !e.r.isFloat ? Number(e.r.value) : -1, [low, high] = STEPS[e.op] || [Infinity, 0];
+      const p = c >= low && c <= high ? partOf(e.l) : null; return p === null ? null : `${p}.${e.op}${c}`;
     };
     const plus = (a, b, by = 1) => { const m = new Map(a); for (const [k, c] of b) { const x = (m.get(k) || 0) + c * by; if (x || k === '') m.set(k, x); else m.delete(k); } return m; };
     const times = (a, b) => { let m = num(0); for (const [x, c] of a) for (const [y, d] of b) m = plus(m, new Map([[[...x.split('*'), ...y.split('*')].filter(Boolean).sort().join('*'), c * d]])); return m; };
@@ -74,7 +80,7 @@
         case 'Call': { const x = e.callee.builtin && e.callee.name === 'len' && isList(e.args[0]) ? pathOf(e.args[0]) : null; return x === null ? null : one('#' + x); }
         case 'Unary': { const a = e.op === '-' ? sum(e.e) : null; return a && plus(num(0), a, -1); }
         case 'Bin': {
-          if (!['+', '-', '*'].includes(e.op)) return null;
+          if (!['+', '-', '*'].includes(e.op)) { const p = partOf(e); return p === null ? null : one('v' + p); }
           const a = sum(e.l), b = a && sum(e.r); if (!b) return null;
           return e.op !== '*' ? fine(plus(a, b, e.op === '+' ? 1 : -1)) : a.size * b.size > 12 ? null : fine(times(a, b));
         }
@@ -83,10 +89,18 @@
     }
     // Terms are numbered: what they're made of, whether it's one atom, and the smallest and largest that one can be, whenever
     const terms = [], numbered = new Map();
+    const limits = (a) => {
+      const [v, ...l] = a.split('.'), at = l.findIndex((x) => /^\W/.test(x)), field = at < 0 ? l.length : at;
+      return l.slice(field).reduce(([lo, hi], x) => {
+        const [, o, n] = /^(\D+)(\d+)$/.exec(x), c = +n, near = (y) => (Math.abs(y) > Number.MAX_SAFE_INTEGER ? Math.sign(y) * Infinity : Math.trunc(y / c));
+        if (o === '&') return [0, lo >= 0 ? Math.min(c, hi) : c]; if (o === '%') return lo >= 0 ? [0, Math.min(c - 1, hi)] : [1 - c, c - 1]; if (o === '/') return [near(lo), near(hi)];
+        return lo >= -(2 ** 31) && hi < 2 ** 31 ? [lo >> c, hi >> c] : [-(2 ** 31) >> c, (2 ** 31 - 1) >> c];
+      }, (!field && R.all.get(recs[parseInt(v.slice(1), 10)])) || NONE);
+    };
     const named = (name, m, atoms) => {
       let t = numbered.get(name); if (t !== undefined) return t;
       t = terms.length; if (t >= 2 ** 15) throw TOO_MUCH; numbered.set(name, t);
-      const a = atoms.length === 1 && name === atoms[0] ? name : null, r = !name ? [0, 0] : !a ? NONE : a[0] === '#' ? [0, 2 ** 48] : (/^v\d+(@|$)/.test(a) && R.all.get(recs[parseInt(a.slice(1), 10)])) || NONE;
+      const a = atoms.length === 1 && name === atoms[0] ? name : null, r = !name ? [0, 0] : !a ? NONE : a[0] === '#' ? [0, 2 ** 48] : limits(a);
       terms.push({ sum: m, atoms, atom: a, low: r[0], high: r[1], in: new Map() }); return t;
     };
     const ONE = named('', num(0), []);        // no atom at all: the constant is all there is
@@ -181,8 +195,8 @@
     const atLeast = (s, e, k) => R.of(e)[0] >= k || (still(e) && ends(s, e, false).some((m) => holds(s, num(k), m, 0)));
     function ends(s, e, up, deep = 0) {
       if (!isInt(e) || !still(e)) return cons(up, e);
-      const m = sum(e); if (m) return m.size > 1 && terms[term(m).t].atom === null ? [m, ...cons(up, e)] : [m];
-      const out = cons(up, e); if (deep > 4) return out;
+      const m = sum(e), cut = m && [...m.keys()].some((k) => PART.test(k)); if (m && !cut) return m.size > 1 && terms[term(m).t].atom === null ? [m, ...cons(up, e)] : [m];
+      const out = [...(m ? [m] : []), ...cons(up, e)]; if (deep > 4) return out;
       const put = (l) => { for (const x of l) if (fine(x) && out.length < 5) out.push(x); }, on = (x, u) => ends(s, x, u, deep + 1);
       if (e.kind === 'Bin') {
         const k = e.r.kind === 'Num' ? Number(e.r.value) : null, low = R.of(e.l), most = low[1] < 2 ** 31;
@@ -473,24 +487,48 @@
     // owner: a try that p is in, when it's asked what has to hold just before it. What variables were then may be used too: steady(variable, false, true).
     result.within = (p, steady, owner) => {
       const x = near.get(p.idx); if (!x) return null;
-      const known = new Map(), end = owner && begins.has(owner) ? begins.get(owner).end : null, firm = (a) => { if (!known.has(a)) known.set(a, /^[v#]\d+$/.test(a) ? steady(recs[+a.slice(1)], a[0] === '#') : end !== null && a.endsWith(end) && steady(recs[parseInt(a.slice(1), 10)], false, true)); return known.get(a); };
-      const get = (l, up) => { try { work = 0; return l.flatMap((m) => bound(x.s, m, up, firm)).slice(0, 4); } catch (err) { if (err !== TOO_MUCH) throw err; return []; } };
-      // (What never holds is no use as a test: at most as much as the list is long, as after `out[k] = x; k += 1`, also where that length has another name; or at least a number below 0.)
-      const own = '#' + recs.indexOf(p.obj.rec), c = (m) => m.get('') || 0;
-      const lo = get(x.low, false).filter(({ m }) => !(c(m) < 0 && [...m.keys()].every((y) => y === ''))), hi = get(x.most, true).filter(({ m }) => { const [k, more] = [...m.keys()].filter((y) => y !== ''); return !(k && more === undefined && m.get(k) === 1 && !k.includes('*') && gap(x.s, atomTerm(own), atomTerm(k)) <= c(m)); }); if (!lo.length || !hi.length) return null;
+      const known = new Map(), end = owner && begins.has(owner) ? begins.get(owner).end : null, firm = (a) => { if (!known.has(a)) known.set(a, /^(#\d+|v\d+(\.\W+\d+)*)$/.test(a) ? steady(recs[parseInt(a.slice(1), 10)], a[0] === '#') : end !== null && a.endsWith(end) && steady(recs[parseInt(a.slice(1), 10)], false, true)); return known.get(a); };
+      // (Not two that are known to be the same, as the lengths of `a` and `b` are after `let b = a`.)
+      const same = (p, q) => (p.t === q.t ? p.c === q.c : gap(x.s, p.t, q.t) <= q.c - p.c && gap(x.s, q.t, p.t) <= p.c - q.c), twice = (l) => { const had = []; return l.filter(({ m, pos }) => { const q = term(m); return pos.length > 0 || (!had.some((p) => same(p, q)) && !!had.push(q)); }); };
+      // (What never holds is no use as a test: at most as much as the list is long, as after `out[k] = x; k += 1`, whatever that length is called; or at least a number below 0.)
+      const own = atomTerm('#' + recs.indexOf(p.obj.rec)), useful = (up) => ({ m }) => { const q = term(m); return up ? gap(x.s, own, q.t) > q.c : gap(x.s, q.t, ONE) >= -q.c; };
+      const get = (l, up) => { try { work = 0; return twice(l.flatMap((m) => bound(x.s, m, up, firm))).slice(0, 4).filter(useful(up)); } catch (err) { if (err !== TOO_MUCH) throw err; return []; } };
+      const lo = get(x.low, false), hi = get(x.most, true); if (!lo.length || !hi.length) return null;
       const total = (w, m) => {
         let r = null; for (const [k, c] of m) {
-          if (k === '') continue; let v = k.split('*').map((a) => (a[0] === '#' ? w.len(recs[+a.slice(1)]) : w.start(recs[parseInt(a.slice(1), 10)]))).reduce((a, b) => w.op('*', a, b)); if (Math.abs(c) !== 1) v = w.op('*', v, String(Math.abs(c)));
+          if (k === '') continue; let v = k.split('*').map((a) => (a[0] === '#' ? w.len(recs[+a.slice(1)]) : a.split('.').slice(1).reduce((v, x) => { const [, o, c] = /^(\D+)(\d+)$/.exec(x); return w.op(o, v, c); }, w.start(recs[parseInt(a.slice(1), 10)])))).reduce((a, b) => w.op('*', a, b)); if (Math.abs(c) !== 1) v = w.op('*', v, String(Math.abs(c)));
           r = r === null ? (c < 0 ? w.op('-', '0', v) : v) : w.op(c < 0 ? '-' : '+', r, v);
         }
         const c = m.get(''); return r === null ? String(c) : c ? w.op(c < 0 ? '-' : '+', r, String(Math.abs(c))) : r;
       };
       const best = (l, o) => (w) => l.map(({ m, pos }) => { for (const p of pos) w.atLeast0(total(w, p)); return total(w, m); }).reduce((a, b) => w.op(o, a, b));
-      return { lo: best(lo, 'max'), hi: best(hi, 'min') };
+      // (than: the list has to be longer than one of these, by `by` more than one, if that's all the test comes to: see `circles` in fastloops.js)
+      const than = hi.map(({ m, pos }) => { const l = [...m].filter(([k]) => k !== ''); return !pos.length && l.length === 1 && l[0][1] === 1 && /^#\d+$/.test(l[0][0]) ? { rec: recs[+l[0][0].slice(1)], by: m.get('') || 0 } : null; });
+      return { lo: best(lo, 'max'), hi: best(hi, 'min'), than: than.every(Boolean) ? than : null };
     };
     return result;
   }
   V.looksUp = looksUp;
+  // The lists with a name of their own that a loop makes longer, and that nothing else in there makes longer or shorter, or another list: while it runs,
+  // wasm.js keeps in registers how long they are, and where the next one goes. Where a push may have to be undone, inside a `try` in the loop, it has to
+  // be noted each time: so those don't count. ok(rec): could the backend do it for this variable?
+  V.growing = (s, ok) => {
+    const found = new Set(), not = new Set(), kinds = new Set(); let odd = false;
+    (function look(n, here) {
+      if (odd || !n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) look(x, here); return; }
+      if (isOdd(n)) { odd = true; return; }
+      for (const r of [n.kind === 'Ident' ? null : n.rec, ...(n.recs || [])]) if (r) not.add(r); if (n.kind === 'Match') for (const a of n.arms) for (const r of (a.pat && a.pat.recs) || []) if (r) not.add(r);
+      if (n.kind === 'Assign' && n.target.kind === 'Ident') not.add(n.target.rec); if (n.kind === 'Ref') not.add(root(n.e));
+      if (n.kind === 'Call') {
+        if (!n.callee.builtin) { const d = doesTo(ownFn(n.callee)); if (d.odd) { odd = true; return; } for (const k of d.kinds) kinds.add(k); }
+        else if (n.callee.name === 'push' && here && n.args[0].kind === 'Ident' && n.args[0].rec) found.add(n.args[0].rec); else if (['push', 'pop'].includes(n.callee.name)) kinds.add(V.showType(n.args[0].ty));
+      }
+      for (const k in n) if (!SKIP.has(k)) look(n[k], here && !((n.kind === 'Try' && k === 'body') || (n.kind === 'Or' && k === 'l') || (n.kind === 'If' && k === 'cond' && (n.bind || n.condFails))));
+    })(s, true);
+    if (odd) return []; const fine = [];
+    for (const r of found) if (r.type && r.type.k === 'arr' && !not.has(r) && ok(r)) fine.push(r); else kinds.add(V.showType(r.type));
+    return fine.filter((r) => !kinds.has(V.showType(r.type)));
+  };
   // Could running this make a list longer or shorter? (Undoing that in a `try` is part of running it.)
   V.resizes = (node) => {
     let hit = false;

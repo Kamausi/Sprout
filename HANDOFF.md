@@ -1,8 +1,8 @@
 # Handoff
 
-Written 27 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
+Written 28 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 475 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 486 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 - **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.sp (its `CLAUDE.md` says how it works). It's a good test for the compiler: see "Newest".
@@ -21,7 +21,27 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 | sort | 52 | 85 | 466 | 89 (Rust) |
 | words | 31 | 81 | 133 | 118 (C++) |
 
-## Newest: loops that do eight rounds at once, whatever is in them
+## Newest: small functions in loops, and web files half as large
+
+This is the compiler's second half of the answer to C (see the next heading for the first). three.sp's frame is written anew over there. Of its eight
+kinds of work it's ahead of C at seven natively (making a knot and a ball is about level), and at seven in the browser (C makes a whole new scene a little faster there).
+
+- **Small functions that a loop calls stand in the loop itself** (`src/inline.js`, `tests/inline_fuzz.js`), and small structs that it works with are plain variables there, because everything that
+  makes a loop fast has to see what a round does. A library can be written in small functions, as it should be, and a program that uses it pays nothing for them. Natively, what nobody calls after
+  that isn't there at all, so the compiler knows more about what's left.
+- **A list that a loop makes longer** keeps its length and end in registers meanwhile, in WebAssembly (`growing` in `wasm.js`, `tests/push_fuzz.js`).
+- **Places by parts:** `w.moved[i >> 6]`, `i % 64` and `i / 64` are known to be there when `i` is.
+- **Tests before loops ask everything once** (`testing` in `fastloops.js`), and tests that can never hold together are left out.
+- **Web files got much smaller again.** All those copies of loops had made a page of three.sp three times as large. A loop with much in it is written only once now, and every finished function is made
+  shorter (`src/slim.js`, `tests/slim_fuzz.js`): what's put into a variable and taken out at once stays where it is, and variables that are never needed at once share a place. In the file, the bytes
+  that there are most of are one plain letter each (`toChars` in `wasm.js`). That page went from 1,060 to 324 KB, or 96 zipped; three.js's own code for the same scene has 572 and 143. The town in
+  `examples/web/` has 281 KB, or 88 zipped: the last release made 698 and 190 of it.
+- **`free()`** on what `Sprout.open` hands out gives its memory back at once.
+- **Two mistakes that older versions have:** the third and later whole number that a WebAssembly function gives back could have a wrong upper half for a moment while V8 changes from its quick
+  compiler to its good one ("memory access out of bounds", seen in 2 of 32 mixtures of the two): those travel in 64 bits now. And in JavaScript, a function in a variable was looked up after
+  what's handed to it was worked out (`examples/swapped_function.sp`).
+
+## Before that: loops that do eight rounds at once, whatever is in them
 
 Blake wants three.sp to be faster than C, C++, C# and Objective-C, natively and in the browser. `bench/` over there measures it: eight kinds of work with 50,000 things, against careful
 C that does the same (`node bench/run.js`). At the start C was ahead by 1.7 to 13 times. This is the compiler's half of the answer (`src/abreast.js`, `tests/abreast_fuzz.js`):
@@ -36,8 +56,7 @@ C that does the same (`node bench/run.js`). At the start C was ahead by 1.7 to 1
 - **`min` and `max` with a fixed number** are one instruction in WebAssembly: 1.05 to 0.25 nanoseconds a round.
 - **Bytes stay in WebAssembly's memory between calls**, as lists did (`Sprout.open`, `sprout build --web`): `view()`, `read()`, `at(i)`. That's what a graphics card gets its numbers from.
 
-What comes next for three.sp, in this order: natively, keep memory in place of giving it back to the system and asking again; a quicker way to make a list longer by many; then its frame written
-anew, with one list for each number and little work for what doesn't move.
+What comes next for three.sp: a quicker way to make a list longer by many (in blocks: length first, then plain writing), and natively, keep memory in place of giving it back to the system and asking again.
 
 ## Before that: Sprout's own sine, and numbers in bytes
 
@@ -389,7 +408,7 @@ Smaller ideas for speed, not tried: lists of ints kept in 4 bytes where the rang
 - Passing an object from JavaScript to `Sprout.load` functions (not `Sprout.open`): where two files share a type name, a library type's `$s` is `Point$shapes` there.
 - **Map building is still slower than Recast's C++**: native 66 ms and WebAssembly 71 ms against about 40 (Recast's number is from an earlier session; its package crashed on the last try). navcat takes about 150. Left to try: returning small structs without making them in memory. Counting references to lists that are swapped between variables is about 5% of native time.
 - When `requires`, `ensures` or `decreases` doesn't hold, native says which and where, but leaves out the values JavaScript adds (`with measure = 49, before = 1`).
-- Structs are passed to WebAssembly functions field by field, so programs with big structs compile large: the town module is about 780 KB (162 KB zipped).
+- Structs are passed to WebAssembly functions field by field, so programs with big structs compile large: the town module is about 281 KB (88 KB zipped).
 - With `Sprout.open`, a contract that breaks or an int past 2^53 stops the call without saying which line; `Sprout.load` does say.
 - Native can't build: untyped code, `<suspends>` functions (`sync`, `race`, `spawn`), closures, `open`. It says why, and `sprout run` still works.
 - A contract that uses `old(...)`, `forall`, `exists` or reads an array blocks a native build until it's proven. WebAssembly now runs them, so the same could be done natively.

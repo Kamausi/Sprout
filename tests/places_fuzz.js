@@ -27,7 +27,7 @@ const checked = (ast, steps) => {
   } });
   // What has to hold before a `try` for the places in it to be there (planTry in fastloops.js): worked out when it begins, looked at in each of those places
   const planned = new Map(), both = (ok, x) => (ok.length ? `!(${ok.join(' && ')}) ? null : ${x}` : x);
-  const emitter = (ok) => ({ start: (r) => `$big(${r.js})`, len: (r) => `$big(${r.js}.length)`, op: (o, a, b) => (o === 'max' ? `$most($big(${a}), $big(${b}))` : o === 'min' ? `$least($big(${a}), $big(${b}))` : `($big(${a}) ${o} $big(${b}))`), atLeast0: (v) => ok.push(`$big(${v}) >= 0n`) });
+  const emitter = (ok) => ({ start: (r) => `$big(${r.js})`, len: (r) => `$big(${r.js}.length)`, op: (o, a, b) => (o === 'max' ? `$most($big(${a}), $big(${b}))` : o === 'min' ? `$least($big(${a}), $big(${b}))` : o === '>>' || o === '&' ? `(BigInt.asIntN(32, $big(${a})) ${o} $big(${b}))` : `($big(${a}) ${o} $big(${b}))`), atLeast0: (v) => ok.push(`$big(${v}) >= 0n`) });
   const before = (e, p) => {
     const plan = S.planTry(e, { risks: (owner, node, sure) => ({ mem: !sure, maps: false }), sure: () => false, within: p.within, fixed: (r) => !!r.js && !r.byRef && !r.inout }); if (!plan) return '';
     const name = `$try${++seen.tries}`; const nth = new Map(); plan.known.forEach(({ n }, k) => { if (!planned.has(n)) planned.set(n, []); const i = nth.get(n) || 0; nth.set(n, i + 1); planned.get(n).push([`${name}[${k}]`, i]); });
@@ -206,6 +206,24 @@ fn through(xs: [int], ys: [int], zs: [int], i: int) -> int { try { let k = ys[xs
 fn throughOr(xs: [int], ys: [int], zs: [int], i: int) -> int { try { zs[i] = ys[xs[i]] or 7; zs[i + 1] = 3; 1 } else { 0 } }
 fn throughBytes(b: bytes, ys: [int], zs: [int], i: int) -> int { try { zs[i] = (ys[b[i]] or 7) * 100 + (ys[read_i32(b, i)] or 8); zs[i + 1] = 3; 1 } else { 0 } }
 fn fresh() -> [int] { [1, 2, 3] }
+# places worked out from another number: by shifts, masks and dividing by a fixed one
+fn byParts(xs: [int], f: [int], i: int, v: int) -> int { try { xs[i & 7] = v; f[i >> 3] += 1; f[i / 8] += 10; f[i % 3] += 100; 1 } else { 0 } }
+fn shifted(xs: [int], i: int) -> int { try { xs[0] = 5; xs[i >> 3] = 6; 1 } else { 0 } }
+fn masked(xs: [int], i: int) -> int { try { xs[0] = 5; xs[i & 5] = 6; 1 } else { 0 } }
+fn divided(xs: [int], i: int) -> int { try { xs[0] = 5; xs[i / 4] = 6; 1 } else { 0 } }
+fn leftOver(xs: [int], i: int) -> int { try { xs[0] = 5; xs[i % 4] = 6; 1 } else { 0 } }
+fn partOfPart(xs: [int], i: int) -> int { try { xs[0] = 5; xs[(i >> 2) & 3] = 6; xs[(i / 3) % 4] = 7; xs[(i & 12) >> 2] = 8; 1 } else { 0 } }
+fn partOfSum(xs: [int], i: int, j: int) -> int { try { xs[0] = 5; xs[(i + j) >> 1] = 6; xs[(i - j) / 2] = 7; 1 } else { 0 } }
+fn partInLoop(xs: [int], f: [int], from: int, n: int) -> int { var r = 0; for i in from..n { try { xs[i] = 1; f[i >> 2] += 1; f[i & 3] += 10; f[i / 5] += 100; f[i % 5] += 1000 } else { r += 1 } }; r }
+fn partMovesOn(xs: [int], i: int) -> int { var k = i; try { xs[k >> 2] = 6; k += 5; xs[k >> 2] = 7; 1 } else { 0 } }
+fn knownPart(xs: [int], i: int) -> int { if len(xs) < 4 { return -2 }; let a = if i >= 0 && i < 16 { (xs[i >> 2] or 91) * 100 + (xs[i / 4] or 92) } else { (xs[i >> 2] or 93) * 100 + (xs[i / 4] or 94) }; a * 10000 + (xs[i & 3] or 95) * 100 + (xs[i % 4] or 96) }
+fn partAfter(xs: [int], i: int) -> int { var k = i; if len(xs) < 4 || i < 0 || i > 15 { return -2 }; let a = xs[k >> 2] or 91; k += 4; a * 100 + (xs[k >> 2] or 92) }
+let ways = [0, 1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 63, 64, -1, -3, -4, -8, -9, 2147483647, 2147483648, 2147483649, 4294967296, 4294967299, -2147483648, -2147483649, 1099511627781, 9223372036854775807, -9223372036854775807]
+for i in ways { let l = array(8, 0); let m = array(4, 0); print(i, byParts(l, m, i, 9), l, m, byParts(l, fresh(), i, 9), byParts(array(5, 0), m, i, 9), m) }
+for i in ways { let l = array(4, 0); print(shifted(l, i), l, masked(l, i), l, divided(l, i), l, leftOver(l, i), l, partOfPart(l, i), l) }
+for i in ways { let l = array(4, 0); print(partOfSum(l, i, 3), l, partOfSum(l, i, -i), l, partMovesOn(l, i), l, knownPart(l, i), knownPart(fresh(), i), partAfter([1, 2, 3, 4], i), partAfter([1, 2, 3, 4, 5], i)) }
+for i in [0, 3, 4, 5, 8, 12, 20, 21] { for n in [0, 1, 4, 5, 6] { let l = array(20, 0); let m = array(n, 0); print(partInLoop(l, m, 0, i), l, m, partInLoop(l, m, -2, i), m) } }
+print(partInLoop(array(20, 0), array(9, 0), 2147483640, 2147483655), partInLoop(array(20, 0), array(9, 0), -9223372036854775807, -9223372036854775800))
 let a = fresh()
 print(twoPlaces(a, 1, 2), a, twoPlaces(a, 0, 3), a, twoPlaces(a, 0, -1), a)
 print(tooMuch(a, 2, 1), a, tooFar(a, 2, 2), a, tooFar(a, 2, -2), a, tooFar(a, 1099511627776, 1073741824), a)
@@ -318,7 +336,7 @@ function main() {
   const within = (f) => { const was = [ints, vars, lists, owned, structs, inLoop]; ints = [...ints]; vars = [...vars]; lists = [...lists]; owned = [...owned]; structs = [...structs]; try { return f(); } finally { [ints, vars, lists, owned, structs, inLoop] = was; } };
   const v = () => pick(ints), xs = () => pick(lists), num = () => pick(['0', '1', '1', '2', '3']);
   // a number that's likely to be a place in list l
-  const ix = (l, d = 1) => pick([v, v, v, () => `${v()} - 1`, () => `${v()} + 1`, () => `len(${l}) - ${pick(['1', '1', '2'])}`, () => `(${v()} + ${v()}) / 2`, () => `${v()} / 2`, num, () => `len(${l}) - 1 - ${v()}`,
+  const ix = (l, d = 1) => pick([v, v, v, () => `${v()} - 1`, () => `${v()} + 1`, () => `len(${l}) - ${pick(['1', '1', '2'])}`, () => `(${v()} + ${v()}) / 2`, () => `${v()} / 2`, () => pick([`${v()} >> 1`, `${v()} & 3`, `(${v()} >> 1) & 3`, `(${v()} + 1) >> 2`, `${v()} / 2 / 2`, `${v()} % 4`, `(${v()} & 7) / 2`]), num, () => `len(${l}) - 1 - ${v()}`,
     ...(d ? [() => `${v()} * ${pick(['w', 'g.w', 'n'])} + ${v()}`, () => `2 * ${v()} + 1`, () => `min(${ix(l, 0)}, len(${l}) - 1)`, () => `max(${ix(l, 0)}, 0)`, () => `(${ix(l, 0)}) % ${pick([`max(len(${l}), 1)`, '3', v()])}`, () => `(if ${v()} == 0 { ${ix(l, 0)} } else { ${ix(l, 0)} })`, () => `(${v()} + ${v()} - ${v()})`, () => `(${ix(l, 0)}) >> 1`, () => `${xs()}[${v()}]`, () => `(${xs()}[${ix(l, 0)}] or ${num()})`] : [])])();
   const cond = (d = 1) => { const l = xs(); return pick([() => `${v()} < len(${l})`, () => `${v()} < ${v()}`, () => `${v()} > 0`, () => `${v()} >= 0`, () => `${v()} + 1 < len(${l})`, () => `${v()} != ${v()}`, () => `${v()} <= ${v()}`, () => `len(${l}) > ${num()}`, () => `${v()} == ${num()}`, () => `len(${l}) == len(${xs()})`, () => `t % 3 == ${num()}`, () => `${v()} >= ${v()} - 1`,
     ...(d ? [() => `${cond(0)} && ${cond(0)}`, () => `${cond(0)} || ${cond(0)}`, () => `!(${cond(0)})`, () => { const a = v(), b = xs(); return `${a} >= 0 && ${a} < len(${b})${rnd(2) ? ` && ${b}[${a}] ${pick(['>', '<', '!='])} ${num()}` : ''}`; }, () => { const a = v(), b = xs(); return `${a} > 0 && ${b}[${a} - 1] > ${num()}`; }] : [])])(); };
@@ -339,7 +357,7 @@ function main() {
   };
   const block = (d, n = 1 + rnd(3), more) => within(() => { const l = []; for (let k = 0; k < n; k++) l.push(act(d)); if (more) l.push(more()); return l.join('\n'); });
   // what a `try` does that a test in front of it can often vouch for: places worked out from numbers that are known when it begins
-  const easy = () => { const l = xs(); return `${l}[${pick([v, v, v, () => `${v()} + 1`, () => `${v()} - 1`, num, () => `len(${l}) - 1`, () => `${v()} + ${v()}`, () => `${v()} * 2`, () => `${xs()}[${v()}]`])()}]`; };
+  const easy = () => { const l = xs(); return `${l}[${pick([v, v, v, () => `${v()} + 1`, () => `${v()} - 1`, num, () => `len(${l}) - 1`, () => `${v()} + ${v()}`, () => `${v()} * 2`, () => `${xs()}[${v()}]`, () => pick([`${v()} >> 1`, `${v()} & 3`, `(${v()} >> 1) & 3`, `${v()} / 2`, `${v()} % 3`, `(${v()} >> 2) + 1`])])()}]`; };
   const steps = (d, n = 2 + rnd(3)) => within(() => Array.from({ length: n }, () => pick([() => `${easy()} = ${pick([num(), v(), 't % 10'])}`, () => `${easy()} = ${easy()}`, () => `${easy()} += 1`, () => { const a = easy(), b = easy(), c = name('a'); return `let ${c} = ${a}; ${a} = ${b}; ${b} = ${c}`; }, () => sum(easy()),
     () => (vars.length ? `${pick(vars)} ${pick(['+=', '-=', '='])} ${pick(['1', '1', '2', v()])}` : 't += 1'), () => newInt('var', pick([v(), num()])), () => `if ${v()} ${pick(['<', '>', '==', '>='])} ${pick([v(), num(), `len(${xs()})`])} { ${steps(0, 1)} }`, () => `if ${v()} == ${num()} { ${leave()} }`, ...Array(2).fill(() => bytes(undefined, (b, wide = 1) => pick([() => `${wide} * ${v()}`, () => `${wide} * (${v()} + 1)`, num, () => `len(${b}) - ${wide}`, () => `${v()} + ${v()}`, v])())),
     ...(d ? [() => { const a = name('i'), b = raw(), w = pick([1, 4, 4, 8]); return within(() => { ints.push(a); inLoop = true; return `for ${a} in ${pick(['0', '0', '1'])}..${pick(['n', `len(${b}) / ${w}`, `len(${b}) / ${w}`, `len(${b}) - ${w - 1}`, v()])} { ${steps(0, 1)}; ${bytes(b, (c, wide) => pick([`${w} * ${a}`, `${w} * ${a}`, a, `${w} * ${a} + ${rnd(4)}`]))} }`; }); },
@@ -406,7 +424,7 @@ function main() {
       const c0 = S.compile(src, { wasm: false, steps: 3e5 }), L = []; let stop = '';
       try { await new Function('$out', '$host', '$fs', c0.js)((x) => L.push(x), { $tooLong() { throw new Error('too long'); } }, { read: () => null }); } catch (e) { stop = String(e && e.message || e); }
       if (stop === 'too long') { long++; if (process.env.SHOW) console.log('too long:', L.slice(-1)[0], src); continue; }
-      const want = show(L) + '|' + stop; if (/places\.js was wrong/.test(want)) { report('claim', want, ''); continue; }
+      const want = show(L) + '|' + stop; if (/places\.js was wrong/.test(want)) { report('claim', want.slice(want.lastIndexOf('\n', want.lastIndexOf('|')) + 1), ''); continue; }
       fine += (want.match(/^f\d (?!-1$)/gm) || []).length; failed += (want.match(/^f\d -1$/gm) || []).length;
       const w = S.compile(src, { wasm: 'always' }).wasm; if (w.error) { report('generator', w.error, ''); continue; } onWasm += w.fns.length; off += w.skipped.length; if (process.env.SHOW) for (const s of w.skipped) console.log('on JavaScript:', s.name || s, s.reason || '');
       const got = await run({ wasm: 'always' }); if (got !== want) report('WebAssembly', got, want);

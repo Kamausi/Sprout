@@ -6,6 +6,7 @@
 // (JavaScript works them out exactly), and doesn't say with which values a contract broke.
 const path = require('path'), fs = require('fs'), os = require('os'), { spawnSync } = require('child_process');
 const dir = process.env.SPROUT || path.join(__dirname, '..'), S = require(path.join(dir, 'src/load.js')), { buildNative } = require(path.join(dir, 'src/native.js'));
+const toJS = S.toJS; S.toJS = (...a) => { const t = toJS(...a), end = '.then(() => Promise.all($tasks))'; if (t.split(end).length !== 2) throw new Error('where does a program end?'); return t.replace(end, () => `${end}.then(() => { if ($D) $out('a context for undoing stays open'); })`); };
 const N = +(process.argv[2] || 1500); let seed = +(process.argv[3] || 1);
 const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; }, pick = (a) => a[rnd(a.length)];
 const LOOP = 'for i in 0..n { t += i }';   // a loop, so that JavaScript enters WebAssembly on its own

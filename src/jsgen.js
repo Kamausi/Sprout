@@ -520,7 +520,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
         case 'Assign': return assign(s);
         case 'Return': emit(s.value ? `return ${cpRet(s.value)};` : 'return;'); return;
         case 'Fail': emit('throw $FAIL;'); return;
-        case 'Assert': if (!s.clause.proven) emit(`if (!${cond(s.clause)}) $contract('assert', '', ${JSON.stringify(s.clause.text)}, ${s.clause.line});`); return;
+        case 'Assert': if (!s.clause.proven) emit(`if (!${cond(s.clause)}) $contract('${s.of ? 'requires' : 'assert'}', '${s.of || ''}', ${JSON.stringify(s.clause.text)}, ${s.clause.line});`); return;
         case 'Break': emit('break;'); return;
         case 'Continue': emit('continue;'); return;
         case 'While': {
@@ -902,8 +902,9 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             const got = `${held(e, `$b.${n}`)}(${callArgs(e).join(', ')})`;
             return ['slice', 'concat', 'values'].includes(n) && e.ty && (e.ty.k === 'any' || (e.ty.k === 'arr' && V.mayHoldStruct(e.ty.of || e.ty))) ? `$cps(${got})` : got;
           }
-          const callee = expr(e.callee);
-          const args = callArgs(e);
+          let callee = expr(e.callee); const [pre, args] = capture(() => callArgs(e)), r = e.callee.rec || e.callee.modRec;
+          if (pre.length && !(r && r.kind)) { const c = fresh('k'); emit(`const ${c} = ${callee};`); callee = c; }      // (a function in a variable: the one that's there before the arguments are worked out)
+          pushLines(pre);
           if (suspends(ft)) return `(await ${callee}($t${args.length ? ', ' : ''}${args.join(', ')}))`;
           return `${callee}(${args.join(', ')})`;
         }
@@ -962,7 +963,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
     const limit = steps ? `let $steps = 0; const $tick = () => { if (++$steps > ${steps}) $steps = $host.$tooLong(); };\n` : '';
     const hasW = prog.wasm && prog.wasm.bytes;
     const w = hasW ? `${V.WASM_RUNTIME}\n${V.wasmLayouts(prog.wasm.types)}\n` : '';
-    const init = hasW ? `  const $W = await $wasmInit(${prog.forWeb ? `$chars("${V.wasmChars(prog.wasm.bytes)}")` : `$b64(${JSON.stringify(V.wasmB64(prog.wasm.bytes))})`}, ${JSON.stringify(prog.wasm.strs || [])}${prog.wasm.base ? `, ${prog.wasm.base}` : ''});\n` : '';
+    const init = hasW ? `  const $W = await $wasmInit(${prog.forWeb ? `$chars(${V.wasmChars(prog.wasm.bytes)})` : `$b64(${JSON.stringify(V.wasmB64(prog.wasm.bytes))})`}, ${JSON.stringify(prog.wasm.strs || [])}${prog.wasm.base ? `, ${prog.wasm.base}` : ''});\n` : '';
     return `${runtime}\n${limit}${w}async function $main($t) {\n${init}${body}\n}\nreturn $main({ c: false, p: null }).then(() => Promise.all($tasks)).catch(e => { throw e === $FAIL ? new Error('unhandled failure' + ($why ? ': ' + $why : '')) : e; });`;
   }
 

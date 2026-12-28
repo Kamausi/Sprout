@@ -85,6 +85,10 @@ console.log(sky.stars.view().length)   // 3000
 `device.queue.writeBuffer(buffer, 0, Float32Array.from(sky.stars.view()))`. Ask for it again after each call.
 `read()` gives an ordinary JavaScript copy.
 
+Memory cleans up after itself, but JavaScript only tells what's no longer used now and then, and never while a script goes on
+without a pause. If you make something large again and again, say when you're done with it: `sky.free()`. Its memory is used
+again right away, and using `sky` after that is an error. (A field called `read` or `free` is `$read` or `$free` out here.)
+
 Graphics cards mostly want numbers of 32 bits. A function that writes them into `bytes` with `write_f32` saves that last step: `view()`
 of bytes is a `Uint8Array` that goes to the card as it is.
 

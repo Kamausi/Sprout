@@ -30,6 +30,8 @@ const ARGS = 'x: [float], y: [float], z: [float], w: [float], m: [int], on: [boo
 // One loop for each thing that has to hold: [the code, which lists it's handed, the sizes (n, r, odd), whether it's done several rounds at once, and in WebAssembly if that's something else]
 const BIG = [[0, 0, 0], [1, 0, 0], [7, 1, 1], [8, 0, 0], [9, 1, 2], [16, 1, 0], [17, 2, 1], [33, 1, 3], [64, 0, 9], [150, 3, 12]], ALL = 'XYZWMOBD', no = (code, lists = ALL, sizes = BIG) => [code, lists, sizes, false], only = (code, lists = ALL, sizes = BIG) => [code, lists, sizes, true];
 const row = (n, as, by, from, gap = 0, order = (c) => c) => { const wide = as === 'f64' ? 8 : 4; return Array.from({ length: n }, (_, k) => order(k)).map((c) => `write_${as}(b, ${by} * j + ${from + c * wide}, ${as === 'i32' ? `m[j + ${c % 5}]` : [`x[j + ${c % 7}]`, `y[j] * ${c}.5`, `u + ${c}.25`, `x[j] - y[j + ${c % 5}]`][c % 4]})`).join('; '); };
+// Numbers that no sum in a loop may be too large for: right at the limits of the look that's taken at them before the loop, and beyond
+const HUGE = [...BIG.slice(0, 7), ...[2 ** 43 - 1, 2 ** 43, -(2 ** 43), -(2 ** 43) - 1, 1286742750677284, 2 ** 53 - 40, 2 ** 53, -(2 ** 53), 2 ** 59, -(2 ** 59)].map((r) => [33, BigInt(r), 0])];
 const CASES = {
   // sines
   'a sine': only('for j in 0..n { z[j] = sin(x[j]) }'),
@@ -133,6 +135,23 @@ const CASES = {
   'numbers from bytes': only('for j in 0..n { z[j] = read_f32(b, 12 * j) * u + read_f64(b, 12 * j + 4) + float(read_i32(d, 4 * j)) }'),
   'a double is read back': only('for j in 0..n { write_f64(b, 8 * j, x[j] * u); z[j] = read_f64(b, 8 * j) }'),
   'a float is read back, which has less room': only('for j in 0..n { write_f32(b, 8 * j, x[j] / 3.0); write_f32(b, 8 * j + 4, y[j]); s += read_f32(b, 8 * j) }'),
+  // sums that are in no index: they fit if none of the numbers in them is huge
+  'a sum in no index': only('for j in 0..n { let q = j * 3 + r; z[j] = float(q) * u + float(q - 7 * r + 2) }', ALL, HUGE),
+  'sums in a row, in no index': only('for j in 0..n { let q = r + j; write_i32(b, 12 * j, q); write_i32(b, 12 * j + 4, q + 1); write_i32(b, 12 * j + 8, j * 5 - q) }', ALL, HUGE),
+  'a sum in a condition, in no index': only('for j in 0..n { let q = j * 2 - r; z[j] = if q > 5 { x[j] } else { x[j] * u }; w[j] = if q + r == 4 { 1.0 } else { y[j] - u } }', ALL, HUGE),
+  'a sum that is needed at the end too': only('for j in 0..n { let q = j + r; let a = sin(x[j]); z[j] = a * float(q); if a > 0.0 { k += q % 1000 }; s += a }', ALL, HUGE),
+  'a counter that begins far out': only('for j in r..r + n { z[j - r] = float(j * 3) * u + float(5 - j) }', ALL, HUGE),
+  'a sum that goes into a list, in no index': only('for j in 0..n { let q = j * 3 + r; m[j] = q; z[j] = float(q) * u }', ALL, HUGE),
+  'a sum with the counter that goes into a list, in no index': only('for j in r..r + n { m[j - r] = j * 2 + 1; z[j - r] = float(j) * u }', ALL, HUGE),
+  'five hundred times a number, in no index': only('for j in 0..n { let q = r * 500 + j; m[j] = q; z[j] = float(q) * u }', ALL, HUGE.filter(([, r]) => r < 2 ** 53 && r > -(2 ** 53))),
+  'a sum of 512 numbers': only('for j in 0..n { z[j] = float(j * 511 + r) * u }', ALL, HUGE),
+  'a sum of 513 numbers': no('for j in 0..n { z[j] = float(j * 512 + r) * u }', ALL, HUGE.slice(0, -2)),
+  'a sum of 600 numbers, half of them taken away': no('for j in 0..n { z[j] = float(j * 300 - r * 300) * u }', ALL, HUGE.slice(0, 9)),
+  'a sum of 600 numbers, all taken away': no('for j in 0..n { z[j] = float(r - j * 600) * u }', ALL, HUGE.slice(0, 9)),
+  'a sum with a large number': only('for j in 0..n { z[j] = float(j + r + 1125899906842623) * u }', ALL, HUGE),
+  'a sum with a number that is too large': no('for j in 0..n { z[j] = float(j + r - 1125899906842624) * u }', ALL, HUGE),
+  'a sum with a number from a list': only('for i in 0..3 { for j in 0..n { z[j + i] = float(m[i] * 2 + r - j) * x[j] } }', ALL, HUGE),
+  'a sum of sums that do not fit': only('for j in 0..n { let q = r * 8 + j; z[j] = float(q - r * 9) * u }', ALL, HUGE),
   'a whole number is read back, which has less room': only('for j in 0..n { write_i32(b, 4 * j, wrap_mul(j, 1)); let q = x[j] * u; z[j] = q; k += read_i32(b, 4 * j) }'),
   // something in order at the end
   'adding up what is large': only('for j in 0..n { if x[j] * x[j] > y[j] { s += x[j]; k += 1 } }'),
@@ -223,6 +242,15 @@ const STOPS = {
   'a sum with the counter that is too large, in a variable': no('for j in 0..n { let q = j * r * 1000000007 * 1000000007 * 3; z[j] = float(q) * u }', ALL, [[9, 0, 0], [32, 2, 0]]),
   'a loop that says what does not hold': no('for j in 0..n invariant j < 20 { z[j] = sin(x[j]) }', ALL, [[9, 0, 0], [32, 2, 0]]),
   'a sum of whole numbers that is too large': no('for j in 0..n { z[j] = float((m[j] + 50) * r * 1000000007 * 1000000007) * u }', ALL, [[9, 0, 0], [32, 2, 0]]),
+  'a sum in no index that is too large': only('for j in 0..n { z[j] = float(j * 3 + r) * u }', ALL, [[9, 0, 0], [32, 9223372036854775750n, 0]]),
+  'a sum in no index that is too small': only('for j in 0..n { let q = r - j; write_i32(b, 8 * j, q); write_i32(b, 8 * j + 4, j) }', ALL, [[9, 0, 0], [40, -9223372036854775780n, 0]]),
+  // (Everywhere else in WebAssembly a whole number is taken to be within 2^53. These are so large that eight times as much, or 512 times, comes out small again in 64 bits.)
+  'a sum in a list that is too large for what comes later': only('for j in 0..n { let q = r * 511 + j; m[j] = q; z[j] = float(q) * u }; for j in 0..n { k += m[j] * 8 % 1000 }', ALL, [[9, 0, 0], [40, 4512412933881985n, 0]]),
+  'a sum in a list that is a little too large for what comes later': only('for j in 0..n { let q = r * 511 + j; m[j] = q; z[j] = float(q) * u }; for j in 0..n { k += m[j] * 512 % 1000 }', ALL, [[9, 0, 0], [40, 70506452091907n, 0]]),
+  'a counter that is too large for what comes later': only('for j in r..r + n { m[j - r] = j * 511; z[j - r] = float(j) * u }; for j in 0..n { k += m[j] * 8 % 1000 }', ALL, [[9, 0, 0], [40, 4512412933881985n, 0]]),
+  'a sum halfway that is too large': only('for j in 0..n { z[j] = float(j + r * 9 - r * 9) * u }', ALL, [[9, 0, 0], [40, 1152921504606846976n, 0]]),
+  'a counter that begins too far out': only('for j in r..r + n { z[j - r] = float(j * 3) * u }', ALL, [[9, 0, 0], [40, 3074457345618258590n, 0]]),
+  'five hundred times a number that is too large': only('for j in 0..n { z[j] = float(r * 500 + j) * u }', ALL, [[9, 0, 0], [40, 36028797018963968n, 0]]),
   'counting past the largest number': only('let q = 4611686018427387900 * r; k = q; for j in 0..n { let a = sin(x[j]); w[j] = a; if x[j] * 0.0 != 1.0 { z[k - q] = a; k += 1 } }', ALL, [[9, 0, 0], [9, 1, 0], [32, 2, 0]]),
   'what adds up gets too large': only('k = 9223372036854775000; for j in 0..n { let a = sin(x[j]); if a > 0.0 { k += r * 90 }; s += a }', ALL, [[9, 0, 0], [32, 2, 0]]),
 };
@@ -293,7 +321,7 @@ const bodies = (text, start) => { const m = new Map(); for (const x of text.spli
     if (process.env.NATIVE !== '0') {
       const exe = path.join(dir, 'p'), r = S.nativeReport(c.ast), vg = process.env.VALGRIND === '1'; if (!r.ok) { bad++; console.log(`not native (${name}): ${r.reason}`); continue; }
       const text = bodies(r.ir, '\ndefine '), groups = (k) => ((text.get(k) || '').match(/^abreast\.body\d*:/gm) || []).length;
-      if (cases) for (const [k, title, [code, , , yes]] of cases) { if (!text.has(k)) { bad++; console.log(`where is the code of "${title}"?`); } else if ((groups(k) > 0) !== yes) { bad++; console.log(yes ? `NOT DONE side by side: ${title}\n   ${code}` : `DONE side by side: ${title}\n   ${code}`); } else planned += yes; }
+      if (cases) for (const [k, title, [code, , , yes]] of cases) { if (!text.has(k)) { if (process.env.TOP) continue; bad++; console.log(`where is the code of "${title}"?`); } else if ((groups(k) > 0) !== yes) { bad++; console.log(yes ? `NOT DONE side by side: ${title}\n   ${code}` : `DONE side by side: ${title}\n   ${code}`); } else planned += yes; }
       else for (const [k] of text) { fns++; if (groups(k)) planned++; else if (process.env.WHY) console.log(`not side by side (${name}, f${k}):\n   ${(src.split('\nfn ').find((x) => x.startsWith(`f${k}(`)) || '').split('\n').slice(4, 5).join('')}`); }
       try { buildNative(S, r, exe, vg ? { portable: true, check: true } : {}); } catch (e) { bad++; console.log(`clang refused it (${name}, seed ${at}): ${String(e.message).slice(0, 600)}`); continue; }
       const x = vg ? cp.spawnSync('valgrind', ['-q', '--error-exitcode=9', exe], { cwd: dir, encoding: 'utf8', maxBuffer: 1 << 28 }) : cp.spawnSync(exe, { cwd: dir, encoding: 'utf8', timeout: 60000, maxBuffer: 1 << 28 }); got.native = stops && x.status ? `${x.stdout}${js.slice(js.indexOf('! '))}` : (x.stdout + x.stderr).trimEnd();

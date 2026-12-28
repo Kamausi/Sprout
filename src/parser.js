@@ -168,7 +168,7 @@
       return node('ExprStmt', t, { expr: e });
     }
     function pushStmt(list, s) { if (s.kind === 'Externs') list.push(...s.items); else list.push(s); }
-    function withNoStruct(f) { const s = noStruct; noStruct = true; const r = f(); noStruct = s; return r; }
+    function withNoStruct(f) { const s = noStruct; noStruct = true; try { return f(); } finally { noStruct = s; } }
 
     function expr(level = 0) {
       if (level >= PREC.length) return unary();
@@ -193,9 +193,9 @@
         const t = peek();
         if (at('(') && !t.nl) {
           p++; const args = [];
-          while (!at(')')) { args.push(expr()); if (!opt(',')) break; }
+          while (!at(')')) { args.push(withStruct(expr)); if (!opt(',')) break; }
           eat(')'); e = node('Call', e, { callee: e, args });
-        } else if (at('[') && !t.nl) { p++; const idx = expr(); eat(']'); e = node('Index', e, { obj: e, idx }); }
+        } else if (at('[') && !t.nl) { p++; const idx = withStruct(expr); eat(']'); e = node('Index', e, { obj: e, idx }); }
         else if (at('.')) {
           p++; const name = eat('ident').value;
           // shapes.Point { x: 1 }
@@ -297,7 +297,7 @@
       eat('}');
       return node('Match', t, { subj, arms });
     }
-    function withStruct(f) { const s = noStruct; noStruct = false; const r = f(); noStruct = s; return r; }
+    function withStruct(f) { const s = noStruct; noStruct = false; try { return f(); } finally { noStruct = s; } }      // (inside brackets a `{` can only be a struct's)
     function ifExpr(t) {
       let bind = null;
       if (at('let')) { p++; bind = eat('ident').value; eat('='); }

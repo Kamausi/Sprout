@@ -148,27 +148,25 @@
     const laneFns = new Set();        // vector intrinsics to declare
     const scopeMeta = []; let scopeId = 1000;
     // What a test in front of a loop or a try is made of (see fastloops.js). all(): the i1 that says everything held.
-    function tester(arrOf) {
+    function tester(arrOf, start = (rec) => { const r = t(); emit(`${r} = load i64, ptr ${slot(rec, 'i64')}`); return r; }) {
       let ok = 'true'; const and = (c) => { const r = t(); emit(`${r} = and i1 ${ok}, ${c}`); ok = r; };
-      const seen = new Set(), need = (key, c) => { if (!seen.has(key)) { seen.add(key); and(c()); } };
       const cmp = (op, a, b) => { const r = t(); emit(`${r} = icmp ${op} i64 ${a}, ${b}`); return r; };
       const w = {
-        start(rec) { const r = t(); emit(`${r} = load i64, ptr ${slot(rec, 'i64')}`); return r; },
-        len: (rec) => (rec.packed ? bitLen(rec) : rec.type.k === 'bytes' ? blen(arrOf(rec)) : alen(arrOf(rec))),
+        start, len: (rec) => (rec.packed ? bitLen(rec) : rec.type.k === 'bytes' ? blen(arrOf(rec)) : alen(arrOf(rec))),
         op(o, a, b) {   // exact, or the copy is off
           if (o === 'min' || o === 'max') { if (a === b) return a; const c = cmp(o === 'min' ? 'slt' : 'sgt', a, b), r = t(); emit(`${r} = select i1 ${c}, i64 ${a}, i64 ${b}`); return r; }
-          if (/^-?\d+$/.test(a) && /^-?\d+$/.test(b)) { const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y; if (z >= -(2n ** 63n) && z < 2n ** 63n) return String(z); }
+          if (/^-?\d+$/.test(a) && /^-?\d+$/.test(b)) { const z = V.exactly(o, BigInt(a), BigInt(b)); if (z >= -(2n ** 63n) && z < 2n ** 63n) return String(z); }
+          if (o === '/' || o === '%') { const r = t(); emit(`${r} = ${o === '/' ? 'sdiv' : 'srem'} i64 ${a}, ${b}`); return r; }      // (by a number above 0)
+          if (o === '>>' || o === '&') { const n = t(), m = t(), r = t(); emit(`${n} = trunc i64 ${a} to i32`); emit(`${m} = ${o === '&' ? 'and' : 'ashr'} i32 ${n}, ${b}`); emit(`${r} = sext i32 ${m} to i64`); return r; }
           const p2 = t(), r = t(), f = t(), g = t();
           emit(`${p2} = call { i64, i1 } @llvm.${{ '+': 'sadd', '-': 'ssub', '*': 'smul' }[o]}.with.overflow.i64(i64 ${a}, i64 ${b})`);
           emit(`${r} = extractvalue { i64, i1 } ${p2}, 0`); emit(`${f} = extractvalue { i64, i1 } ${p2}, 1`); emit(`${g} = xor i1 ${f}, true`); and(g);
           return r;
         },
-        atLeast1(v) { if (/^[1-9]\d*$/.test(v)) return; need('q' + v, () => cmp('sge', v, '1')); },
-        atLeast0(v) { if (/^\d+$/.test(v)) return; need('p' + v, () => cmp('sge', v, '0')); },
+        add(a, n) { const r = t(); emit(`${r} = add i64 ${a}, ${n}`); return r; }, never: () => and('false'), least: -(2n ** 63n), most: 2n ** 63n - 1n,
+        atLeast: (v, n) => and(cmp('sge', v, n)), atMost: (v, n) => and(cmp('sle', v, n)), below: (v, n, len) => and(cmp('slt', v, n ? w.add(len, -n) : len)),
       };
-      const lens = new Map(), len = (rec) => { if (!lens.has(rec)) lens.set(rec, w.len(rec)); return lens.get(rec); };
-      const inside = ({ rec, lo: from, hi: to }) => { const lo = from(w), hi = to(w); w.atLeast0(lo); need(`${hi}<${len(rec)}`, () => cmp('slt', hi, len(rec))); };
-      return { w, and, cmp, len, inside, all: () => ok };
+      const asks = V.testing(w); return { w: asks.w, and, cmp, len: asks.w.len, real: asks.real, places: asks.places, all() { asks.done(); return ok; } };
     }
     function planFast(s, climbs) {
       const plan = V.planFast(s, { plain: (t) => !cnt(t), flat, risks, climbs, within: V.places(prog, F.fn, true).within, fixed: (rec) => names.has(rec) || !!rec.global }); if (!plan || (!plan.known.length && plan.s === s)) return null;
@@ -183,7 +181,7 @@
         start() { if (whole) for (const rec of logged) { const a = arrOf(rec); if (rec.type.k === 'bytes') call('void', '@sprout_tx_log_piece', `ptr ${bdata(a)}, ptr ${a}, i64 ${blen(a)}`); else call('void', '@sprout_arr_whole', `ptr ${a}`); } },
         // emit the test; returns the i1 that says the fast copy may run
         test() {
-          const { w, and, cmp, len, inside, all: held } = tester(arrOf); known.forEach(inside);
+          const { w, and, cmp, len, real, places, all: held } = tester(arrOf); places(known);
           const moving = plan.finish(w);
           if (logs && logged.length) {
             const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, D = (v) => ins(`sitofp i64 ${v} to double`), mul = (a, b) => ins(`fmul double ${a}, ${b}`);
@@ -191,7 +189,7 @@
             let free = 'true'; for (const rec of logged) { const f = cmp('sge', rec.type.k === 'bytes' ? field(arrOf(rec), '%VBF', 4, 'i64') : field(arrOf(rec), '%VAF', 5, 'i64'), inn); free = free === 'true' ? f : ins(`and i1 ${free}, ${f}`); }
             free = ins(`or i1 ${dz}, ${free}`);
             if (whole) {                // or remembering all of them first costs little next to what the loop does: a plain copy, 8 numbers for the price of a round
-              const times = whole.map(({ lo, hi }) => { const x = ins(`fsub double ${D(hi(w))}, ${D(lo(w))}`); return ins(`select i1 ${ins(`fcmp ogt double ${x}, 0.0`)}, double ${x}, double 0.0`); }).reduce(mul);
+              const times = whole.map(({ lo, hi }) => { const x = ins(`fsub double ${D(real(hi(w)))}, ${D(real(lo(w)))}`); return ins(`select i1 ${ins(`fcmp ogt double ${x}, 0.0`)}, double ${x}, double 0.0`); }).reduce(mul);
               const size = logged.map((rec) => {
                 if (rec.type.k === 'bytes') return ins(`select i1 ${ins(`icmp eq ptr ${field(arrOf(rec), '%VBF', 3, 'ptr')}, null`)}, double ${mul(D(len(rec)), '0.125')}, double 0x7FF0000000000000`);      // (a slice: all that it's cut from would have to be remembered, however much that is)
                 const n = slotsOf(rec.type.of), l = D(len(rec)); return n > 1 ? mul(l, `${n}.0`) : l; }).reduce((a, b) => ins(`fadd double ${a}, ${b}`)); free = ins(`or i1 ${free}, ${ins(`fcmp oge double ${mul(times, '8.0')}, ${size}`)}`);
@@ -1439,7 +1437,7 @@
       const plan = F.arenas.length ? null : V.planTry(e, { risks, sure: finds, within: V.places(prog, F.fn, true).within, fixed: (rec) => !isRef(rec) && (names.has(rec) || !!rec.global) });
       if (!plan) { tryAs(e, into, rt); return; }
       const arrs = new Map(), arrOf = (rec) => { if (!arrs.has(rec)) { const r = t(); emit(`${r} = load ptr, ptr ${slot(rec, 'ptr')}`); arrs.set(rec, r); } return arrs.get(rec); };
-      const test = tester(arrOf), f = L('try.quick'), g = L('try.whole'), done = L('try.done'); plan.known.forEach(test.inside);
+      const test = tester(arrOf), f = L('try.quick'), g = L('try.whole'), done = L('try.done'); test.places(plan.known);
       emit(`br i1 ${test.all()}, label %${f}, label %${g}`); label(f); vouching(plan.known, () => tryAs(e, into, rt));
       if (!F.term) emit(`br label %${done}`); label(g); tryAs(e, into, rt); if (!F.term) emit(`br label %${done}`); label(done);
     }
@@ -1708,6 +1706,9 @@
       // once: what stays the same
       const kept = new Map(), sums = new Map(), datas = new Map(), keep = (ty0, v) => { const p = alloca(ty0); emit(`store ${ty0} ${v}, ptr ${p}`); return p; }, places = [...order.map((i) => steps[i].place), ...lists.map((x) => x.place), ...rows.map((x) => x.place)].filter(Boolean);
       // (where a condition says that a sum fits, it may not fit here. It isn't used then, but it has to be some number)
+      if (plan.small) {      // none of its numbers is as large as 2^53: then all its sums fit
+        const go = L('abreast.small'), all = [a0, h0, ...plan.small.map((e) => expr(e).v)].map((x) => ins(`add i64 ${x}, ${2n ** 53n}`)).reduce((x, y) => ins(`or i64 ${x}, ${y}`)); emit(`br i1 ${ins(`icmp ult i64 ${all}, ${2n ** 54n}`)}, label %${go}, label %${out}`); label(go);
+      }
       const once = (e, ty0) => { const x = expr(e), v = conv(x.v, x.t, ty0, e); let sum = false; V.laneWalk(e, (n) => { if (n.kind === 'Bin' && n.ty.k === 'int') sum = true; }); return sum ? ins(`freeze ${ty0} ${v}`) : v; };
       for (const i of order) if (steps[i].op === 'same') kept.set(i, keep(vt(T[steps[i].t]), splat(T[steps[i].t], once(steps[i].e, T[steps[i].t]))));
       for (const f of [...order.map((i) => steps[i].form), ...places.map((p) => p.form)]) if (f && f.terms.size && !sums.has(named(f))) sums.set(named(f), keep('i64', [...f.terms.values()].map(({ e, times }) => { const v = once(e, 'i64'); return times === 1n ? v : ins(`mul i64 ${v}, ${times}`); }).reduce((x, y) => ins(`add i64 ${x}, ${y}`))));
@@ -2135,7 +2136,23 @@
       const n = F.live.length; stmtOf(s);
       const own = s.kind === 'Let' && cnt(s.rec.type) && !lent(s.rec) && F.live.length > n ? [F.live.pop()] : []; doneSince(n); F.live.push(...own);      // (what it declares comes last)
     }
+    // Before a loop, the same is read once for the lists of which it only reads what's there (`xs[i] or 0.0`), if they stay the same ones and as long
+    // as they are: LLVM would look up where the elements are every time. (For other lists it does well by itself, and has more registers left.)
+    const begun = new Set();
+    function headsFor(s) {
+      const used = new Map(), not = new Set(), had = []; let resized = null, given;
+      V.laneWalk(s, (n) => {
+        for (const r of [n.kind === 'Ident' ? null : n.rec, ...(n.recs || [])]) if (r) not.add(r); if (n.kind === 'Match') for (const a of n.arms) for (const r of (a.pat && a.pat.recs) || []) if (r) not.add(r);
+        if (n.kind === 'Assign' && n.target.kind === 'Ident') not.add(n.target.rec); if (n.kind === 'Or' && plainIndex(n.l) && !there(n.l.idx)) used.set(n.l.obj.rec, n.l.obj);
+      });
+      for (const [r, n] of used) {
+        if (not.has(r) || F.heads.has(r)) continue; if (r.global && r.mut) { if (given === undefined) given = V.givenByCalls(s); if (!given || given.has(r)) continue; }
+        if (resized === null) resized = V.resizes(s); if (resized) break; const a = expr(n).v; F.heads.set(r, { len: alen(a), data: adata(a) }); had.push(r);
+      }
+      return had;
+    }
     function stmtOf(s) {
+      if ((s.kind === 'For' || s.kind === 'While') && !quick && !begun.has(s)) { begun.add(s); const had = headsFor(s); try { return stmtOf(s); } finally { begun.delete(s); for (const r of had) F.heads.delete(r); } }
       switch (s.kind) {
         case 'Fn': case 'Extern': case 'Struct': case 'Enum': return;
         case 'Import': {
@@ -2165,7 +2182,7 @@
           retVia({ v, own: true }, F.retType); return;
         }
         case 'Fail': failHere(s); return;
-        case 'Assert': checkClause(s.clause, 'assert'); return;
+        case 'Assert': if (s.of) checkClause(s.clause, 'requires', s.of); else checkClause(s.clause, 'assert'); return;
         case 'Break': case 'Continue': {
           const lp = F.loops[F.loops.length - 1];
           for (let i = lp.region; i < F.region; i++) txOk();
@@ -2760,7 +2777,7 @@
       const quick = !!self && !!self.quick; F.lent = lentOf(F.fn); F.borrowed = new Set(F.lent.keys());
       const argOf = ({ p, pt }) => `${pt} %arg.${p.name}`;
       if (ask) {
-        const at = (rec) => `%arg.${f.params.find((p) => p.rec === rec).name}`, test = tester(at), yes = L('firm'), no = L('whole'); test.w.start = at; ask.known.forEach(test.inside);
+        const at = (rec) => `%arg.${f.params.find((p) => p.rec === rec).name}`, test = tester(at, at), yes = L('firm'), no = L('whole'); test.places(ask.known);
         emit(`br i1 ${test.all()}, label %${yes}, label %${no}`); label(yes); const r = call(ret, `@${nameOf(f.rec, 'sprout.')}$firm`, ps.map(argOf).join(', ')); emit(ret === 'void' ? 'ret void' : `ret ${ret} ${r}`); label(no);
       }
       if (quick) for (const { p } of ps) if (cnt(p.type)) F.borrowed.add(p.rec);      // (`first` is over once it makes the call)
@@ -2922,7 +2939,7 @@ end:
     for (const r of own) r.global = false; try { return f(); } finally { for (const r of own) r.global = true; }
   };
   function nativeReport(prog) {
-    try { const { ir, libs } = V.withOwn(prog, () => V.withMiddles(prog, () => genLLVM(prog))); return { ok: true, ir, libs }; }
+    try { const { ir, libs } = V.withOwn(prog, () => V.withMiddles(prog, () => V.onlyCalled(prog, () => genLLVM(prog)))); return { ok: true, ir, libs }; }
     catch (e) { if (e instanceof NotNative) return { ok: false, reason: e.message, line: e.line, file: e.file }; throw e; }
   }
 

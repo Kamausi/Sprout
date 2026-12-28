@@ -39,6 +39,7 @@
   //   first    a step, or null: only the rounds where it says yes have a rest
   //   rest     statements; cells: Map(variable -> step), what they read of the start; again: `let`s with whole numbers that they need too
   //   apart    pairs of variables whose lists must not be the same one (or bytes that must not lie in one another)
+  //   small    whole numbers that stay the same: none of them, nor the counter, may be huge, or the loop as written does it all (see `tame`). Null: no need to look
   // A form is a whole number that's `by` for each round, plus so many times what stays the same, plus a fixed number: { by, terms: Map(name -> { e, times }), plus }
   // A place: { rec, node (the list), form, t, wide (in bytes; 1 in a list), as ('list', 'f32', 'f64' or 'i32'), name }
   function planAbreast(s, o) {
@@ -92,6 +93,9 @@
 
     // ---- whole numbers that go with the counter, and places ----
     const NONE = { by: 0n, terms: new Map(), plus: 0n };
+    // A sum that nobody has shown to fit does, if none of the numbers that it's made of is huge: at most 512 of them are added up in all, so with each below 2^43 it stays
+    // below 2^53, and with each below 2^53 below 2^63. One look at them before the loop then does for all rounds.
+    const loose = [], size = (x) => (x < 0n ? -x : x), tame = (f) => [...f.terms.values()].reduce((n, x) => n + size(x.times), size(f.by)) <= 512n && size(f.plus) < 2n ** 50n;
     const near = (x) => BigInt.asIntN(64, x), plus = (a, b, k) => {      // a + k * b. (What these sums come to fits, but not every part of them has to. It's the same in the end)
       const terms = new Map(a.terms); for (const [n, { e, times }] of b.terms) { const m = near((terms.has(n) ? terms.get(n).times : 0n) + k * times); if (m) terms.set(n, { e, times: m }); else terms.delete(n); }
       return { by: near(a.by + k * b.by), terms, plus: near(a.plus + k * b.plus) };
@@ -101,9 +105,9 @@
       if (e.kind === 'Num') return { ...NONE, plus: whole(e) }; if (e.kind === 'Unary' && e.op === '-' && e.e.kind === 'Num') return { ...NONE, plus: -whole(e.e) };
       if (e.kind === 'Ident' && e.rec === s.rec) return { ...NONE, by: 1n };
       if (e.kind === 'Ident' && forms.has(e.rec)) return forms.get(e.rec);
-      if (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op) && o.exact(e)) {
-        const a = form(e.l), b = form(e.r), fixed = (f) => !f.by && !f.terms.size;
-        if (a && b) { if (e.op !== '*') return plus(a, b, e.op === '+' ? 1n : -1n); if (fixed(a)) return plus(NONE, b, a.plus); if (fixed(b)) return plus(NONE, a, b.plus); }
+      if (e.kind === 'Bin' && ['+', '-', '*'].includes(e.op)) {
+        const a = form(e.l), b = form(e.r), fixed = (f) => !f.by && !f.terms.size, f = !a || !b ? null : e.op !== '*' ? plus(a, b, e.op === '+' ? 1n : -1n) : fixed(a) ? plus(NONE, b, a.plus) : fixed(b) ? plus(NONE, a, b.plus) : null;
+        if (f && o.exact(e)) return f; if (f && tame(f)) { loose.push(f); return f; }
       }
       return still(e) ? { ...NONE, terms: new Map([[key(e), { e, times: 1n }]]) } : null;
     };
@@ -247,12 +251,13 @@
     lists.forEach((a, i) => lists.slice(i + 1).forEach((b) => { if (like(a, b) && (written.has(a) || written.has(b)) && (touched.has(a) || touched.has(b))) apart.push([a, b]); }));
 
     // ---- in the end ----
+    const seen = new Map(); for (const f of loose) for (const [k, { e }] of f.terms) seen.set(k, e); const small = loose.length ? [...seen.values()] : null;
     const order = [...live].sort((a, b) => a - b), rows = new Map(), work = { sums: 0, heavy: 0, sines: 0, cols: 0, reads: 0 };
     for (const i of order) { const { op, t } = steps[i]; if (op === 'flip') work.sines++; else if (op === 'read') work.reads++; else if (!['num', 'same', 'count', 'odd', 'far', 'float'].includes(op) && (t !== 'i' || op === 'pick')) work.sums++; if (op === '/' || op === 'sqrt') work.heavy++; }
     for (const { place: p, v } of mem.values()) if (p.as !== 'list') { const name = `${id(p.rec)}:${along(p.form)}`; if (!rows.has(name)) rows.set(name, { place: p, cols: [] }); rows.get(name).cols.push({ at: p.form.plus, wide: p.wide, as: p.as, v }); work.cols++; }
     for (const r of rows.values()) r.cols.sort((a, b) => (a.at < b.at ? -1 : 1));
     if (!work.sums && !work.sines && !work.cols) return { work: null };
-    return { steps, order, bad: [...new Set(order.map((i) => steps[i].far).filter((x) => x !== undefined))], lists: [...mem.values()].filter((x) => x.place.as === 'list'), rows: [...rows.values()], first, rest, cells, again, apart, work };
+    return { steps, order, bad: [...new Set(order.map((i) => steps[i].far).filter((x) => x !== undefined))], lists: [...mem.values()].filter((x) => x.place.as === 'list'), rows: [...rows.values()], first, rest, cells, again, apart, small, work };
   }
   V.planAbreast = planAbreast;
 })(globalThis.Sprout = globalThis.Sprout || {});

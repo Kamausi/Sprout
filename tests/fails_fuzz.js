@@ -3,6 +3,7 @@
 // the results and on everything a failure undoes.
 //   node tests/fails_fuzz.js [programs] [seed]        SHOW=1 prints what stays on JavaScript
 const S = require('../src/load.js');
+const toJS = S.toJS; S.toJS = (...a) => { const t = toJS(...a), end = '.then(() => Promise.all($tasks))'; if (t.split(end).length !== 2) throw new Error('where does a program end?'); return t.replace(end, () => `${end}.then(() => { if ($D) $out('a context for undoing stays open'); })`); };
 const N = +(process.argv[2] || 400); let seed = +(process.argv[3] || 1);
 const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; }, pick = (a) => a[rnd(a.length)];
 const TYPES = ['int', 'float', 'bool', 'str', '[int]', 'P', 'E', 'void'];
@@ -77,6 +78,30 @@ fn one(r: inout R, n: int) { for i in 0..n { r.q.p.a += i; r.q.n += 1 } }
 let rs = [R { q: Q { n: 1, p: P { a: 1, b: 1.5 } }, k: 1 }, R { q: Q { n: 2, p: P { a: 2, b: 2.5 } }, k: 2 }]\nvar r = R { q: Q { n: 3, p: P { a: 3, b: 3.5 } }, k: 3 }
 try { far(rs, 500); one(&r, 500); one(&rs[1], 500); print(rs, r); fail } else { print(rs, r) }
 try { try { far(rs, 500); one(&r, 500); fail } else { print(rs, r) }; far(rs, 300); one(&r, 300); try { far(rs, 200) } else { }; print(rs, r); fail } else { print(rs, r) }`,
+  'a loop inside two contexts, that fails to the inner one, and one that fails to the outer one': `fn f(xs: [int], n: int) -> int {
+  var t = 0
+  try {
+    xs[0] += 1
+    try { xs[1] += 1; for i in 0..n { xs[2] += 1; if xs[2] > 7 { fail }; for j in 0..n { xs[3] += 1; if xs[3] > 40 { fail } } }; t += 1 } else { try { xs[4] += 1 } else { }; t += 10 }
+    for i in 0..n { xs[5] += 1; if xs[5] > 9 { fail } }
+    t += 100
+  } else { try { xs[6] += 1 } else { }; t += 1000 }
+  t
+}
+let xs = array(7, 0)\nfor n in [1, 2, 3, 5, 12, 2, 1] { print(f(xs, n), xs) }`,
+  'out of two loops and two contexts at once, with a map': `fn f(m: map[int], n: int, most: int) -> int <fails> {
+  for i in 0..n {
+    try {
+      m["a"] = i
+      for j in 0..n { try { m["b"] = j; if i * j == most { return i * 100 + j }; if j == 4 { fail } } else { m["d"] = i * j } }
+      if i == 1 { fail }
+    } else { m["c"] = i }
+  }
+  -1
+}
+let m: map[int] = dict()
+fn go(m: map[int], n: int, most: int) -> int { var r = 0; try { r = f(m, n, most); m["e"] = r; if r > 200 { fail } } else { m["f"] = most }; r }
+for n in [1, 3, 5, 6] { for most in [0, 2, 6, 99] { print(go(m, n, most), m) } }`,
   'both sides of an if let can fail and write': `fn few(fs: [float]) -> float <fails> { for i in 0..4 { fs[9] += 0.5 }; 0.25 }
 fn f(xs: [int], fs: [float]) -> int <fails> { if let v = few(fs) { fs[1] = few(fs) or 0.5 } else { xs[0] = 7 }; fail }
 fn g(xs: [int], fs: [float]) -> int <fails> { var t = 0; if let v = few(fs) { t = int(few(fs) or 0.5) } else { xs[0] = 7; push(xs, 8); try { xs[1] = 9; few(fs) } else { xs[0] = 6 } }; fail }

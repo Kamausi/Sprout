@@ -337,14 +337,36 @@
     if (!list.some((f) => f.wasmName)) return { bytes: null, fns: [], memory: [], skipped: [...skipped, ...list.map((f) => ({ name: f.name, line: f.line, reason: V.holdsItself }))] };      // (nobody could call them)
 
     // 3. Encode.
-    const types = [], typeKey = new Map();
+    const types = [], takes = [], typeKey = new Map(), resultsOf = new Map();      // takes: the types of the parameters
     const typeOf = (params, results) => {
       const k = params.join(',') + '->' + results.join(',');
-      if (!typeKey.has(k)) { typeKey.set(k, types.length); types.push([0x60, ...vec(params.map(p => [p])), ...vec(results.map(r => [r]))]); }
+      if (!typeKey.has(k)) { resultsOf.set(types.length, results); typeKey.set(k, types.length); takes.push(params); types.push([0x60, ...vec(params.map(p => [p])), ...vec(results.map(r => [r]))]); }
       return typeKey.get(k);
     };
-    const sigOf = (f) => ({
-      params: f.params.flatMap(p => TOf(f).tys(p.type)),
+    // A struct is handed over field by field, and mostly the function looks at only a few of them: so only those go along. For each parameter: null (all of
+    // it goes along), or a list that says of each number in it whether it's needed. Functions hand on what they were given, so this goes round until
+    // nothing's new.
+    const needed = new Map(list.map((f) => [f, f.params.map((p) => (opts.handAll || p.inout || p.byRef || !TOf(f).isStruct(p.type) ? null : TOf(f).tys(p.type).map(() => false)))]));
+    const looksAt = (f) => {
+      const T = TOf(f), mine = new Map(), given = needed.get(f); let more = false; f.params.forEach((p, i) => { if (given[i]) mine.set(p.rec, given[i]); }); if (!mine.size) return false;
+      const at = (e) => {      // a parameter, or a field of one: which of its numbers are that?
+        if (e.kind === 'Ident') { const l = e.rec && mine.get(e.rec); return l ? { l, a: 0, b: l.length } : null; }
+        if (e.kind !== 'Field' || e.modRec) return null; const o = at(e.obj); if (!o) return null; const [a, b] = T.fieldRange(e.obj.ty, e.name); return { l: o.l, a: o.a + a, b: o.a + b };
+      };
+      const take = ({ l, a, b }, only) => { for (let i = a; i < b; i++) if (!l[i] && (!only || only[i - a])) l[i] = more = true; };
+      const walk = (n) => {
+        if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { n.forEach(walk); return; }
+        const here = at(n); if (here) { take(here); return; }
+        const g = n.kind === 'Call' && !n.callee.builtin && (crec(n.callee) || {}).fn;
+        if (g && needed.has(g)) { n.args.forEach((a, i) => { const x = at(a); if (x) take(x, needed.get(g)[i]); else walk(a); }); return; }
+        for (const k in n) if (!NOT_CODE.has(k)) walk(n[k]);
+      };
+      walk(f.requires); walk(f.ensures); walk(f.body); return more;
+    };
+    for (let more = true; more;) { more = false; for (const f of list) if (looksAt(f)) more = true; }
+    const needs = (f, i) => { const l = needed.get(f)[i]; return l && l.includes(false) ? l : null; };
+    const sigOf = (f, all) => ({
+      params: f.params.flatMap((p, i) => { const only = all ? null : needs(f, i), ts = TOf(f).tys(p.type); return only ? ts.filter((_, k) => only[k]) : ts; }),
       results: [...TOf(f).tys(f.sig.ret), ...f.params.filter(p => p.inout).flatMap(p => TOf(f).tys(p.type))],
     });
     const abi = (t) => t === I64 ? F64 : t;
@@ -358,7 +380,7 @@
     const textAt = (s) => { if (!texts.has(s)) { texts.set(s, { at: textEnd, bytes: V.wasmText.constant(s) }); textEnd += texts.get(s).bytes.length; } return texts.get(s).at; };
     // what's known about a function's code: places that are always there (places.js), and what a failure has to put back (undo.js)
     const known = new Map(), about = (g) => { if (!known.has(g)) known.set(g, { sure: (e) => V.places(prog, g).sure.has(e), maps: TOf(g).text }); return known.get(g); };
-    const env = { TOf, about, deeds: V.callDeeds(about), R: V.ranges(prog), simd: opts.simd !== false && hasSimd(), anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
+    const env = { TOf, about, deeds: V.callDeeds(about), R: V.ranges(prog), simd: opts.simd !== false && hasSimd(), anyText: inMemory.size > 0, textAt, index, H, typeOf, sigOf, needs, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
     const helperTypes = {
       alloc: [[I32], [I32]], room: [[], []], least: [[I32], []], tidyfrom: [[I32], [I32]], tidynext: [[I32], [I32]], tidymove: [[I32, I32], [I32]], tidydone: [[], []], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], newzero: [[I32, I32], [I32]], refill: [[I32, I32, I32], []], log64: [[I32], []], log32: [[I32], []],
       unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], note64: [[I32, I32, I32], []], note8: [[I32, I32, I32], []], notes8: [[I32, I32, I32], []], logall: [[I32, I32], []], hold: [[I32, I32], [I32]], top: [[], [I32]], guard: [[], []],
@@ -371,30 +393,31 @@
       const o = { noChunk: !!opts.noChunk, noSimd: opts.simd === false }, { sure } = about(f), cant = (e) => ({ ...env.deeds(e), fails: false, dirty: false });
       const plan = V.planFirm(f, { sure, within: V.places(prog, f).within, risks: (there, calls) => V.risks(f.body, { ...about(f), sure: (e) => sure(e) || there(e), calls: (e) => (calls.has(e) ? cant(e) : env.deeds(e)) }) });
       if (!plan) return body(f, env, o);
-      const s = sigOf(f), copy = { ...plan, index: env.outlinedBase + env.outlined.length, type: typeOf(s.params, s.results) }; env.outlined.push(copy); env.firms = (env.firms || 0) + 1;
+      const s = sigOf(f), copy = { ...plan, index: env.outlinedBase + env.outlined.length, type: typeOf(s.params, sent(s.results)) }; env.outlined.push(copy); env.firms = (env.firms || 0) + 1;
       copy.bytes = body(f, env, { ...o, firm: copy }); return body(f, env, { ...o, ask: copy });
     };
     const fbodies = [...list.map(whole), ...list.map(f => shim(f, env)), ...HELPERS.map(h => helper(h, env))];
     const sigs = [
-      ...list.map(f => { const s = sigOf(f); return typeOf(s.params, s.results); }),
-      ...list.map(f => { const s = sigOf(f); return typeOf(s.params.map(abi), s.results.map(abi)); }),
+      ...list.map(f => { const s = sigOf(f); return typeOf(s.params, sent(s.results)); }),
+      ...list.map(f => { const s = sigOf(f, true); return typeOf(s.params.map(abi), s.results.map(abi)); }),
       ...HELPERS.map(h => typeOf(...helperTypes[h])),
       ...env.outlined.map(o => o.type),
     ];
-    const bodies = [...fbodies, ...env.outlined.map(o => o.bytes)];
+    const bodies = [...fbodies, ...env.outlined.map(o => o.bytes)], slim = new Map(), thin = (fi) => { if (!slim.has(fi)) slim.set(fi, V.noSlim ? bodies[fi - base] : V.slim(bodies[fi - base], takes[sigs[fi - base]])); return slim.get(fi); };   // as V.slim makes them
+    sigs.forEach((k, i) => { const r = resultsOf.get(k); if ((i < n || i >= 2 * n) && sent(r).some((t, j) => t !== r[j])) throw new Error('internal: a function gives back 32 bits over the stack'); });
     const heap0 = textEnd + 15 & ~15, data = [...texts.values()].flatMap(t => t.bytes);
     const globals = [[I32, 1, 0x41, ...sleb(heap0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, ...sleb(LOG0), 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 0, 0x0b], [I32, 1, 0x41, 1, 0x0b], [I32, 1, 0x41, 0, 0x0b], ...Array(env.scans).fill([I32, 1, 0x41, ...sleb(V.SCAN_MIXED), 0x0b])];
     const pages = Math.ceil((heap0 + 65536) / 65536);
     // The module with these functions exported ([name, number]), and with them only what they call and the types they have.
     const pack = (names) => {
       const used = new Set(), todo = names.map(([, fi]) => fi);
-      while (todo.length) { const fi = todo.pop(); if (used.has(fi)) continue; used.add(fi); if (fi >= base) for (const b of bodies[fi - base]) if (b < 0) todo.push(-1 - b); }
+      while (todo.length) { const fi = todo.pop(); if (used.has(fi)) continue; used.add(fi); if (fi >= base) for (const b of thin(fi)) if (b < 0) todo.push(-1 - b); }
       const order = [...used].sort((a, b) => a - b), at = new Map(order.map((fi, i) => [fi, i]));
       const ins = order.filter(fi => fi < base), own = order.filter(fi => fi >= base);
       const num = (fi) => uleb(at.get(fi)), typeFor = (fi) => typeOf(IMPORTS[fi][1], IMPORTS[fi][2] ? [IMPORTS[fi][2]] : []);
       const has = new Map(), type = (k) => { if (!has.has(k)) has.set(k, has.size); return has.get(k); };
       const imports = ins.map(fi => [...str('m'), ...str(IMPORTS[fi][0]), 0x00, ...uleb(type(typeFor(fi)))]), kinds = own.map(fi => uleb(type(sigs[fi - base])));
-      const code = own.map(fi => { const o = []; for (const b of bodies[fi - base]) if (b < 0) o.push(0x10, ...num(-1 - b)); else if (b >= TYPE) o.push(...sleb(type(b - TYPE))); else o.push(b); return [...uleb(o.length), ...o]; });
+      const code = own.map(fi => { const o = []; for (const b of thin(fi)) if (b < 0) o.push(0x10, ...num(-1 - b)); else if (b >= TYPE) o.push(...sleb(type(b - TYPE))); else o.push(b); return [...uleb(o.length), ...o]; });
       const bytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
         ...section(1, vec([...has.keys()].map((k) => types[k]))), ...section(2, vec(imports)), ...section(3, vec(kinds)),
         ...section(5, vec([[0x00, ...uleb(pages)]])), ...section(6, vec(globals)),
@@ -410,7 +433,7 @@
     }
     return { bytes, imports, skipped, fns: list.map(f => f.name),
       only: (names) => pack([...shims, ...glue].filter(([nm]) => names.has(nm))),   // a smaller one: these exports and no others
-      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: anyText ? inMemory.size : 0, memory: list.filter((f) => inMemory.has(f)).map((f) => f.name), pairs: env.pairs || 0, rows: env.rows || 0, abreast: env.abreast || [], wide: env.wide || 0, stretches: env.stretches || 0, fast: env.fast || 0, turns: env.turns ? env.turns.size : 0, firms: env.firms || 0, words: list.reduce((n, f) => n + wordVars(f, env.R).size, 0), nests: env.nests || 0, small: env.small ? env.small.size : 0 };
+      swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: anyText ? inMemory.size : 0, memory: list.filter((f) => inMemory.has(f)).map((f) => f.name), growing: [...(env.growing || [])], hands: Object.fromEntries(list.map((f) => [f.name, f.params.map((p, i) => { const all = TOf(f).tys(p.type).length, only = needs(f, i); return only ? `${only.filter(Boolean).length} of ${all}` : all; })])), pairs: env.pairs || 0, rows: env.rows || 0, abreast: env.abreast || [], wide: env.wide || 0, stretches: env.stretches || 0, fast: env.fast || 0, turns: env.turns ? env.turns.size : 0, firms: env.firms || 0, words: list.reduce((n, f) => n + wordVars(f, env.R).size, 0), nests: env.nests || 0, small: env.small ? env.small.size : 0 };
   }
 
   // Is this top-level name ever assigned? (A `let` can't be, but check anyway: a constant must stay one.)
@@ -500,7 +523,7 @@
       const was = oldExpr(e);
       if (was) {   // worked out once, when the function starts
         if (!T.flat(e.ty) || T.holdsArr(e.ty)) throw new Skip('old() of something that isn\'t a number, bool or struct of those', e);
-        if (usesAny(was, new Set([...quants, f.resultRec]))) throw new Skip("old() of something that isn't known when the function starts", e);
+        if (usesAny(was, new Set([...quants, f.resultRec].filter(Boolean)))) throw new Skip("old() of something that isn't known when the function starts", e);
         ex(was); return;
       }
       if (loop && (e.kind === 'Bin' || e.kind === 'Unary' || e.kind === 'Field') && sc(e.ty)) facts.loopNum++;
@@ -714,6 +737,8 @@
   // going after INLINE_ROUNDS back-edges continues in a function of its own (an "outlined" copy of
   // the loop), called once per CHUNK_ROUNDS back-edges; from its second or third call on, V8 runs it
   // optimized. The copy takes and returns every local of the function, so it is the same code.
+  // A loop with much in it isn't written twice: it's only that function, called from its first round on.
+  const LARGE = 100, LARGE_ROUNDS = 1 << 12;      // how many pieces a large loop has at least, and how many of its rounds one call does
   const INLINE_ROUNDS = 1 << 14, CHUNK_ROUNDS = 1 << 16, MAX_SHARED_LOCALS = 900, WARM_BYTES = 6e6;   // WARM_BYTES: V8 waits for 13 million bytes of machine code, about two or more for each of WebAssembly's
   const ST_DONE = 0, ST_YIELD = 1, ST_BAIL = 2, ST_RET = 3, ST_SOFT = 4, ST_FAIL = 5;   // outlined loop exits; ST_SOFT: the function fails; ST_FAIL + k: fail label k
   function body(f, env, bopts = {}) {
@@ -726,6 +751,14 @@
     }
   }
   class TooManyLocals extends Error {}
+  // What functions give back: V8 has registers for two numbers that aren't floats, and the others go over the stack. Its optimizing compiler reads all 64 bits
+  // of such a place, also where there are only 32 to read, and hands them on like that; its quick compiler takes for granted that the upper half of 32 bits is
+  // empty. So where the two call each other, an address could suddenly have rubbish in it. On the stack, whole numbers are always 64 bits here.
+  const sent = (ts) => { let n = 0; return ts.map((t) => (t === F64 || t === V128 || n++ < 2 || t !== I32 ? t : I64)); };
+  // What a function doesn't need of a struct that it's handed has this in place of a local. Should something ask for it after all, then `needed` didn't see
+  // that coming, and everything goes along everywhere.
+  const GONE = -1;
+  class Gone extends Error { constructor() { super('internal: a function needs more of a parameter than it says'); } }
   // Variables for whole numbers that always fit in 32 bits, and that the program mostly uses where 32 bits are enough: in bit operations, as an index,
   // compared with others like them. Those are kept in 32 bits, and made wider each time something needs all 64.
   const words = new WeakMap(), WORD = 2 ** 31, word = (r) => r[0] >= -WORD && r[1] < WORD, BIT_OPS = ['&', '|', '^', '<<', '>>'], EQUAL = ['==', '!='], ORDER = ['<', '>', '<=', '>='];
@@ -785,14 +818,14 @@
     walk(f.requires); walk(f.ensures); walk(f.body);
   }
   function bodyOnce(f, env, bopts) {
-    const { index, H, typeOf, sigOf } = env, T = env.TOf(f);
+    const { index, H, typeOf, sigOf, needs } = env, T = env.TOf(f);
     V.planPacked(f);
     let code = []; const locals = [];
     let nlocal = 0;
     const newLocal = (t) => { locals.push(t); return nlocal++; };
     // rec -> {locals: [i, ...]} for values in locals, or {addr: i} for a 'for &x' element in memory
     const slot = new Map();
-    f.params.forEach(p => { slot.set(p.rec, { locals: T.tys(p.type).map(() => nlocal++) }); });
+    f.params.forEach((p, i) => { const only = needs(f, i); slot.set(p.rec, { locals: T.tys(p.type).map((_, k) => (!only || only[k] ? nlocal++ : GONE)) }); });
     const paramLocals = nlocal;
     // A packed list (planPacked in lanes.js): 64 flags to each element of what is otherwise a list of ints, and how many
     // flags there are in a local of its own. Nothing about it ever has to be undone.
@@ -805,7 +838,7 @@
     const low32 = () => { if (code[code.length - 1] === 0xac) code.pop(); else op(0xa7); };
     const op = (...b) => code.push(...b);
     let fails = [], outl = null;
-    const local = (o) => (i) => { if (outl) code.push({ o, i }); else op(o, ...uleb(i)); };   // an outlined loop numbers its own
+    const local = (o) => (i) => { if (i === GONE) throw new Gone(); if (outl) code.push({ o, i }); else op(o, ...uleb(i)); };   // an outlined loop numbers its own
     // Bytes: a variable has the address of { length, whose they are, where they begin, NOTED }. A slice is a window on somebody else's; the
     // others are their own, and lie right behind this. None of it ever changes but NOTED. So where the program looks into the bytes of a
     // variable, or of a field of one, two more locals say where they begin and how many there are: whatever gives it a value fills them too.
@@ -813,7 +846,7 @@
     const get1 = local(0x20), put1 = local(0x21), tee1 = local(0x22), get = (i) => { get1(i); if (thin.has(i)) op(0xac); }, put = (i) => { if (thin.has(i)) low32(); put1(i); }, keepTop = (i) => { if (thin.has(i)) low32(); tee1(i); if (thin.has(i)) op(0xac); };
     const refill = (i) => { const v = views.get(i); if (v) { get(i); op(0x28, 2, 8); put(v.data); get(i); op(0x35, 2, 0); put(v.len); } };
     const set = (i) => { put(i); refill(i); }, tee = (i) => { keepTop(i); refill(i); };
-    const viewed = (rec, ls) => { const w = looks.get(rec); if (w) T.flat(rec.type).forEach((l, i) => { if (l.k === 'bytes' && w.has(l.path.join('.'))) views.set(ls[i], { data: newLocal(I32), len: newLocal(I64) }); }); return ls; };
+    const viewed = (rec, ls) => { const w = looks.get(rec); if (w) T.flat(rec.type).forEach((l, i) => { if (l.k === 'bytes' && ls[i] !== GONE && w.has(l.path.join('.'))) views.set(ls[i], { data: newLocal(I32), len: newLocal(I64) }); }); return ls; };
     looksInto(f); f.params.forEach((p) => viewed(p.rec, slot.get(p.rec).locals));
     const gget = (g) => op(0x23, ...uleb(g)), gset = (g) => op(0x24, ...uleb(g));
     const call = (fi) => op(callTo(fi));
@@ -829,7 +862,7 @@
       else if (outl) { op(0x41, ST_SOFT); set(outl.S); op(0x0c, ...uleb(depthTo(outl.exit))); }   // the call site does the rest
       else {
         op(0x41, 1); gset(G_FAIL);
-        sigOf(f).results.forEach(t => op(...(t === I64 ? [0x42, 0] : t === F64 ? [0x44, ...f64(0)] : t === EXT ? [0xd0, EXT] : [0x41, 0])));
+        sent(sigOf(f).results).forEach(t => op(...(t === I64 ? [0x42, 0] : t === F64 ? [0x44, ...f64(0)] : t === EXT ? [0xd0, EXT] : [0x41, 0])));
         op(0x0f);
       }
     };
@@ -1033,6 +1066,16 @@
     const idle = (e) => e.kind === 'Num' || e.kind === 'Bool' || e.kind === 'Ident' || (e.kind === 'Field' && idle(e.obj)) || (e.kind === 'Unary' && idle(e.e) && (e.op === '!' || tyOf(e).k === 'float'))
       || (e.kind === 'Bin' && idle(e.l) && idle(e.r) && (!e.idiv || surely(e)) && (!intBin(e, ['+', '-', '*']) || size(env.R.bin(e.op, e.l, e.r)) < SAFE));
 
+    // What's handed over for a parameter: all of it, or the numbers in a struct that the function looks at (`only`, see `needed`). handed(...) puts that in locals.
+    function hand(a, ts, only) {
+      if (!only) { as(a, ts); return; }
+      if (isPlace(a) && !oldAt.has(a)) {
+        const p = place(a); if (p.locals) { p.locals.forEach((l, i) => { if (only[i]) get(l); }); return; }
+        if (p.base.resolve) p.base.resolve(); p.leaves.forEach((l, i) => { if (only[i]) loadLeaf(p.base.addr, p.off + 8 * i, l.k); }); return;
+      }
+      const all = temps(ts); as(a, ts); popTo(all); all.forEach((l, i) => { if (only[i]) get(l); });
+    }
+    const handed = (a, ts, only, to = (ls) => ls) => { const ls = to(ts.map((t, i) => (!only || only[i] ? newLocal(t) : GONE))); hand(a, ts, only); popTo(ls.filter((l) => l !== GONE)); return ls; };
     // Emit e converted to the wanted types (only int -> float widening is ever needed).
     function as(e, want) {
       const w = Array.isArray(want) ? want : [want];
@@ -1183,7 +1226,7 @@
       if (js) { get(jmark); call(IMP.tx_undo); }
       saved.forEach((l, i) => { get(copies[i]); set(l); });
     }
-    const ptypes = f.params.flatMap(p => T.tys(p.type));
+    const ptypes = sigOf(f).params;
     const kept = (l) => l < paramLocals ? ptypes[l] : locals[l - paramLocals], localType = (l) => (thin.has(l) ? I64 : kept(l));      // how it's kept, and what `get` gives
     const twin = (l) => (thin.has(l) ? newWord() : newLocal(kept(l)));
 
@@ -1321,6 +1364,22 @@
       }
       get(en); op(0x45, 0x04, EMPTY); labels.push(null); get(m); get(key); call(H.madd); set(en); end();
       storeLeaf(en, 8, k, val, true);
+    }
+    // ---- lists that a loop makes longer ----
+    // Reading how long a list is, right after the last push has written that, takes several times as long as everything else that a push does. So while such a loop
+    // runs (V.growing says for which lists nothing else can change it), that stays in a register, with the address where the next one goes, and where the room for
+    // them ends. What's in memory is always right too. (`tidyRound` moves none of these: they're older than the loop, or it would be the loop that gives them another
+    // list, and once one gets new room in the loop, all there is stays.)
+    const growing = new Map();      // the list -> { rec, a: the local with its address, len, end, stop, alone: a local that says whether it's another list than the others here, or null, stride }
+    function lookAgain({ rec, a, len, end: at, stop, alone, stride }) {      // (stop is 0 if each push has to be noted, because a failure could undo it: then none is quick)
+      get(a); op(0x28, 2, 8); get(a); op(0x28, 2, 0); tee(len); times(stride); op(0x6a); set(at);
+      get(a); op(0x28, 2, 8); get(a); op(0x28, 2, 4); times(stride); op(0x6a); const sure = quiet(rec); if (!sure || alone !== null) { op(0x41, 0); if (!sure) { get(a); gget(G_NEW); op(0x4f); } if (alone !== null) get(alone); if (!sure && alone !== null) op(0x71); op(0x1b); } set(stop);
+    }
+    function growStart(s) {
+      const l = V.growing(s, (r) => !r.packed && slot.has(r) && !!slot.get(r).locals && elemLeaves(r.type).length <= 3).filter((r) => !growing.has(r));
+      const made = l.map((r) => ({ rec: r, a: slot.get(r).locals[0], len: newLocal(I32), end: newLocal(I32), stop: newLocal(I32), alone: null, stride: arrStride(r.type) })), like = (g) => made.filter((x) => x !== g && V.showType(x.rec.type) === V.showType(g.rec.type));
+      for (const g of made) if (like(g).length) { g.alone = newLocal(I32); like(g).forEach((x, i) => { get(g.a); get(x.a); op(0x47); if (i) op(0x71); }); set(g.alone); }
+      for (const g of made) { growing.set(g.rec, g); lookAgain(g); (env.growing = env.growing || new Set()).add(`${f.name}: ${g.rec.name.replace(/\$.*/, '')}`); } return () => { for (const g of made) growing.delete(g.rec); };
     }
     // ---- rounds that give back the memory they took ----
     // At the end of a round, what it took is no longer needed if it stored no address in a variable from outside
@@ -1566,7 +1625,7 @@
         const pr = g.params[i], ts = T.tys(pr.type), at = a.kind === 'Ident' && !a.$local && !a.constPI && a.rec && !a.rec.wasmConst && slot.get(a.rec);
         // a variable is used where it is, if nothing can change it meanwhile
         if (quiet && at && at.locals && !oldAt.has(a) && T.tys(a.rec.type).join() === ts.join()) { own.set(pr.rec, { locals: at.locals }); return; }
-        const ls = viewed(pr.rec, temps(ts)); as(a, ts); popTo(ls); own.set(pr.rec, { locals: ls });
+        own.set(pr.rec, { locals: handed(a, ts, needs(g, i), (ls) => viewed(pr.rec, ls)) });
       });
       const had = new Set(slot.keys()), mine = g === f && [...slot], outerNest = nest, ts = T.tys(g.sig.ret), here = { ...how, fn: g, end: {} }, body = how.body || g.body;
       if (mine) slot.clear();
@@ -1638,9 +1697,15 @@
       if (c.builtin) {
         const n = c.name, args = e.args;
         if (bytesCall(e) || refCall(e, ts)) return;
-        if (n === 'len') { const hd = args[0].kind === 'Ident' && nest && nest.arrays.get(args[0].rec); if (hd) { get(hd.len); return; } if (packed(args[0])) { get(flagLen(args[0].rec)); return; } expr(args[0]); op(0x28, 2, 0, 0xad); return; }
+        if (n === 'len') { const hd = args[0].kind === 'Ident' && nest && nest.arrays.get(args[0].rec); if (hd) { get(hd.len); return; } if (packed(args[0])) { get(flagLen(args[0].rec)); return; } const g = args[0].kind === 'Ident' && growing.get(args[0].rec); if (g && g.alone === null) { get(g.len); op(0xad); return; } expr(args[0]); op(0x28, 2, 0, 0xad); return; }
         if (n === 'push') {
-          const at = args[0].ty, stride = arrStride(at), leaves = elemLeaves(at);
+          const at = args[0].ty, stride = arrStride(at), leaves = elemLeaves(at), g = args[0].kind === 'Ident' && growing.get(args[0].rec);
+          if (g) {
+            const p = newLocal(I32), vals = temps(T.tys(at.of)); as(args[1], T.tys(at.of)); popTo(vals);
+            get(g.end); get(g.stop); op(0x49, 0x04, EMPTY); labels.push(null); leaves.forEach((l, k) => storeLeaf(g.end, 8 * k, l.k, vals[k], false));
+            get(g.end); op(0x41, ...sleb(stride), 0x6a); set(g.end); get(g.a); get(g.len); op(0x41, 1, 0x6a); tee(g.len); op(0x36, 2, 0); op(0x05);
+            get(g.a); op(0x41, ...sleb(stride)); call(H.grow); set(p); leaves.forEach((l, k) => storeLeaf(p, 8 * k, l.k, vals[k], true)); lookAgain(g); end(); return;
+          }
           const a = newLocal(I32), vals = temps(T.tys(at.of));
           expr(args[0]); set(a); as(args[1], T.tys(at.of)); popTo(vals);
           const p = newLocal(I32), quick = leaves.length <= 3;
@@ -1710,16 +1775,16 @@
       // assignment is: the function finds what they made of it
       const ready = e.args.some((a, i) => a.kind === 'Ref' && !e.args.slice(i + 1).every(idle)) && e.args.map((a, i) => {
         if (a.kind === 'Ref') return { place: place(a.e) };
-        const ls = temps(T.tys(g.params[i].type)); as(a, T.tys(g.params[i].type)); popTo(ls); return { locals: ls };
+        return { locals: handed(a, T.tys(g.params[i].type), needs(g, i)) };
       });
       e.args.forEach((a, i) => {
         if (a.kind === 'Ref') { const p = ready ? ready[i].place : place(a.e); refs.push(p); readPlace(p); }
-        else if (ready) ready[i].locals.forEach((l) => get(l)); else as(a, T.tys(g.params[i].type));
+        else if (ready) ready[i].locals.forEach((l) => { if (l !== GONE) get(l); }); else hand(a, T.tys(g.params[i].type), needs(g, i));
       });
       // two array elements by reference: if they're the same one, JavaScript runs this
       const mems = refs.filter(p => p.base && p.base.addr !== undefined), from = (p, more) => { get(p.base.addr); op(0x41, ...sleb(p.off + more), 0x6a); };
       mems.forEach((p, i) => mems.slice(0, i).forEach(q => { from(p, 0); from(q, 8 * q.leaves.length); op(0x49); from(q, 0); from(p, 8 * p.leaves.length); op(0x49, 0x71); bailIf(); }));
-      call(firmly(e) ? firm.index : index.get(g));
+      call(firmly(e) ? firm.index : index.get(g)); arrived(g);
       if (g.wasmInfo.soft && !firmly(e)) { gget(G_FAIL); op(0x04, EMPTY); labels.push(null); op(0x41, 0); gset(G_FAIL); failNow(); end(); }
       // inout structs come back after the result: write them to their places
       for (let i = refs.length - 1; i >= 0; i--) { const v = temps(refs[i].leaves.map(l => LEAF[l.k])); popTo(v); writePlace(refs[i], v); }
@@ -1802,8 +1867,8 @@
         const hd = nest && nest.arrays.get(rec); if (hd) return hd.len; if (rec.packed) return flagLen(rec);
         if (!lens.has(rec)) { const l = newLocal(I64); get(slot.get(rec).locals[0]); op(0x28, 2, 0, 0xad); set(l); lens.set(rec, l); } return lens.get(rec);
       });
-      plan.known.forEach(test.inside); const had = plan.known.map((k) => k.n).filter((n) => !vouched.has(n)), names = new Set(slot.keys());
-      get(test.ok); op(0x04, ...bt(ts)); labels.push(null); for (const n of had) vouched.add(n);
+      test.places(plan.known); const had = plan.known.map((k) => k.n).filter((n) => !vouched.has(n)), names = new Set(slot.keys());
+      get(test.done()); op(0x04, ...bt(ts)); labels.push(null); for (const n of had) vouched.add(n);
       try { tryAs(e, ts); } finally { for (const n of had) vouched.delete(n); }
       for (const rec of [...slot.keys()]) if (!names.has(rec)) slot.delete(rec);      // the other copy has its own
       op(0x05); tryAs(e, ts); end();
@@ -1866,7 +1931,7 @@
           }
           if (s.value) as(s.value, T.tys(f.sig.ret));
           atReturn(); leave(0, 0); leaveKeep(loopCtx.length);
-          inoutOut(); op(0x0f); return;
+          inoutOut(); giveBack(); return;
         }
         case 'Fail': failNow(); op(0x00); return;
         case 'Assert': live([s.clause]).forEach(guard); return;
@@ -1878,9 +1943,10 @@
           if (!s.edge && (smallAhead(s) || checkedOnce(s))) return;
           const fill = V.planFill(s), filled = fill && packed(fill.obj); if (filled) fillAhead(fill);
           const ctx = loopInit(s); tidyStart(s, ctx);
-          const how = bopts.noChunk || outl || filled ? null : budget ? mayBeLong(s) : 'any';
+          const how = bopts.noChunk || (outl && !outl.first) || filled ? null : budget ? mayBeLong(s) : 'any', grown = growStart(s);
           if (how) chunkedLoop(s, ctx, how === 'ahead');
           else loopPart(s, ctx, false);
+          grown();
           if (ctx.base !== undefined) keepLeast(ctx.keep);
           return;
         }
@@ -1942,34 +2008,30 @@
     let nest = null, memDepth = 0;   // the nest being emitted; failure contexts open here that log writes
     // What a test in front of a loop or a try is made of (see fastloops.js). ok: the local that says everything held. lenOf(variable): a local with its length
     function tester(lenOf) {
-      const ok = newLocal(I32); op(0x41, 1); set(ok);
-      const and = () => { get(ok); op(0x71); set(ok); };   // i32 on the stack: one more thing that must hold
-      const seen = new Set(), need = (key, test) => { if (!seen.has(key)) { seen.add(key); test(); and(); } };
-      const put = (v) => { if (typeof v === 'string') op(0x42, ...sleb64(v)); else get(v); };
+      const ok = newLocal(I32), and = () => op(0x71), put = (v) => { if (typeof v === 'string') op(0x42, ...sleb64(v)); else get(v); };      // what holds so far stays on the stack; `and`: and so does what's on top of it
+      op(0x41, 1);
       const w = {
         start(rec) { return rec.wasmConst ? String(rec.wasmConst.value) : slot.get(rec).locals[0]; },
         len: lenOf,
         op(o, a, b) {   // within the range JavaScript keeps exact, or the fast copy is off
           if (o === 'min' || o === 'max') { if (a === b) return a; const v = newLocal(I64); put(a); put(b); put(a); put(b); op(o === 'min' ? 0x53 : 0x55, 0x1b); set(v); return v; }
           if (typeof a === 'string' && typeof b === 'string') {
-            const x = BigInt(a), y = BigInt(b), z = o === '+' ? x + y : o === '-' ? x - y : x * y;
+            const z = V.exactly(o, BigInt(a), BigInt(b));
             if (z >= -BigInt(SAFE) && z <= BigInt(SAFE)) return String(z);
             op(0x41, 0); and(); return '0';
           }
           const v = newLocal(I64);
+          if (o === '/' || o === '%') { put(a); put(b); op(o === '/' ? 0x7f : 0x81); set(v); return v; }      // (by a number above 0)
+          if (o === '>>' || o === '&') { put(a); op(0xa7, 0x41, ...sleb64(b), o === '&' ? 0x71 : 0x75, 0xac); set(v); return v; }
           if (o === '*') { put(a); op(0xb9); put(b); op(0xb9, 0xa2, 0x99, 0x44, ...f64(SAFE), 0x65); and(); }
           put(a); put(b); op({ '+': 0x7c, '-': 0x7d, '*': 0x7e }[o]); set(v);
           if (o !== '*') { get(v); op(0x42, ...sleb64(SAFE), 0x7c, 0x42, ...sleb64(2 * SAFE), 0x58); and(); }
           return v;
         },
-        atLeast1(v) { if (typeof v === 'string' && Number(v) >= 1) return; need(`1 ${typeof v} ${v}`, () => { put(v); op(0x42, 1, 0x59); }); },
-        atLeast0(v) { if (typeof v === 'string' && Number(v) >= 0) return; need(`0 ${typeof v} ${v}`, () => { put(v); op(0x42, 0, 0x59); }); },
+        add(a, n) { const v = newLocal(I64); put(a); op(0x42, ...sleb64(n), 0x7c); set(v); return v; }, never() { op(0x41, 0); and(); }, least: -BigInt(SAFE), most: BigInt(SAFE),
+        atLeast(v, n) { put(v); op(0x42, ...sleb64(n), 0x59); and(); }, atMost(v, n) { put(v); op(0x42, ...sleb64(n), 0x57); and(); }, below(v, n, len) { put(v); get(len); if (n) op(0x42, ...sleb64(n), 0x7d); op(0x53); and(); },
       };
-      const inside = ({ rec, lo, hi }) => {
-        const from = lo(w), to = hi(w), len = lenOf(rec); w.atLeast0(from);
-        need(`< ${typeof to} ${to} ${len}`, () => { put(to); get(len); op(0x53); });
-      };
-      return { ok, w, and, put, inside };
+      const asks = V.testing(w); return { w: asks.w, and, put: (v) => put(asks.real(v)), places: asks.places, done() { asks.done(); set(ok); return ok; } };
     }
     const NONE = new Set(), fastPlan = (s, climbs) => V.planFast(s, { plain: () => true, flat: () => true, risks, climbs, within: V.places(env.prog, whose()).within, fixed: (rec) => !!rec.wasmConst || (!rec.byRef && slot.has(rec) && !!slot.get(rec).locals) });
     // Is there a loop in here that can do two rounds at once if it's known how far a variable goes up that counts what was found? Then that's a copy with a test
@@ -2016,13 +2078,14 @@
       env.nests = (env.nests || 0) + 1;
       const whole = wrote && plan.covers && plan.rounds;
       if (!plan.known.length && !wrote && plan.s === s) { emitWith(slow); return true; }
-      const { ok, w, and, put, inside } = tester((rec) => at(rec).len); plan.known.forEach(inside);
+      const { w, and, put, places, done } = tester((rec) => at(rec).len); places(plan.known);
       const moving = plan.finish(w);
       if (wrote) {
+        const far = whole ? whole.map(({ lo, hi }) => [hi(w), lo(w)]) : [];      // (before anything else is on the stack: working those out may ask something too)
         if (!plan.covers) { gget(G_NEW); op(0x45); }   // no failure context
         else { op(0x41, 1); writes.forEach(rec => { unnoted(at(rec).head, at(rec).data); op(0x71); }); }   // or everything it writes is new, or remembered whole
         if (whole) {
-          whole.forEach(({ lo, hi }, i) => { put(hi(w)); op(0xb9); put(lo(w)); op(0xb9, 0xa1, 0x44, ...f64(0), 0xa5); if (i) op(0xa2); });
+          far.forEach(([hi, lo], i) => { put(hi); op(0xb9); put(lo); op(0xb9, 0xa1, 0x44, ...f64(0), 0xa5); if (i) op(0xa2); });
           writes.forEach((rec, i) => { if (isBytes(rec.type)) { get(at(rec).head); op(0x28, 2, 0, 0xb8, 0x44, ...f64(0.125), 0xa2); } else { get(at(rec).len); op(0xb9, 0x44, ...f64(elemLeaves(rec.type).length), 0xa2); } if (i) op(0xa0); });
           op(0x44, ...f64(0.125), 0xa2, 0x66, 0x72);   // recording an array is a plain copy: 8 numbers for the price of a round
         }
@@ -2054,7 +2117,7 @@
         if (apart !== null) set(apart); abreast.set(n, { plan: p, apart });
       });
       env.fast = (env.fast || 0) + 1;
-      get(ok); op(0x04, EMPTY); labels.push(null);
+      get(done()); op(0x04, EMPTY); labels.push(null);
       if (whole) {
         writes.forEach(rec => { unnoted(at(rec).head, at(rec).data); op(0x45, 0x04, EMPTY); labels.push(null); get(at(rec).head); op(0x41, ...sleb(arrStride(rec.type))); call(H.logall); end(); });
       }
@@ -2090,7 +2153,14 @@
         const rows = !ctx.wide && nest && nest.rows && nest.rows.get(s); if (rows) { rowsStart(ctx, rows); return ctx; }
         const two = ctx.wide || leftBehind(s) ? null : nest ? nest.abreast && nest.abreast.get(s) : ((p) => p && { plan: p, apart: null })(abreastPlan(s, null));
         const plain = two && !two.plan.work.sines && !two.plan.rows.length && !two.plan.rest.length && !V.planSkip(s) && farPlan(s);      // (that's quicker, where it can)
-        if (two && !plain) { ctx.abreast = two; ctx.lim = newLocal(I64); ctx.skip = newLocal(I64); get(v); if (two.apart !== null) { get(h); get(two.apart); op(0x1b); } set(ctx.lim); op(0x42, 0); set(ctx.skip); return ctx; }
+        if (two && !plain) {
+          ctx.abreast = two; ctx.lim = newLocal(I64); ctx.skip = newLocal(I64); let ok = two.apart;
+          if (two.plan.small) {      // none of its numbers is as large as 2^43: then all its sums fit
+            const l = newLocal(I32), all = [() => get(v), () => get(h), ...two.plan.small.map((e) => () => expr(e))]; if (ok === null) op(0x41, 1); else get(ok); set(l); ok = l; get(v); get(h); op(0x53, 0x04, EMPTY); labels.push(null);
+            all.forEach((make, i) => { make(); op(0x42, ...sleb64(2n ** 43n), 0x7c); if (i) op(0x84); }); op(0x42, 44, 0x88, 0x50); get(l); op(0x71); set(l); end();
+          }
+          get(v); if (ok !== null) { get(h); get(ok); op(0x1b); } set(ctx.lim); op(0x42, 0); set(ctx.skip); return ctx;
+        }
         ctx.every = !ctx.wide && V.planEvery(s); if (ctx.every) toCounted(ctx.every, v, s.iter.lo);
         const find = !ctx.wide && findPlan(s); if (find) findStart(ctx, find, v, () => get(h));
         const far = plain || (!ctx.wide && !ctx.every && !find && !(nest && nest.pairs && nest.pairs.get(s)) && !V.planSkip(s) && farPlan(s)); if (far) farStart(ctx, far, v, () => get(h));
@@ -2707,15 +2777,17 @@
       const out = { fn: f, index: env.outlinedBase + env.outlined.length, S, before: nlocal }, saved = { code, labels, fails, budget, outl }; env.outlined.push(out); mine.push(out);
       code = []; labels = []; fails = []; budget = null; outl = { S };
       try { write(); handOver(out, () => true); } finally { ({ code, labels, fails, budget, outl } = saved); }
-      return () => { out.takes.forEach(get); op(callTo(out.index)); set(S); out.state.slice().reverse().forEach(set); };
+      return () => callOut(out);
     }
+    // Calls code that's in a function of its own: hands over what it uses, and takes back what it changed. Large results come over the stack (see `sent`).
+    const callOut = (out) => { out.takes.forEach(get1); op(callTo(out.index)); [...out.state, out.S].map((l, i) => [l, out.wide[i]]).reverse().forEach(([l, wide]) => { if (wide) op(0xa7); put1(l); }); };
     function handOver(out, keeps) {
       const used = new Set(), changed = new Set(), up = (x, y) => x - y, { S, before } = out;
-      for (const x of code) if (typeof x === 'object') { used.add(x.i); if (x.o !== 0x20) changed.add(x.i); }
+      for (const x of code) if (x.o) { used.add(x.i); if (x.o !== 0x20) changed.add(x.i); }
       out.state = [...changed].filter((i) => i < before && i !== S && keeps(i)).sort(up);
       out.takes = [...used].filter((i) => i < before && i !== S).sort(up);
       out.own = [...used].filter((i) => i >= before || i === S).sort(up);
-      out.state.forEach(get1); get(S);
+      const back = [...out.state.map(kept), I32], wide = sent(back).map((t, i) => t !== back[i]); out.wide = wide; [...out.state, S].forEach((l, i) => { get1(l); if (wide[i]) op(0xad); });
       if (out.takes.length > MAX_SHARED_LOCALS) throw new TooManyLocals();
       out.code = code;
     }
@@ -2929,37 +3001,42 @@
       }
       return null;
     }
+    // A large loop is there only once, in a function of its own that's called from the first round on: next to one of its rounds, a call is nothing.
+    const large = (s) => { let n = 0; V.laneWalk(s.body, () => { n++; }); return n >= LARGE; };
     function chunkedLoop(s, ctx, ahead) {
-      const around = budget, B = around ? around.B : newLocal(I32), S = newLocal(I32);
+      const around = budget, B = around ? around.B : newLocal(I32), S = newLocal(I32), alone = large(s);
       if (!retLocals) retLocals = temps(T.tys(f.sig.ret));
       const jsAt = jsDepth, outerFails = fails.slice();
       // What survives a round: variables that exist before the loop, the loop's own counters and the
       // return value. Everything else is a temporary, written before it's read within a round, so the
       // outlined copy doesn't hand it back (returning it would keep it alive across the whole loop).
       const keep = new Set([...retLocals, ...Object.values(ctx).filter(x => typeof x === 'number')]);
+      for (const { a, len, end, stop, alone } of growing.values()) for (const l of [a, len, end, stop, alone]) if (l !== null) keep.add(l);
       for (const v of slot.values()) { (v.locals || []).forEach(l => { keep.add(l); const w = views.get(l); if (w) { keep.add(w.data); keep.add(w.len); } }); if (v.flags !== undefined) keep.add(v.flags); if (v.ref) { keep.add(v.ref.arr); keep.add(v.ref.idx); } }
       const out = { fn: f, index: env.outlinedBase + env.outlined.length, B, S, jsAt, outerFails, before: nlocal, keep: around ? null : keep };
       env.outlined.push(out); mine.push(out);
       block([], 'chunk.done');
       // 1. inline, for the first INLINE_ROUNDS back-edges: most loops end here
-      const more = {}, over = around ? around.over : [];
-      block([], more);
-      if (!around) { op(0x41, ...sleb(INLINE_ROUNDS)); set(B); }
-      if (ahead) {
-        if (s.kind === 'While') { const { from, to, step } = climb(s); expr(to); expr(from); op(0x7d); expr(step); op(0x42, ...sleb64(INLINE_ROUNDS), 0x7e, 0x55); }   // 2^53 times 2^14 may wrap: no matter
-        else if (ctx.v !== undefined) { get(ctx.h); get(ctx.v); op(0x7d, 0x42, ...sleb64(INLINE_ROUNDS * (ctx.every ? ctx.every.by : 1)), 0x55); }
-        else { if (ctx.text !== undefined) get(ctx.letters); else { get(ctx.map !== undefined ? ctx.map : ctx.a); op(0x28, 2, ctx.map !== undefined ? 4 : 0); } op(0x41, ...sleb(INLINE_ROUNDS), 0x4b); }
-        op(0x0d, ...uleb(depthTo(more)));
+      const more = {}, over = around && !alone ? around.over : [];
+      if (!alone) {
+        block([], more);
+        if (!around) { op(0x41, ...sleb(INLINE_ROUNDS)); set(B); }
+        if (ahead) {
+          if (s.kind === 'While') { const { from, to, step } = climb(s); expr(to); expr(from); op(0x7d); expr(step); op(0x42, ...sleb64(INLINE_ROUNDS), 0x7e, 0x55); }   // 2^53 times 2^14 may wrap: no matter
+          else if (ctx.v !== undefined) { get(ctx.h); get(ctx.v); op(0x7d, 0x42, ...sleb64(INLINE_ROUNDS * (ctx.every ? ctx.every.by : 1)), 0x55); }
+          else { if (ctx.text !== undefined) get(ctx.letters); else { get(ctx.map !== undefined ? ctx.map : ctx.a); op(0x28, 2, ctx.map !== undefined ? 4 : 0); } op(0x41, ...sleb(INLINE_ROUNDS), 0x4b); }
+          op(0x0d, ...uleb(depthTo(more)));
+        }
+        budget = { B, out: more, over: [...over, out] };
+        try { loopPart(s, ctx, !ahead); } finally { budget = around; }
+        op(0x0c, ...uleb(depthTo('chunk.done')));
+        end();
       }
-      budget = { B, out: more, over: [...over, out] };
-      try { loopPart(s, ctx, !ahead); } finally { budget = around; }
-      op(0x0c, ...uleb(depthTo('chunk.done')));
-      end();
       // 2. still going: the outlined copy, a chunk per call
-      outline(s, ctx, out);
+      outline(s, ctx, out, alone);
       op(0x03, EMPTY); labels.push(null);
-      const back = newLocal(I32); get(B); set(back); op(0x41, ...sleb(CHUNK_ROUNDS)); set(B);
-      code.push({ call: out }); get(back); set(B);
+      const back = newLocal(I32); get(B); set(back); op(0x41, ...sleb(alone ? LARGE_ROUNDS : CHUNK_ROUNDS)); set(B);
+      callOut(out); get(back); set(B);
       if (over.length) { get(S); op(0x41, ST_YIELD, 0x46, 0x04, EMPTY); labels.push(null); over.forEach(warm); op(0x0c, 1); end(); }
       else { get(S); op(0x41, ST_YIELD, 0x46, 0x0d, 0); }
       get(S); op(0x45, 0x0d, ...uleb(depthTo('chunk.done')));
@@ -2967,7 +3044,8 @@
       if (f.wasmInfo.soft && !outerFails.length) { get(S); op(0x41, ST_SOFT, 0x46, 0x04, EMPTY); labels.push(null); failNow(); end(); }
       outerFails.forEach((fl, k) => { get(S); op(0x41, ...sleb(ST_FAIL + k), 0x46, 0x0d, ...uleb(depthTo(fl))); });
       // what's left is a return from inside the loop
-      pushFrom(retLocals); atReturn(); for (let i = 0; i < jsAt; i++) call(IMP.tx_ok); inoutOut(); op(0x0f);
+      if (outl) { for (let i = outl.jsAt; i < jsAt; i++) call(IMP.tx_ok); op(0x41, ST_RET); set(outl.S); op(0x0c, ...uleb(depthTo(outl.exit))); }
+      else { pushFrom(retLocals); atReturn(); for (let i = 0; i < jsAt; i++) call(IMP.tx_ok); inoutOut(); giveBack(); }
       end();
       end();
     }
@@ -2980,13 +3058,14 @@
       op(0x03, EMPTY); labels.push(null); code.push({ idle: out }); get(n); op(0x41, 1, 0x6b); tee(n); op(0x0d, 0); end(); end();
     }
     // Emit the loop again as a function of its own. It takes the locals it uses that exist before the loop, and hands back those it changes.
-    function outline(s, ctx, out) {
-      const saved = { code, labels, fails, budget };
+    // `first`: it's the only copy, so loops in it may move to one of their own in the middle of its first round.
+    function outline(s, ctx, out, first) {
+      const saved = { code, labels, fails, budget, outl };
       code = []; labels = [];
       const exit = {}, yieldL = {}, proxies = out.outerFails.map(() => ({})), { B, S, before, keep } = out;
       fails = proxies.slice();
-      outl = { S, exit, jsAt: out.jsAt, ret: retLocals };
-      budget = { B, out: yieldL };
+      outl = { S, exit, jsAt: out.jsAt, ret: retLocals, first };
+      budget = { B, out: yieldL, over: [] };
       try {
         block([], exit);
         get(B); op(0x45, 0x0d, 0);   // no budget: see warm
@@ -3001,48 +3080,48 @@
         for (let k = 0; k < proxies.length; k++) { end(); op(0x41, ...sleb(ST_FAIL + k)); set(S); op(0x0c, ...uleb(depthTo(exit))); }
         end();   // exit
         handOver(out, (i) => i !== B && (!keep || keep.has(i)));
-      } finally { ({ code, labels, fails, budget } = saved); outl = null; }
+      } finally { ({ code, labels, fails, budget, outl } = saved); }
     }
     const mine = [];
     // inout parameters go back to the caller as extra results, after the return value
+    // The results are there: `return`, with those that go over the stack made wide (see `sent`). `arrived`: the other way round, after a call.
+    const throughStack = (from, to, how) => { const k = from.findIndex((t, i) => t !== to[i]); if (k < 0) return; const ls = from.slice(k).map((t) => newLocal(t)); popTo(ls); ls.forEach((l, i) => { get(l); if (from[k + i] !== to[k + i]) op(how); }); };
+    const giveBack = () => { const ts = sigOf(f).results; throughStack(ts, sent(ts), 0xad); op(0x0f); }, arrived = (g) => { const ts = sigOf(g).results; throughStack(sent(ts), ts, 0xa7); };
     const inoutOut = () => f.params.forEach(p => { if (p.inout) pushFrom(slot.get(p.rec).locals); });
 
     const rt = T.tys(f.sig.ret);
     block([], 'bail'); f.params.forEach((p) => slot.get(p.rec).locals.forEach(refill));
     if (bopts.ask) {      // can the copy that can't fail run?
       const lens = new Map(), test = tester((rec) => { if (!lens.has(rec)) { const l = newLocal(I64); get(slot.get(rec).locals[0]); op(0x28, 2, 0, 0xad); set(l); lens.set(rec, l); } return lens.get(rec); });
-      bopts.ask.known.forEach(test.inside); get(test.ok); op(0x04, EMPTY); labels.push(null); f.params.forEach((p) => pushFrom(slot.get(p.rec).locals)); call(bopts.ask.index); op(0x0f); end();
+      test.places(bopts.ask.known); get(test.done()); op(0x04, EMPTY); labels.push(null); f.params.forEach((p) => pushFrom(slot.get(p.rec).locals.filter((l) => l !== GONE))); call(bopts.ask.index); op(0x0f); end();
     }
     atStart();
     if (rt.length) valueBlockBody(f.body, rt); else stmts(f.body);
-    atReturn(); inoutOut(); op(0x0f);
+    atReturn(); inoutOut(); giveBack();
     end(); call(IMP.bail); op(0x00);
     const ZERO = { [I32]: [0x41, 0], [I64]: [0x42, 0], [F64]: [0x44, ...f64(0)], [EXT]: [0xd0, EXT], [V128]: [0xfd, 12, ...Array(16).fill(0)] };
     const group = (ts) => { const gs = []; ts.forEach(t => { const g = gs[gs.length - 1]; if (g && g[1] === t) g[0]++; else gs.push([1, t]); }); return vec(gs.map(([c, t]) => [...uleb(c), t])); };
-    for (const o of mine) {
+    const calling = (x) => (x.calls ? [0x41, ...sleb(Math.ceil(WARM_BYTES / x.calls.bytes.length))] : [...x.idle.takes.flatMap(i => ZERO[kept(i)]), callTo(x.idle.index), ...Array(x.idle.state.length + 1).fill(0x1a)]);
+    for (const o of mine.slice().reverse()) {      // from the inside out: `warm` asks how long a copy is
       const at = new Map([...o.takes, ...o.own].map((i, k) => [i, k]));
-      o.type = typeOf(o.takes.map(kept), [...o.state.map(kept), I32]);
-      o.bytes = [...group(o.own.map(kept)), ...o.code.flatMap(x => typeof x === 'number' ? [x] : [x.o, ...uleb(at.get(x.i))]), 0x0b];
+      o.type = typeOf(o.takes.map(kept), sent([...o.state.map(kept), I32]));
+      o.bytes = [...group(o.own.map(kept)), ...o.code.flatMap(x => typeof x === 'number' ? [x] : x.o ? [x.o, ...uleb(at.get(x.i))] : calling(x)), 0x0b];
     }
-    const expand = (cs) => cs.flatMap(x => typeof x === 'number' ? [x]
-      : x.call ? [...x.call.takes.flatMap(i => [0x20, ...uleb(i)]), callTo(x.call.index), 0x21, ...uleb(x.call.S), ...x.call.state.slice().reverse().flatMap(l => [0x21, ...uleb(l)])]
-      : x.calls ? [0x41, ...sleb(Math.ceil(WARM_BYTES / x.calls.bytes.length))]
-      : [...x.idle.takes.flatMap(i => ZERO[kept(i)]), callTo(x.idle.index), ...Array(x.idle.state.length + 1).fill(0x1a)]);
-    return [...group(locals), ...expand(code), 0x0b];
+    return [...group(locals), ...code.flatMap(x => typeof x === 'number' ? [x] : calling(x)), 0x0b];
   }
 
   // The exported shim speaks JavaScript's language: ints arrive and leave as doubles.
   function shim(f, env) {
-    const { index, sigOf } = env;
-    const s = sigOf(f), code = [], locals = [];
-    s.params.forEach((t, i) => { code.push(0x20, ...uleb(i)); if (t === I64) code.push(0xb0); });
+    const { index, sigOf, needs } = env;
+    const s = sigOf(f, true), code = [], locals = [], goes = f.params.flatMap((p, i) => { const only = needs(f, i); return f.wasmTypes.tys(p.type).map((_, k) => !only || only[k]); });
+    s.params.forEach((t, i) => { if (goes[i]) { code.push(0x20, ...uleb(i)); if (t === I64) code.push(0xb0); } });
     code.push(callTo(index.get(f)));
     if (f.wasmInfo.soft) code.push(0x23, G_FAIL, 0x04, EMPTY, callTo(IMP.fail), 0x0b);
     if (s.results.length === 1) { if (s.results[0] === I64) code.push(0xb9); }
     else if (s.results.length > 1) {
-      const base = s.params.length;
+      const base = s.params.length, came = sent(s.results);
       s.results.forEach(t => locals.push(t));
-      for (let i = s.results.length - 1; i >= 0; i--) code.push(0x21, ...uleb(base + i));
+      for (let i = s.results.length - 1; i >= 0; i--) { if (came[i] !== s.results[i]) code.push(0xa7); code.push(0x21, ...uleb(base + i)); }
       s.results.forEach((t, i) => { code.push(0x20, ...uleb(base + i)); if (t === I64) code.push(0xb9); });
     }
     return [...vec(locals.map(t => [1, t])), ...code, 0x0b];
@@ -3827,7 +3906,7 @@ const $imp = { fail: () => { throw $FAIL; }, bail: () => { throw $BAIL; }, fmod:
     x_text: (p, n) => { p >>>= 0; $wa.view(); return $wa.made(new TextDecoder().decode($wa.U.subarray(p, p + n))); },
     x_toint: $fl((p) => $far($b.to_int($wa.str(p)))), x_tofloat: $fl((p) => $b.to_float($wa.str(p))),
     tx_enter: () => $enter(), tx_ok: () => $ok(), tx_undo: (mk) => $undo(mk) };
-const $chars = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));   // see wasmChars
+const $chars = (s, t) => Uint8Array.from(s, (c) => (c = c.charCodeAt(0), t && c < 256 ? t.charCodeAt(c - 32) : c));   // see wasmChars
 const $wasmInit = async (bytes, strs, base) => {
   if (typeof WebAssembly === 'undefined') return null;
   $wa.strs = strs || []; if (base) $wa.base = base;
@@ -4008,12 +4087,19 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
   back(changed) { const l = this.list; for (let i = 0; i < l.length; i += 3) this.from.set(l[i + 1], l[i]); if (changed) for (let i = 0; i < l.length; i += 3) if (l[i + 2] === null) this.rawBack(l[i], l[i + 1]); else this.copyBack(l[i], l[i + 1], l[i + 2]); },
   get(p, L) { p >>>= 0; let a = this.from.get(p); if (a === undefined) { a = new Array(this.I[p / 4]); this.from.set(p, a); this.build(p, a, L); } return a; } };`;
   const toB64 = (u8) => { let s = ''; for (const b of u8) s += String.fromCharCode(b); return btoa(s); };
-  // The same bytes for a file on the web, as a character each: a plain one where there is one, or the letter
-  // 256 further on, which is the same number once it's put in a byte. Unlike base64 it leaves repeats where
-  // zip can find them: up to a fifth less to download, for a tenth more on disk.
-  const toChars = (u8) => { let s = ''; for (const b of u8) s += String.fromCharCode(b > 31 && b < 127 && b !== 34 && b !== 60 && b !== 92 ? b : b + 256); return s; };
+  // The same bytes for a file on the web, as a character each: a plain one for the bytes that there are most of, or else the letter
+  // 256 further on, which is the same number once it's put in a byte (but takes two). A table says which plain letter stands for
+  // another byte than its own, if that's worth its while. Unlike base64 it leaves repeats where zip can find them: a quarter less
+  // to download, and to keep.
+  const toChars = (u8) => {
+    const fits = (b) => b > 31 && b < 127 && b !== 34 && b !== 60 && b !== 92, count = new Array(256).fill(0); for (const b of u8) count[b]++;
+    const free = [], as = count.map((_, b) => (fits(b) ? b : b + 256)); for (let b = 32; b < 127; b++) if (fits(b)) free.push(b);
+    const common = [...as.keys()].sort((a, b) => count[b] - count[a]).slice(0, free.length), stay = new Set(common), left = free.filter((b) => !stay.has(b)), table = Array.from({ length: 95 }, (_, i) => (fits(i + 32) ? i + 32 : 33));
+    const move = common.filter((b) => !fits(b)).sort((a, b) => a - b), saves = move.reduce((a, b, k) => a + count[b] - count[left[k]], 0) > 200; if (saves) move.forEach((b, k) => { as[b] = left[k]; as[left[k]] = left[k] + 256; table[left[k] - 32] = b + 256; });
+    let s = ''; for (const b of u8) s += String.fromCharCode(as[b]); return `"${s}"${saves ? `, "${String.fromCharCode(...table)}"` : ''}`;
+  };
   const layoutsJS = (T) => T && T.layouts ? [...T.layouts.values()].join('\n') : '';
 
-  V.genWasm = (prog, opts) => V.withMiddles(prog, () => genWasm(prog, opts)); V.WASM_RUNTIME = WASM_RUNTIME; V.wasmB64 = toB64; V.wasmChars = toChars; V.wasmType = vt;
+  V.genWasm = (prog, opts) => V.withMiddles(prog, () => { try { return genWasm(prog, opts); } catch (e) { if (!(e instanceof Gone) || V.sayGone) throw e; return genWasm(prog, { ...opts, handAll: true }); } }); V.WASM_RUNTIME = WASM_RUNTIME; V.wasmB64 = toB64; V.wasmChars = toChars; V.wasmType = vt;
   V.wasmWrapper = wrapper; V.wasmLayouts = layoutsJS;
 })(globalThis.Sprout = globalThis.Sprout || {});
