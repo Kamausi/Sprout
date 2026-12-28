@@ -5,9 +5,7 @@ Written 28 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work;
 - **Version:** 0.5.0, on `main`. All 486 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
-- **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.sp (its `CLAUDE.md` says how it works). It's a good test for the compiler: see "Newest".
-
-**On this branch only:** unfinished work, saved before a break. [wip/README.md](wip/README.md) says what it is, what's tested and what's left. `main` is the last release.
+- **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.sp (its `CLAUDE.md` says how it works). It's a good test for the compiler: see "Newest". How it compares with C and with other engines is in its README.
 
 ## Speed today
 
@@ -23,10 +21,27 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 | sort | 52 | 85 | 466 | 89 (Rust) |
 | words | 31 | 81 | 133 | 118 (C++) |
 
-## Newest: small functions in loops, and web files half as large
+## Newest: contracts, remainders and lengths in quick loops, and memory that's kept
 
-This is the compiler's second half of the answer to C (see the next heading for the first). three.sp's frame is written anew over there. Of its eight
-kinds of work it's ahead of C at seven natively (making a knot and a ball is about level), and at seven in the browser (C makes a whole new scene a little faster there).
+Blake wants three.sp to beat C, its relatives and the other 3D engines. This is what its next version asked of the compiler; the tables are in its own repository. No syntax changed.
+
+- **More loops do several rounds at once** (`src/abreast.js`): the start of a round may also hold what a contract asks for, what a division of the counter leaves (`i % 250`, `i / 250`) and how
+  long a list is. If a contract doesn't hold in one of the rounds, the loop as written does those rounds, and says what's wrong. 1,000 rounds with a contract in them went from 1.40 to 0.27
+  nanoseconds each, natively. `tests/abreast_fuzz.js` has a case for each rule.
+- **On the web, whole numbers that become floats** no longer make every round wait for the one before (`toFloats` in `wasm.js`): V8's instruction for it leaves half of the register as it was.
+- **Natively, memory that's free again is kept** for what comes next, once a program has asked for 128 MB (`sprout_huge`). Linux takes large blocks back at once, and clears every page
+  of the next one. A program that makes the same lists again and again went from 0.9–1.2 to 0.3–0.4 seconds, the Fourier transform takes a fifth less. Not from the start: a list that
+  grows moves without being copied as long as its block is the system's, and three programs were up to a fifth slower.
+- **Each of the two places of a `copy_bytes`** is judged by itself, so a test before a loop asks only for the one that isn't known (`placed` in `places.js`, `open` in `fastloops.js`). A `try` that
+  writes to bytes in a struct is as quick as one that writes to a list.
+- **A mistake that older versions have, natively:** what the compiler knew about the variable of an `if let` or a `match` could still be used after that was over, in a test before a loop, though
+  the variable may never have got a value.
+
+All 41 benchmark programs print the same with the old compiler and the new one. Lists that a loop makes longer come next: filled in blocks, length first (on the development branch, in `wip/`).
+
+## Before that: small functions in loops, and web files half as large
+
+This is the compiler's second half of the answer to C (see the next heading for the first). three.sp's frame is written anew over there.
 
 - **Small functions that a loop calls stand in the loop itself** (`src/inline.js`, `tests/inline_fuzz.js`), and small structs that it works with are plain variables there, because everything that
   makes a loop fast has to see what a round does. A library can be written in small functions, as it should be, and a program that uses it pays nothing for them. Natively, what nobody calls after
@@ -57,8 +72,6 @@ C that does the same (`node bench/run.js`). At the start C was ahead by 1.7 to 1
   `within` in `places.js` leaves such limits out now. Merging two sorted lists went from 92 to 82 milliseconds, as fast as C.
 - **`min` and `max` with a fixed number** are one instruction in WebAssembly: 1.05 to 0.25 nanoseconds a round.
 - **Bytes stay in WebAssembly's memory between calls**, as lists did (`Sprout.open`, `sprout build --web`): `view()`, `read()`, `at(i)`. That's what a graphics card gets its numbers from.
-
-What comes next for three.sp: a quicker way to make a list longer by many (in blocks: length first, then plain writing), and natively, keep memory in place of giving it back to the system and asking again.
 
 ## Before that: Sprout's own sine, and numbers in bytes
 
