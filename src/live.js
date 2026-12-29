@@ -3,7 +3,7 @@
 // object that stands for it: a kept value. Passing it to another function costs nothing, whatever its
 // size, and `view()` reads its numbers in place (to upload to a GPU, say).
 //
-//   const p = await Sprout.open(src)            // or: sprout build file.sp --web, then import it
+//   const p = await Sprout.open(src)            // or: sprout build file.spr --web, then import it
 //   const world = p.fns.make(1000)              // a kept struct
 //   p.fns.step(world, 0.016)                    // changed in place
 //   world.positions.view()                      // Float64Array over WebAssembly memory (ints: BigInt64Array)
@@ -291,7 +291,7 @@ return $wasmInit($chars(${V.wasmChars(bytes)}), ${JSON.stringify(prog.wasm.strs 
     const js = V.liveJS(prog), used = (n) => js.includes(n);
     const maths = 'const maths = Object.create(null); for (const k of Object.getOwnPropertyNames(Math)) if (typeof Math[k] === \'function\') maths[k] = Math[k];\n  ';
     return `// Made by sprout ${V.version} from ${name}. Don't edit: change that file and build again.
-//   import open from './${name.replace(/\.sp$/, '')}.js'
+//   import open from './${name.replace(/\.spr?$/, '')}.js'
 //   const { fns } = await open()
 export default function open({ out = console.log, host = {} } = {}) {
   ${used('$host') ? maths : ''}return $open(out, ${used('$host') ? 'Object.assign(maths, host)' : 'host'}, null);

@@ -1,8 +1,8 @@
 // Makes a program that goes wrong smaller, for as long as it goes wrong in the same way: leaves out lines, statements and parts of
 // expressions. What the random testers find is a page long; what's left of it is usually a few lines.
-//   node tools/reduce.js file.sp [native|memory|web] [seconds]        SPROUT=folder: the compiler in another folder. BOX=1: with boxed structs only
+//   node tools/reduce.js file.spr [native|memory|web] [seconds]        SPROUT=folder: the compiler in another folder. BOX=1: with boxed structs only
 // native: prints something else than as JavaScript, or crashes. memory: valgrind finds something. web: WebAssembly prints something else.
-// The smallest one so far goes to file.min.sp; run it on that one to go on.
+// The smallest one so far goes to file.min.spr; run it on that one to go on.
 'use strict';
 const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process'), home = process.env.SPROUT || path.join(__dirname, '..');
 const S = require(path.join(home, 'src/load.js')), LONG = new Error('too long');
@@ -69,7 +69,7 @@ function smaller(s) {
 (async () => {
   const [file, what = 'native', seconds = '90'] = process.argv.slice(2);
   if (file === '--check') { process.stdout.write(String(await wrong(fs.readFileSync(0, 'utf8'), what))); process.exit(0); }
-  let src = fs.readFileSync(file, 'utf8'), tried = 0; const how = await wrong(src, what), end = Date.now() + seconds * 1000, to = file.replace(/(\.min)?\.sp$/, '.min.sp'), seen = new Set();
+  let src = fs.readFileSync(file, 'utf8'), tried = 0; const how = await wrong(src, what), end = Date.now() + seconds * 1000, to = file.replace(/(\.min)?\.spr$/, '.min.spr'), seen = new Set();
   if (!how) { console.log('nothing goes wrong in it'); process.exit(1); }
   console.log(`${how}; ${src.length} characters`);
   const same = (s) => new Promise((done) => { const p = cp.spawn(process.execPath, ['--max-old-space-size=500', __filename, '--check', what], { stdio: ['pipe', 'pipe', 'ignore'] }), late = setTimeout(() => { if (process.env.SLOW) fs.writeFileSync(process.env.SLOW, s); p.kill('SIGKILL'); }, 25000); let out = ''; p.stdout.on('data', (d) => { out += d; }); p.on('close', () => { clearTimeout(late); done(out === how); }); p.stdin.end(s); });

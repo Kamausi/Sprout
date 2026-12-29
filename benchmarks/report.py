@@ -231,7 +231,7 @@ w('  writes back. Arrays made *inside* that code didn\'t exist when it started, 
 w('  undoing, but native builds logged every write anyway (54% of nbody\'s instructions). Arrays and bytes')
 w('  now carry a transaction clock stamp; writes to ones born inside the innermost open context skip the')
 w('  log, tested inline. A byte slice is a view into older memory, so it inherits its source\'s stamp:')
-w('  `examples/19.sp` checks both, and a deliberately broken build fails it.')
+w('  `examples/19.spr` checks both, and a deliberately broken build fails it.')
 w('- **Alias information (native).** LLVM assumed an element store could change an array\'s length or')
 w('  data pointer, so it reloaded both on every access. The IR now carries type-based alias tags, and the')
 w('  undo-log call declares that it only reads program memory.')

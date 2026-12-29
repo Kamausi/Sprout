@@ -61,7 +61,7 @@ const HELP = `var total = 0.5\nfn bump(v: [float], i: int) -> float <fails> { v[
   let bad = 0, small = 0, dropped = 0; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sprout-small-')), native = process.env.NATIVE !== '0';
   const wrong = (name, how, want, got, src) => {
     if (bad++ < 3) { const a = want.split('\n'), b = got.split('\n'), i = a.findIndex((l, j) => l !== b[j]); console.log(`${name}: ${how} differs at line ${i + 1}\n  js   ${String(a[i]).slice(0, 300)}\n  ${how} ${String(b[i]).slice(0, 300)}`); }
-    if (process.env.SAVE) fs.writeFileSync(path.join(process.env.SAVE, `small${bad}.sp`), src);
+    if (process.env.SAVE) fs.writeFileSync(path.join(process.env.SAVE, `small${bad}.spr`), src);
   };
   for (let i = 0; i < N; i++) {
     const ok = Array.from({ length: 20 }, (_, k) => fn(k)).filter((u) => { const e = S.compile(HELP + u, { official: true }).errors; if (e.length && process.env.WHY) console.log(e[0].message, u); dropped += e.length > 0; return !e.length; });

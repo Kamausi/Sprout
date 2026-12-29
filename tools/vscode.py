@@ -41,7 +41,7 @@ manifest = f'''<?xml version="1.0" encoding="utf-8"?>
 </PackageManifest>
 '''
 types = '<?xml version="1.0" encoding="utf-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' + ''.join(
-    f'<Default Extension="{e}" ContentType="{t}"/>' for e, t in [('.json', 'application/json'), ('.js', 'application/javascript'), ('.md', 'text/markdown'), ('.txt', 'text/plain'), ('.sp', 'text/plain'), ('.vsixmanifest', 'text/xml')]
+    f'<Default Extension="{e}" ContentType="{t}"/>' for e, t in [('.json', 'application/json'), ('.js', 'application/javascript'), ('.md', 'text/markdown'), ('.txt', 'text/plain'), ('.spr', 'text/plain'), ('.vsixmanifest', 'text/xml')]
 ) + ''.join(f'<Override PartName="/{n}" ContentType="application/octet-stream"/>' for n in sorted(files) if '.' not in n.rsplit('/', 1)[1]) + '</Types>\n'
 
 with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:

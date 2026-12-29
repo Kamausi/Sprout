@@ -2,13 +2,13 @@
 // sprout-verify: prove a file's contracts (requires / ensures / invariant / assert) with the built-in solver.
 // Standalone tool on the 0.4 compiler API; the same functions back `sprout verify` and
 // `--verify` builds (call V.applyVerification(ast, ...) before code generation).
-//   sprout-verify file.sp          report: proven / counterexamples / not verifiable yet
-//   sprout-verify file.sp --js     print the JavaScript with proven checks removed
-//   sprout-verify file.sp --all    check every function for overflow and termination, contracts or not
-//   sprout-verify file.sp --z3     use the Z3 solver (pip install z3-solver) instead of the built-in one
+//   sprout-verify file.spr          report: proven / counterexamples / not verifiable yet
+//   sprout-verify file.spr --js     print the JavaScript with proven checks removed
+//   sprout-verify file.spr --all    check every function for overflow and termination, contracts or not
+//   sprout-verify file.spr --z3     use the Z3 solver (pip install z3-solver) instead of the built-in one
 const fs = require('fs'), path = require('path'), cp = require('child_process');
 const red = (s) => process.stdout.isTTY ? `\x1b[31m${s}\x1b[0m` : s;
-const V = require(path.join(__dirname, '..', 'src', 'load.js'));   // compiler, solver and std/*.sp
+const V = require(path.join(__dirname, '..', 'src', 'load.js'));   // compiler, solver and std/*.spr
 // Z3, only with --z3. The built-in solver (src/smt.js) needs nothing installed.
 const Z3_HELPER = `
 import sys, json
@@ -43,11 +43,10 @@ function z3All(queries) {
   return parsed;
 }
 const [file, ...rest] = process.argv.slice(2);
-if (!file) { console.log('usage: sprout-verify <file.sp> [--js] [--z3]'); process.exit(1); }
+if (!file) { console.log('usage: sprout-verify <file.spr> [--js] [--z3]'); process.exit(1); }
 const src = fs.readFileSync(file, 'utf8');
 // modules written beside the program, as `sprout run` finds them
-const dir = path.dirname(path.resolve(file)), modules = {};
-for (const n of fs.readdirSync(dir)) if (n.endsWith('.sp') && n !== path.basename(file)) { try { modules[n.slice(0, -3)] = fs.readFileSync(path.join(dir, n), 'utf8'); } catch {} }
+const dir = path.dirname(path.resolve(file)), modules = V.beside(file);
 const file_ = (p) => { try { return new Uint8Array(fs.readFileSync(p)); } catch { return null; } }, r = V.compile(src, { official: true, modules, readFile: (p) => file_(path.resolve(dir, p)) ?? file_(p) });
 if (r.errors.length) { for (const e of r.errors) console.error(red(V.report(src, e, path.basename(file), modules)) + '\n'); process.exit(1); }
 const out = V.verifyAll(r.ast, src, path.basename(file), Object.assign(rest.includes('--z3') ? { solveAll: z3All } : {}, { all: rest.includes('--all') }));

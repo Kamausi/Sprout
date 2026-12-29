@@ -30,7 +30,7 @@ VS Code 1.105 running in a browser, but not in the desktop app yet.
 Tested with 0.9.5. Put this in `init.lua`, with `sprout` on your `PATH` or its full path in `cmd`:
 
 ```lua
-vim.filetype.add({ extension = { sp = "sprout" } })
+vim.filetype.add({ extension = { spr = "sprout" } })
 vim.api.nvim_create_autocmd("FileType", { pattern = "sprout", callback = function(a)
   vim.lsp.start({ name = "sprout", cmd = { "sprout", "lsp" }, root_dir = vim.fs.dirname(vim.api.nvim_buf_get_name(a.buf)) })
 end })
@@ -48,7 +48,7 @@ args = ["lsp"]
 [[language]]
 name = "sprout"
 scope = "source.sprout"
-file-types = ["sp"]
+file-types = ["spr"]
 comment-token = "#"
 language-servers = ["sprout"]
 ```
@@ -59,9 +59,21 @@ Not tested yet:
 
 ```elisp
 (define-derived-mode sprout-mode prog-mode "Sprout" (setq-local comment-start "# "))
-(add-to-list 'auto-mode-alist '("\\.sp\\'" . sprout-mode))
+(add-to-list 'auto-mode-alist '("\\.spr\\'" . sprout-mode))
 (with-eval-after-load 'eglot (add-to-list 'eglot-server-programs '(sprout-mode . ("sprout" "lsp"))))
 ```
+
+## GitHub
+
+GitHub's list of languages doesn't have Sprout yet. Until it does, a file called `.gitattributes` in your repository, with
+this line in it, gives your programs colours (Nim's, which fit best) and keeps them from being counted as Nim:
+
+```
+*.spr linguist-language=Nim linguist-detectable=false
+```
+
+To get onto [that list](https://github.com/github-linguist/linguist/blob/main/CONTRIBUTING.md), a language needs about 2,000
+files on GitHub, in many people's repositories. So every public project written in Sprout helps.
 
 ## What it can't do
 

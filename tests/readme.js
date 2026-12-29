@@ -6,7 +6,7 @@
 //   for x in xs { print(x) }             # 1, then 2, then 3
 //
 // A block that starts with `$ sprout ...` holds what that command really says about the block of Sprout before it (lines may
-// be left out). A block that starts with `# shapes.sp` is a file of that name, for the blocks after it. JavaScript blocks run
+// be left out). A block that starts with `# shapes.spr` is a file of that name, for the blocks after it. JavaScript blocks run
 // in Node, with the block of Sprout before them built by `sprout build --web`. And every link has to lead somewhere.
 //   node tests/readme.js [file.md ...]      NATIVE=0: without clang
 const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process');
@@ -53,7 +53,7 @@ const run = async (text, o, dir) => {
       const where = `${name}:${b.line}`;
       if (SPROUT.includes(b.lang)) {
         last = b; blocks++;
-        const file = /^# (\w+)\.sp\n/.exec(b.text); if (file) modules[file[1]] = b.text;
+        const file = /^# (\w+)\.spr\n/.exec(b.text); if (file) modules[file[1]] = b.text;
         if (/\{ \.\.\. \}/.test(b.text)) continue;    // only the outline of something
         const c = S.compile(b.text, { official: true, modules });
         b.errors = c.errors.map((e) => e.message);
@@ -72,7 +72,7 @@ const run = async (text, o, dir) => {
         }
       } else if (/^\$ sprout /.test(b.text) && last) {
         commands++;
-        const [cmd, ...says] = b.text.trimEnd().split('\n'), args = cmd.slice(9).split(/\s+/), file = args.find((a) => a.endsWith('.sp'));
+        const [cmd, ...says] = b.text.trimEnd().split('\n'), args = cmd.slice(9).split(/\s+/), file = args.find((a) => a.endsWith('.spr'));
         fs.writeFileSync(path.join(dir, file), last.text); last.unsaid = false;
         const r = cp.spawnSync(process.execPath, [path.join(root, 'bin/sprout'), ...args], { cwd: dir, encoding: 'utf8' }), real = (r.stdout + r.stderr).split('\n').map((l) => l.trimEnd());
         let at = 0;
@@ -80,9 +80,9 @@ const run = async (text, o, dir) => {
       } else if (b.lang === 'js' && last && /from '\.\/\w+\.js'/.test(b.text)) {
         commands++;
         const mod = /from '\.\/(\w+)\.js'/.exec(b.text)[1];
-        fs.writeFileSync(path.join(dir, mod + '.sp'), last.text);
-        const w = cp.spawnSync(process.execPath, [path.join(root, 'bin/sprout'), 'build', mod + '.sp', '--web'], { cwd: dir, encoding: 'utf8' });
-        if (w.status) { wrong(where, `${mod}.sp doesn't build: ${w.stderr}`); continue; }
+        fs.writeFileSync(path.join(dir, mod + '.spr'), last.text);
+        const w = cp.spawnSync(process.execPath, [path.join(root, 'bin/sprout'), 'build', mod + '.spr', '--web'], { cwd: dir, encoding: 'utf8' });
+        if (w.status) { wrong(where, `${mod}.spr doesn't build: ${w.stderr}`); continue; }
         fs.renameSync(path.join(dir, mod + '.js'), path.join(dir, mod + '.mjs')); fs.writeFileSync(path.join(dir, 'main.mjs'), b.text.replace(`./${mod}.js`, `./${mod}.mjs`));
         const r = cp.spawnSync(process.execPath, ['main.mjs'], { cwd: dir, encoding: 'utf8' }), want = b.text.split('\n').filter((l) => /console\.log\(.*\/\/ /.test(l)).map((l) => l.slice(l.lastIndexOf('// ') + 3).trim());
         if (r.status || r.stdout.trimEnd() !== want.join('\n')) wrong(where, `in Node it says\n    ${(r.stdout + r.stderr).trimEnd().split('\n').join('\n    ')}\n  and the page says\n    ${want.join('\n    ')}`);

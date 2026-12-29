@@ -136,7 +136,7 @@ const run = async (src, o) => { const out = []; try { await S.run(src, { out: (x
   for (const [name, count] of [['planFind', () => finds++], ['planEvery', () => everies++]]) { const real = S[name]; S[name] = (s) => { const r = real(s); if (r) count(); return r; }; }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'find-')), first = [() => everyPlace('int'), () => everyPlace('float'), () => everyPlace('bool'), everyStep, everyBits];
   for (let i = -first.length; i < N; i++) {
-    const at = seed, src = i < 0 ? first[i + first.length]() : program(), c = S.compile(src, {}), wrong = c.errors[0]; if (process.env.SHOW) fs.writeFileSync(path.join(process.env.SHOW, `find${i}.sp`), src);
+    const at = seed, src = i < 0 ? first[i + first.length]() : program(), c = S.compile(src, {}), wrong = c.errors[0]; if (process.env.SHOW) fs.writeFileSync(path.join(process.env.SHOW, `find${i}.spr`), src);
     if (wrong) { stopped++; console.log(`not a program (seed ${at}): line ${wrong.line}: ${wrong.message}\n${src.split('\n')[wrong.line - 1].slice(0, 400)}`); continue; }
     if (c.wasm.error) { bad++; console.log(`WebAssembly couldn't be made (seed ${at}): ${c.wasm.error}`); } off += c.wasm.skipped.length;
     const js = await run(src, { wasm: false }), got = {};

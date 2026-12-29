@@ -389,7 +389,7 @@ function program() {
 const why = (m) => String(m).replace(/^! /, '').replace(/\n[^]*/, '').replace(/^(contract broken: .* \(line \d+\)) with .*/, '$1').trim(), SIZES = [0, 1, 2, 3, 4, 5, 6];
 (async () => {
   let bad = 0, calls = 0, stops = 0, web = 0, native = 0, dropped = 0, programs = 0; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'firm-')), exe = path.join(dir, 'p'); fs.writeFileSync(path.join(dir, 'zero'), '0');
-  const wrong = (what, src) => { if (bad++ < 5) { fs.writeFileSync(`/tmp/firm_bad${bad}.sp`, src); console.log(`WRONG: ${what}   (/tmp/firm_bad${bad}.sp)`); } };
+  const wrong = (what, src) => { if (bad++ < 5) { fs.writeFileSync(`/tmp/firm_bad${bad}.spr`, src); console.log(`WRONG: ${what}   (/tmp/firm_bad${bad}.spr)`); } };
   async function check(name, src, want, where) {
     const c = S.compile(src, { wasm: 'always' }); if (c.errors.length) { dropped++; if (name[0] !== '#' || process.env.WHY) console.log(`not a program (${name}): line ${c.errors[0].line}: ${c.errors[0].message}\n${src.split('\n')[c.errors[0].line - 1]}`); if (name[0] !== '#') bad++; return; } programs++;
     if (c.wasm.error) return wrong(`${name}: WebAssembly: ${c.wasm.error}`, src); if (where !== 'native' && !c.wasm.fns.includes('f')) return wrong(`${name}: f isn't in WebAssembly: ${JSON.stringify(c.wasm.skipped)}`, src);

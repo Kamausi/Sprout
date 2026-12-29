@@ -46,7 +46,7 @@ ${rnd(3) ? HIDDEN : Array.from({ length: 12 }, () => `run(${pick(INTS)}, ${pick(
     const got = { WebAssembly: await run(src, { wasm: 'always' }) };
     if (S.compile(src, { wasm: 'always' }).wasm.fns.includes('small')) inWasm++;
     if (process.env.NATIVE !== '0') {
-      const f = path.join(dir, 'p.sp'); fs.writeFileSync(f, src);
+      const f = path.join(dir, 'p.spr'); fs.writeFileSync(f, src);
       const c = spawnSync('node', [path.join(__dirname, '../bin/sprout'), 'build', f, '-o', path.join(dir, 'p')], { encoding: 'utf8' });
       const r = c.status ? null : spawnSync(path.join(dir, 'p'), { encoding: 'utf8' });
       got.native = r ? (r.stdout + (r.status ? 'STOP ' + r.stderr : '')).trim() : 'NO BUILD ' + c.stdout + c.stderr;

@@ -245,7 +245,7 @@ const TOO_LONG = new Error('too long'); let turns = 0; const host = { $tooLong()
 
 (async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fields-')), exe = path.join(dir, 'p'), stats = { web: 0, js: 0, calls: 0, stops: 0, long: 0, invalid: 0 }, why = {}; let bad = 0;
-  const wrong = (at, what, src) => { if (bad++ < 6) { console.log(`WRONG, ${at}: ${what}`); if (bad < 4) fs.writeFileSync(`/tmp/fields_bad${bad}.sp`, src); } };
+  const wrong = (at, what, src) => { if (bad++ < 6) { console.log(`WRONG, ${at}: ${what}`); if (bad < 4) fs.writeFileSync(`/tmp/fields_bad${bad}.spr`, src); } };
   const build = (at, src, modules) => { const n = S.compile(src, { wasm: false, modules }), r = n.errors.length ? { reason: `line ${n.errors[0].line}: ${n.errors[0].message}` } : S.nativeReport(n.ast); if (!r.ok) { wrong(at, `not native: ${r.reason}`, src); return false; } buildNative(S, r, exe, mem ? { portable: true, check: true } : {}); return true; };
   const start = () => { const x = mem ? cp.spawnSync('valgrind', ['-q', '--error-exitcode=9', '--leak-check=full', '--errors-for-leak-kinds=definite', '--show-leak-kinds=definite', exe], { encoding: 'utf8', timeout: 120000, cwd: dir, maxBuffer: 1e9 }) : cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000, cwd: dir, maxBuffer: 1e9 }); return (x.stdout + x.stderr).trim() + (x.signal ? ` (${x.signal})` : ''); };
   async function test(name, fns, more, times, names, both = native) {

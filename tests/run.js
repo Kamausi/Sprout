@@ -5,7 +5,7 @@
 //   node tests/run.js            check everything
 //   node tests/run.js 0 4        check the first of four parts (so four of them at once are quicker)
 //   node tests/run.js --update   rewrite tests/expected from the current build
-// The standard library (std/*.sp) must prove completely: its proven checks are dropped.
+// The standard library (std/*.spr) must prove completely: its proven checks are dropped.
 const fs = require('fs'), path = require('path'), cp = require('child_process');
 const S = require('../src/load.js');
 const root = path.join(__dirname, '..'), exp = path.join(__dirname, 'expected');
@@ -34,7 +34,7 @@ function native(code) {
 }
 (async () => {
   const dir = path.join(root, 'examples');
-  for (const f of fs.readdirSync(dir).filter((f) => f.endsWith('.sp')).sort()) {
+  for (const f of fs.readdirSync(dir).filter((f) => f.endsWith('.spr')).sort()) {
     if (!mine()) continue;
     const code = fs.readFileSync(path.join(dir, f), 'utf8');
     const runWith = async (o) => {
@@ -57,7 +57,7 @@ function native(code) {
     if (hasClang && !code.startsWith('# native-only')) { const n = native(code); if (n !== null) check(`native/${f}.out`, n); }
   }
   const vdir = path.join(dir, 'verify');
-  for (const f of fs.readdirSync(vdir).filter((f) => f.endsWith('.sp')).sort()) {
+  for (const f of fs.readdirSync(vdir).filter((f) => f.endsWith('.spr')).sort()) {
     if (!mine()) continue;
     const code = fs.readFileSync(path.join(vdir, f), 'utf8');
     const c = S.compile(code, { official: true });
@@ -66,7 +66,7 @@ function native(code) {
   }
   // the standard library skips its own runtime checks, so every std module must prove completely
   const sdir = path.join(root, 'std');
-  for (const f of fs.readdirSync(sdir).filter((f) => f.endsWith('.sp')).sort()) {
+  for (const f of fs.readdirSync(sdir).filter((f) => f.endsWith('.spr')).sort()) {
     if (!mine()) continue;
     const code = fs.readFileSync(path.join(sdir, f), 'utf8');
     const c = S.compile(code, { official: true });
@@ -78,9 +78,9 @@ function native(code) {
   }
   // the web example must compile to WebAssembly whole: a function left out would only show in a browser
   if (mine()) {
-    const w = S.webModule(fs.readFileSync(path.join(root, 'examples/web/town.sp'), 'utf8'), { name: 'town.sp' });
+    const w = S.webModule(fs.readFileSync(path.join(root, 'examples/web/town.spr'), 'utf8'), { name: 'town.spr' });
     if (!w.errors.length && !w.skipped.length) pass++;
-    else { fail++; console.log('FAIL web/town.sp: ' + (w.errors[0] || w.skipped[0].name + ': ' + w.skipped[0].reason)); }
+    else { fail++; console.log('FAIL web/town.spr: ' + (w.errors[0] || w.skipped[0].name + ': ' + w.skipped[0].reason)); }
   }
   // ---- which type a name means (src/names.js)
   if (mine()) {
@@ -146,17 +146,21 @@ function native(code) {
     const bin = path.join(__dirname, '..', 'bin', 'sprout');
     const cli = (...a) => { const r = cp.spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8', cwd: d, env: { ...process.env, SPROUT_CACHE: path.join(d, 'cache') } }); return { code: r.status, out: r.stdout, err: r.stderr }; };
     const expect = (name, ok, r) => { if (ok) pass++; else { fail++; console.log(`FAIL cli: ${name}\n${JSON.stringify(r)}`); } };
-    fs.writeFileSync(path.join(d, 'shapes.sp'), 'fn area(w: int, h: int) -> int { w * h }\n');
-    fs.writeFileSync(path.join(d, 'main.sp'), 'import shapes\nprint(shapes.area(6, 7))\nwrite_file("note.txt", "hi")\nprint(text(read_file("note.txt")) or "none", exists("nope.txt"))\n');
-    fs.writeFileSync(path.join(d, 'endless.sp'), 'fn f() -> int {\n  var i = 0\n  while true { i = (i + 1) % 7 }\n  i\n}\nprint(comptime f())\n');
-    fs.writeFileSync(path.join(d, 'bad.sp'), 'print(1 +)\n');
-    fs.writeFileSync(path.join(d, 'over.sp'), 'fn avg(a: int, b: int) -> int <pure> { (a + b) / 2 }\nprint(avg(1, 3))\n');
-    let r = cli('run', 'main.sp'); expect('run', r.code === 0 && r.out === '42\nhi false\n', r);
+    fs.writeFileSync(path.join(d, 'shapes.spr'), 'fn area(w: int, h: int) -> int { w * h }\n');
+    fs.writeFileSync(path.join(d, 'main.spr'), 'import shapes\nprint(shapes.area(6, 7))\nwrite_file("note.txt", "hi")\nprint(text(read_file("note.txt")) or "none", exists("nope.txt"))\n');
+    fs.writeFileSync(path.join(d, 'endless.spr'), 'fn f() -> int {\n  var i = 0\n  while true { i = (i + 1) % 7 }\n  i\n}\nprint(comptime f())\n');
+    fs.writeFileSync(path.join(d, 'bad.spr'), 'print(1 +)\n');
+    fs.writeFileSync(path.join(d, 'over.spr'), 'fn avg(a: int, b: int) -> int <pure> { (a + b) / 2 }\nprint(avg(1, 3))\n');
+    let r = cli('run', 'main.spr'); expect('run', r.code === 0 && r.out === '42\nhi false\n', r);
+    // files ended in .sp once: those still run, and find each other. Of two with one name, the new one counts
+    fs.mkdirSync(path.join(d, 'old')); fs.writeFileSync(path.join(d, 'old/shapes.sp'), 'fn area(w: int, h: int) -> int { w * h }\n'); fs.writeFileSync(path.join(d, 'old/first.sp'), 'import shapes\nprint(shapes.area(6, 7))\n');
+    r = cli('run', 'old/first.sp'); expect('files that end in .sp', r.code === 0 && r.out === '42\n', r); r = cli('verify', 'old/first.sp'); expect('verify reads those too', r.code === 0, r);
+    fs.writeFileSync(path.join(d, 'old/shapes.spr'), 'fn area(w: int, h: int) -> int { w + h }\n'); r = cli('run', 'old/first.sp'); expect('a file that ends in .spr comes first', r.code === 0 && r.out === '13\n', r);
     // a file's name that grew where it is, after it had been longer: the system reads a name up to the first zero
-    fs.writeFileSync(path.join(d, 'names.sp'), 'fn piece(n: int) -> str { if n > 0 { "and-seventeen-now" } else { "" } }\nvar s = repeat("a-name-that-grows-", 9)\ns += "0123456789-0123456789"\ntry { s += "a-long-piece-that-comes-and-goes-again-" + piece(1); fail } else { }\ns += piece(2)\nwrite_file(s, "there")\nprint(text(read_file(repeat("a-name-that-grows-", 9) + "0123456789-0123456789and-seventeen-now")) or "none")\n');
-    r = cli('run', 'names.sp'); expect('a file name that grew', r.code === 0 && r.out === 'there\n', r);
+    fs.writeFileSync(path.join(d, 'names.spr'), 'fn piece(n: int) -> str { if n > 0 { "and-seventeen-now" } else { "" } }\nvar s = repeat("a-name-that-grows-", 9)\ns += "0123456789-0123456789"\ntry { s += "a-long-piece-that-comes-and-goes-again-" + piece(1); fail } else { }\ns += piece(2)\nwrite_file(s, "there")\nprint(text(read_file(repeat("a-name-that-grows-", 9) + "0123456789-0123456789and-seventeen-now")) or "none")\n');
+    r = cli('run', 'names.spr'); expect('a file name that grew', r.code === 0 && r.out === 'there\n', r);
     // building it again takes the program that was kept; a changed one is built anew, and only the last few are kept
-    { const say = (t) => { fs.writeFileSync(path.join(d, 'kept.sp'), `print("${t}")\n`); const b = cli('build', 'kept.sp', '-o', 'kept'); return b.code === 0 && cp.spawnSync(path.join(d, 'kept'), { encoding: 'utf8' }).stdout; };
+    { const say = (t) => { fs.writeFileSync(path.join(d, 'kept.spr'), `print("${t}")\n`); const b = cli('build', 'kept.spr', '-o', 'kept'); return b.code === 0 && cp.spawnSync(path.join(d, 'kept'), { encoding: 'utf8' }).stdout; };
       const kept = () => fs.readdirSync(path.join(d, 'cache')).filter((f) => f.startsWith('program-'));
       if (cp.spawnSync('clang', ['--version']).status === 0) {
         const one = say('one'), n = kept().length, again = say('one'), m = kept().length; expect('a program kept', one === 'one\n' && again === one && n === 1 && m === 1, [one, again, n, m]);
@@ -164,39 +168,40 @@ function native(code) {
         r = say('two'); expect('a changed program', r === 'two\n' && kept().length === 2, r);
         for (let i = 0; i < 60; i++) fs.writeFileSync(path.join(d, 'cache', `program-old${i}`), ''); r = say('three'); expect('old programs are forgotten', r === 'three\n' && kept().length === 40, [r, kept().length]);
       } }
-    r = cli('check', 'bad.sp'); expect('check reports errors', r.code === 1 && /unexpected/.test(r.err), r);
-    r = cli('verify', 'over.sp', '--all'); expect('verify finds overflow', r.code === 1 && /overflow/.test(r.out), r);
+    r = cli('check', 'bad.spr'); expect('check reports errors', r.code === 1 && /unexpected/.test(r.err), r);
+    r = cli('verify', 'over.spr', '--all'); expect('verify finds overflow', r.code === 1 && /overflow/.test(r.out), r);
     // modules beside the program, with a type of the same name in each
-    fs.writeFileSync(path.join(d, 'plane.sp'), 'struct Point { x: int, y: int }\nenum Side { Left, Right(by: int) }\nfn at(x: int) -> Point { Point { x: x, y: 0 } }\nfn side(x: int) -> Side { if x < 0 { Side.Left } else { Side.Right(x) } }\n');
-    fs.writeFileSync(path.join(d, 'globe.sp'), 'import plane\nstruct Point { lat: float }\nfn here() -> Point { Point { lat: 1.5 } }\nfn flat() -> plane.Point { plane.Point { x: 8, y: 9 } }\n');
-    fs.writeFileSync(path.join(d, 'types.sp'), 'import plane\nimport globe\nstruct Point { name: str }\nenum Side { Heads }\nfn right(p: plane.Point) -> int\n  requires p.x < 1000\n  ensures result > p.x\n{ let q = plane.Point { x: p.x + 1, y: p.y }; q.x }\nprint(Point { name: "me" }, plane.at(3), globe.here(), globe.flat(), right(plane.at(3)), Side.Heads, plane.side(4))\nmatch plane.side(5) { plane.Side.Left => print("left"), Right(n) => print(n) }\n');
-    fs.writeFileSync(path.join(d, 'which.sp'), 'import plane\nimport globe\nfn f(p: Point) { print(p) }\n');
+    fs.writeFileSync(path.join(d, 'plane.spr'), 'struct Point { x: int, y: int }\nenum Side { Left, Right(by: int) }\nfn at(x: int) -> Point { Point { x: x, y: 0 } }\nfn side(x: int) -> Side { if x < 0 { Side.Left } else { Side.Right(x) } }\n');
+    fs.writeFileSync(path.join(d, 'globe.spr'), 'import plane\nstruct Point { lat: float }\nfn here() -> Point { Point { lat: 1.5 } }\nfn flat() -> plane.Point { plane.Point { x: 8, y: 9 } }\n');
+    fs.writeFileSync(path.join(d, 'types.spr'), 'import plane\nimport globe\nstruct Point { name: str }\nenum Side { Heads }\nfn right(p: plane.Point) -> int\n  requires p.x < 1000\n  ensures result > p.x\n{ let q = plane.Point { x: p.x + 1, y: p.y }; q.x }\nprint(Point { name: "me" }, plane.at(3), globe.here(), globe.flat(), right(plane.at(3)), Side.Heads, plane.side(4))\nmatch plane.side(5) { plane.Side.Left => print("left"), Right(n) => print(n) }\n');
+    fs.writeFileSync(path.join(d, 'which.spr'), 'import plane\nimport globe\nfn f(p: Point) { print(p) }\n');
     const typed = 'Point{name: "me"} Point{x: 3, y: 0} Point{lat: 1.5} Point{x: 8, y: 9} 4 Side.Heads Side.Right(by: 4)\n5\n';
-    r = cli('run', 'types.sp'); expect('types with one name', r.code === 0 && r.out === typed, r);
-    r = cli('verify', 'types.sp'); expect('verify reads modules', r.code === 0 && /proven/.test(r.out), r);
-    r = cli('check', 'which.sp'); expect('a name two modules have', r.code === 1 && /'Point' could be plane\.Point or globe\.Point/.test(r.err), r);
-    r = cli('check', 'endless.sp'); expect('endless comptime stops', r.code === 1 && /more than 50 million steps/.test(r.err), r);
-    r = cli('run', 'gone.sp'); expect('missing file', r.code === 1 && /can't read/.test(r.err), r);
+    r = cli('run', 'types.spr'); expect('types with one name', r.code === 0 && r.out === typed, r);
+    r = cli('verify', 'types.spr'); expect('verify reads modules', r.code === 0 && /proven/.test(r.out), r);
+    r = cli('check', 'which.spr'); expect('a name two modules have', r.code === 1 && /'Point' could be plane\.Point or globe\.Point/.test(r.err), r);
+    r = cli('check', 'endless.spr'); expect('endless comptime stops', r.code === 1 && /more than 50 million steps/.test(r.err), r);
+    r = cli('run', 'gone.spr'); expect('missing file', r.code === 1 && /can't read/.test(r.err), r);
     r = cli('nonsense'); expect('unknown command', r.code === 1, r);
     // one JavaScript file, in Node and as a page would run it; what's printed arrives whole and before the message of what stopped it
-    fs.writeFileSync(path.join(d, 'many.sp'), 'fn at(i: int) -> int requires i < 50000 { i * 3 }\nfor i in 0..60000 { print("line", at(i)) }\n');
+    fs.writeFileSync(path.join(d, 'many.spr'), 'fn at(i: int) -> int requires i < 50000 { i * 3 }\nfor i in 0..60000 { print("line", at(i)) }\n');
     const node = (f) => { const x = cp.spawnSync(process.execPath, [f], { encoding: 'utf8', cwd: d }); return { code: x.status, out: x.stdout, err: x.stderr }; }, lines = Array.from({ length: 50000 }, (_, i) => `line ${i * 3}\n`).join('');
-    r = cli('build', 'main.sp', '--js'); expect('build --js', r.code === 0 && node('main.js').out === '42\nhi false\n', [r, node('main.js')]);
+    r = cli('build', 'main.spr', '--js'); expect('build --js', r.code === 0 && node('main.js').out === '42\nhi false\n', [r, node('main.js')]);
+    r = cli('build', 'old/first.sp', '--js'); expect('what is built from an old file has the right name', r.code === 0 && node('first.js').out === '13\n', r);
     { const said = []; await new Promise((ok) => { require('vm').runInNewContext(fs.readFileSync(path.join(d, 'main.js'), 'utf8'), { console: { log: (s) => { said.push(s); if (said.length === 2) ok(); } }, atob, TextEncoder, TextDecoder }); setTimeout(ok, 5000).unref(); }); expect('build --js in a page', said.join() === '42,hi false', said); }
-    r = cli('build', 'many.sp', '--js', '-o', 'lines.js'); for (const x of [cli('run', 'many.sp'), cli('run', 'many.sp', '--js'), node('lines.js')]) expect('many lines, then a stop', x.code === 3 && x.out === lines && /^contract broken: requires i < 50000/.test(x.err), { code: x.code, length: x.out.length, err: x.err });
-    fs.writeFileSync(path.join(d, 'paged.sp'), 'import page\nwhile page.next() { page.put("p", "hi") }\n');
-    r = cli('build', 'paged.sp', '--js'); expect('build --js of a page', r.code === 1 && /--page/.test(r.err), r);
+    r = cli('build', 'many.spr', '--js', '-o', 'lines.js'); for (const x of [cli('run', 'many.spr'), cli('run', 'many.spr', '--js'), node('lines.js')]) expect('many lines, then a stop', x.code === 3 && x.out === lines && /^contract broken: requires i < 50000/.test(x.err), { code: x.code, length: x.out.length, err: x.err });
+    fs.writeFileSync(path.join(d, 'paged.spr'), 'import page\nwhile page.next() { page.put("p", "hi") }\n');
+    r = cli('build', 'paged.spr', '--js'); expect('build --js of a page', r.code === 1 && /--page/.test(r.err), r);
     if (cp.spawnSync('clang', ['--version']).status === 0) for (const k of ['first build', 'cached build', 'portable build']) {
-      r = cli('build', 'main.sp', '-o', 'prog', ...(k === 'portable build' ? ['--portable'] : [])); const x = cp.spawnSync(path.join(d, 'prog'), { encoding: 'utf8', cwd: d });
+      r = cli('build', 'main.spr', '-o', 'prog', ...(k === 'portable build' ? ['--portable'] : [])); const x = cp.spawnSync(path.join(d, 'prog'), { encoding: 'utf8', cwd: d });
       expect(k, r.code === 0 && x.stdout === '42\nhi false\n', { r, out: x.stdout });
-      if (k === 'cached build') { fs.rmSync(path.join(d, 'a-name-that-grows-'.repeat(9) + '0123456789-0123456789and-seventeen-now')); r = cli('build', 'names.sp', '-o', 'names'); const y = cp.spawnSync(path.join(d, 'names'), { encoding: 'utf8', cwd: d }); expect('a file name that grew, natively', r.code === 0 && y.stdout === 'there\n', { r, out: y.stdout }); }
+      if (k === 'cached build') { fs.rmSync(path.join(d, 'a-name-that-grows-'.repeat(9) + '0123456789-0123456789and-seventeen-now')); r = cli('build', 'names.spr', '-o', 'names'); const y = cp.spawnSync(path.join(d, 'names'), { encoding: 'utf8', cwd: d }); expect('a file name that grew, natively', r.code === 0 && y.stdout === 'there\n', { r, out: y.stdout }); }
     }
     // a file that a program takes along lies beside it, wherever it's started from; or else where it's started. It's in there on every backend, on the web without a detour
     fs.mkdirSync(path.join(d, 'deep')); fs.writeFileSync(path.join(d, 'deep', 'words.txt'), 'taken along'); fs.writeFileSync(path.join(d, 'here.txt'), 'here'); fs.writeFileSync(path.join(d, 'deep', 'here.txt'), 'beside it'); fs.writeFileSync(path.join(d, 'start.txt'), 'at the start');
-    fs.writeFileSync(path.join(d, 'deep', 'takes.sp'), 'fn size() -> int { len(embed_bytes("words.txt")) }\nprint(embed("words.txt"), size(), embed("here.txt"), embed("start.txt"), comptime len(read_file("words.txt") or new_bytes(0)))\n'); const taken = 'taken along 11 beside it at the start 11\n';
-    r = cli('run', 'deep/takes.sp'); expect('a file taken along', r.code === 0 && r.out === taken, r); r = cli('verify', 'deep/takes.sp'); expect('verify finds it too', r.code === 0, r);
-    r = cli('build', 'deep/takes.sp', '--js', '-o', 'takes.js'); expect('and it is in what was built', r.code === 0 && node('takes.js').out === taken, [r, node('takes.js')]);
-    if (cp.spawnSync('clang', ['--version']).status === 0) { r = cli('build', 'deep/takes.sp', '-o', 'takes'); const x = cp.spawnSync(path.join(d, 'takes'), { encoding: 'utf8', cwd: os.tmpdir() }); expect('and natively', r.code === 0 && x.stdout === taken, { r, out: x.stdout }); }
+    fs.writeFileSync(path.join(d, 'deep', 'takes.spr'), 'fn size() -> int { len(embed_bytes("words.txt")) }\nprint(embed("words.txt"), size(), embed("here.txt"), embed("start.txt"), comptime len(read_file("words.txt") or new_bytes(0)))\n'); const taken = 'taken along 11 beside it at the start 11\n';
+    r = cli('run', 'deep/takes.spr'); expect('a file taken along', r.code === 0 && r.out === taken, r); r = cli('verify', 'deep/takes.spr'); expect('verify finds it too', r.code === 0, r);
+    r = cli('build', 'deep/takes.spr', '--js', '-o', 'takes.js'); expect('and it is in what was built', r.code === 0 && node('takes.js').out === taken, [r, node('takes.js')]);
+    if (cp.spawnSync('clang', ['--version']).status === 0) { r = cli('build', 'deep/takes.spr', '-o', 'takes'); const x = cp.spawnSync(path.join(d, 'takes'), { encoding: 'utf8', cwd: os.tmpdir() }); expect('and natively', r.code === 0 && x.stdout === taken, { r, out: x.stdout }); }
     { const code = 'fn size() -> int { len(embed_bytes("a.bin")) }\nfn at(i: int) -> int { embed_bytes("a.bin")[i] or -1 }\nfn other() -> int { size() }', o = { readFile: () => new Uint8Array([7, 8, 9]) }, web = await S.open(code, o), m = S.webModule(code, o);
       expect('and on the web', web.skipped.length === 0 && web.fns.size() === 3 && web.fns.at(2) === 9 && m.skipped.length === 0 && ['size', 'at', 'other'].every((n) => m.fns.includes(n)), [web.skipped, m.skipped, m.fns]); }
     fs.rmSync(d, { recursive: true, force: true });

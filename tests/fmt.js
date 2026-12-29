@@ -5,7 +5,7 @@ const S = require(path.join(process.env.SPROUT || root, 'src/load.js')), rounds 
 const rnd = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return Math.floor((seed / 2 ** 32) * n); };
 let passed = 0, wrong = 0; const no = (what, more = '') => { wrong++; if (wrong < 12) console.log(`WRONG, ${what}\n${more}`); }, ok = (good, what, more) => { if (good) passed++; else no(what, more); };
 const differ = (a, b) => { const x = a.split('\n'), y = b.split('\n'), i = x.findIndex((l, k) => l !== y[k]); return `line ${i + 1}:\n  ${x[i]}\n  ${y[i]}`; };
-const all = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((f) => (f.name === 'node_modules' ? [] : f.isDirectory() ? all(path.join(dir, f.name)) : f.name.endsWith('.sp') ? [path.join(dir, f.name)] : []));
+const all = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((f) => (f.name === 'node_modules' ? [] : f.isDirectory() ? all(path.join(dir, f.name)) : f.name.endsWith('.spr') ? [path.join(dir, f.name)] : []));
 const ours = ['examples', 'std', 'benchmarks', 'tests'].flatMap((d) => all(path.join(root, d))).map((f) => [path.relative(root, f), fs.readFileSync(f, 'utf8')]), theirs = Object.keys(S.OFFICIAL || {}).map((k) => [`package ${k}`, S.OFFICIAL[k].source]);
 // What it means: all but where things are, and how a contract or what's worked out while compiling is written, which only messages show
 const tree = (s) => { try { return JSON.stringify(S.parse(s), function (k, v) { return ['line', 'col', 'pos', 'end', 'src'].includes(k) || (k === 'text' && this.expr) ? undefined : v; }); } catch (e) { return `error ${e.message}`; } };
@@ -52,7 +52,7 @@ const cases = [
 for (const [a, b] of cases) { const t = S.format(a); ok(t === (b && b + '\n'), `case ${JSON.stringify(a)}`, t); ok(tree(a) === tree(t), `case ${JSON.stringify(a)} means something else`, t); ok(S.format(t) === t, `case ${JSON.stringify(a)}: a second time changes more`, S.format(t)); }
 
 // the command
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmt-')), file = path.join(dir, 'a.sp'), run = (text, ...more) => { fs.writeFileSync(file, text); const r = cp.spawnSync(process.execPath, [path.join(process.env.SPROUT || root, 'bin/sprout'), 'fmt', file, ...more], { encoding: 'utf8' }); return [r.status, fs.readFileSync(file, 'utf8'), r.stderr]; };
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmt-')), file = path.join(dir, 'a.spr'), run = (text, ...more) => { fs.writeFileSync(file, text); const r = cp.spawnSync(process.execPath, [path.join(process.env.SPROUT || root, 'bin/sprout'), 'fmt', file, ...more], { encoding: 'utf8' }); return [r.status, fs.readFileSync(file, 'utf8'), r.stderr]; };
 let r = run('let a=0xff\n'); ok(r[0] === 0 && r[1] === 'let a = 0xff\n', 'sprout fmt', r.join('\n')); r = run('let a=0xff\n', '--check'); ok(r[0] !== 0 && r[1] === 'let a=0xff\n' && /isn't formatted/.test(r[2]), 'sprout fmt --check', r.join('\n')); r = run('let a = 0xff\n', '--check'); ok(r[0] === 0, 'sprout fmt --check of a tidy file', r.join('\n'));
-r = run('let a=1\nlet b="oh\n'); ok(r[0] !== 0 && r[1] === 'let a=1\nlet b="oh\n' && /unterminated string/.test(r[2]) && /a\.sp:2/.test(r[2]), 'sprout fmt of a file that can\'t be read', r.join('\n')); fs.rmSync(dir, { recursive: true });
+r = run('let a=1\nlet b="oh\n'); ok(r[0] !== 0 && r[1] === 'let a=1\nlet b="oh\n' && /unterminated string/.test(r[2]) && /a\.spr:2/.test(r[2]), 'sprout fmt of a file that can\'t be read', r.join('\n')); fs.rmSync(dir, { recursive: true });
 console.log(`fmt: ${ours.length} programs, ${theirs.length} packages and ${cases.length} cases, ${passed} checks passed, ${wrong} wrong`); process.exit(wrong ? 1 : 0);

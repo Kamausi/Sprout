@@ -14,7 +14,7 @@
   }
 
   // Rust/Elm-style report: where, what, why, and how to fix it.
-  function formatError(src, e, file = 'main.sp') {
+  function formatError(src, e, file = 'main.spr') {
     const lines = src.split('\n');
     const n = e.line || 1, text = lines[n - 1] ?? '';
     const w = String(n + 1).length;

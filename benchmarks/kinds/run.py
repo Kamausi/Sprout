@@ -9,7 +9,7 @@ import json, os, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 K = os.path.dirname(os.path.abspath(__file__)); B = os.path.dirname(K); BIN = '/tmp/sprout-bench-bin/kinds'; os.makedirs(BIN, exist_ok=True)
 args = sys.argv[1:]; ROUNDS = int(args.pop(0)) if args and args[0].isdigit() else 9
-ALL = sorted(f[:-3] for f in os.listdir(K) if f.endswith('.sp')); names = args or ALL
+ALL = sorted(f[:-4] for f in os.listdir(K) if f.endswith('.spr')); names = args or ALL
 def sh(*cmd): return subprocess.run(cmd, capture_output=True, text=True)
 def must(r, what):
     if r.returncode: sys.exit(f'{what} failed: ' + (r.stderr or r.stdout)[:400])
@@ -18,9 +18,9 @@ def build(p):
     f = f'{K}/{p}'
     must(sh('clang', '-O3', '-march=native', '-ffp-contract=off', '-o', f'{BIN}/c_{p}', f + '.c', '-lm'), f'C {p}')
     must(sh('rustc', '-C', 'opt-level=3', '-C', 'target-cpu=native', '-A', 'warnings', '-o', f'{BIN}/rs_{p}', f + '.rs'), f'Rust {p}')
-    os.replace(must(sh('node', f'{B}/sprout_run.js', f + '.sp', 'native'), f'Sprout {p}'), f'{BIN}/sp_{p}')
-    must(sh('node', f'{B}/sprout_run.js', f + '.sp', 'mixed', f'{BIN}/sp_{p}.js'), f'Sprout for the web, {p}')
-must(sh('node', f'{B}/sprout_run.js', f'{B}/programs/fib.sp', 'native'), 'fib')   # the C runtime, once, before several builds want it at the same time
+    os.replace(must(sh('node', f'{B}/sprout_run.js', f + '.spr', 'native'), f'Sprout {p}'), f'{BIN}/sp_{p}')
+    must(sh('node', f'{B}/sprout_run.js', f + '.spr', 'mixed', f'{BIN}/sp_{p}.js'), f'Sprout for the web, {p}')
+must(sh('node', f'{B}/sprout_run.js', f'{B}/programs/fib.spr', 'native'), 'fib')   # the C runtime, once, before several builds want it at the same time
 with ThreadPoolExecutor(3) as pool: list(pool.map(build, names))
 COLUMNS = {'Sprout native': lambda p: [f'{BIN}/sp_{p}'], 'Sprout web': lambda p: ['node', f'{BIN}/sp_{p}.js'],
            'C': lambda p: [f'{BIN}/c_{p}'], 'Rust': lambda p: [f'{BIN}/rs_{p}'], 'JavaScript': lambda p: ['node', f'{K}/{p}.js']}

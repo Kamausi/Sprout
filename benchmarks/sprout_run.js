@@ -1,8 +1,8 @@
 // A Sprout program on one backend: js (no WebAssembly), mixed (typed code as WebAssembly), or native (LLVM + clang).
-//   node benchmarks/sprout_run.js file.sp js            runs it (or mixed)
-//   node benchmarks/sprout_run.js file.sp js out.js     writes it as one JavaScript file with no compiler in it, as `sprout build --js` does (that's
+//   node benchmarks/sprout_run.js file.spr js            runs it (or mixed)
+//   node benchmarks/sprout_run.js file.spr js out.js     writes it as one JavaScript file with no compiler in it, as `sprout build --js` does (that's
 //                                                       mixed): run.py times `node out.js`
-//   node benchmarks/sprout_run.js file.sp native        builds it, and prints where the executable is
+//   node benchmarks/sprout_run.js file.spr native        builds it, and prints where the executable is
 const fs = require('fs');
 const S = require('../src/load.js');
 const [file, mode, to] = process.argv.slice(2);

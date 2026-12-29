@@ -56,13 +56,13 @@ print(sum(odd))
   for (let i = 0; i < xs.length; i += 500) { let h = 7n; for (const x of xs.slice(i, i + 500)) h = mix(mix(h, S.sine(x)), S.cosine(x)); const v = BigInt.asIntN(64, h); want.push(`${i} ${v} ${v}`); }
   let t = 0; for (const x of xs) if (Math.abs(x) < 1e300) t = t * 0.75 + S.sine(x) - S.cosine(x) * 0.5; want.push(String(t));
 }
-fs.writeFileSync(path.join(dir, 'numbers'), Buffer.from(Float64Array.from(xs).buffer)); fs.writeFileSync(path.join(dir, 'p.sp'), src);
+fs.writeFileSync(path.join(dir, 'numbers'), Buffer.from(Float64Array.from(xs).buffer)); fs.writeFileSync(path.join(dir, 'p.spr'), src);
 const says = (name, cmd, args) => {
   let got; try { got = execFileSync(cmd, args, { cwd: dir, encoding: 'utf8', stdio: 'pipe', maxBuffer: 1 << 28 }).trim().split('\n'); } catch (e) { bad(`${name}: ${String(e.stderr || e.message).split('\n').slice(0, 4).join('\n')}`); return; }
   const i = want.findIndex((l, k) => l !== got[k]); if (i >= 0 || got.length !== want.length) bad(`${name}, from number ${want[i]} on: ${got[i]}${i >= 0 && i < want.length - 1 ? ` (from ${xs[i * 500]} to ${xs[Math.min(i * 500 + 499, xs.length - 1)]})` : ''}`);
 };
 const bin = path.join(root, 'bin/sprout'), report = S.compile(src); for (const f of ['mix', 'one', 'all', 'sum']) if (report.wasm && !report.wasm.fns.includes(f)) bad(`${f} doesn't run in WebAssembly`);
-says('JavaScript', 'node', [bin, 'run', 'p.sp', '--js']); says('WebAssembly', 'node', [bin, 'run', 'p.sp']);
-if (native) { try { execFileSync('node', [bin, 'build', 'p.sp', '-o', 'p'], { cwd: dir, stdio: 'pipe' }); says('native', './p', []); } catch (e) { bad('native: ' + String(e.stderr || e.message).slice(0, 500)); } }
+says('JavaScript', 'node', [bin, 'run', 'p.spr', '--js']); says('WebAssembly', 'node', [bin, 'run', 'p.spr']);
+if (native) { try { execFileSync('node', [bin, 'build', 'p.spr', '-o', 'p'], { cwd: dir, stdio: 'pipe' }); says('native', './p', []); } catch (e) { bad('native: ' + String(e.stderr || e.message).slice(0, 500)); } }
 fs.rmSync(dir, { recursive: true });
 console.log(`${xs.length} numbers: at most ${worst} steps off (${at[1]} of ${at[0]}). ${wrong} wrong`); process.exitCode = wrong ? 1 : 0;

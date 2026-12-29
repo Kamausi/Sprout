@@ -162,7 +162,7 @@ const ARGS = (j) => [j === 13 ? HUGE() : LARGE(), j === 12 ? HUGE() : LARGE(), j
 const why = (m) => String(m).replace(/^! /, '').replace(/\n[^]*/, '').trim();
 (async () => {
   const HAS = S.compile(`${HEAD}fn f(a: int) -> int { a }`, { wasm: 'always' }).wasm.words; let bad = 0, calls = 0, stops = 0, dropped = 0, turns = 0, words = 0, bails = 0, programs = 0; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'low-')), exe = path.join(dir, 'p');
-  const wrong = (what, src) => { if (bad++ < 5) { fs.writeFileSync(`/tmp/low_bad${bad}.sp`, src); console.log(`WRONG: ${what}   (/tmp/low_bad${bad}.sp)`); } };
+  const wrong = (what, src) => { if (bad++ < 5) { fs.writeFileSync(`/tmp/low_bad${bad}.spr`, src); console.log(`WRONG: ${what}   (/tmp/low_bad${bad}.spr)`); } };
   async function check(list, what) {       // [[name, body, how many turns], ...]
     const good = list.filter(([n, b]) => { const e = S.compile(`${HEAD}fn f(a: int, b: int, c: int, k: int) -> int { ${b} }`, { wasm: false }).errors; if (e.length) { dropped++; if (n || process.env.WHY) console.log(`not a program (${n}): ${e[0].message}\n${b}`); } return !e.length; }); programs++;
     const src = HEAD + good.map(([n, b], i) => `fn f${i}(a: int, b: int, c: int, k: int) -> int { ${b} }\n`).join(''), c = S.compile(src, { wasm: 'always' });

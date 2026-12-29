@@ -1,7 +1,7 @@
 # Sprout in ten minutes
 
 Every block here runs as it stands, and prints what its comments say: `tests/readme.js` checks that. Try them in the
-[playground](../playground/index.html) (one file, no connection needed) or with `bin/sprout run file.sp`.
+[playground](../playground/index.html) (one file, no connection needed) or with `bin/sprout run file.spr`.
 
 [Names and numbers](#names-and-numbers) · [Functions](#functions) · [Lists, maps and text](#lists-maps-and-text) ·
 [When something can fail](#when-something-can-fail) · [Structs](#structs) · [Enums](#enums) ·
@@ -170,7 +170,7 @@ print(clamp(12, 0, 10))                     # 10
 ```
 
 ```
-$ sprout verify clamp.sp
+$ sprout verify clamp.spr
   ✓  clamp: 1 obligation proven, and it always terminates
 ```
 
@@ -205,11 +205,11 @@ print("meanwhile")                                              # meanwhile
 
 ## More than one file
 
-`import shapes` finds `shapes.sp` beside your file, or a module of the library. What's in it is called `shapes.something`.
-Each file has its own types, so two may use the same name.
+`import shapes` finds `shapes.spr` beside your file, or a module of the library. What's in it is called `shapes.something`.
+Each file has its own types, so two may use the same name. (Sprout's files used to end in `.sp`. Those still run.)
 
 ```nim
-# shapes.sp
+# shapes.spr
 struct Box { w: float, h: float }
 fn area(b: Box) -> float <pure> { b.w * b.h }
 ```
@@ -247,7 +247,7 @@ print(POWERS)                                               # [1, 2, 4, 8, 16, 3
 ```
 
 Inside such a pattern, `fields(T)`, `field(v, name)`, `field_type(T, name)`, `type_name(T)`, `is_struct(T)`,
-`is_array(T)` and `elem(T)` tell about the type. [`examples/12.sp`](../examples/12.sp) prints and compares any struct
+`is_array(T)` and `elem(T)` tell about the type. [`examples/12.spr`](../examples/12.spr) prints and compares any struct
 that way.
 
 ## Memory
@@ -328,7 +328,7 @@ A few mistakes can't be handled, because going on would be worse. The program st
 - a promise (`requires`, `ensures`, `invariant`, `assert`) that doesn't hold;
 - a loop in which a whole round changed nothing that could end it.
 
-`sprout verify file.sp --all` looks for the first kind before the program runs, in every function.
+`sprout verify file.spr --all` looks for the first kind before the program runs, in every function.
 
 ## Built-in functions
 
@@ -397,4 +397,4 @@ Those marked *fails* need `or`, `if let`, `try` or `<fails>` around them.
 | `kind(x)` | what an untyped value is, as text |
 | `old(x)` | in `ensures`: `x` as it was when the function began |
 | `null_ptr()`, `is_null(p)`, `read_ptr(b, i)`, `ptr_str(p)`, `ptr_bytes(p, n)`, `ptr_cell(p)` | C's pointers, natively |
-| `py_exec`, `py_eval`, `py_set`, `py_error` | what the `py` package calls Python with ([`examples/14.sp`](../examples/14.sp)) |
+| `py_exec`, `py_eval`, `py_set`, `py_error` | what the `py` package calls Python with ([`examples/14.spr`](../examples/14.spr)) |

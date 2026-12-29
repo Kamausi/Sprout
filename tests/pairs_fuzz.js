@@ -104,7 +104,7 @@ const CASES = {
     const want = await go({ wasm: false }); ran++;
     for (const [how, o] of [['WebAssembly', { wasm: 'always' }], ['mixed', {}]]) {
       const got = await go(o); if (got === want) continue;
-      if (bad++ < 3) { const a = want.split('\n'), b = got.split('\n'), i = a.findIndex((l, j) => l !== b[j]); console.log(`${name}: ${how} differs at line ${i + 1}\n  js   ${String(a[i]).slice(0, 300)}\n  ${how} ${String(b[i]).slice(0, 300)}`); if (process.env.SAVE) fs.writeFileSync(path.join(process.env.SAVE, `pairs${bad}.sp`), src); }
+      if (bad++ < 3) { const a = want.split('\n'), b = got.split('\n'), i = a.findIndex((l, j) => l !== b[j]); console.log(`${name}: ${how} differs at line ${i + 1}\n  js   ${String(a[i]).slice(0, 300)}\n  ${how} ${String(b[i]).slice(0, 300)}`); if (process.env.SAVE) fs.writeFileSync(path.join(process.env.SAVE, `pairs${bad}.spr`), src); }
     }
   };
   for (const name in CASES) { const e = S.compile(CASES[name], { official: true }).errors; if (e.length) { console.log(name, e[0].message); bad++; } else await check(name, CASES[name]); }

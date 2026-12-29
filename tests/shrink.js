@@ -74,7 +74,7 @@ const kinds = {
     } catch (e) { lines.push('STOPPED ' + (e.message || e)); }
     return lines.join('\n').replace(/[\d.]+ ms/g, '… ms').replace(/ms +/g, 'ms ');
   };
-  const files = fs.readdirSync(path.join(root, 'examples')).filter((f) => f.endsWith('.sp')).filter((_, i) => i % parts === part);
+  const files = fs.readdirSync(path.join(root, 'examples')).filter((f) => f.endsWith('.spr')).filter((_, i) => i % parts === part);
   for (const f of files) for (const wasm of [false, 'always']) { const src = fs.readFileSync(path.join(root, 'examples', f), 'utf8'); same(`${f}, ${wasm ? 'WebAssembly' : 'JavaScript'}`, await run(src, wasm, true), await run(src, wasm, false)); }
   console.log(`shrink: ${done} checks, ${bad} wrong; the examples' JavaScript went from ${Math.round(before / 1000)} to ${Math.round(after / 1000)} KB`);
   process.exit(bad ? 1 : 0);

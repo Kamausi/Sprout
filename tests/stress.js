@@ -1,6 +1,6 @@
 // Runs another tester with something that hardly ever happens made to happen nearly every time:
 //   node tests/stress.js fails_fuzz 40 7                       tests/fails_fuzz.js with count 40 and seed 7
-//   node tests/stress.js tools/compare.js examples/long_inner.sp
+//   node tests/stress.js tools/compare.js examples/long_inner.spr
 // WebAssembly's loops move to their outlined copies after a few rounds instead of thousands (INLINE_ROUNDS and friends in
 // src/wasm.js), so that nearly every loop does, at every kind of place. Loops over rows (src/rows.js) come back after every few rounds.
 //   ANY=1: inner loops may also leave between any two rounds, rather than being asked before they start

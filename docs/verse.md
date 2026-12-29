@@ -14,7 +14,7 @@ We have no Verse timings, so we make no speed claim either way. To get them,
 1. Add `sprout_bench_device.verse` to a UEFN project, build Verse code, place the device, and start
    a session. The Output Log prints a `VerseProfile` time for each program. (It was written from
    the documentation and has never been compiled, so it may need small fixes.)
-2. Run `bin/sprout run benchmarks/verse/sprout_bench.sp` on the same machine, or `sprout build` it.
+2. Run `bin/sprout run benchmarks/verse/sprout_bench.spr` on the same machine, or `sprout build` it.
 
 The answers must match: 6765, 669, 949 and 118535743. For reference, Sprout's times on our 2-core
 cloud machine, in milliseconds (first run, then the average of 200 more):

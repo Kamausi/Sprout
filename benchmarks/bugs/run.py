@@ -53,7 +53,7 @@ def build(lang, b):
 
 def sprout(b):
     """Sprout: the checker (every build), then the prover (`sprout-verify --all`)."""
-    f = os.path.join(HERE, f'{b}.sp')
+    f = os.path.join(HERE, f'{b}.spr')
     c, o = sh(['node', '-e', f"""
 const S = require('{ROOT}/src/load.js'); const fs = require('fs');
 const src = fs.readFileSync('{f}', 'utf8'); const r = S.compile(src, {{ official: true }});

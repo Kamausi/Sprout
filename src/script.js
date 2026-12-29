@@ -41,7 +41,7 @@ function outside(fs) {
 }
 
 // One JavaScript file for Node, or for a page (its lines go to the console there, and its files stay in memory): { errors, text }
-function script(S, src, { name = 'main.sp', ...opts } = {}) {
+function script(S, src, { name = 'main.spr', ...opts } = {}) {
   const r = S.compile(src, opts); if (r.errors.length) return { errors: r.errors };
   const js = S.shrink(r.js, (r.wasm && r.wasm.imports) || []), uses = (w) => js.includes(w);
   return { errors: [], ast: r.ast, text: `// Made by sprout ${S.version} from ${name}. Don't edit: change that file and build again.

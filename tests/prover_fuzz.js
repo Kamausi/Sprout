@@ -147,7 +147,7 @@ function mapArgs() {
   for (let k = 0; k < COUNT && bad < 5; k++) {
     const p = k % 2 ? mapProgram() : program(), show = p.maps ? mapText : text, code = show(p, p.lines), c = S.compile(code, { official: true });
     if (c.errors.length) { bad++; console.log('does not compile:', c.errors[0].message, '\n' + code); continue; }
-    const t0 = Date.now(), v = S.verifyAll(c.ast, code, 'f.sp', { all: true, timeoutMs: 120, breakTries: 0 }), f = v.gen.fns.find((x) => x.name === 'f');
+    const t0 = Date.now(), v = S.verifyAll(c.ast, code, 'f.spr', { all: true, timeoutMs: 120, breakTries: 0 }), f = v.gen.fns.find((x) => x.name === 'f');
     if (process.env.SHOW === String(k)) { console.log(code); process.exit(0); }
     if (process.env.WHY) console.log(k, p.maps ? 'maps' : 'floats', v.gen.fns.reduce((n, x) => n + x.obligations.length, 0), 'obligations', Date.now() - t0, 'ms');
     if (f.status !== 'verified') { skipped.set(f.reason, (skipped.get(f.reason) || 0) + 1); continue; }
@@ -156,7 +156,7 @@ function mapArgs() {
     const base = code.split('\n').findIndex((l) => l === '  var q = p' || l === '  var w = u') + 2, keep = [], bads = f.obligations.filter((o) => o.result.status !== 'proven').map((o) => o.line);
     p.lines.forEach((l, i) => { const line = base + i; if (l.startsWith('assert')) { claims++; if (!bads.includes(line)) { keep.push(l); proven++; } else keep.push('let gone' + i + ' = 0'); } else keep.push(l); });
     // leave out the false ones and prove again: now nothing rests on them
-    const code2 = show(p, keep), c2 = S.compile(code2, { official: true }), v2 = S.verifyAll(c2.ast, code2, 'f.sp', { all: true, timeoutMs: 120, breakTries: 0 }), f2 = v2.gen.fns.find((x) => x.name === 'f');
+    const code2 = show(p, keep), c2 = S.compile(code2, { official: true }), v2 = S.verifyAll(c2.ast, code2, 'f.spr', { all: true, timeoutMs: 120, breakTries: 0 }), f2 = v2.gen.fns.find((x) => x.name === 'f');
     const ok = new Set(f2.obligations.filter((o) => o.result.status !== 'proven').map((o) => o.line));
     const r = await S.load(code2, { official: true, wasm: false });
     if (r.errors.length) { bad++; console.log('does not compile:', r.errors[0].message, '\n' + code2); continue; }

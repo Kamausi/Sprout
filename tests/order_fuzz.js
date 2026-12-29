@@ -65,7 +65,7 @@ function program() {
     const x = process.env.VALGRIND ? cp.spawnSync('valgrind', ['-q', '--error-exitcode=9', '--leak-check=full', '--errors-for-leak-kinds=definite', exe], { encoding: 'utf8' }) : cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000 });
     const js = await run(src, { wasm: false }), all = { mixed: await run(src, {}), 'all-wasm': await run(src, { wasm: 'always' }), native: x.stdout.trim() + '|' + x.stderr.trim() };
     done++; steps += kept.length; undone += (js.match(/undone/g) || []).length;
-    for (const k in all) if (all[k] !== js) { bad++; if (bad < 4) { const a = js.split('\n'), b = all[k].split('\n'), i = a.findIndex((l, j) => l !== b[j]); console.log(`MISMATCH (${k}) at line ${i + 1}:\n js     ${a[i]}\n ${k} ${b[i]} (exit ${x.status})`); fs.writeFileSync(`/tmp/order_bad${bad}.sp`, src); } }
+    for (const k in all) if (all[k] !== js) { bad++; if (bad < 4) { const a = js.split('\n'), b = all[k].split('\n'), i = a.findIndex((l, j) => l !== b[j]); console.log(`MISMATCH (${k}) at line ${i + 1}:\n js     ${a[i]}\n ${k} ${b[i]} (exit ${x.status})`); fs.writeFileSync(`/tmp/order_bad${bad}.spr`, src); } }
   }
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(`order: ${done} programs, ${steps} steps (${undone} failed and rolled back, ${dropped} didn't compile), ${bad} disagreements`);

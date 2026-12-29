@@ -3,7 +3,7 @@
 // shrink, numbers in bytes, and `try`s that fail halfway. Every claim is checked as the program runs as JavaScript; WebAssembly and native must then print the same.
 //   node tests/places_fuzz.js [programs] [seed]                 NATIVE=0 leaves native out, VALGRIND=1 also checks memory
 //   node tests/places_fuzz.js fails_fuzz 40 7                   checks the claims about another tester's programs (tests/fails_fuzz.js 40 7)
-//   node tests/places_fuzz.js examples/life.sp                  or about one file
+//   node tests/places_fuzz.js benchmarks/kinds/life.spr         or about one file
 'use strict';
 const S = require('../src/load.js'), fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process');
 
@@ -58,7 +58,7 @@ const say = () => console.log(`claims: ${seen.sure} places that are always there
 
 const arg = process.argv[2] || '';
 if (/[a-z]/.test(arg)) {
-  if (arg.endsWith('.sp')) {
+  if (arg.endsWith('.spr')) {
     (async () => {
       let bad = 0; for (const f of process.argv.slice(2)) {
         const out = []; let r = null;
@@ -447,7 +447,7 @@ function main() {
         src = src.split(/\n(?=fn |go\d)/).map((p) => (new RegExp(`^fn ${gone}\\(`).test(p) ? `fn ${gone}(xs: [int], ys: [int], bs: bytes, cs: bytes, n: int, w: int, g: inout G) -> int <fails> { if n > 2 { xs[n] = 1 }; n }` : p)).join('\n'); skipped++; more = true; }
       if (!src) continue;
       const run = async (o) => { const L = []; let stop = ''; try { await S.run(src, { ...o, out: (s) => L.push(s) }); } catch (e) { stop = String(e && e.message || e); } return show(L) + '|' + stop; };
-      const report = (what, got, want) => { bad++; const file = path.join(os.tmpdir(), `places_${what.replace(/\W/g, '')}_${bad}.sp`); fs.writeFileSync(file, src); if (bad > 6) return; const a = want.split('\n'), b = got.split('\n'), i = a.findIndex((x, j) => x !== b[j]); console.log(`${what}: ${file}\n  JavaScript  ${(a[i] || '').slice(0, 200)}\n  ${what}  ${(b[i] || '').slice(0, 200)}`); };
+      const report = (what, got, want) => { bad++; const file = path.join(os.tmpdir(), `places_${what.replace(/\W/g, '')}_${bad}.spr`); fs.writeFileSync(file, src); if (bad > 6) return; const a = want.split('\n'), b = got.split('\n'), i = a.findIndex((x, j) => x !== b[j]); console.log(`${what}: ${file}\n  JavaScript  ${(a[i] || '').slice(0, 200)}\n  ${what}  ${(b[i] || '').slice(0, 200)}`); };
       // the reference: JavaScript, stopped when a program goes on for too long
       const c0 = S.compile(src, { wasm: false, steps: 3e5 }), L = []; let stop = '';
       try { await new Function('$out', '$host', '$fs', c0.js)((x) => L.push(x), { $tooLong() { throw new Error('too long'); } }, { read: () => null }); } catch (e) { stop = String(e && e.message || e); }

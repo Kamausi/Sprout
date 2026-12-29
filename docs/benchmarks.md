@@ -207,7 +207,7 @@ compiler, with tests, not by changing the benchmark programs:
   undoing, but native builds logged every write anyway (54% of nbody's instructions). Arrays and bytes
   now carry a transaction clock stamp; writes to ones born inside the innermost open context skip the
   log, tested inline. A byte slice is a view into older memory, so it inherits its source's stamp:
-  `examples/19.sp` checks both, and a deliberately broken build fails it.
+  `examples/19.spr` checks both, and a deliberately broken build fails it.
 - **Alias information (native).** LLVM assumed an element store could change an array's length or
   data pointer, so it reloaded both on every access. The IR now carries type-based alias tags, and the
   undo-log call declares that it only reads program memory.

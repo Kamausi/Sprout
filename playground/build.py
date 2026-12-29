@@ -15,8 +15,8 @@ def edit(s, old, new):
 order = ['lexer', 'parser', 'names', 'checker', 'sines', 'jsgen', 'comptime', 'ranges', 'calls', 'undo', 'lent', 'places', 'lanes', 'abreast', 'rows', 'small', 'stretch', 'vectors', 'inline', 'fields', 'middle', 'longer', 'fastloops', 'low', 'tidy', 'text', 'slim', 'wasm', 'shrink', 'live', 'page', 'flat', 'boxes', 'llvm', 'floatfacts', 'verify', 'smt', 'fmt', 'lint', 'index']
 mods = '\n'.join(open(f'src/{m}.js').read().rstrip('\n') for m in order)
 import glob
-std = ''.join(f"Sprout.STDLIB[{json.dumps(os.path.basename(f)[:-3])}] = {json.dumps(open(f).read())};\n" for f in sorted(glob.glob('std/*.sp') + glob.glob('std/checked/*.sp')))
-std += 'Sprout.PROVEN_STD = new Set([' + ', '.join(json.dumps(os.path.basename(f)[:-3]) for f in sorted(glob.glob('std/*.sp'))) + ']);\n'
+std = ''.join(f"Sprout.STDLIB[{json.dumps(os.path.basename(f)[:-4])}] = {json.dumps(open(f).read())};\n" for f in sorted(glob.glob('std/*.spr') + glob.glob('std/checked/*.spr')))
+std += 'Sprout.PROVEN_STD = new Set([' + ', '.join(json.dumps(os.path.basename(f)[:-4]) for f in sorted(glob.glob('std/*.spr'))) + ']);\n'
 comp = (mods + '\n' + open('src/stdlib_bundle.js').read() + '\n' + std).replace('</script', '<\\/script')
 assert '<!--' not in comp, 'an opening HTML comment in the compiler would swallow the end of its script'
 for m in ['comptime', 'fmt', 'lint']:  # untouched modules match the live page byte for byte
@@ -26,9 +26,9 @@ for m in ['comptime', 'fmt', 'lint']:  # untouched modules match the live page b
 m = re.search(r'const EXAMPLES = (\[.*?\]);\n', ui, re.S)
 ex = json.loads(m.group(1).replace('<\\/', '</'))
 for n, title in [('proven', 'Contracts: proven for every input'), ('bugs', 'Contracts: bugs the prover finds'), ('arrays', 'Contracts: arrays and forall')]:
-    ex.append({'name': title, 'code': open(f'examples/verify/{n}.sp').read()})
+    ex.append({'name': title, 'code': open(f'examples/verify/{n}.spr').read()})
 for n, title in [('list', 'Web page: a list'), ('moving', 'Web page: things that move')]:
-    ex.append({'name': title, 'code': open(f'examples/pages/{n}.sp').read()})
+    ex.append({'name': title, 'code': open(f'examples/pages/{n}.spr').read()})
 ui = ui.replace(m.group(0), 'const EXAMPLES = ' + json.dumps(ex).replace('</', '<\\/') + ';\n')
 
 # 3. Proofs tab: the built-in solver runs in a worker, on this device, as you type
@@ -53,7 +53,7 @@ onmessage = (e) => {
   try {
     const r = Sprout.compile(code, { official: true });
     if (r.errors.length) { postMessage({ done: true, errors: r.errors.map((x) => Sprout.report(code, x)) }); return; }
-    const v = Sprout.verifyAll(r.ast, code, 'main.sp', { progress: (i, n) => postMessage({ i, n }) });
+    const v = Sprout.verifyAll(r.ast, code, 'main.spr', { progress: (i, n) => postMessage({ i, n }) });
     postMessage({ done: true, lines: v.lines, any: v.gen.fns.length > 0 });
   } catch (err) { postMessage({ done: true, crash: String(err && err.message || err) }); }
 };`;

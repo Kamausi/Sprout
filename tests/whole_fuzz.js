@@ -3,11 +3,11 @@
 // each of those (`V.ranges(prog, true)`), and checks are left out because of that. Here every whole number that's ever worked out has to lie in
 // the range that's claimed for it there, and the native program has to print what JavaScript prints.
 //   node tests/whole_fuzz.js [programs] [seed]    NATIVE=0: only the ranges. NATIVE=n: every n-th program natively too (default 6).
-//   VALGRIND=1 checks memory as well. SPROUT=folder tests the compiler in another folder. FILE.sp ...: the ranges of these programs.
+//   VALGRIND=1 checks memory as well. SPROUT=folder tests the compiler in another folder. FILE.spr ...: the ranges of these programs.
 // First come cases written by hand, one for each way that a number can take: count 0 does only those.
 const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process'), home = process.env.SPROUT || path.join(__dirname, '..');
 const S = require(path.join(home, 'src/load.js')), { buildNative } = require(path.join(home, 'src/native.js'));
-const FILES = process.argv.slice(2).filter((x) => x.endsWith('.sp')), N = FILES.length ? 0 : +(process.argv[2] ?? 300), EACH = process.env.NATIVE === undefined ? 6 : +process.env.NATIVE; let seed = +(process.argv[3] || 1);
+const FILES = process.argv.slice(2).filter((x) => x.endsWith('.spr')), N = FILES.length ? 0 : +(process.argv[2] ?? 300), EACH = process.env.NATIVE === undefined ? 6 : +process.env.NATIVE; let seed = +(process.argv[3] || 1);
 const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; }, pick = (a) => a[rnd(a.length)], one = (a) => { const f = pick(a); return typeof f === 'function' ? f() : f; };
 
 // Each list, field and variable gets numbers from its own zone, so that a number that got somewhere on a way nobody knew of stands out.
@@ -137,7 +137,7 @@ const CASES = [
 const STOCK = 'struct P { x: int, w: int }\nvar kept: [int] = [6]\nfn keep(l: [int]) { kept = l }\nfn more() { push(kept, 500) }\nfn all() -> [int] { kept }\nfn make(k: int) -> P { P{ x: k, w: 9000 } }\nfn never() { push(kept, 99999) }\n';
 
 let bad = 0, invalid = 0, looked = 0, ends = 0, all = 0, hits = 0, stops = 0, built = 0; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'whole-'));
-const wrong = (at, what, src) => { if (bad++ < 12) { const f = path.join(os.tmpdir(), `whole_bad${bad}.sp`); fs.writeFileSync(f, src); console.log(`WRONG, ${typeof at === 'number' ? 'seed ' : ''}${at}: ${what}   (${f})`); } };
+const wrong = (at, what, src) => { if (bad++ < 12) { const f = path.join(os.tmpdir(), `whole_bad${bad}.spr`); fs.writeFileSync(f, src); console.log(`WRONG, ${typeof at === 'number' ? 'seed ' : ''}${at}: ${what}   (${f})`); } };
 // The program as JavaScript, with a look at every whole number
 const text = (e) => (e.kind === 'Ident' ? e.name : e.kind === 'Index' ? `${text(e.obj)}[..]` : e.kind === 'Field' ? `${text(e.obj)}.${e.name}` : e.kind === 'Call' ? `${text(e.callee)}(..)` : e.kind === 'Bin' ? `${text(e.l)} ${e.op} ${text(e.r)}` : e.kind);
 let R = null, sites = [], claim = ''; const toJS = S.toJS;

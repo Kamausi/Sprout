@@ -1,4 +1,4 @@
-# Bugs `sprout verify` finds that tests usually miss. Run: sprout verify examples/verify/bugs.sp
+# Bugs `sprout verify` finds that tests usually miss. Run: sprout verify examples/verify/bugs.spr
 
 # The midpoint bug that hid in binary searches for decades: lo + hi can overflow.
 fn mid(lo: int, hi: int) -> int <pure> requires lo <= hi ensures lo <= result && result <= hi {

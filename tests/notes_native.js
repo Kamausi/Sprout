@@ -258,7 +258,7 @@ const said = (x) => (x.stdout + x.stderr + (x.signal ? ` ${x.signal}` : '')).tri
       wrong(`round ${first + i} ${what}`, k < 0 ? g.slice(w.length, w.length + 6).join(' / ').slice(0, 500) : `line ${k + 1} of ${w.length}: ${(w[k] || '').slice(0, 100)} | ${(g[k] || 'nothing').slice(0, 300)}`);
     }
   }
-  if (bad) fs.writeFileSync(path.join(os.tmpdir(), 'notes_bad.sp'), PROGRAM);
+  if (bad) fs.writeFileSync(path.join(os.tmpdir(), 'notes_bad.spr'), PROGRAM);
   { // the cases
     const { js, r } = compile(SMALL, 'the cases'), out = []; buildNative(S, r, exe('small')); buildNative(eager, r, exe('small_eager'), { portable: true, check: true }); if (mem) buildNative(S, r, exe('small_check'), { portable: true, check: true });
     await new Function('$out', '$host', '$fs', js)((s) => out.push(s), {}, {}); const want = out.join('\n').trim();

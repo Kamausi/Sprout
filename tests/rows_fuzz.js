@@ -161,7 +161,7 @@ for (const [i, x] of Object.entries(STOPS).entries()) CASES[`stops: ${x[0]}`] = 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rows-')); fs.writeFileSync(path.join(dir, 'zero'), '0');
   const all = [...Object.entries(CASES).map(([k, v]) => [k, () => v]), ...Array.from({ length: N }, (_, i) => [`program ${i}`, program])];
   for (const [name, make] of all) {
-    const at = seed, src = make(), c = S.compile(src, {}); if (process.env.SHOW) fs.writeFileSync(path.join(process.env.SHOW, `rows_${name.replace(/\W+/g, '_')}.sp`), src);
+    const at = seed, src = make(), c = S.compile(src, {}); if (process.env.SHOW) fs.writeFileSync(path.join(process.env.SHOW, `rows_${name.replace(/\W+/g, '_')}.spr`), src);
     if (c.errors.length) { invalid++; console.log(`not a program (${name}): ${c.errors[0].message}`); continue; } if (c.wasm.error) { bad++; console.log(`WebAssembly couldn't be made (${name}, seed ${at}): ${c.wasm.error}`); } off += c.wasm.skipped.length;
     const [js] = await run(src, { wasm: false }), got = {}; const stops = js.includes('! '); if (stops !== name.startsWith('stops: ')) { stopped++; console.log(`${name} ${stops ? 'stops: ' + js.slice(-200) : "doesn't stop"}`); continue; }
     { const [o, r] = await run(src, { host: { wasmStats: st } }); got.WebAssembly = o; if (r && r.wasm) web += r.wasm.rows || 0; } [got['WebAssembly without vectors']] = await run(src, { simd: false });

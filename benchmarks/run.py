@@ -34,16 +34,16 @@ def build():
         d = f'{BIN}/go/{p}'; shutil.copytree(f'{O}/go/{p}', d, dirs_exist_ok=True)
         with open(f'{d}/main.go', 'a') as f: f.write(f'\n// {time.time()}\n')
         t0 = time.perf_counter(); sh(['go', 'build', '-o', f'{BIN}/go_{p}', '.'], cwd=d); return (time.perf_counter() - t0) * 1000
-    sh(['node', f'{B}/sprout_run.js', f'{B}/programs/fib.sp', 'native']); go('fib')   # fill the runtime cache, and Go's: every build after the first ever
+    sh(['node', f'{B}/sprout_run.js', f'{B}/programs/fib.spr', 'native']); go('fib')   # fill the runtime cache, and Go's: every build after the first ever
     for p in PROGRAMS:
         t0 = time.perf_counter(); r = sh(['clang', '-O2', '-march=native', '-ffp-contract=off', '-o', f'{BIN}/c_{p}', f'{O}/{p}.c', '-lm']); log[('C', p)] = (time.perf_counter() - t0) * 1000
         t0 = time.perf_counter(); sh(['rustc', '-C', 'opt-level=3', '-C', 'target-cpu=native', '-o', f'{BIN}/rs_{p}', f'{O}/{p}.rs']); log[('Rust', p)] = (time.perf_counter() - t0) * 1000
         log[('Go', p)] = go(p)
-        t0 = time.perf_counter(); r = sh(['node', f'{B}/sprout_run.js', f'{B}/programs/{p}.sp', 'native']); log[('Sprout native', p)] = (time.perf_counter() - t0) * 1000
+        t0 = time.perf_counter(); r = sh(['node', f'{B}/sprout_run.js', f'{B}/programs/{p}.spr', 'native']); log[('Sprout native', p)] = (time.perf_counter() - t0) * 1000
         if r.returncode == 0: os.replace(r.stdout.strip(), f'{BIN}/sp_{p}')
         else: print('sprout native build failed', p, r.stderr[:300])
         for mode in ('mixed', 'js'):
-            r = sh(['node', f'{B}/sprout_run.js', f'{B}/programs/{p}.sp', mode, f'{BIN}/sp_{p}.{mode}.js']); log[(f'Sprout {mode}', p)] = float(re.search(r'compile: ([\d.]+)', r.stderr)[1])
+            r = sh(['node', f'{B}/sprout_run.js', f'{B}/programs/{p}.spr', mode, f'{BIN}/sp_{p}.{mode}.js']); log[(f'Sprout {mode}', p)] = float(re.search(r'compile: ([\d.]+)', r.stderr)[1])
     t0 = time.perf_counter(); sh(['javac', '-d', f'{BIN}/java'] + [f'{O}/java/{c}.java' for c in JAVA.values()]); log['javac'] = (time.perf_counter() - t0) * 1000
     return log
 def main():
@@ -80,7 +80,7 @@ def main():
             print(f'{p:11} {name:34} {("%.0f ms" % b["ms"]) if b["ms"] is not None else "-":>12} {"" if b["ok"] else "WRONG: " + str(b["out"])[:80]}', flush=True)
     # variants: the same task written another way in Sprout
     extra = {}
-    r = sh(['node', f'{B}/sprout_run.js', f'{B}/programs/variants/sieve_bytes.sp', 'native'])
+    r = sh(['node', f'{B}/sprout_run.js', f'{B}/programs/variants/sieve_bytes.spr', 'native'])
     if r.returncode == 0:
         os.replace(r.stdout.strip(), f'{BIN}/sp_sieve_bytes')
         t, out = best([f'{BIN}/sp_sieve_bytes'], ROUNDS, 120)

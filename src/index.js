@@ -54,7 +54,7 @@
         || (opts.official && V.OFFICIAL && V.OFFICIAL[name] ? V.OFFICIAL[name].source : undefined);
       if (text == null) { cache.set(name, null); return null; }
       let m; try { m = V.parse(text, name); } catch (e) { e.file = name; throw e; }
-      // a standard module the test suite proves (std/*.sp): its own guarantees need no runtime
+      // a standard module the test suite proves (std/*.spr): its own guarantees need no runtime
       // checks. Its requires stay: meeting them is the caller's side.
       if (V.PROVEN_STD && V.PROVEN_STD.has(name) && !(opts.modules && opts.modules[name]) && text === V.STDLIB[name] && !opts.checkStd) markProven(m);
       cache.set(name, m); resolve(m); return m;
@@ -250,7 +250,7 @@
     return Object.assign(await new Function('$out', '$host', '$fs', V.liveJS(r.ast, { slack }))(out, Object.assign(defaultHost(out), host), memoryFS()), { errors: [] });
   }
   // The same as a JavaScript module for a web page, with no compiler in it: { errors, text, skipped, fns }. fns: the names of all functions that are in it, those of modules too.
-  function webModule(src, { name = 'main.sp', ...opts } = {}) {
+  function webModule(src, { name = 'main.spr', ...opts } = {}) {
     const r = compile(src, { ...opts, wasm: 'always', exports: true });
     return r.errors.length ? { errors: r.errors } : { errors: [], text: V.webText(r.ast, name), skipped: (r.ast.wasm.skipped || []).filter((s) => r.ast.body.some((f) => f.kind === 'Fn' && f.name === s.name)), fns: r.ast.wasm.fns };
   }
@@ -261,13 +261,13 @@
     return r.errors.length ? { errors: r.errors } : { errors: [], text: V.pageText(V.shrink(r.js, (r.wasm && r.wasm.imports) || []), title, preview) };
   }
   // Format an error against the right source: the user's file or the std module it came from.
-  function report(src, e, file = 'main.sp', modules = {}) {
-    if (e.file && modules[e.file]) return V.formatError(modules[e.file], e, (V.OFFICIAL || {})[e.file] ? `packages/${e.file}/src/lib.sp` : `${e.file}.sp`);
-    if (e.file && (V.STDLIB || {})[e.file]) return V.formatError(V.STDLIB[e.file], e, `std/${e.file}.sp`);
-    if (e.file && (V.OFFICIAL || {})[e.file]) return V.formatError(V.OFFICIAL[e.file].source, e, `packages/${e.file}/src/lib.sp`);
-    if (e.file) return V.formatError('', e, `${e.file}.sp`);
+  function report(src, e, file = 'main.spr', modules = {}) {
+    if (e.file && modules[e.file]) return V.formatError(modules[e.file], e, (V.OFFICIAL || {})[e.file] ? `packages/${e.file}/src/lib.spr` : `${e.file}.spr`);
+    if (e.file && (V.STDLIB || {})[e.file]) return V.formatError(V.STDLIB[e.file], e, `std/${e.file}.spr`);
+    if (e.file && (V.OFFICIAL || {})[e.file]) return V.formatError(V.OFFICIAL[e.file].source, e, `packages/${e.file}/src/lib.spr`);
+    if (e.file) return V.formatError('', e, `${e.file}.spr`);
     return V.formatError(src, e, file);
   }
   V.report = report;
-  V.compile = compile; V.run = run; V.load = load; V.open = open; V.webModule = webModule; V.webPage = webPage; V.memoryFS = memoryFS; V.version = '0.5.0';
+  V.compile = compile; V.run = run; V.load = load; V.open = open; V.webModule = webModule; V.webPage = webPage; V.memoryFS = memoryFS; V.version = '0.6.0';
 })(globalThis.Sprout = globalThis.Sprout || {});

@@ -38,8 +38,8 @@ const load = Module._load; Module._load = (id, ...r) => (id === 'vscode' ? vscod
   const g = JSON.parse(fs.readFileSync(path.join(home, 'grammar.json'), 'utf8')); (function walk(p) { for (const x of p.patterns || []) { for (const k of ['match', 'begin', 'end']) if (x[k]) new RegExp(x[k]); walk(x); } })({ patterns: Object.values(g.repository) });
 
   const SHAPES = 'struct Box { w: int, h: int }\nfn area(b: Box) -> int { b.w * b.h }\n', MAIN = 'import shapes\nlet one = shapes.Box { w: 2, h: 3 }\nlet two = shapes.area(one)\nprint("é", two, two)\n';
-  fs.writeFileSync(path.join(work, 'shapes.sp'), SHAPES); fs.writeFileSync(path.join(work, 'main.sp'), MAIN);
-  const uri = Uri.file(path.join(work, 'main.sp')), key = uri.toString(), d = { uri, languageId: 'sprout', version: 1, text: MAIN, getText() { return this.text; }, isDirty: false, isUntitled: false };
+  fs.writeFileSync(path.join(work, 'shapes.spr'), SHAPES); fs.writeFileSync(path.join(work, 'main.spr'), MAIN);
+  const uri = Uri.file(path.join(work, 'main.spr')), key = uri.toString(), d = { uri, languageId: 'sprout', version: 1, text: MAIN, getText() { return this.text; }, isDirty: false, isUntitled: false };
   ws.textDocuments.push(d); vscode.window.activeTextEditor = { document: d };
   const at = (s, plus = 0) => { const b = d.text.slice(0, d.text.indexOf(s) + plus).split('\n'); return new Position(b.length - 1, b[b.length - 1].length); }, all = () => new Range(new Position(0, 0), new Position(99, 0));
   // VS Code lists several changes last one first, all as places in the text before them
@@ -50,7 +50,7 @@ const load = Module._load; Module._load = (id, ...r) => (id === 'vscode' ? vscod
   const ext = require(path.join(home, 'extension.js')), ctx = { subscriptions: [] }; await ext.activate(ctx);
   ok('a good file has no mistakes', (await until(() => found.get(key)) || [0]).length === 0, found.get(key));
   ok('hover', /fn shapes\.area\(b: Box\) -> int/.test((await given.Hover.provideHover(d, at('area'))).contents.value));
-  ok('definition', (await given.Definition.provideDefinition(d, at('area'))).uri.fsPath === path.join(work, 'shapes.sp'));
+  ok('definition', (await given.Definition.provideDefinition(d, at('area'))).uri.fsPath === path.join(work, 'shapes.spr'));
   ok('references', (await given.Reference.provideReferences(d, at('area'), { includeDeclaration: true })).length === 2);
   ok('outline', (await given.DocumentSymbol.provideDocumentSymbols(d)).map((s) => s.name).join() === 'one,two');
   const hints = await given.InlayHints.provideInlayHints(d, all()); ok('types beside names', hints.length === 1 && hints[0].label === ': int', hints);
@@ -69,7 +69,7 @@ const load = Module._load; Module._load = (id, ...r) => (id === 'vscode' ? vscod
 
   await commands['sprout.run'](); const t = terminals[0]; ok('running', await until(() => /é 6 6\r\n[^]*Finished after/.test(t.text)), t.text);
   const n = t.text.length; t.pty.handleInput('\r'); ok('Enter runs it again', await until(() => /é 6[^]*Finished/.test(t.text.slice(n))), t.text);
-  fs.writeFileSync(path.join(work, 'main.sp'), 'while true { sleep(0.1) }\n'); let m = t.text.length; await commands['sprout.run'](); await new Promise((q) => setTimeout(q, 700)); t.pty.handleInput('\x03'); ok('Ctrl+C stops it', await until(() => /Stopped/.test(t.text.slice(m))), t.text.slice(m));
+  fs.writeFileSync(path.join(work, 'main.spr'), 'while true { sleep(0.1) }\n'); let m = t.text.length; await commands['sprout.run'](); await new Promise((q) => setTimeout(q, 700)); t.pty.handleInput('\x03'); ok('Ctrl+C stops it', await until(() => /Stopped/.test(t.text.slice(m))), t.text.slice(m));
   await commands['sprout.verify'](); ok('proving', terminals.length === 2 && await until(() => /(Finished|Ended with code \d)/.test(terminals[1].text)), terminals[1] && terminals[1].text);
   ws.isTrusted = false; m = terminals.length; await commands['sprout.run'](); ok('nothing runs in a folder that isn\'t trusted', shown.some((s) => /trust/.test(s)) && terminals.length === m, shown); ws.isTrusted = true;
 

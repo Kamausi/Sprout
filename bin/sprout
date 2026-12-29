@@ -5,17 +5,17 @@ const fs = require('fs'), path = require('path'), cp = require('child_process');
 const S = require(path.join(__dirname, '..', 'src', 'load.js'));
 const USAGE = `sprout ${S.version}
 
-  sprout run file.sp [--js]            run it (typed code as WebAssembly; --js: JavaScript only)
-  sprout build file.sp [-o name]       make a native executable, tuned for this computer (needs clang)
-               [--portable]            ... that runs on other computers too
-  sprout build file.sp --js [-o x.js]  make one JavaScript file that Node and browsers run, no compiler inside
-  sprout build file.sp --web [-o x.js] make a JavaScript module for web pages: the program as WebAssembly,
-                                       its data kept there between calls, no compiler inside
-  sprout build file.sp --page [-o x.html]  make one HTML file of a program that uses std/page
-  sprout check file.sp                 report errors without running
-  sprout verify file.sp [--all]        prove contracts, overflow safety and termination
-  sprout fmt file.sp [--check]         format in place (--check: only say if it would change)
-  sprout lsp                           answer an editor's questions (docs/editors.md)
+  sprout run file.spr [--js]            run it (typed code as WebAssembly; --js: JavaScript only)
+  sprout build file.spr [-o name]       make a native executable, tuned for this computer (needs clang)
+               [--portable]             ... that runs on other computers too
+  sprout build file.spr --js [-o x.js]  make one JavaScript file that Node and browsers run, no compiler inside
+  sprout build file.spr --web [-o x.js] make a JavaScript module for web pages: the program as WebAssembly,
+                                        its data kept there between calls, no compiler inside
+  sprout build file.spr --page [-o x.html]  make one HTML file of a program that uses std/page
+  sprout check file.spr                 report errors without running
+  sprout verify file.spr [--all]        prove contracts, overflow safety and termination
+  sprout fmt file.spr [--check]         format in place (--check: only say if it would change)
+  sprout lsp                            answer an editor's questions (docs/editors.md)
   sprout version`;
 const die = (msg, code = 1) => { console.error(msg); process.exit(code); };
 const [cmd, ...rest] = process.argv.slice(2);
@@ -44,9 +44,8 @@ if (cmd === 'fmt') {
   process.exit(0);
 }
 
-// `import name` finds name.sp beside the program; paths in the program are relative to where it runs
-const dir = path.dirname(path.resolve(file)), modules = {};
-for (const n of fs.readdirSync(dir)) if (n.endsWith('.sp') && n !== path.basename(file)) { try { modules[n.slice(0, -3)] = fs.readFileSync(path.join(dir, n), 'utf8'); } catch {} }
+// `import name` finds name.spr beside the program; paths in the program are relative to where it runs
+const dir = path.dirname(path.resolve(file)), modules = S.beside(file), base = path.basename(file).replace(/\.spr?$/, '');
 const { outside, script } = require('../src/script.js'), { print, flush, files: disk } = outside(fs);
 const showErrors = (errs) => { for (const e of errs) console.error(S.report(src, e, path.basename(file), modules) + '\n'); process.exit(1); };
 // a file that the program takes along (`embed`) is looked for beside it, and after that where the command was started
@@ -62,16 +61,16 @@ if (cmd === 'run') {
   const makesPage = (ast) => ast.body.some((s) => s.kind === 'Import' && s.name === 'page');
   if (cmd === 'build' && has('--page')) {
     if (!makesPage(c.ast)) die(`${file} doesn't describe a page: it needs \`import page\` and a loop, \`while page.next() { ... }\``);
-    const to = out || path.basename(file, '.sp') + '.html', w = S.webPage(src, { ...opts, title: path.basename(file, '.sp') });
+    const to = out || base + '.html', w = S.webPage(src, { ...opts, title: base });
     fs.writeFileSync(to, w.text);
     console.log(`built ${to} (${size(w.text)})`);
   } else if (cmd === 'build' && has('--js')) {
     if (makesPage(c.ast)) die(`${file} describes a page: build it with --page`);
-    const to = out || path.basename(file, '.sp') + '.js', w = script(S, src, { ...opts, name: path.basename(file) });
+    const to = out || base + '.js', w = script(S, src, { ...opts, name: path.basename(file) });
     fs.writeFileSync(to, w.text);
     console.log(`built ${to} (${size(w.text)})`);
   } else if (cmd === 'build' && has('--web')) {
-    const to = out || path.basename(file, '.sp') + '.js';
+    const to = out || base + '.js';
     let w; try { w = S.webModule(src, { ...opts, name: path.basename(file) }); } catch (e) { die(e.message, 2); }
     fs.writeFileSync(to, w.text);
     console.log(`built ${to} (${size(w.text)})`);
@@ -79,7 +78,7 @@ if (cmd === 'run') {
   } else if (cmd === 'build') {
     const rep = S.nativeReport(c.ast);
     if (!rep.ok) die(`${file} can't be built natively yet: ${rep.reason}\n(sprout run ${file} still works)`, 2);
-    const exe = out || path.basename(file, '.sp');
+    const exe = out || base;
     try { require('../src/native.js').buildNative(S, rep, exe, { portable: has('--portable') }); } catch (e) { die(e.message); }
     console.log(`built ${exe}`);
   }

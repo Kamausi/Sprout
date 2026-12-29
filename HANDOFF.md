@@ -2,10 +2,11 @@
 
 Written 29 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 495 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.6.0, on `main`. All 499 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
-- **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.sp (its `CLAUDE.md` says how it works). It's a good test for the compiler: see the two newest parts below. How it compares with C and with other engines is in its README.
+- **three.spr:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.spr (its `CLAUDE.md` says how it works). It's a good test for the compiler: see the parts below. How it compares with C and with other engines is in its README.
+- **React.spr** and **GSAP.spr:** pages and movement, after React and GSAP, also asked for by Blake, being built in repositories of their own (https://github.com/Kamausi/React.spr and https://github.com/Kamausi/GSAP.spr).
 
 **On this branch only:** unfinished work, saved while it goes on. Loops that make a list longer go block by block (`src/longer.js`, `tests/longer_fuzz.js`): room first, then plain writing, so that everything that
 makes a loop fast works for them too. All 84 cases of its tester and a few random programs agree on every backend. Still to do: break each of its rules on purpose, all the other testers (`push_fuzz`'s
@@ -25,19 +26,30 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 | sort | 52 | 85 | 466 | 89 (Rust) |
 | words | 31 | 81 | 133 | 118 (C++) |
 
-## Newest: files in a program, on every backend
+## Newest: Sprout's files end in `.spr`
 
-three.sp reads models with their pictures from files now, and a page has to carry them. No syntax changed.
+GitHub takes `.sp` for SourcePawn, and showed three.spr as written in that. Blake asked for `.spr`, which no language on GitHub's list uses.
+
+- **Old files still run.** A program that ends in `.sp` works as before, and `import` finds modules that do (`S.beside` in `src/load.js`; of two with one name, the `.spr` file counts). The editor
+  extension only knows `.spr`, so that it leaves SourcePawn alone.
+- **GitHub doesn't list Sprout yet.** `.gitattributes` gives `.spr` files Nim's colours there, and keeps them out of the count of languages. To be listed, a language needs about 2,000 files that aren't
+  its author's, in many repositories, and requests for new languages without that are closed. When that day comes: a fork of `github-linguist/linguist` with an entry in `languages.yml`
+  (`type: programming`, `extensions: [".spr"]`, `tm_scope: source.sprout`, `ace_mode: text`), the grammar from `editors/vscode/grammar.json`, and programs from `examples/` as samples. Games keep pictures in
+  files that end in `.spr`, some of them as text, so it also needs a rule in `heuristics.yml` that knows a Sprout file by its lines (`^\s*(?:fn|let|var|struct|enum|import)\s+\w`).
+
+## Before that: files in a program, on every backend
+
+three.spr reads models with their pictures from files now, and a page has to carry them. No syntax changed.
 
 - **`embed_bytes("car.glb")`** works natively and in WebAssembly too; until now a function with one in it stayed on JavaScript. The file lies among the program's constants, and every call gives back a copy
   of its own. `embed("words.txt")` is a text like any other from the start, so whatever is quick with a text is quick with that.
 - **A mistake that older versions have:** the message says that such a path is relative to the program, but the commands looked where they were started. They look beside the program first now, and
-  then there. `sprout verify` couldn't find any. Tested in the command line part of `tests/run.js`, and `examples/carried.sp` runs on every backend.
+  then there. `sprout verify` couldn't find any. Tested in the command line part of `tests/run.js`, and `examples/carried.spr` runs on every backend.
 - `S.webModule` also says which functions are in there, those of modules too (`fns`), so that whoever builds a page can leave out what it won't need.
 
 ## Before that: contracts, remainders and lengths in quick loops, and memory that's kept
 
-Blake wants three.sp to beat C, its relatives and the other 3D engines. This is what its next version asked of the compiler; the tables are in its own repository. No syntax changed.
+Blake wants three.spr to beat C, its relatives and the other 3D engines. This is what its next version asked of the compiler; the tables are in its own repository. No syntax changed.
 
 - **More loops do several rounds at once** (`src/abreast.js`): the start of a round may also hold what a contract asks for, what a division of the counter leaves (`i % 250`, `i / 250`) and how
   long a list is. If a contract doesn't hold in one of the rounds, the loop as written does those rounds, and says what's wrong. 1,000 rounds with a contract in them went from 1.40 to 0.27
@@ -55,7 +67,7 @@ All 41 benchmark programs print the same with the old compiler and the new one. 
 
 ## Before that: small functions in loops, and web files half as large
 
-This is the compiler's second half of the answer to C (see the next heading for the first). three.sp's frame is written anew over there.
+This is the compiler's second half of the answer to C (see the next heading for the first). three.spr's frame is written anew over there.
 
 - **Small functions that a loop calls stand in the loop itself** (`src/inline.js`, `tests/inline_fuzz.js`), and small structs that it works with are plain variables there, because everything that
   makes a loop fast has to see what a round does. A library can be written in small functions, as it should be, and a program that uses it pays nothing for them. Natively, what nobody calls after
@@ -63,18 +75,18 @@ This is the compiler's second half of the answer to C (see the next heading for 
 - **A list that a loop makes longer** keeps its length and end in registers meanwhile, in WebAssembly (`growing` in `wasm.js`, `tests/push_fuzz.js`).
 - **Places by parts:** `w.moved[i >> 6]`, `i % 64` and `i / 64` are known to be there when `i` is.
 - **Tests before loops ask everything once** (`testing` in `fastloops.js`), and tests that can never hold together are left out.
-- **Web files got much smaller again.** All those copies of loops had made a page of three.sp three times as large. A loop with much in it is written only once now, and every finished function is made
+- **Web files got much smaller again.** All those copies of loops had made a page of three.spr three times as large. A loop with much in it is written only once now, and every finished function is made
   shorter (`src/slim.js`, `tests/slim_fuzz.js`): what's put into a variable and taken out at once stays where it is, and variables that are never needed at once share a place. In the file, the bytes
   that there are most of are one plain letter each (`toChars` in `wasm.js`). That page went from 1,060 to 324 KB, or 96 zipped; three.js's own code for the same scene has 572 and 143. The town in
   `examples/web/` has 281 KB, or 88 zipped: the last release made 698 and 190 of it.
 - **`free()`** on what `Sprout.open` hands out gives its memory back at once.
 - **Two mistakes that older versions have:** the third and later whole number that a WebAssembly function gives back could have a wrong upper half for a moment while V8 changes from its quick
   compiler to its good one ("memory access out of bounds", seen in 2 of 32 mixtures of the two): those travel in 64 bits now. And in JavaScript, a function in a variable was looked up after
-  what's handed to it was worked out (`examples/swapped_function.sp`).
+  what's handed to it was worked out (`examples/swapped_function.spr`).
 
 ## Before that: loops that do eight rounds at once, whatever is in them
 
-Blake wants three.sp to be faster than C, C++, C# and Objective-C, natively and in the browser. `bench/` over there measures it: eight kinds of work with 50,000 things, against careful
+Blake wants three.spr to be faster than C, C++, C# and Objective-C, natively and in the browser. `bench/` over there measures it: eight kinds of work with 50,000 things, against careful
 C that does the same (`node bench/run.js`). At the start C was ahead by 1.7 to 13 times. This is the compiler's half of the answer (`src/abreast.js`, `tests/abreast_fuzz.js`):
 
 - **A loop whose rounds start with sums of their own does that start for eight rounds at once natively, and for two in WebAssembly:** sines and cosines, conditions, rows of numbers that go
@@ -99,11 +111,11 @@ C that does the same (`node bench/run.js`). At the start C was ahead by 1.7 to 1
 
 - **A mistake that older versions have, natively:** in `ys[xs[i]]`, once a test before a `try` or a loop had shown that `xs[i]` is there, the look-up in `ys` went unchecked too, and read
   whatever lies next to the list. The compiler kept what's found and what's an index in one list; now they have lists of their own (`fast.ok` and `fast.at`, `vouched` in `llvm.js`).
-  `examples/through_places.sp`; `places_fuzz`, `firm_fuzz` and `fastloops_fuzz` look places up through other places now. JavaScript and WebAssembly were right.
+  `examples/through_places.spr`; `places_fuzz`, `firm_fuzz` and `fastloops_fuzz` look places up through other places now. JavaScript and WebAssembly were right.
 
 ## Before that: lists in structs
 
-three.sp keeps its world in one struct of lists, as most programs would, and that was up to 20 times slower than the same loop over lists with a name of their own: everything that
+three.spr keeps its world in one struct of lists, as most programs would, and that was up to 20 times slower than the same loop over lists with a name of their own: everything that
 makes a loop fast only looked at those. Now such a loop gets a variable for each list and number that stays the same while it runs (`src/fields.js`, `tests/fields_fuzz.js`).
 The same two programs written in different ways, in milliseconds, before and after (natively, then on the web):
 
@@ -137,12 +149,12 @@ What's still slow there comes next, see "Next, in order". Also new:
 Blake asked what there is to learn from "FLTC". What's most likely meant is FTLC, a new and very quick C and C++ compiler by Rysana (rysana.com/ftlc). Its programs are about as fast
 as Clang's by independent measurements; its builds take a fifteenth to a thirtieth of the time. How: one process from source to finished program, all cores, and nothing done twice.
 
-- **A native program that hasn't changed isn't built again** (`src/native.js`): `examples/43.sp`, the largest here, 1.2 s instead of 5. The last 40 are kept.
+- **A native program that hasn't changed isn't built again** (`src/native.js`): `examples/43.spr`, the largest here, 1.2 s instead of 5. The last 40 are kept.
 - **WebAssembly is no longer made where nobody uses it** (`bin/sprout`): a web build of that program takes 2.4 s instead of 3.6, a native one 0.2 s less.
 - **Large programs as one JavaScript file: a minute became 2.4 s** (`text` in `src/shrink.js`). It asked the text it was putting together for its last letter at every word, and for that
   Node has to copy all of it. The file is the same to the byte.
-- **`tan` works natively** (`examples/slopes.sp`). three.sp was the first to need it.
-- **What three.sp taught:** a long loop that writes to lists inside one `try` notes down every write for undoing. A small `try` in each round instead, which the compiler can test
+- **`tan` works natively** (`examples/slopes.spr`). three.spr was the first to need it.
+- **What three.spr taught:** a long loop that writes to lists inside one `try` notes down every write for undoing. A small `try` in each round instead, which the compiler can test
   beforehand, made its frames twice as fast (29 to 15 ms for 50,000 things). The compiler could do that by itself where the `else` is empty.
 
 ## Then: raw bytes, and functions that can fail
@@ -179,10 +191,10 @@ Four bugs found on the way, all of them in `main` until now:
 
 - **A check was left out that was needed.** In `xs[len(xs) - 1] = { ...pop(xs)... }` the index is worked out before the list gets shorter, but the compiler judged it by the
   length afterwards. Natively and on the web the number was then written outside the list, where JavaScript rightly failed. The same for `f(&xs[...], ...)` and for a loop's
-  first bound (`touches` in `src/places.js`, `examples/worked_out_first.sp`, `tests/places_fuzz.js`).
+  first bound (`touches` in `src/places.js`, `examples/worked_out_first.spr`, `tests/places_fuzz.js`).
 - In JavaScript, `for i in a..{ ...; b }` ran the block before it worked out `a` (`tests/order_fuzz.js` has such loops, and blocks as parts of expressions, now).
 - Natively, `read_f32` and `read_f64` took a place just before the start of the bytes for one inside, and read memory that isn't the program's
-  (`examples/float_out_of_bytes.sp`).
+  (`examples/float_out_of_bytes.spr`).
 - A module called like a function of the program, with a function called `first` in it, didn't build natively. What the compiler adds to a name begins with a `$` now, which
   no name in a program can have (`tests/names.js`).
 
@@ -192,7 +204,7 @@ Four bugs found on the way, all of them in `main` until now:
   rounds side by side natively, also through a function call (`planLanes` in `src/lanes.js`, `wideLoop` in `src/llvm.js`, `tests/chains_fuzz.js`). A round that's done waits for
   the others, so it keeps count of whether that pays, and goes on one by one if it doesn't. `collatz` 402 to 158 ms, where C takes 344.
 - **Where only the low 32 bits of a sum matter, 32 bits are worked out**, and turning bits round is one instruction (`low` and `turned` in both backends,
-  `examples/turning_bits.sp`, `tests/low_fuzz.js`). `wrap_add` and its sisters work in WebAssembly too. `hash` 41 to 37 ms natively, as C, and 109 to 78 on the web.
+  `examples/turning_bits.spr`, `tests/low_fuzz.js`). `wrap_add` and its sisters work in WebAssembly too. `hash` 41 to 37 ms natively, as C, and 109 to 78 on the web.
 - **Less asking natively:** a function that nobody calls inside a `try` doesn't ask whether its writes must be noted, how long a list parameter is and where it lies is read once per
   call, and what's handed over in front of a `&struct` isn't counted twice. `queens`, `machine` and `records` are level with C or a little ahead now.
 
@@ -200,8 +212,8 @@ Bugs found on the way, all fixed. The first four had been in `main`:
 
 - **A loop that never ends wasn't noticed when several rounds ran side by side:** natively it went on for ever, and in the browser too if half of them were stuck.
 - **On the web, a result that lies beyond 2 GB of memory came back wrong**, without a word. `HIGH=1 node tests/stress.js TESTER` puts everything there.
-- Writing a number beyond 2^53 into bytes stopped programs in JavaScript (`examples/bytes_keep_low_bits.sp`).
-- Natively, `text(bytes)` kept the mark that some files start with to say that they're UTF-8; JavaScript leaves it out (`examples/bytes_that_are_no_text.sp`).
+- Writing a number beyond 2^53 into bytes stopped programs in JavaScript (`examples/bytes_keep_low_bits.spr`).
+- Natively, `text(bytes)` kept the mark that some files start with to say that they're UTF-8; JavaScript leaves it out (`examples/bytes_that_are_no_text.spr`).
 - While this was built: loops with large products were slower side by side than one by one, so those stay as they were.
 
 ## Then: the README
@@ -209,7 +221,7 @@ Bugs found on the way, all fixed. The first four had been in `main`:
 Blake asked for a full overhaul. [README.md](README.md) is new from top to bottom, short enough for a phone. [docs/guide.md](docs/guide.md) is new too: the
 language in ten minutes, and every built-in function. `tests/readme.js` runs all the code in them and in the rest of `docs/`, compares what's printed with the
 comments beside it, checks what `sprout check` and `sprout verify` are said to answer, and follows every link. The chart and the sentences about speed are written
-by `tools/readme_numbers.py` from the benchmarks' results: run it after them, and never change those numbers by hand. `.gitattributes` makes GitHub colour `.sp`
+by `tools/readme_numbers.py` from the benchmarks' results: run it after them, and never change those numbers by hand. `.gitattributes` makes GitHub colour `.spr`
 files (as Nim, which fits best) and leaves the built playground out when it works out what this repository is written in: it said HTML.
 
 ## Earlier still: other kinds of programs
@@ -258,7 +270,7 @@ milliseconds, best of 11 runs taking turns:
 
 What that took. Every rule below was broken on purpose, one at a time, to see that a tester notices:
 
-- **Small structs are plain numbers side by side** natively (`src/flat.js`, `examples/side_by_side.sp`, `tests/structs_fuzz.js`): in
+- **Small structs are plain numbers side by side** natively (`src/flat.js`, `examples/side_by_side.spr`, `tests/structs_fuzz.js`): in
   registers, or in a list one after the other, with no memory of their own. `rays` 503 to 19 ms, `search` 924 to 98.
 - **A `try` costs next to nothing when there's nothing to put back**, natively and on the web (`src/undo.js`, `src/places.js`,
   `tests/places_fuzz.js`): what a failure must undo, and which places in lists are always there, is worked out while compiling. `matmul`
@@ -266,24 +278,24 @@ What that took. Every rule below was broken on purpose, one at a time, to see th
 - **Native text is built 16 bytes at a time**, in memory from our own lists of free blocks, and put together, counted in maps and split right
   where it's needed, without steps in between (`tests/texts_native.js` calls these functions from C). `words` 72 to 26 ms, `table` 173 to 37,
   sorting texts 121 to 24.
-- **An `if` that only picks a number is no longer guessed at** (`planPick` in `src/ranges.js`, `examples/either_side.sp`,
+- **An `if` that only picks a number is no longer guessed at** (`planPick` in `src/ranges.js`, `examples/either_side.spr`,
   `tests/pick_fuzz.js`): both sides are worked out and one is taken, if their sums can't overflow. `collatz` 494 to 244 ms.
 - **Loops over whole numbers do thousands of rounds without checking each sum** (`src/stretch.js`, `src/vectors.js`,
-  `examples/many_numbers.sp`, `tests/stretch_fuzz.js`): the numbers are looked at along the way, and if one was too large the stretch
+  `examples/many_numbers.spr`, `tests/stretch_fuzz.js`): the numbers are looked at along the way, and if one was too large the stretch
   counts for nothing and the loop as written does those rounds. That's how clang gets to do eight at a time, and the browser two.
 - **Loops that ask in every round whether they're at the edge of a row** are taken apart into the edges and the middle
-  (`src/middle.js`, `examples/rows.sp`, `tests/middle_fuzz.js`). With the step above, `life` 145 to 23 ms.
-- **Natively, code outside functions is as fast as inside one** (`V.withOwn` in `src/llvm.js`, `examples/outside.sp`): what no function mentions
+  (`src/middle.js`, `examples/rows.spr`, `tests/middle_fuzz.js`). With the step above, `life` 145 to 23 ms.
+- **Natively, code outside functions is as fast as inside one** (`V.withOwn` in `src/llvm.js`, `examples/outside.spr`): what no function mentions
   is a variable of its own to it. A grid changed inside a `try` 74 to 22 ms, a sieve 232 to 108. `TOP=1 node tests/stress.js TESTER` runs any
   tester with its functions' code moved outside them.
 - **Natively the compiler knows how large the numbers in lists, maps, fields, enum values and parameters can get** (`V.ranges(prog, true)` in
-  `src/ranges.js`, `examples/travelling_numbers.sp`, `tests/whole_fuzz.js`): from everything the whole program ever puts there, with lists that
+  `src/ranges.js`, `examples/travelling_numbers.spr`, `tests/whole_fuzz.js`): from everything the whole program ever puts there, with lists that
   may be the same one taken together. A sum that's known to fit needs no check. For this, functions that nobody calls aren't built. And clang no
   longer pairs up separate sums in programs with few floats: that made code that mixes bits, like `hash`, a third slower.
 - **On the web, `split`, `join`, `replace`, `repeat`, `lower`, `upper`, `to_int`, `to_float` and sorting texts work in WebAssembly's own memory**
   (`LONGER` in `src/text.js`, written in the small language of `src/low.js`; `ONLY=parts` and `ONLY=sorting` of `tests/texts.js`). They went through
   JavaScript, one text at a time. `table` 612 to 148 ms and `ssort` 392 to 63, where plain JavaScript takes 254 and 197.
-- **Rows that are added to again and again, as when matrices are multiplied** (`src/rows.js`, `examples/rows_and_picks.sp`, `tests/rows_fuzz.js`): four
+- **Rows that are added to again and again, as when matrices are multiplied** (`src/rows.js`, `examples/rows_and_picks.spr`, `tests/rows_fuzz.js`): four
   rounds of both loops around the row in one go natively, two rows and four rounds on the web. `matmul` 44 to 17 ms, where C
   takes 39, and 80 to 52 on the web.
 - **Which of two elements is smaller is a coin toss too** (which child in a heap): `planPick` takes it without a jump where this round gave the variable a
@@ -291,19 +303,19 @@ What that took. Every rule below was broken on purpose, one at a time, to see th
   again if both halves of an `&&` decide it, or if there are two copies of it: so the first half jumps, and only the second decides.
 - **Natively the program's functions are its own** (`internal`), so clang sees what they're called with. `flips` 193 to 185 ms: enough
   to pass C, not by much.
-- **On the web, enums that hold themselves (trees, linked lists) live in WebAssembly's own memory** (`boxed` in `src/wasm.js`, `examples/trees_and_rows.sp`,
+- **On the web, enums that hold themselves (trees, linked lists) live in WebAssembly's own memory** (`boxed` in `src/wasm.js`, `examples/trees_and_rows.spr`,
   `tests/trees_fuzz.js`): `trees` 303 to 71 ms, where plain JavaScript takes 182.
   And **loops there clean up after themselves** (`src/tidy.js`): putting a million numbers into a tree, one by one, needs 77 MB instead of 365, Node's own included.
   Not cleaned up yet: what a loop puts into lists or maps from before the loop, and what a function that calls itself leaves behind.
-- **Text that grows is no longer copied at every step** (`examples/growing_text.sp`, `tests/grow_fuzz.js`): behind a variable it already
+- **Text that grows is no longer copied at every step** (`examples/growing_text.spr`, `tests/grow_fuzz.js`): behind a variable it already
   wasn't; now also in a list, struct, map, global or `arena`, inside a `try`, and after somebody looked at it. Growing one to 200,000 letters
   takes a few thousandths of a second where it took half a second and up to gigabytes. On the web too: a long text there points into a
   block with room behind it, and the shorter ones it grew from keep theirs.
 - **Things are let go as soon as nobody uses them any more**, in every round of a loop, and texts and enum values inside a `try` too.
-- **Small linked pieces are made, copied and let go of by code of their own** for each type (`src/boxes.js`, `examples/long_rows.sp`), and
-  **variables that only look at what somebody else has aren't counted** (`src/lent.js`, `examples/only_looking.sp`, `tests/lent_fuzz.js`).
+- **Small linked pieces are made, copied and let go of by code of their own** for each type (`src/boxes.js`, `examples/long_rows.spr`), and
+  **variables that only look at what somebody else has aren't counted** (`src/lent.js`, `examples/only_looking.spr`, `tests/lent_fuzz.js`).
   `trees` 464 to 66 ms, `machine` 120 to 44.
-- **A `try` whose places can be tested beforehand runs without notes for undoing** (`planTry` in `src/fastloops.js`, `examples/tested_first.sp`),
+- **A `try` whose places can be tested beforehand runs without notes for undoing** (`planTry` in `src/fastloops.js`, `examples/tested_first.spr`),
   natively and on the web. `heap` 108 to 47 ms, 136 to 88 on the web.
 - **One rule for structs that change while they're being used**, the same everywhere ("A struct is a value, `&place` is a place" in CLAUDE.md).
 - **`tools/reduce.js`** makes a failing program smaller by itself.
@@ -311,19 +323,19 @@ What that took. Every rule below was broken on purpose, one at a time, to see th
 Bugs found on the way, all fixed. All had been in `main`:
 
 - A `try` that went on for long remembered every single write, and kept every list and struct that was let go of in it: it ran out of memory after some
-  millions of rounds, natively as well as in JavaScript and in the browser (`examples/long_try.sp`, `tests/notes.js`, `tests/notes_native.js`).
+  millions of rounds, natively as well as in JavaScript and in the browser (`examples/long_try.spr`, `tests/notes.js`, `tests/notes_native.js`).
 - **A program could read or write past the end of a list, or get wrong numbers**, natively and on the web, if it looked at a list's length or
   used its places after a struct was written out with a `push` or `pop` in it (`P { a: pop(xs), b: xs[1] }`). The checker kept the values of a
-  struct literal twice, so what the compiler knew about the list's length was off by that one (`examples/in_the_middle.sp`).
+  struct literal twice, so what the compiler knew about the list's length was off by that one (`examples/in_the_middle.spr`).
 - On the web, a program stopped ("Cannot convert a BigInt value to a number") when `to_int` read a number beyond 2^53, or a map held one. And `to_int`
   of a number that doesn't fit in 64 bits wrapped it round in JavaScript, and gave the largest number natively: now it fails, everywhere. `int` of
-  such a text stops the program, as `int` of a float that's too large does (`examples/numbers_in_text.sp`, `examples/numbers_as_values.sp`).
+  such a text stops the program, as `int` of a float that's too large does (`examples/numbers_in_text.spr`, `examples/numbers_as_values.spr`).
 - **On the web, wrong numbers were put back when a long `try` with small ones inside it failed** (from 65,536 notes on): the notes for undoing need more
   room then, and got it where rounds of the loop had given memory back, while old notes about that memory were still there and wrote into the others.
 - **On the web, a text could turn into another one in a `while` loop whose condition changes it** (`while next(&p) { ... }`): what the condition does
   wasn't looked at when deciding whether a round may give back the memory it took. Both are cases in `tests/text_fuzz.js` now.
 - Natively, letting go of a long row of pieces that hold each other (a linked list of a few hundred thousand) crashed the program. So did comparing two
-  of them with `==`, and in JavaScript that failed from a few thousand pieces on (`examples/trees_and_rows.sp`).
+  of them with `==`, and in JavaScript that failed from a few thousand pieces on (`examples/trees_and_rows.spr`).
 - On the web, after `if let v = f(x) { g(x) or 0 } else { xs[0] = 7 }`, a later failure didn't undo what the `else` wrote.
 - Natively, a list made in a `try`, changed in a `try` inside it and again after that, was freed twice when the outer one failed.
 - Natively, index code that replaces the list or map it indexes used freed memory, a loop over a list that gets shorter read past its end, and
@@ -354,20 +366,20 @@ round keeps every version until the block ends.
 - **`sprout build --js`** writes a program as one JavaScript file with no compiler in it.
 - **The browser columns used to be 10 to 35 ms too good.** They were timed inside Node as (compile and run) minus (compile), but the first compile is
   slow and the second quick. `benchmarks/run.py` now writes each program out as one JavaScript file and times `node file.js`.
-- **Flags kept as bits** (`planPacked`, `planFill`, `planOver` in `src/lanes.js`, `examples/flags.sp`): a list of bools that one function makes for itself, with a loop that crosses out every so-manieth one, is kept 64 to a word. `sieve` 81 to 22 ms natively, 114 to 46 on the web. Not done: such lists handed to another function, kept in a struct, or made at the top of a program.
+- **Flags kept as bits** (`planPacked`, `planFill`, `planOver` in `src/lanes.js`, `examples/flags.spr`): a list of bools that one function makes for itself, with a loop that crosses out every so-manieth one, is kept 64 to a word. `sieve` 81 to 22 ms natively, 114 to 46 on the web. Not done: such lists handed to another function, kept in a struct, or made at the top of a program.
 - **Quicksort's inner loop, 64 places at a time** (`planSplit`): the answers of 64 comparisons are noted without guessing, and the list ends up exactly as the loop as written leaves it.
-- **Strings and maps live in WebAssembly's own memory** (`src/text.js`, `examples/text_memory.sp`). Memory made in one round of a loop is given back at its end (`givesBack` in `src/wasm.js`) when nothing older could still point to it. Long joins are only put together when someone reads them. Maps can only be a function's own variables there; maps handed over or kept in lists stay on JavaScript, as does a function that passes strings to one that isn't compiled.
-- **Float loops over lists do two rounds at a time** in WebAssembly (`planPairs`, `examples/two_rounds.sp`). An odd round goes first, so that the pairs fall on the same places for every `i`: without that, one processor (Xeon at 2.3 GHz) kept `nbody` behind Blood. Check speed claims on more than one machine. Not done: `if` inside such a loop, lists of ints, and `while` loops.
+- **Strings and maps live in WebAssembly's own memory** (`src/text.js`, `examples/text_memory.spr`). Memory made in one round of a loop is given back at its end (`givesBack` in `src/wasm.js`) when nothing older could still point to it. Long joins are only put together when someone reads them. Maps can only be a function's own variables there; maps handed over or kept in lists stay on JavaScript, as does a function that passes strings to one that isn't compiled.
+- **Float loops over lists do two rounds at a time** in WebAssembly (`planPairs`, `examples/two_rounds.spr`). An odd round goes first, so that the pairs fall on the same places for every `i`: without that, one processor (Xeon at 2.3 GHz) kept `nbody` behind Blood. Check speed claims on more than one machine. Not done: `if` inside such a loop, lists of ints, and `while` loops.
 - **Native sorting**: 4 bytes each when the numbers lie within 2^32 of each other, shared out by the top 8 bits so each share fits the cache, then 12 bits at a time (`RADIX` in `src/llvm.js`).
 - **Long loops inside loops are fast from their first run in WebAssembly** (`chunkedLoop`, `mayBeLong` and `warm` in `src/wasm.js`, `tests/stress.js`): they move to a copy of themselves in a function of its own, called again and again, because V8 only uses its optimized code from a function's next call. Not done: a short `while` nobody can size beforehand stays as it was.
-- **Conditions count as proof that an index is in range** (`src/fastloops.js`, `examples/52.sp`). A condition that *fails* takes the `else` too, so then the `else` learns nothing.
+- **Conditions count as proof that an index is in range** (`src/fastloops.js`, `examples/52.spr`). A condition that *fails* takes the `else` too, so then the `else` learns nothing.
 - **Built web files hold only what the program uses** (`src/shrink.js`, `pack` in `src/wasm.js`). The compiled part is written as characters, not base64, which zips up to a fifth smaller.
-- **Web pages written in Sprout** (`std/checked/page.sp`, `src/page.js`, [docs/pages.md](docs/pages.md)): `while page.next() { ... }` describes the page each turn, and only what differs is changed. `sprout build app.sp --page` makes one HTML file, and the playground shows it live as you type, in a sandboxed frame. Not there yet: WebGPU, sound, storage, addresses within a page; pages in more than one `.sp` file haven't been tried.
+- **Web pages written in Sprout** (`std/checked/page.spr`, `src/page.js`, [docs/pages.md](docs/pages.md)): `while page.next() { ... }` describes the page each turn, and only what differs is changed. `sprout build app.spr --page` makes one HTML file, and the playground shows it live as you type, in a sandboxed frame. Not there yet: WebGPU, sound, storage, addresses within a page; pages in more than one `.spr` file haven't been tried.
 - **Data can stay in WebAssembly between calls** (`src/live.js`: `Sprout.open`, `sprout build --web`). `examples/web/` is a page made with it: town, map, crowd and a small WebGPU renderer, with a plain canvas where there's no WebGPU. For the per-frame number work (positions into matrices, then what's in view) three.js 0.188 takes 3.5 to 4 and 1.7 ms, Sprout 1.2 and 0.3, with identical results; three.js does far more than Sprout's small renderer.
-- **Walking maps and crowds**, asked for by Blake after seeing Blood's `navcat.blood` (no source for it could be found). `std/checked/navmesh.sp` and `std/checked/crowd.sp` follow Recast and Detour. Compared with navcat (JavaScript): the same polygons on 400 random levels, and the same routes on 1,800 random trips.
+- **Walking maps and crowds**, asked for by Blake after seeing Blood's `navcat.blood` (no source for it could be found). `std/checked/navmesh.spr` and `std/checked/crowd.spr` follow Recast and Detour. Compared with navcat (JavaScript): the same polygons on 400 random levels, and the same routes on 1,800 random trips.
 - **A language server**, `sprout lsp` ([docs/editors.md](docs/editors.md)), and **a VS Code extension** (`editors/vscode/`, packed by `python3 tools/vscode.py`). Names are looked up in the plain parse, so it works in code with mistakes in it. `rename` is done on a copy first, and refused if any name would then mean something else. Every edit checks the whole file again, which is the thing to improve if that becomes slow. Tried in a real VS Code 1.105 in the browser, not in the desktop app. It isn't in the marketplace: that needs Blake's account, and a `publisher` name in `package.json` to match.
-- **Every file has its own types** (`src/names.js`, `examples/51.sp`).
-- **The prover handles maps, strings, floats and structs** (`src/verify.js`, `src/floatfacts.js`). A string is a number to the solver, and each literal has its own. A counterexample with floats is worked out with real float arithmetic before it's shown (`V.breakFloats`). Six ways it could once claim something false are in `examples/verify/traps.sp`.
+- **Every file has its own types** (`src/names.js`, `examples/51.spr`).
+- **The prover handles maps, strings, floats and structs** (`src/verify.js`, `src/floatfacts.js`). A string is a number to the solver, and each literal has its own. A counterexample with floats is worked out with real float arithmetic before it's shown (`V.breakFloats`). Six ways it could once claim something false are in `examples/verify/traps.spr`.
 - **Contracts, calls that fail and are caught, and lists inside other things** all run in WebAssembly, with an undo log that grows when it needs to.
 
 ## Worth knowing
@@ -415,10 +427,10 @@ round keeps every version until the block ends.
 10. **Maps everywhere in WebAssembly's memory:** as parameters, results, and inside lists and structs.
 11. **More library:** FFT, primes.
 
-A message about something that went wrong names the line but not the file, and the line may be in a module: `(line 167)` of `three.sp`, say. The nodes know it (`file`; for a contract's
+A message about something that went wrong names the line but not the file, and the line may be in a module: `(line 167)` of `three.spr`, say. The nodes know it (`file`; for a contract's
 clause, `clause.expr.file`). Lines of module number k could count from k million up, and a table of names put that right where a message is written, in all three backends.
 
-Ideas for quicker builds, measured on `examples/43.sp` but not built: clang's last step (writing machine code, 1.3 of its 3 s) could run on all cores; a build without optimizing takes clang 0.2 s, good for trying things out; `src/places.js` is the slowest of our own passes (0.24 s).
+Ideas for quicker builds, measured on `examples/43.spr` but not built: clang's last step (writing machine code, 1.3 of its 3 s) could run on all cores; a build without optimizing takes clang 0.2 s, good for trying things out; `src/places.js` is the slowest of our own passes (0.24 s).
 
 Smaller ideas for speed, not tried: lists of ints kept in 4 bytes where the ranges show that every value fits (about 5 ms of `sort` on the web); small lists inside structs; a rare hit that doesn't leave the loop (`if xs[i] > limit { count += 1 }`) searched for the same way; result types for functions that give back lists without `-> T`.
 
