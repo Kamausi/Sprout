@@ -12827,11 +12827,34 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
   write(p, s) { p >>>= 0; const W = this.units(), n = s.length, o = p / 2 + 4; for (let i = 0; i < n; i++) W[o + i] = s.charCodeAt(i); return p; },
   text(s) { const p = this.h, end = p + 8 + 2 * s.length; if (end > 2e9) return -1; this.h = end + 15 & ~15; this.room(this.h); this.I[p / 4] = s.length; this.I[p / 4 + 1] = 0; return this.write(p, s); },   // before a call
   made(s) { return this.write(this.x.tnew(s.length), s); },   // during one
-  str(p) {
-    p >>>= 0; let W = this.units(); const n = W[p / 2] + 65536 * W[p / 2 + 1]; if (W[p / 2 + 3] > 32767) { p = this.x.tflat(p) >>> 0; W = this.units(); }
-    const o = p / 2 + 4, end = o + n; let s = '';
-    if (end - o < 24) { for (let i = o; i < end; i++) s += String.fromCharCode(W[i]); return s; }
-    for (let i = o; i < end; i += 8192) s += String.fromCharCode.apply(null, W.subarray(i, Math.min(end, i + 8192)));
+  str(p, known) {
+    p >>>= 0; const W = this.units(), n = W[p / 2] + 65536 * W[p / 2 + 1]; if (n >= ${V.wasmText.JOIN}) return this.long(p, known === undefined ? this.known : known);
+    const o = p / 2 + 4, end = o + n; if (n > 23) return String.fromCharCode.apply(null, W.subarray(o, end));
+    let s = ''; for (let i = o; i < end; i++) s += String.fromCharCode(W[i]); return s;
+  },
+  // A long one. Many in a list may be the same one, or begin with the same: known are those that have been read, and what those began with, up to
+  // four notes back. (0: none yet. null: there's no list.)
+  known: null, long(p, known) {
+    this.view(); const I = this.I, way = []; let s; if (known === 0) known = this.known = new Map();
+    if (known) for (; (s = known.get(p)) === undefined && way.length < 4 && I[p / 4 + 1] === -1; p = I[p / 4 + 2] >>> 0) way.push(p);
+    if (s === undefined) { s = this.spell(p); if (known) known.set(p, s); }
+    while (way.length) { p = way.pop(); s += this.spell(I[p / 4 + 3] >>> 0); known.set(p, s); }
+    return s;
+  },
+  // Its letters, also if it's a note of its halves. Those stay as they are: tflat could make memory grow, and whoever is copying a list out would
+  // be left with a view of nothing.
+  spell(p) {
+    const I = this.I, n = I[p / 4], first = (q) => (I[q / 4 + 1] < 0 ? I[q / 4 + 2] >>> 0 : q) / 2 + 4; let W = this.letters, o = 0, s = '';
+    if (I[p / 4 + 1] !== -1) o = first(p); else {
+      const all = new Uint16Array(n), todo = [p, n], copy = (q, to, n) => { const o = first(q); if (n < 32) for (let i = 0; i < n; i++) all[to + i] = W[o + i]; else all.set(W.subarray(o, o + n), to); };
+      while (todo.length) {
+        let end = todo.pop(), q = todo.pop();      // from its end to its beginning
+        for (; I[q / 4 + 1] === -1; q = I[q / 4 + 2] >>> 0) { const r = I[q / 4 + 3] >>> 0, n = I[r / 4]; if (I[r / 4 + 1] === -1) todo.push(r, end); else copy(r, end - n, n); end -= n; }
+        copy(q, end - I[q / 4], I[q / 4]);
+      }
+      W = all;
+    }
+    for (let i = o; i < o + n; i += 8192) s += String.fromCharCode.apply(null, W.subarray(i, Math.min(o + n, i + 8192)));
     return s;
   },
   // Sorting numbers without comparing them: 11 bits at a time from the lowest, into a copy and back,
@@ -12936,17 +12959,18 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
     const I = this.I, F = this.F, n = I[p / 4], d = I[p / 4 + 2] >>> 0, o = d / 8;
     if ($D) { if ($logs(a)) $save(a); if (L.set) for (const x of a) $saves(x); }   // structs are written in place
     const keep = Math.min(n, a.length);
-    if (L.set) { for (let i = 0; i < keep; i++) L.set(a[i], F, o + i * L.n); for (let i = keep; i < n; i++) a[i] = L.get(F, o + i * L.n); }
-    else if (L.get) for (let i = 0; i < n; i++) a[i] = L.get(F, o + i * L.n);
-    else if (L.bool) { const U = this.U; for (let i = 0; i < n; i++) a[i] = U[d + i] !== 0; }
+    if (L.get) {
+      const first = this.known === null, from = L.set ? keep : 0; if (first) this.known = 0;
+      try { for (let i = 0; i < from; i++) L.set(a[i], F, o + i * L.n); for (let i = from; i < n; i++) a[i] = L.get(F, o + i * L.n); } finally { if (first) this.known = null; }
+    } else if (L.bool) { const U = this.U; for (let i = 0; i < n; i++) a[i] = U[d + i] !== 0; }
     else if (L.int) for (let i = 0; i < n; i++) a[i] = $geti(I, o + i);
     else for (let i = 0; i < n; i++) a[i] = F[o + i];
     a.length = n;
   },
   arrOut(p, args, L) { p >>>= 0; for (const [q, a] of args) if (q === p) return a; return this.build(p, new Array(this.I[p / 4]), L); },
   build(p, a, L) {
-    const I = this.I, F = this.F, n = I[p / 4], d = I[p / 4 + 2] >>> 0, o = d / 8;
-    if (L.get) for (let i = 0; i < n; i++) a[i] = L.get(F, o + i * L.n);
+    const I = this.I, F = this.F, n = I[p / 4], d = I[p / 4 + 2] >>> 0, o = d / 8, first = this.known === null;
+    if (L.get) { if (first) this.known = 0; try { for (let i = 0; i < n; i++) a[i] = L.get(F, o + i * L.n); } finally { if (first) this.known = null; } }
     else if (L.bool) { const U = this.U; for (let i = 0; i < n; i++) a[i] = U[d + i] !== 0; }
     else if (L.int) for (let i = 0; i < n; i++) a[i] = $geti(I, o + i);
     else for (let i = 0; i < n; i++) a[i] = F[o + i];
@@ -13244,7 +13268,7 @@ const $live = (D, x) => {
   const out = (t, S, at, seen) => {
     if (t.k === 'bool') return S[at] !== 0;
     if (t.k === 'int' || t.k === 'float' || t.k === 'js') return S[at];
-    if (t.k === 'str') return $wa.str(S[at]); //@str
+    if (t.k === 'str') return $wa.str(S[at], seen); //@str
     if (t.k === 'bytes') { const p = S[at] / 4, d = $wa.I[p + 2] >>> 0; let u = seen.get(p); if (!u) { u = $wa.U.slice(d, d + $wa.I[p]); seen.set(p, u); } return u; } //@bytes
     if (t.k === 'struct') { const o = { $s: $nm(t.name) }; for (const [name, f, a] of t.fields) o[name] = out(f, S, at + a, seen); return o; } //@struct
     if (t.k === 'enum') { const [name, fs] = t.cases[S[at]], o = { $s: $nm(t.name), $v: name }; for (const [n, f, a] of fs) o[n] = out(f, S, at + a, seen); return o; } //@enum
@@ -13395,7 +13419,7 @@ const $live = (D, x) => {
     const names = new Set([...d.fns.map((f) => f.w), ...[...live.matchAll(/\bx\.(\w+)\(/g)].map((m) => m[1])]);
     const needs = prog.wasm.only(names).imports;
     if (needs.includes('full')) names.add('alloc');   // $wa.full makes room for the undo log
-    if (d.types.some((t) => t.k === 'str') || needs.some((n) => n.startsWith('x_'))) names.add('tnew').add('tflat');   // what $wa.made and $wa.str call
+    if (d.types.some((t) => t.k === 'str') || needs.some((n) => n.startsWith('x_'))) names.add('tnew');   // what $wa.made calls
     const { bytes, imports } = prog.wasm.only(names);
     return V.shrink(`${V.JS_RUNTIME}\n${V.WASM_RUNTIME}\n${live}
 return $wasmInit($chars(${V.wasmChars(bytes)}), ${JSON.stringify(prog.wasm.strs || [])}${prog.wasm.base ? `, ${prog.wasm.base}` : ''}).then((x) => { if (!x) throw new Error('this device has no WebAssembly'); return $live(${JSON.stringify(d)}, x); });`, imports);
@@ -21703,7 +21727,7 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
     return V.formatError(src, e, file);
   }
   V.report = report;
-  V.compile = compile; V.run = run; V.load = load; V.open = open; V.webModule = webModule; V.webPage = webPage; V.memoryFS = memoryFS; V.version = '0.6.0';
+  V.compile = compile; V.run = run; V.load = load; V.open = open; V.webModule = webModule; V.webPage = webPage; V.memoryFS = memoryFS; V.version = '0.6.1';
 })(globalThis.Sprout = globalThis.Sprout || {});
 
 

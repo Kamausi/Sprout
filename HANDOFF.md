@@ -2,7 +2,7 @@
 
 Written 29 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.6.0, on `main`. All 499 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.6.1, on `main`. All 503 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 - **three.spr:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.spr (its `CLAUDE.md` says how it works). It's a good test for the compiler: see the parts below. How it compares with C and with other engines is in its README.
@@ -22,7 +22,17 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 | sort | 52 | 85 | 466 | 89 (Rust) |
 | words | 31 | 81 | 133 | 118 (C++) |
 
-## Newest: Sprout's files end in `.spr`
+## Newest: long texts that got lost on their way out of WebAssembly
+
+React.spr's browser test found a mistake that every release before 0.6.1 has: a function in WebAssembly that gave back a **list of long texts put together by joining** could lose the last ones, and nothing said so.
+Reading such a text wrote its letters out in the program's memory, that made the memory grow, and the code that was copying the list out went on reading where the memory had been.
+
+- `$wa.str` (`long` and `spell` in `wasm.js`) now puts the letters together outside, so nothing in the program's memory changes while a result is copied out. That can't fail halfway any more either.
+- It remembers the long ones in a list, and what they begin with. Lists of texts that share a beginning come out 20 to 80 times quicker (5,000 texts, each a letter longer than the one before: 1.4 ms, was 36);
+  one text that grew letter by letter to 200,000 takes 5 ms, was 4.
+- `tests/texts_out.js` tests that, and notices each of its rules when it's broken; `examples/long_texts_in_lists.spr` is what went wrong.
+
+## Before that: Sprout's files end in `.spr`
 
 GitHub takes `.sp` for SourcePawn, and showed three.spr as written in that. Blake asked for `.spr`, which no language on GitHub's list uses.
 
@@ -35,7 +45,7 @@ GitHub takes `.sp` for SourcePawn, and showed three.spr as written in that. Blak
 - Until then `.gitattributes` gives `.spr` files Nim's colours on GitHub, and keeps them out of the count of languages, here and in the three libraries. That line has to go when Sprout is on the list: then
   GitHub would call three.spr 35% Sprout.
 
-## Before that: files in a program, on every backend
+## And before that: files in a program, on every backend
 
 three.spr reads models with their pictures from files now, and a page has to carry them. No syntax changed.
 
