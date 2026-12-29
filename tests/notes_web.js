@@ -77,13 +77,26 @@ fn run(ops: [int], reach: int, ints: [int], other: [int], big: [int], halves: [f
 }`;
 const inputs = (size, large, ops, reach) => { const it = (n, f) => Array.from({ length: n }, (_, i) => f(i)); return [ops, reach, it(size, (i) => i * 7919 % 1000), it(size, (i) => i), it(large, (i) => i * 7919 % 10007), it(size, (i) => i / 4), it(size, (i) => i % 3 === 0), it(size, (i) => 'w' + i * 31 % 100), it(5, (i) => ({ $s: 'Small', a: i, b: i / 2, c: i % 7 })), it(4, (i) => [i, i + 1, i + 2])]; };
 
-// one rule each: name -> [body of \`fn f(xs: [int], n: int) -> int\`, or a whole program with such a function]
+// one rule each: name -> body of \`fn f(xs: [int], n: int) -> int\`, or [other functions, that body]
 const HEAD = `${DIRT}struct P { a: int, b: float }
 fn few(xs: [int], n: int) -> int <fails> { for i in 0..n { xs[i * 7 % len(xs)] = i }; if n % 2 == 1 { fail "odd" }; n }
 fn sum(xs: [int]) -> int { var t = 0; for x in xs { t = (t * 31 + x) % 1000003 }; t }
 fn next(xs: [int]) -> [int] { let r = array(len(xs), 1); for i in 0..len(xs) { try { r[i] = (xs[i] * 7 + i) % 1009 } else { } }; r }
 `;
+// (each of these is called in one place only: whether what it writes needs a note depends on that)
+const put = (k) => `fn put${k}(xs: [int], i: int, v: int) -> int { try { xs[i] = v } else { }; v }\n`;
 const CASES = {
+  'a function called in a try': [put(1), 'var t = 0; try { t = put1(xs, 0, 50); t += xs[n + 90] } else { t += 1 }; sum(xs) + t'],
+  'one that is called by a function called in a try': [put(2) + 'fn via(xs: [int], i: int) -> int { put2(xs, i, 51) + 1 }\n', 'var t = 0; try { t = via(xs, 0); t += xs[n + 90] } else { t += 1 }; sum(xs) + t'],
+  'one called left of an or': [put(3), 'let t = put3(xs, 0, 52) + xs[n + 90] or 3; sum(xs) + t'],
+  'one called where an if gives something a name': [put(4), 'var t = 0; if let x = xs[put4(xs, 1, 95)] { t = x } else { t = 1 }; sum(xs) + t'],
+  'one called where an if gives something a name, and it can fail in there only': [put(10) + 'fn at(xs: [int], i: int) -> int <fails> { xs[i] }\n', 'var t = 0; if let x = { put10(xs, 1, 94); at(xs, n + 90) } { t = x } else { t = 1 }; sum(xs) + t'],
+  'one called in a condition that can fail': [put(5), 'var t = 0; if xs[put5(xs, 1, 96)] > 3 { t = 5 } else { t = 1 }; sum(xs) + t'],
+  'one called for what another one gets, in a try': [put(6), 'var t = 0; try { t = sum([put6(xs, 0, 53), xs[n + 90]]) } else { t += 1 }; sum(xs) + t'],
+  'one called by a function that fails': [put(7) + 'fn bad(xs: [int], n: int) -> int <fails> { let a = put7(xs, 0, 54); a + xs[n + 90] }\n', 'let t = bad(xs, n) or 4; sum(xs) + t'],
+  'one called after a try, and one in its else': [put(8) + put(9), 'var t = 0; try { xs[2] = 1; t = xs[n + 90] } else { t = put8(xs, 1, 55) }; t += put9(xs, 2, 56); sum(xs) + t'],
+  'pushed, taken off and sorted by a function called in a try': ['fn more(xs: [int]) -> int { push(xs, 7); let a = pop(xs) or 0; push(xs, a + 1); push(xs, 3); sort(xs); a }\n', 'var t = 0; try { t = more(xs); t += xs[n + 90] } else { t += 1 }; sum(xs) + len(xs) + t'],
+  'a list in a struct, changed by a function called in a try': ['struct H { l: [int], b: bytes, m: [P] }\nfn into(h: H) -> int { try { h.l[1] = 5; h.b[2] = 6; h.m[0].a = 9; h.m[1] = h.m[0] } else { }; push(h.m, P { a: 1, b: 2.0 }); 3 }\n', 'var t = 0; let h = H { l: xs, b: new_bytes(5), m: array(2, P { a: 4, b: 5.0 }) }; try { t = into(h); t += xs[n + 90] } else { t += 1 }; for p in h.m { t = t * 7 + p.a }; for x in h.b { t = (t * 7 + x) % 1000003 }; sum(xs) + t'],
   'remembered in a context that fails, then written in the one around it': 'var t = 0; try { xs[0] = 1; t = few(xs, 21) or 5; xs[1] = 2; xs[2] = 3; if n > 0 { fail "no" } } else { t += 1 }; sum(xs) + t',
   'remembered in a context that ends well, and the one around it fails': 'var t = 0; try { xs[0] = 1; t = few(xs, 20) or 5; xs[1] = 2; xs[2] = 3; if n > 0 { fail "no" } } else { t += 1 }; sum(xs) + t',
   'remembered, and then a context inside changes it and fails': 'var t = 0; try { t = few(xs, 20); try { xs[3] = 77; xs[4] = 78; if n > 0 { fail "no" } } else { t += 1 }; t += sum(xs); if n > 5 { fail "no" } } else { t += 2 }; sum(xs) + t',
@@ -120,17 +133,23 @@ const CASES = {
   const ways = [['as it is', S], ['with little room', T]];
   for (const [name, body] of Object.entries(CASES)) {
     if (process.env.ONLY && !name.includes(process.env.ONLY)) continue; cases++;
-    const src = `${HEAD}fn f(xs: [int], n: int) -> int { ${body} }`, js = await S.load(src, { wasm: false }), c = S.compile(src, { wasm: 'always' }); if (c.errors.length) { wrong(`${name}: not a program: ${c.errors[0].message}`); continue; }
+    const src = `${HEAD}${Array.isArray(body) ? body[0] : ''}fn f(xs: [int], n: int) -> int { ${Array.isArray(body) ? body[1] : body} }`, js = await S.load(src, { wasm: false }), c = S.compile(src, { wasm: 'always' }); if (c.errors.length) { wrong(`${name}: not a program: ${c.errors[0].message}`); continue; }
     if (!c.wasm || !c.wasm.fns.includes('f')) { wrong(`${name}: f isn't in WebAssembly: ${c.wasm && (c.wasm.error || JSON.stringify(c.wasm.skipped))}`); continue; }
     for (const [how, C] of ways) { const wa = await C.load(src, { wasm: 'always' });
       for (const len of [20, 33]) for (const n of [0, 1, 9]) { const a = Array.from({ length: len }, (_, i) => i * 37 % 101), b = [...a], x = JSON.stringify([js.fns.f(a, n), a]); wa.fns.dirt(40000); const y = JSON.stringify([wa.fns.f(b, n), b]); calls++; if (x !== y) wrong(`${name}, ${how}, ${len} numbers, ${n}: JavaScript says\n  ${x}\nand WebAssembly\n  ${y}`); }
       if (wa.wasmStats.bails || !wa.wasmStats.calls) wrong(`${name}, ${how}: ${JSON.stringify(wa.wasmStats)}, that tests something else`); }
   }
+  // In a file of its own: a function that's called in a `try` there and nowhere else
+  if (!process.env.ONLY) for (const [how, C] of ways) {
+    const modules = { other: 'fn put(xs: [int], i: int, v: int) -> int { try { xs[i] = v } else { }; v }\nfn both(xs: [int], n: int) -> int { var t = 0; try { t = put(xs, 0, 50); t += xs[n + 90] } else { t += 1 }; t }' }, src = 'import other\nfn f(xs: [int], n: int) -> int { other.both(xs, n) * 1000 + (xs[0] or 0) }';
+    const m = await C.load(src, { modules, wasm: 'always' }), got = m.fns.f([7, 8, 9], 1); calls++; if (got !== 1007 || !m.wasmStats.calls) wrong(`in another file, ${how}: ${got}, and it should be 1007 (${JSON.stringify(m.wasmStats)})`);
+  }
   // Data that's kept between calls: a list that came from JavaScript, changed by a call that fails
   if (!process.env.ONLY) for (const [how, C] of ways) {
     const p = await C.open(`${HEAD}struct Box { xs: [int], ps: [P] }
 fn keep(xs: [int]) -> Box { Box { xs: xs, ps: [P { a: 1, b: 2.0 }] } }
-fn change(b: Box, n: int) -> int <fails> { for i in 0..12 { b.xs[i * 5 % len(b.xs)] = i }; b.ps[0].a = 7; if n > 0 { fail "no" }; sum(b.xs) }
+fn last(xs: [int], v: int) { let i = len(xs) - 1; try { xs[i] = v } else { } }
+fn change(b: Box, n: int) -> int <fails> { last(b.xs, 99); for i in 0..12 { b.xs[i * 5 % len(b.xs)] = i }; b.ps[0].a = 7; if n > 0 { fail "no" }; sum(b.xs) }
 fn all(b: Box) -> int { var t = sum(b.xs); for p in b.ps { t = t * 3 + p.a }; t }`);
     for (let k = 0; k < 40; k++) {
       p.fns.dirt(500 + 300 * k); if (k % 5 === 4) p.collect(); const b = p.fns.keep(Array.from({ length: 5 + k }, (_, i) => i * 3)), was = p.fns.all(b); calls++;

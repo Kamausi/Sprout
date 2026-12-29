@@ -23,14 +23,14 @@ function moduleOf(fns) {
 }
 
 // ---- as text, for the cases and for showing: `f64; get 0; set 1; ...`: the types of the variables, then the instructions
-const OPS = { unreachable: 0, nop: 1, block: 2, loop: 3, if: 4, else: 5, end: 0x0b, br: 0x0c, br_if: 0x0d, br_table: 0x0e, return: 0x0f, drop: 0x1a, select: 0x1b, get: 0x20, set: 0x21, tee: 0x22, gget: 0x23, gset: 0x24, i32: 0x41, i64: 0x42, f64: 0x44, load: 0x28, store: 0x36, eqz: 0x45, lt: 0x48, add: 0x6a, sub: 0x6b, and: 0x71, mul: 0x6c, wrap: 0xa7, extend: 0xac, 'f64.add': 0xa0, 'f64.mul': 0xa2, 'f64.lt': 0x63, 'i64.add': 0x7c, 'i64.mul': 0x7e, 'f64.convert': 0xb7, 'i64.lt': 0x53, trunc: 'fc6', splat: 'fd20', lane: 'fd33', 'v.add': 'fd240', call: -1 };
+const OPS = { unreachable: 0, nop: 1, block: 2, loop: 3, if: 4, else: 5, end: 0x0b, br: 0x0c, br_if: 0x0d, br_table: 0x0e, return: 0x0f, drop: 0x1a, select: 0x1b, get: 0x20, set: 0x21, tee: 0x22, gget: 0x23, gset: 0x24, i32: 0x41, i64: 0x42, f64: 0x44, load: 0x28, store: 0x36, eqz: 0x45, lt: 0x48, add: 0x6a, sub: 0x6b, and: 0x71, mul: 0x6c, wrap: 0xa7, extend: 0xac, 'f64.add': 0xa0, 'f64.mul': 0xa2, 'f64.lt': 0x63, 'i64.add': 0x7c, 'i64.mul': 0x7e, 'f64.convert': 0xb7, 'i64.lt': 0x53, trunc: 'fc6', div: 0x6d, 'i32.trunc': 0xab, 'f64.load': 0x2b, 'f64.store': 0x39, splat: 'fd20', lane: 'fd33', 'v.add': 'fd240', call: -1 };
 const byName = Object.fromEntries(Object.entries(OPS).map(([k, v]) => [v, k])), typeByName = Object.fromEntries(Object.entries(NAME).map(([k, v]) => [v, +k]));
 function assemble(text) {
   const [vars, ...ops] = text.split(';').map((s) => s.trim()), types = vars ? vars.split(' ').map((t) => typeByName[t]) : [], out = [...vec(types.map((t) => [1, t]))];
   for (const o of ops) {
     const [name, ...a] = o.split(' '), c = OPS[name]; if (c === undefined) throw new Error('no such instruction: ' + o);
     if (name === 'call') out.push(-1 - HELP); else if (typeof c === 'string') { out.push(parseInt(c.slice(0, 2), 16), ...uleb(+c.slice(2)), ...a.map(Number)); } else {
-      out.push(c); if (['block', 'loop', 'if'].includes(name)) out.push(a[0] ? typeByName[a[0]] : 0x40); else if (name === 'br_table') out.push(...uleb(a.length - 1), ...a.flatMap((x) => uleb(+x))); else if (name === 'i32' || name === 'i64') out.push(...sleb(a[0])); else if (name === 'f64') out.push(...f64(+a[0])); else if (name === 'load' || name === 'store') out.push(2, ...uleb(+(a[0] || 0))); else if (a.length) out.push(...uleb(+a[0]));
+      out.push(c); if (['block', 'loop', 'if'].includes(name)) out.push(a[0] ? typeByName[a[0]] : 0x40); else if (name === 'br_table') out.push(...uleb(a.length - 1), ...a.flatMap((x) => uleb(+x))); else if (name === 'i32' || name === 'i64') out.push(...sleb(a[0])); else if (name === 'f64') out.push(...f64(+a[0])); else if (name === 'load' || name === 'store' || name.startsWith('f64.') && /load|store/.test(name)) out.push(name.startsWith('f64') ? 3 : 2, ...uleb(+(a[0] || 0))); else if (a.length) out.push(...uleb(+a[0]));
     }
   }
   return out;
@@ -78,7 +78,7 @@ const CASES = [
   ['the first changes while the copy is needed', [I32], [I32], 'i32; get 0; set 1; get 0; i32 1; add; set 0; get 1; get 0; mul; end', 'i32; get 0; set 1; get 0; i32 1; add; set 0; get 1; get 0; mul; end'],
   ['one after the other: one place', [I32], [I32], 'i32 i32; get 0; i32 3; mul; set 1; get 1; get 1; add; set 2; get 2; get 2; mul; end', '; get 0; i32 3; mul; tee 0; get 0; add; tee 0; get 0; mul; end'],
   ['another type has another place', [I32], [F64], 'i32 f64; get 0; i32 3; mul; set 1; get 1; get 1; add; f64.convert; set 2; get 2; get 2; f64.mul; end', 'f64; get 0; i32 3; mul; tee 0; get 0; add; f64.convert; tee 1; get 1; f64.mul; end'],
-  ['what nobody put anything into is 0: not in the place of a parameter', [I32, I32], [I32], 'i32; get 0; drop; loop; get 2; get 1; add; set 2; gget 0; i32 1; sub; gset 0; i32 0; gget 0; lt; br_if 0; end; get 2; end', 'i32; get 0; drop; loop; get 2; get 1; add; set 2; gget 0; i32 1; sub; gset 0; i32 0; gget 0; lt; br_if 0; end; get 2; end'],
+  ['what nobody put anything into is 0: not in the place of a parameter', [I32, I32], [I32], 'i32; get 0; drop; loop; get 2; get 1; add; set 2; gget 0; i32 1; sub; gset 0; i32 0; gget 0; lt; br_if 0; end; get 2; end', 'i32; loop; get 2; get 1; add; set 2; gget 0; i32 1; sub; gset 0; i32 0; gget 0; lt; br_if 0; end; get 2; end'],
   ['round and round: what the next round needs', [I32], [I32], 'i32 i32; i32 5; set 1; loop; get 1; get 0; mul; set 2; get 2; i32 1; add; set 1; gget 0; i32 1; sub; gset 0; i32 0; gget 0; lt; br_if 0; end; get 1; get 2; add; end', null, 2],
   ['if and leave', [I32], [I32], '; block; get 0; if; br 1; end; get 0; call; drop; end; get 0; end', '; block; get 0; br_if 0; get 0; call; drop; end; get 0; end'],
   ['if and leave the function', [I32], [], '; get 0; if; br 1; end; get 0; call; drop; end', '; get 0; br_if 0; get 0; call; drop; end'],
@@ -91,6 +91,20 @@ const CASES = [
   ['two that are needed at once', [I32], [I32], 'i32 i32; get 0; call; set 1; get 0; call; set 2; get 1; get 2; mul; get 0; add; end', 'i32; get 0; call; set 1; get 0; call; set 2; get 1; get 2; mul; get 0; add; end', 'i32 i32; get 0; call; set 1; get 0; call; set 2; get 1; get 2; mul; get 0; add; end'],
   ['needed on one of two ways', [I32], [I32], 'i32 i32; get 0; call; set 1; i32 9; set 2; get 0; if; get 2; set 1; end; get 1; end', null, 2],
   ['after the end of a way nobody goes', [I32], [I32], 'i32; get 0; return; get 0; set 1; get 1; end', null, 0],
+  ['one number of a struct', [I32], [I32], 'i32 i32 i32 i32; get 0; i32 252; and; tee 1; load; get 1; load 4; get 1; load 8; set 4; set 3; set 2; get 3; end', '; get 0; i32 252; and; load 4; end'],
+  ['two of them', [I32], [I32], 'i32 i32 i32 i32; get 0; i32 252; and; tee 1; load; get 1; load 4; get 1; load 8; set 4; drop; set 2; get 2; get 4; add; end', '; get 0; i32 252; and; tee 0; load; get 0; load 8; add; end'],
+  ['a sum for nothing', [I32], [I32], '; get 0; i32 3; mul; i32 1; add; drop; get 0; end', '; get 0; end'],
+  ['a sum for nothing, with a call in it', [I32], [I32], '; get 0; call; i32 3; mul; drop; get 0; end', '; get 0; call; drop; get 0; end'],
+  ['one of two for nothing, with calls in it', [I32], [I32], '; get 0; call; get 0; call; get 0; select; drop; get 0; end', '; get 0; call; get 0; call; drop; drop; get 0; end'],
+  ['what can stop the program stays', [I32], [I32], '; i32 7; get 0; div; drop; get 0; end', '; i32 7; get 0; div; drop; get 0; end'],
+  ['a float that is cut off can stop it too', [F64], [], '; get 0; i32.trunc; drop; end', '; get 0; i32.trunc; drop; end'],
+  ['but not the address of a text in a list', [I32], [I32], 'i32; i32 0; f64 3; f64.store; i32 0; f64.load; i32.trunc; set 1; get 0; end', '; i32 0; f64 3; f64.store; get 0; end'],
+  ['under something that stays', [I32], [I32], '; get 0; i32 2; mul; get 0; i32 7; add; gset 1; drop; get 0; end', '; get 0; i32 7; add; gset 1; get 0; end'],
+  ['under a call', [I32], [I32], '; get 0; i32 2; mul; get 0; call; gset 1; drop; get 0; end', null, 0],
+  ['needed in a variable, but not where it lies', [I32], [I32], 'i32; get 0; i32 1; add; tee 1; i32 5; mul; drop; get 1; get 1; mul; end', '; get 0; i32 1; add; tee 0; get 0; mul; end'],
+  ['a chain of what nobody needs', [I32], [I32], 'i32 i32 i32; get 0; i32 1; add; set 1; get 1; i32 2; mul; set 2; get 2; get 1; sub; set 3; get 0; end', '; get 0; end'],
+  ['writing to memory stays, with what it writes', [I32], [I32], 'i32; get 0; i32 252; and; get 0; i32 3; mul; store; get 0; i32 252; and; load; set 1; get 0; end', '; get 0; i32 252; and; get 0; i32 3; mul; store; get 0; end'],
+  ['behind a way out', [I32], [I32], '; get 0; return; add; drop; get 0; end', null, 0],
   ['into itself', [I32], [I32], 'i32; get 0; call; set 1; get 1; set 1; get 1; get 1; add; end', null, 0],
 ];
 function cases() {
@@ -138,6 +152,11 @@ function random(seed) {
       if (w < 9) return inside(0x02, [], () => { some(d - 1); if (r(3)) away(d - 1); some(d - 2); });
       if (w < 11) return inside(0x03, [], () => { some(d - 1); spend(); left(); if (r(2)) { value(I32, d - 1); op(0x72); } if (0) op(0); left(); op(0x71); op(0x0d, 0); });
       if (w < 13) return void (value(I32, d - 1), op(0x04, 0x40), labels.push({ kind: 0x04, types: [] }), some(d - 1), r(2) && (op(0x05), some(d - 1)), labels.pop(), op(0x0b)); if (w < 15) return away(d - 1);
+      if (w === 16 && r(3)) {      // several values at once, as when a struct is read: some of them are needed
+        const many = Array.from({ length: 2 + r(5) }, () => pick(TYPES)), a = of(I32); if (a >= 0 && r(2)) { value(I32, d - 1); op(0x41, ...sleb(224)); op(0x71); op(0x21, ...uleb(a)); }
+        for (const u of many) { if (a >= 0 && r(3)) { op(0x20, ...uleb(a)); op(0x41, ...sleb(224)); op(0x71); if (u === I32) op(0x28, 2, 4 * r(6)); else if (u === I64) op(0x29, 3, 8 * r(3)); else if (u === F64) op(0x2b, 3, 8 * r(3)); else op(0xfd, 0, 3, 8 * r(2)); } else value(u, d - 2); }
+        for (const u of many.reverse()) { const y = of(u); if (y >= 0 && r(3) === 0) op(0x21, ...uleb(y)); else op(0x1a); if (r(5) === 0) stmt(d - 2); } return;
+      }
       if (w === 15) return inside(0x02, [], () => { inside(0x02, [], () => { inside(0x02, [], () => { some(d - 1); value(I32, d - 1); op(0x41, 3, 0x71, 0x0e, ...vec([[r(3)], [r(3)], [r(3)]]), r(3)); }); some(d - 1); if (r(2)) away(d - 1); }); some(d - 1); });
       value(I32, d - 1); op(-1 - HELP); op(0x1a);
     };
