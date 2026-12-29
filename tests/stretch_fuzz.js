@@ -313,7 +313,7 @@ S.planStretch = (s, o) => {
 };
 (async () => {
   let bad = 0, calls = 0, stops = 0, invalid = 0, large = 0; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stretch-'));
-  const wrong = (at, what, src) => { if (bad++ < 6) { console.log(`WRONG, ${at}: ${what}`); if (bad < 4) fs.writeFileSync(`/tmp/stretch_bad${bad}.sp`, src); } if (process.env.FIRST) { fs.rmSync(dir, { recursive: true }); console.log('stretches: that was the first'); process.exit(1); } };
+  const wrong = (at, what, src) => { if (bad++ < 6) { console.log(`WRONG, ${at}: ${what}`); if (bad < 4) fs.writeFileSync(`/tmp/stretch_bad${bad}.spr`, src); } if (process.env.FIRST) { fs.rmSync(dir, { recursive: true }); console.log('stretches: that was the first'); process.exit(1); } };
   async function test(at, decls, count, sizes) {
     const fns = decls.map((d) => d.match(/^fn (\w+)\(xs: \[int\], ys: \[int\], a: int, b: int\) -> int \{/)).filter(Boolean).map((m) => m[1]);
     const src = `${HEAD}${decls.join('\n')}\nfn go(which: int, len1: int, how: int, seed: int, big: int, len2: int, a: int, b: int) -> int {\nlet xs = make(len1, how, seed, big)\nlet ys = make(len2, (how + seed) % 12, seed + 1, big)\n${fns.map((f, i) => `if which == ${i} { return ${f}(xs, ys, a, b) }`).join('\n')}\n0\n}\n`;

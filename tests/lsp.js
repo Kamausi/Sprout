@@ -17,7 +17,7 @@ async function talk() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sprout lsp é-')), file = (n) => path.join(dir, n), uri = (n) => pathToFileURL(file(n)).href;
   const SHAPES = '# Shapes on a page.\nstruct Box { w: int, h: int }\n# How much a box covers.\nfn area(b: Box) -> int { b.w * b.h }\nenum Kind { Big, Small(size: int) }\n';
   const MAIN = 'import shapes\n\nfn total(xs: [shapes.Box]) -> int {\n  var sum = 0\n  for x in xs { sum += shapes.area(x) }\n  sum\n}\nlet one = shapes.Box { w: 2, h: 3 }\nlet boxes = [one]\nprint("é", total(boxes), one.w)\n';
-  fs.writeFileSync(file('shapes.sp'), SHAPES); fs.writeFileSync(file('main.sp'), MAIN);
+  fs.writeFileSync(file('shapes.spr'), SHAPES); fs.writeFileSync(file('main.spr'), MAIN);
   const p = cp.spawn(process.execPath, [path.join(root, 'bin', 'sprout'), 'lsp'], { env: { ...process.env, SPROUT_CACHE: path.join(dir, 'cache') } });
   let buf = Buffer.alloc(0), id = 0, errText = ''; const waiting = new Map(), notes = [], wants = [];
   p.stderr.on('data', (d) => { errText += d; });
@@ -39,41 +39,41 @@ async function talk() {
   let text = MAIN, version = 1;
   const P = (needle, plus = 0, t = text) => { const o = t.indexOf(needle) + plus, b = t.slice(0, o).split('\n'); if (o < plus) throw new Error('no ' + needle); return { line: b.length - 1, character: b[b.length - 1].length }; };
   const D = (n, extra) => ({ textDocument: { uri: uri(n) }, ...extra });
-  const change = (contentChanges) => problems('main.sp', () => note('textDocument/didChange', { textDocument: { uri: uri('main.sp'), version: ++version }, contentChanges }));
+  const change = (contentChanges) => problems('main.spr', () => note('textDocument/didChange', { textDocument: { uri: uri('main.spr'), version: ++version }, contentChanges }));
   const labels = (l) => l.map((x) => x.label);
 
   const init = await req('initialize', { rootUri: pathToFileURL(dir).href, capabilities: {} });
   ok('it says what it can do', ['hoverProvider', 'definitionProvider', 'renameProvider', 'completionProvider', 'inlayHintProvider'].every((k) => init.capabilities[k]));
   note('initialized', {});
-  ok('a program without mistakes', (await problems('main.sp', () => note('textDocument/didOpen', { textDocument: { uri: uri('main.sp'), languageId: 'sprout', version: 1, text } }))).length === 0);
-  const hover = async (pos) => ((await req('textDocument/hover', D('main.sp', { position: pos }))) || { contents: { value: '' } }).contents.value;
+  ok('a program without mistakes', (await problems('main.spr', () => note('textDocument/didOpen', { textDocument: { uri: uri('main.spr'), languageId: 'sprout', version: 1, text } }))).length === 0);
+  const hover = async (pos) => ((await req('textDocument/hover', D('main.spr', { position: pos }))) || { contents: { value: '' } }).contents.value;
   ok('hover: a function from another file, with its comment', /fn shapes\.area\(b: Box\) -> int[^]*How much a box covers\./.test(await hover(P('area(x)'))), await hover(P('area(x)')));
   ok('hover: a type worked out by the compiler', /let boxes: \[shapes\.Box\]|let boxes: \[Box\]/.test(await hover(P('boxes))'.slice(0, 5), 0))), await hover(P('boxes')));
   ok('hover: a loop variable', /for x: /.test(await hover(P('x in xs'))));
   ok('hover: a field, after a letter with an accent', /Box\.w: int/.test(await hover(P('one.w', 4))), await hover(P('one.w', 4)));
   ok('hover: a built-in', /print\(/.test(await hover(P('print'))));
-  const def = (pos) => req('textDocument/definition', D('main.sp', { position: pos }));
-  let d = await def(P('area(x)')); ok('definition in another file', d.uri === uri('shapes.sp') && d.range.start.line === 3 && d.range.start.character === 3, d);
-  d = await def(P('sum\n')); ok('definition of a variable', d.uri === uri('main.sp') && d.range.start.line === 3, d);
-  d = await def(P('shapes.area')); ok('definition of a module', d.uri === uri('shapes.sp') && d.range.start.line === 0, d);
-  const refs = await req('textDocument/references', D('main.sp', { position: P('Box {'), context: { includeDeclaration: true } }));
-  ok('references across files', refs.length === 4 && refs.filter((r) => r.uri === uri('shapes.sp')).length === 2, refs);
-  ok('highlights stay in the file', (await req('textDocument/documentHighlight', D('main.sp', { position: P('sum') }))).length === 3);
-  const ren = await req('textDocument/rename', D('main.sp', { position: P('area(x)'), newName: 'size' }));
-  ok('rename across files', ren.changes[uri('main.sp')].length === 1 && ren.changes[uri('shapes.sp')].length === 1, ren);
-  for (const [to, why] of [['xs', /already used/], ['if', /can't be a name/], ['2x', /can't be a name/], ['int', /type's name/]]) { const r = await raw('textDocument/rename', D('main.sp', { position: P('sum'), newName: to })); ok(`rename to ${to} is refused`, r.error && why.test(r.error.message), r); }
-  ok('built-ins keep their names', !!(await raw('textDocument/prepareRename', D('main.sp', { position: P('print') }))).error);
-  const hints = await req('textDocument/inlayHint', D('main.sp', { range: { start: { line: 0, character: 0 }, end: { line: 99, character: 0 } } }));
+  const def = (pos) => req('textDocument/definition', D('main.spr', { position: pos }));
+  let d = await def(P('area(x)')); ok('definition in another file', d.uri === uri('shapes.spr') && d.range.start.line === 3 && d.range.start.character === 3, d);
+  d = await def(P('sum\n')); ok('definition of a variable', d.uri === uri('main.spr') && d.range.start.line === 3, d);
+  d = await def(P('shapes.area')); ok('definition of a module', d.uri === uri('shapes.spr') && d.range.start.line === 0, d);
+  const refs = await req('textDocument/references', D('main.spr', { position: P('Box {'), context: { includeDeclaration: true } }));
+  ok('references across files', refs.length === 4 && refs.filter((r) => r.uri === uri('shapes.spr')).length === 2, refs);
+  ok('highlights stay in the file', (await req('textDocument/documentHighlight', D('main.spr', { position: P('sum') }))).length === 3);
+  const ren = await req('textDocument/rename', D('main.spr', { position: P('area(x)'), newName: 'size' }));
+  ok('rename across files', ren.changes[uri('main.spr')].length === 1 && ren.changes[uri('shapes.spr')].length === 1, ren);
+  for (const [to, why] of [['xs', /already used/], ['if', /can't be a name/], ['2x', /can't be a name/], ['int', /type's name/]]) { const r = await raw('textDocument/rename', D('main.spr', { position: P('sum'), newName: to })); ok(`rename to ${to} is refused`, r.error && why.test(r.error.message), r); }
+  ok('built-ins keep their names', !!(await raw('textDocument/prepareRename', D('main.spr', { position: P('print') }))).error);
+  const hints = await req('textDocument/inlayHint', D('main.spr', { range: { start: { line: 0, character: 0 }, end: { line: 99, character: 0 } } }));
   ok('hints: the type of boxes', hints.length === 1 && /Box\]/.test(hints[0].label), hints);
-  const sym = await req('textDocument/documentSymbol', D('main.sp')); ok('outline', sym.map((s) => s.name).join() === 'total,one,boxes', sym);
-  ok('colours', (await req('textDocument/semanticTokens/full', D('main.sp'))).data.length > 50);
-  ok('nothing to format', (await req('textDocument/formatting', D('main.sp', { options: {} }))).length === 0);
+  const sym = await req('textDocument/documentSymbol', D('main.spr')); ok('outline', sym.map((s) => s.name).join() === 'total,one,boxes', sym);
+  ok('colours', (await req('textDocument/semanticTokens/full', D('main.spr'))).data.length > 50);
+  ok('nothing to format', (await req('textDocument/formatting', D('main.spr', { options: {} }))).length === 0);
 
   // typing: only what changed is sent, and the code can't be read half of the time
   const type = (at, s) => { const r = { start: at, end: at }, b = text.split('\n'); b[at.line] = b[at.line].slice(0, at.character) + s + b[at.line].slice(at.character); text = b.join('\n'); return change([{ range: r, text: s }]); };
   const end = { line: 10, character: 0 };
   let ds = await type(end, 'let q = shapes.'); ok('half a line is a mistake', ds.length === 1 && ds[0].range.start.line === 10, ds);
-  const comp = async (pos) => labels(await req('textDocument/completion', D('main.sp', { position: pos })));
+  const comp = async (pos) => labels(await req('textDocument/completion', D('main.spr', { position: pos })));
   ok('completion: what a module has', (await comp(P('q = shapes.', 11))).sort().join() === 'Box,Kind,area', await comp(P('q = shapes.', 11)));
   await type(P('q = shapes.', 11), 'Kind.'); ok('completion: the cases of an enum', (await comp(P('shapes.Kind.', 12))).join() === 'Big,Small');
   text = MAIN; await change([{ text }]);
@@ -81,20 +81,20 @@ async function talk() {
   text = MAIN; await change([{ text }]);
   await type(P('  sum\n'), '  su'); { const c = await comp(P('  su  sum', 4)); ok('completion: names in scope', ['sum', 'xs', 'total', 'boxes', 'print', 'while'].every((n) => n === 'boxes' || c.includes(n)) && !c.includes('x'), c.slice(0, 20)); }
   text = MAIN; await change([{ text }]);
-  await type(end, 'total('); { const s = await req('textDocument/signatureHelp', D('main.sp', { position: P('\ntotal(', 7) })); ok('signature', s && /^fn total\(xs: \[shapes\.Box\]\) -> int/.test(s.signatures[0].label) && s.activeParameter === 0, s); }
+  await type(end, 'total('); { const s = await req('textDocument/signatureHelp', D('main.spr', { position: P('\ntotal(', 7) })); ok('signature', s && /^fn total\(xs: \[shapes\.Box\]\) -> int/.test(s.signatures[0].label) && s.activeParameter === 0, s); }
   text = MAIN; await change([{ text }]);
   ds = await type(end, 'print(bxes)'); ok('a mistake, with a suggestion', ds.length === 1 && /did you mean `boxes`/.test(ds[0].message), ds);
-  const fix = await req('textDocument/codeAction', D('main.sp', { range: ds[0].range, context: { diagnostics: ds } })); ok('the fix for it', fix.length === 1 && fix[0].edit.changes[uri('main.sp')][0].newText === 'boxes', fix);
+  const fix = await req('textDocument/codeAction', D('main.spr', { range: ds[0].range, context: { diagnostics: ds } })); ok('the fix for it', fix.length === 1 && fix[0].edit.changes[uri('main.spr')][0].newText === 'boxes', fix);
   ds = await change([{ text: MAIN + 'fn broken( {\n}\nfn fine() { nope() }\nlet s = "abc\n' }]); ok('each broken part is reported', ds.length === 2, ds);
 
   // a file that's open counts, not the one on disk
   text = MAIN; await change([{ text }]);
-  ds = await problems('main.sp', () => note('textDocument/didOpen', { textDocument: { uri: uri('shapes.sp'), languageId: 'sprout', version: 1, text: SHAPES.replace('area', 'surface') } })); ok('changes in an open module count at once', ds.length === 1 && /no function 'area'/.test(ds[0].message), ds);
-  ds = await problems('main.sp', () => note('textDocument/didClose', { textDocument: { uri: uri('shapes.sp') } })); ok('and stop counting when it closes', ds.length === 0, ds);
+  ds = await problems('main.spr', () => note('textDocument/didOpen', { textDocument: { uri: uri('shapes.spr'), languageId: 'sprout', version: 1, text: SHAPES.replace('area', 'surface') } })); ok('changes in an open module count at once', ds.length === 1 && /no function 'area'/.test(ds[0].message), ds);
+  ds = await problems('main.spr', () => note('textDocument/didClose', { textDocument: { uri: uri('shapes.spr') } })); ok('and stop counting when it closes', ds.length === 0, ds);
   text = 'import math\nprint(math.gcd(4, 6))\n'; await change([{ text }]); d = await def(P('gcd')); ok('definition in the library opens a real file', d && fs.readFileSync(new URL(d.uri), 'utf8').split('\n')[d.range.start.line].includes('gcd'), d);
-  ok("the library can't be renamed", !!(await raw('textDocument/rename', D('main.sp', { position: P('gcd'), newName: 'zz' }))).error);
-  ok('an unknown request gets an error, not silence', (await raw('textDocument/nonsense', D('main.sp'))).error.code === -32601);
-  ok('an unknown file gets nothing', (await req('textDocument/hover', D('gone.sp', { position: end }))) === null);
+  ok("the library can't be renamed", !!(await raw('textDocument/rename', D('main.spr', { position: P('gcd'), newName: 'zz' }))).error);
+  ok('an unknown request gets an error, not silence', (await raw('textDocument/nonsense', D('main.spr'))).error.code === -32601);
+  ok('an unknown file gets nothing', (await req('textDocument/hover', D('gone.spr', { position: end }))) === null);
   await req('shutdown'); note('exit'); const code = await limit(new Promise((r) => p.on('exit', r)), 'exit');
   ok('it stops when told to', code === 0); ok('it had nothing to complain about', errText === '', errText);
   fs.rmSync(dir, { recursive: true, force: true });
@@ -103,7 +103,7 @@ async function talk() {
 // ---- random questions ----
 const host = { files: () => new Map(), library: () => null, readFile: () => null };
 const E = require('../src/editor.js')(S, host);
-const files = [ex, path.join(root, 'std'), path.join(root, 'std', 'checked')].flatMap((d) => fs.readdirSync(d).filter((f) => f.endsWith('.sp')).map((f) => path.join(d, f)));
+const files = [ex, path.join(root, 'std'), path.join(root, 'std', 'checked')].flatMap((d) => fs.readdirSync(d).filter((f) => f.endsWith('.spr')).map((f) => path.join(d, f)));
 const LANG = new Set(['int', 'float', 'bool', 'str', 'bytes', 'any', 'map', 'void', 'file', 'ptr']);
 async function output(src) {
   const lines = [];
@@ -155,7 +155,7 @@ async function questions() {
 
 // what a rename must refuse, and what it must not touch
 function refusals() {
-  const no = (what, src, needle, to, why) => { E.forget(); const o = src.indexOf(needle), b = src.slice(0, o).split('\n'); let m = 'it was done'; try { E.rename('/x/a.sp', src, { line: b.length - 1, character: b[b.length - 1].length }, to); } catch (e) { m = e.message; } ok(`refused: ${what}`, why.test(m), m); };
+  const no = (what, src, needle, to, why) => { E.forget(); const o = src.indexOf(needle), b = src.slice(0, o).split('\n'); let m = 'it was done'; try { E.rename('/x/a.spr', src, { line: b.length - 1, character: b[b.length - 1].length }, to); } catch (e) { m = e.message; } ok(`refused: ${what}`, why.test(m), m); };
   no('a field used on a value of unknown type', 'struct P { x: int }\nfn f(p) { p.x }\nprint(f(P { x: 1 }))\n', 'x: int', 'y', /type isn't known/);
   no('a function from C', 'extern fn puts(s: str) -> int\nunsafe { puts("hi") }\n', 'puts', 'say', /outside Sprout/);
   no('a name that would be hidden further in', 'let a = 1\nfn f() -> int { let b = 2\n a + b }\nprint(f())\n', 'a = 1', 'b', /already used/);
@@ -169,7 +169,7 @@ function cases() {
   const H = 'enum Shape { Dot, Circle(r: float), Box(w: float, h: float) }\nfn area(s: Shape) -> float {\n';
   for (const [t, want] of [['  match s {\n    D| => 0.0\n    _ => 1.0\n  }\n}\n', 1], ['  match s {\n    |\n  }\n}\n', 1], ['  match s {\n    Dot => 0.0\n    C|\n  }\n}\n', 1], ['  match s { Dot => 0.0, C|\n}\n', 1], ['  match s {\n    Shape.|\n  }\n}\n', 1], ['  match s {\n    Shape.C|\n  }\n}\n', 1],
     ['  match s {\n    Circle(rad) => 2.0 * r|\n  }\n}\n', 0], ['  match s { Dot => 0.0, Circle(rad) => r|\n}\n', 0], ['  let rad = 1\n  D|\n  0.0\n}\n', 0]]) {
-    E.forget(); const s = H + t, o = s.indexOf('|'), b = s.slice(0, o).split('\n'), l = E.complete('/x/a.sp', s.replace('|', ''), { line: b.length - 1, character: b[b.length - 1].length }).map((x) => x.label);
+    E.forget(); const s = H + t, o = s.indexOf('|'), b = s.slice(0, o).split('\n'), l = E.complete('/x/a.spr', s.replace('|', ''), { line: b.length - 1, character: b[b.length - 1].length }).map((x) => x.label);
     ok(`cases offered in ${JSON.stringify(t)}`, want ? ['Dot', 'Circle', 'Box'].every((c) => l.includes(c)) && !l.includes('s') : l.includes('rad') && !l.includes('Circle'), l.slice(0, 12));
   }
 }

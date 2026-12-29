@@ -1,4 +1,4 @@
-// The outside half of std/checked/page.sp: what its extern functions do. Each turn of a program's loop
+// The outside half of std/checked/page.spr: what its extern functions do. Each turn of a program's loop
 // describes the page as a small tree; next() changes the real page only where the two differ, so what is
 // typed, chosen or focused stays. Without a page (in Node, or the playground) it prints the HTML and stops.
 (function (V) {
@@ -176,7 +176,7 @@ button, input, select, textarea { font: inherit }
 </style>
 <div id="page"></div>
 <script>
-// Made by sprout ${V.version}. Don't edit: change the .sp file and build again.
+// Made by sprout ${V.version}. Don't edit: change the .spr file and build again.
 (async () => {
   const root = document.getElementById('page'), host = Object.create(null);
   for (const k of Object.getOwnPropertyNames(Math)) if (typeof Math[k] === 'function') host[k] = Math[k];

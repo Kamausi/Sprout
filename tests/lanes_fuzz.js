@@ -82,11 +82,11 @@ function program() {
         if (!at) wide += (rep.ir.match(/^lanes\.body\d+:/gm) || []).length;
         buildNative(S, rep, exe, { portable: k % 2 === 1 }); x = cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000 }); got = x.stdout.trim() + '|' + x.stderr.trim();
       }
-      if (want !== got) { if (bad++ < 3) { const a = want.split('\n'), b = got.split('\n'), i = a.findIndex((l, j) => l !== b[j]); console.log(`MISMATCH at line ${i + 1}:\n js     ${a[i]}\n native ${b[i]} (exit ${x.status})`); fs.writeFileSync(`/tmp/lanes_bad${bad}.sp`, src); } break; }
+      if (want !== got) { if (bad++ < 3) { const a = want.split('\n'), b = got.split('\n'), i = a.findIndex((l, j) => l !== b[j]); console.log(`MISMATCH at line ${i + 1}:\n js     ${a[i]}\n native ${b[i]} (exit ${x.status})`); fs.writeFileSync(`/tmp/lanes_bad${bad}.spr`, src); } break; }
       for (const [name, o] of [['mixed', {}], ['all-wasm', { wasm: 'always' }]]) {        // the same loops as WebAssembly
         const M = []; let end = ''; try { const r = await S.run(src, { official: true, out: (l) => M.push(l), ...o }); if (!at && r.wasm) wasm += r.wasm.wide || 0; } catch (e) { end = e.message; }
         const g = M.join('\n').trim() + '|' + end;
-        if (g !== want) { if (bad++ < 3) { const a = want.split('\n'), b = g.split('\n'), i = a.findIndex((l, j) => l !== b[j]); console.log(`MISMATCH (${name}) at line ${i + 1}:\n js     ${a[i]}\n ${name} ${b[i]}`); fs.writeFileSync(`/tmp/lanes_bad${bad}.sp`, src); } break; }
+        if (g !== want) { if (bad++ < 3) { const a = want.split('\n'), b = g.split('\n'), i = a.findIndex((l, j) => l !== b[j]); console.log(`MISMATCH (${name}) at line ${i + 1}:\n js     ${a[i]}\n ${name} ${b[i]}`); fs.writeFileSync(`/tmp/lanes_bad${bad}.spr`, src); } break; }
       }
       if (!stop) break; stops++;
       at += L.filter((l) => /^\[/.test(l)).length + 1;

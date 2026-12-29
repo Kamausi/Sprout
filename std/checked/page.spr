@@ -8,7 +8,7 @@
 #     if page.button("Add") { count += 1 }
 #   }
 #
-# `sprout build app.sp --page` makes one HTML file. `sprout run app.sp` prints the page's first HTML.
+# `sprout build app.spr --page` makes one HTML file. `sprout run app.spr` prints the page's first HTML.
 
 extern fn page_next() -> bool <suspends>
 extern fn page_open(tag: str)

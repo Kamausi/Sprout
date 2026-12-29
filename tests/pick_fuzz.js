@@ -166,7 +166,7 @@ const near = () => [...edges].flatMap((m) => [m - 2n, m - 1n, m, m + 1n, m + 2n]
 
 (async () => {
   let bad = 0, calls = 0, stops = 0, invalid = 0, elsewhere = 0; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pick-'));
-  const wrong = (at, what, src) => { if (bad++ < 5) { console.log(`WRONG, ${at}: ${what}`); if (bad < 3) { console.log(src); fs.writeFileSync(`/tmp/pick_bad${bad}.sp`, src); } } };
+  const wrong = (at, what, src) => { if (bad++ < 5) { console.log(`WRONG, ${at}: ${what}`); if (bad < 3) { console.log(src); fs.writeFileSync(`/tmp/pick_bad${bad}.spr`, src); } } };
   async function test(at, src, args) {
     const c = S.compile(src, { wasm: 'always' }); if (process.env.SHOW) console.log(src);
     if (c.errors.length) { const e = c.errors[0]; if (invalid++ < 2) console.log(`not a program (${at}): line ${e.line}: ${e.message}\n${src.split('\n')[e.line - 1]}`); return; }

@@ -27,7 +27,7 @@ One source file goes lexer → parser → names → checker, then to a backend. 
 | `src/tidy.js` | Cleans up while a loop goes on in WebAssembly. Memory there is only ever taken from the end, so `tree = insert(tree, x)` leaves the old tree behind in every round. When a loop has taken 16 MB, whatever its variables still lead to moves together, back to where the loop's memory began (`tidyStart` and `tidyRound` in `wasm.js`). A new kind of thing in memory needs a way to move here (`sortOf` in `wasm.js` says what there is), and whatever else keeps an address from one round to the next has to be told to `tidyStart` |
 | `src/live.js` | `Sprout.open` and `sprout build --web`: lists, bytes, structs and strings that stay in WebAssembly memory between calls, and the clean-up of what's no longer used (`free()` gives a thing's memory back at once) |
 | `src/shrink.js` | Leaves out of a built web file the parts of the runtime the program doesn't use. Reads only JavaScript the compiler wrote. In `live.js`, a line ending in `//@list` (or `any`, `struct`, ...) is kept only for programs with that kind of data |
-| `src/page.js`, `std/checked/page.sp` | Web pages written in Sprout (`sprout build --page`): the outside half and the library. `pageHost` is copied as text into every page, so it can use nothing from outside itself |
+| `src/page.js`, `std/checked/page.spr` | Web pages written in Sprout (`sprout build --page`): the outside half and the library. `pageHost` is copied as text into every page, so it can use nothing from outside itself |
 | `src/llvm.js` | Native backend: LLVM IR, plus the C runtime in `C_RUNTIME`. Unsupported code gives a reason (`no(...)`). In a `try` that goes on for long, `sprout_tx_tidy` does what `$tidy` does in JavaScript, and lets go of what waits. The code outside functions is a function there too, `main`: while native code is made, what no function mentions is a variable of its own (`V.withOwn`). Once a program has asked for a lot of memory (`sprout_huge`), what's free again is kept for what comes next, up to 64 MB, instead of going back to the system |
 | `src/lanes.js` | Which loops can do several rounds at once: loops that work something out by a loop of their own in every round (`planLanes`: eight side by side, with floats in both backends, with whole numbers natively, there also through the function that's called), float loops over lists, two rounds at a time (`planPairs`, WebAssembly only), loops that look for a place in a list (`planScan`), loops that do something big for each flag that's on (`planSkip`), loops that only ask something about every place and leave at the first yes (`planFind`: is it sorted, is it in there), loops of which only every so-manieth round does something (`planEvery`), and quicksort's inner loop, which shares a list out around a value (`planSplit`). Also which lists of flags are kept as bits, 64 to a word (`planPacked`: sieves; `planFill` switches every so-manieth flag). Shared by `llvm.js` and `wasm.js` |
 | `src/abreast.js` | Loops whose rounds start with sums of their own (`planAbreast`): sines, conditions, what a contract asks for, what a division of the counter leaves (`j % 250`), how long a list is, rows of numbers that go into bytes. The start is done for eight rounds at once natively and for two in WebAssembly, then whatever has to happen in order (adding up, copying what's in view), one round after the other. It stands on this: a place that anybody writes to belongs to one round. A sine too far out, what's no number in a row, a whole number too large for its sum (`small`: asked for the group as a whole), or a contract that doesn't hold in a round that comes to it (`must`), and that group counts for nothing: the loop as written does those rounds, and says what's wrong. Written by `abreast` in `llvm.js` and `abreastRounds` in `wasm.js` |
@@ -52,9 +52,9 @@ One source file goes lexer → parser → names → checker, then to a backend. 
 | `src/floatfacts.js` | What the prover knows about floats. Every fact must be true of every float: a false one lets it prove anything |
 | `src/editor.js`, `src/lsp.js` | The language server (`sprout lsp`): what an editor asks, and the protocol. Node only, so not in `load.js` or the playground |
 | `editors/vscode/` | The VS Code extension; `tools/vscode.py` packs it with the compiler inside. Its version must match the compiler's |
-| `src/index.js`, `src/load.js` | The API (`compile`, `run`, `load`, `open`, `webModule`) and the Node loader |
-| `std/*.sp` | Library modules that must prove completely: their checks are then dropped |
-| `std/checked/*.sp` | Library modules that don't prove completely: contracts are checked as they run |
+| `src/index.js`, `src/load.js` | The API (`compile`, `run`, `load`, `open`, `webModule`) and the Node loader. `beside` in the latter finds the other files in a program's folder; programs ended in `.sp` once, and those still count |
+| `std/*.spr` | Library modules that must prove completely: their checks are then dropped |
+| `std/checked/*.spr` | Library modules that don't prove completely: contracts are checked as they run |
 | `src/stdlib_bundle.js` | `bin`, `csv`, `json`, `zlib` and the official packages. Generated elsewhere: this repo has no separate sources for them |
 
 A new `src/*.js` module must be added in **both** `src/load.js` and `playground/build.py`. No dependencies, no build step, plain JavaScript.
@@ -76,7 +76,7 @@ A new `src/*.js` module must be added in **both** `src/load.js` and `playground/
 node tests/run.js                 # everything in examples/, proofs, std, the command line (needs clang for native)
 node tests/run.js 0 4             # the first of four parts: `0 4`, `1 4`, `2 4` and `3 4` at once take under a minute
 node tests/run.js --update        # record new expected output: read the diff before committing it
-node tools/compare.js file.sp     # one program on every backend, with valgrind for memory
+node tools/compare.js file.spr     # one program on every backend, with valgrind for memory
 ```
 
 Then the random testers for whatever you touched (each takes `[count] [seed]`):
@@ -130,7 +130,7 @@ Then the random testers for whatever you touched (each takes `[count] [seed]`):
 | `tests/live.js` | `live.js`, or how WebAssembly lays out memory (`node --expose-gc tests/live.js` also checks that memory is let go) |
 | `tests/shrink.js` | `shrink.js`, `live.js`, or the runtimes in `jsgen.js` and `wasm.js` (four at once: `0 4`, `1 4`, `2 4`, `3 4`) |
 | `tests/sort.js` | `sort` in WebAssembly (with and without vectors) or natively (`NATIVE=0` leaves native out) |
-| `tests/page.js` | `page.js` or `page.sp` (needs Playwright) |
+| `tests/page.js` | `page.js` or `page.spr` (needs Playwright) |
 | `tests/preview.js` | the playground's page preview, or `previewSide` in `page.js` (build the playground first; needs Playwright; give it a folder for pictures) |
 | `tests/fmt.js` (3 seconds, `[rounds]`) | `fmt.js`, or how the lexer splits a text: every program here has to be as `sprout fmt` writes it, comes back when the space in it is messed up, and still means the same. Then a case for each rule. `SPROUT=folder` as above |
 | `tests/lsp.js` | `editor.js`, `lsp.js`, or the syntax (new syntax needs a case in `index` in `editor.js`) |
@@ -145,7 +145,7 @@ What has worked, and what has gone wrong without it:
 
 - **Break it on purpose.** After adding an optimization, disable each of its safety conditions in turn and confirm a test fails. Twice the tests were blind.
 - **Stress fallbacks** by shrinking their thresholds temporarily (for lanes: the credit of 192 and 64). That found a wrong-answer bug after normal testing passed. Do this *before* pushing. For loops that move to their outlined copy in WebAssembly, `tests/stress.js` does it.
-- **Make what a tester finds smaller** with `node tools/reduce.js file.sp` (`memory` for what valgrind finds, `web` for WebAssembly): a page of random code becomes a few lines in a minute.
+- **Make what a tester finds smaller** with `node tools/reduce.js file.spr` (`memory` for what valgrind finds, `web` for WebAssembly): a page of random code becomes a few lines in a minute.
 - **Record fixed bugs** as an example in `examples/`, then `--update`.
 - **Numbers a native test puts in must come from a file.** Written in the program, clang works out the answers while compiling, and the code that would run isn't tested.
 - **Measure before building.** Edit the generated code by hand to see the most an idea could gain. That ruled out a large prover project for quicksort.

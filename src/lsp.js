@@ -17,19 +17,19 @@ function serve(S, input, output, exit, delay = 120) {
   const toUri = (p) => (open.has(p) ? open.get(p).uri : onDisk(p) ? pathToFileURL(p).href : p);
 
   const E = require('./editor.js')(S, {
-    // the .sp files beside this one: as they are in the editor, if they're open there
+    // the .spr files beside this one: as they are in the editor, if they're open there
     files(p) {
       const out = new Map(); if (!onDisk(p)) return out;
       const dir = path.dirname(p); let names = []; try { names = fs.readdirSync(dir); } catch { /* not saved yet */ }
       for (const q of new Set([...names.map((n) => path.join(dir, n)), ...[...open.keys()].filter((o) => path.dirname(o) === dir)])) {
-        if (!q.endsWith('.sp') || q === p) continue;
-        try { out.set(path.basename(q, '.sp'), { path: q, text: open.has(q) ? open.get(q).text : fs.readFileSync(q, 'utf8') }); } catch { /* a folder, or gone */ }
+        if (!q.endsWith('.spr') || q === p) continue;
+        try { out.set(path.basename(q, '.spr'), { path: q, text: open.has(q) ? open.get(q).text : fs.readFileSync(q, 'utf8') }); } catch { /* a folder, or gone */ }
       }
       return out;
     },
     // library modules live inside the compiler: a copy is written out, so that "go to definition" has a file to open
     library(name, text) {
-      const dir = path.join(cacheDir(), 'library', crypto.createHash('sha256').update(text).digest('hex').slice(0, 12)), p = path.join(dir, name + '.sp');
+      const dir = path.join(cacheDir(), 'library', crypto.createHash('sha256').update(text).digest('hex').slice(0, 12)), p = path.join(dir, name + '.spr');
       try { if (!fs.existsSync(p)) { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); const t = `${p}.${process.pid}`; fs.writeFileSync(t, text, { mode: 0o444 }); fs.renameSync(t, p); } return p; } catch { return null; }
     },
     readFile: (f) => { for (const d of [root, ...new Set([...open.keys()].filter(onDisk).map((p) => path.dirname(p)))]) { try { return new Uint8Array(fs.readFileSync(path.resolve(d, f))); } catch { /* next */ } } return null; },
@@ -43,7 +43,7 @@ function serve(S, input, output, exit, delay = 120) {
   const EMPTY = { start: { line: 0, character: 0 } };
 
   const notes = {
-    initialized() { if (notes.watch) send({ id: `watch${ask++}`, method: 'client/registerCapability', params: { registrations: [{ id: 'sp-files', method: 'workspace/didChangeWatchedFiles', registerOptions: { watchers: [{ globPattern: '**/*.sp' }] } }] } }); },
+    initialized() { if (notes.watch) send({ id: `watch${ask++}`, method: 'client/registerCapability', params: { registrations: [{ id: 'sprout-files', method: 'workspace/didChangeWatchedFiles', registerOptions: { watchers: [{ globPattern: '**/*.spr' }] } }] } }); },
     exit() { exit(stopping ? 0 : 1); },
     'textDocument/didOpen'({ textDocument: d }) { open.set(toPath(d.uri), { uri: d.uri, text: d.text, version: d.version }); changed(); },
     'textDocument/didChange'({ textDocument: d, contentChanges }) {

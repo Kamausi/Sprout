@@ -1,10 +1,10 @@
-# The same four programs as sprout_bench.sp, for Unreal Editor for Fortnite (UEFN).
+# The same four programs as sprout_bench.spr, for Unreal Editor for Fortnite (UEFN).
 # NOT COMPILED BY US: Verse only runs inside UEFN, so this was written from Epic's documentation.
 #
 # To run: UEFN > Verse > Verse Explorer > add a file with this content to your project, Build
 # Verse Code, drag "sprout_bench_device" into the level, Launch Session, start the game. The
 # Output Log then has a "VerseProfile" line in milliseconds for each program, and its answer,
-# which must match sprout_bench.sp. Sizes are small because UEFN stops code that runs too long.
+# which must match sprout_bench.spr. Sizes are small because UEFN stops code that runs too long.
 
 using { /Fortnite.com/Devices }
 using { /Verse.org/Simulation }

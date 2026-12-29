@@ -893,7 +893,7 @@
   // opts.solveAll(queries) -> results replaces the built-in solver (the CLI's --z3).
   // Returns { lines: [{ kind: 'ok' | 'skip' | 'error' | 'note' | 'summary', text }], proven, broken, unknown }.
   V.showFloat = (x) => (Object.is(x, -0) ? '-0.0' : Number.isInteger(x) && Math.abs(x) < 1e21 ? x.toFixed(1) : String(x)).replace('Infinity', 'infinity');
-  V.verifyAll = function (ast, src, file = 'main.sp', opts = {}) {
+  V.verifyAll = function (ast, src, file = 'main.spr', opts = {}) {
     const gen = V.verifyGen(ast, { all: !!opts.all });
     const obs = gen.fns.flatMap((f) => f.obligations);
     // built-in solver: first the facts connected to the goal; if that doesn't prove it, everything

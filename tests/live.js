@@ -176,12 +176,12 @@ fn sum(qs: [Q]) -> int { var t = 0; for q in qs { t += q.a }; t }`)).fns;
     same('ints in structs', plain(q.read()), plain(both.map((x) => ({ $s: 'Q', a: x, f: 0.5 })))); same('one struct', plain(both.map((_, i) => q.at(i).a)), plain(both)); same('structs in', f.sum(q.read()), 0);
     same('typed ints in', plain(f.ints(new Int32Array([-5, 6])).read()), plain([-5, 5, 6, -6])); fails('view of a mix', () => q.view(), /has ints in it/); fails('not whole', () => f.ints([1, 2.5]), /takes int/); }
   // how bytes are written into such a file: whatever they are, they come out again, and nothing in it could end a text or a script
-  { const text = S.webModule(src, { name: 'm.sp' }).text, back = new Function(`${text.match(/^const \$chars=.*$/m)[0]} return $chars;`)(); let r = 7; const rnd = (n) => (r = (r * 48271) % 2147483647) % n;
+  { const text = S.webModule(src, { name: 'm.spr' }).text, back = new Function(`${text.match(/^const \$chars=.*$/m)[0]} return $chars;`)(); let r = 7; const rnd = (n) => (r = (r * 48271) % 2147483647) % n;
     const kinds = [[], [0], [34, 60, 92, 127, 255], Array.from({ length: 256 }, (_, b) => b), Array.from({ length: 5000 }, () => rnd(256)), Array.from({ length: 5000 }, () => 128 + rnd(100)), new Array(5000).fill(0), Array.from({ length: 9000 }, (_, i) => i % 95 + 32)];
     for (let k = 0; k < 40; k++) { const some = Array.from({ length: 1 + rnd(200) }, () => rnd(256)); kinds.push(Array.from({ length: rnd(6000) }, () => (rnd(8) ? some[Math.floor(some.length * (rnd(1000) / 1000) ** 3)] : rnd(256)))); }
     kinds.forEach((bytes, k) => { const s = S.wasmChars(Uint8Array.from(bytes)), parts = new Function(`return [${s}]`)(); same(`bytes as letters ${k}`, back(...parts).join(), bytes.join()); if (parts.some((x) => /[^ !#-;=-[\]-~\u0100-\u01ff]/.test(x))) same(`bytes as letters ${k}`, 'a letter that shouldn\'t be there', ''); }); }
   // the same thing as a file for a web page
-  { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'live-')), file = path.join(d, 'm.mjs'); fs.writeFileSync(file, S.webModule(src, { name: 'm.sp' }).text);
+  { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'live-')), file = path.join(d, 'm.mjs'); fs.writeFileSync(file, S.webModule(src, { name: 'm.spr' }).text);
     const m = await (await import(require('url').pathToFileURL(file).href)).default(); same('web module', plain(m.fns.make(4).read()), plain(js.make(4))); fs.rmSync(d, { recursive: true, force: true }); }
   console.log(`live: ${calls} calls (${failed} failed and were undone), ${cleaned} forced cleanups, ${done} checks, ${bad} wrong`);
   process.exit(bad ? 1 : 0);

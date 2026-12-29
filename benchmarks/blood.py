@@ -28,7 +28,7 @@ def native(p):
     d = f'{W}/n_{p}'; package(d, read('other', 'blood', p + '.blood'), p, ('bench', f'entry: "bench.{p}.main"'))
     must(sh([BLOOD, 'build', f'bench.{p}.main', '-o', f'{W}/blood_{p}'], d), p)
     must(sh([BLOOD, 'build', f'bench.{p}.main', '--opt', '3', '--lto', 'full', '-o', f'{W}/tuned_{p}'], d, {'BLOOD_CPU': 'native'}), p)
-    must(sh([f'{ROOT}/bin/sprout', 'build', f'{B}/programs/{p}.sp', '-o', f'{W}/sprout_{p}']), p)
+    must(sh([f'{ROOT}/bin/sprout', 'build', f'{B}/programs/{p}.spr', '-o', f'{W}/sprout_{p}']), p)
     must(sh(['clang', '-O2', '-march=native', '-ffp-contract=off', f'{B}/other/{p}.c', '-o', f'{W}/c_{p}', '-lm']), p)
 # On the web a program is one exported function that gives its answer (nbody: its two answers added up).
 def web(p):
@@ -37,13 +37,13 @@ def web(p):
     package(d, program(p) + f'@export("go") pub fn go() -> i64 {{ {body} }}\n', p, ('bench', 'ffi: Ffi { symbols: ["go", "root"] }'))
     write(f'{d}/root.blood', f'namespace bench\n\n@export("root") pub fn root() -> i64 {{ bench.{p}.go() }}\n')
     must(sh([BLOOD, 'build', 'bench.root', '--emit', 'cdylib', '--target', 'wasm32-unknown-unknown', '-o', f'{W}/{p}.wasm'], d, {'BLOOD_CC': CC, 'BLOOD_WASM_LD': LD}), p)
-    s = read('programs', p + '.sp'); a = s.rindex('print('); call = s[a + 6:s.rindex(')')].split(' or ')[0]
-    write(f'{W}/{p}.sp', s[:a] + (f'fn go() -> int {{ let r = {call} or []; (r[0] or 0) + (r[1] or 0) }}\n' if p == 'nbody' else f'fn go() -> int <fails> {{ {call} }}\n'))
-    if p != 'words': must(sh([f'{ROOT}/bin/sprout', 'build', f'{W}/{p}.sp', '--web', '-o', f'{W}/{p}.mjs']), p)
+    s = read('programs', p + '.spr'); a = s.rindex('print('); call = s[a + 6:s.rindex(')')].split(' or ')[0]
+    write(f'{W}/{p}.spr', s[:a] + (f'fn go() -> int {{ let r = {call} or []; (r[0] or 0) + (r[1] or 0) }}\n' if p == 'nbody' else f'fn go() -> int <fails> {{ {call} }}\n'))
+    if p != 'words': must(sh([f'{ROOT}/bin/sprout', 'build', f'{W}/{p}.spr', '--web', '-o', f'{W}/{p}.mjs']), p)
 write(f'{W}/run.mjs', '''import fs from 'fs'; import { createRequire } from 'module';
 const [who, p, root] = process.argv.slice(2), W = import.meta.dirname; let go;
 if (who === 'blood') { const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(`${W}/${p}.wasm`)), {}).exports; if (e.__wasm_call_ctors) e.__wasm_call_ctors(); go = e.go; }
-else if (p === 'words') go = (await createRequire(import.meta.url)(root + '/src/load.js').load(fs.readFileSync(`${W}/${p}.sp`, 'utf8'))).fns.go;
+else if (p === 'words') go = (await createRequire(import.meta.url)(root + '/src/load.js').load(fs.readFileSync(`${W}/${p}.spr`, 'utf8'))).fns.go;
 else go = (await (await import(`${W}/${p}.mjs`)).default()).fns.go;
 const t = []; let r; for (let i = 0; i < 3; i++) { const a = performance.now(); r = go(); t.push(performance.now() - a); }
 console.log(JSON.stringify([String(r), t[0], Math.min(...t)]));''')

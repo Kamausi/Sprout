@@ -1,7 +1,7 @@
 # Contracts and proofs
 
 A contract is a fact about your code that Sprout checks. It is checked at runtime by default.
-Run `sprout verify` (the Proofs tab in the playground, or `bin/sprout-verify file.sp`) and
+Run `sprout verify` (the Proofs tab in the playground, or `bin/sprout-verify file.spr`) and
 it is proven for every input instead. A proven clause's runtime check is then left out of
 the build, so a proven program is as fast as one without contracts.
 

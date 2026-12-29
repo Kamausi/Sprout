@@ -4,14 +4,14 @@
   ✓  fill: 12 obligations proven, and it always terminates
   ✓  total: 7 obligations proven, and it always terminates
 error: can't prove this index is inside the array (contracts may only read elements that exist)
-  --> arrays.sp:78:54
+  --> arrays.spr:78:54
    |
 77 | # A bug: this "first" reads before checking the array has anything in it.
 78 | fn first_or_zero(xs: [int]) -> int ensures result == xs[0] {
    |                                                      ^^
    = help: counterexample: xs = []
 error: can't prove `ensures result == xs[0]` of 'first_or_zero'
-  --> arrays.sp:78:44
+  --> arrays.spr:78:44
    |
 77 | # A bug: this "first" reads before checking the array has anything in it.
 78 | fn first_or_zero(xs: [int]) -> int ensures result == xs[0] {

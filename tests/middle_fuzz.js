@@ -93,7 +93,7 @@ S.toJS = (ast, steps) => (!parts ? toJS(ast, steps) : S.withMiddles(ast, () => {
 }));
 (async () => {
   let bad = 0, calls = 0, stops = 0, invalid = 0; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'middle-'));
-  const wrong = (at, what, src) => { if (bad++ < 6) { console.log(`WRONG, ${at}: ${what}`); if (bad < 4) fs.writeFileSync(`/tmp/middle_bad${bad}.sp`, src); } };
+  const wrong = (at, what, src) => { if (bad++ < 6) { console.log(`WRONG, ${at}: ${what}`); if (bad < 4) fs.writeFileSync(`/tmp/middle_bad${bad}.spr`, src); } };
   async function test(at, fns, times, more = '') {
     const go = `fn go(which: int, len1: int, seed: int, w: int, k: int) -> int {\n  let xs: [int] = []\n  let fs: [float] = []\n  var q = seed + 1\n  for i in 0..len1 { q = (q * 16807) % 2147483647; push(xs, if seed % 3 == 0 { q / 1000 % 2 } else { q / 1000 % 41 - 20 }); push(fs, float(q / 100 % 1000) / 8.0) }\n  let ys = array(len1, 0)\n${fns.map((_, i) => `  if which == ${i} { return ${fns.length === 1 && !/^fn f0/.test(fns[0]) ? 'f' : 'f' + i}(xs, ys, fs, w, k) }`).join('\n')}\n  0\n}\n`, src = `${more}\n${fns.join('\n')}\n${go}`;
     const js = await S.load(src, { wasm: false }); if (process.env.SHOW) console.log(src); if (js.errors.length) { const e = js.errors[0]; if (invalid++ < 3) console.log(`not a program (${at}): line ${e.line}: ${e.message}\n${src.split('\n')[e.line - 1]}`); return; }

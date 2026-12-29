@@ -192,7 +192,7 @@ const ROOM = [
   const TOO_LONG = new Error('too long');
   const run = async (src, o) => { const L = []; let n = 0; try { await S.run(src, { steps: 1000000, out: (s) => { L.push(s); if ((n += s.length) > 3e6) throw TOO_LONG; }, ...o, host: { wasmStats: o.wasm === false ? {} : stats, $tooLong() { throw TOO_LONG; } } }); } catch (e) { if (e === TOO_LONG) return null; L.push(e.message); } return L.join('\n').trim(); };
   const tell = (what, src, want, got) => {
-    const x = want.split('\n'), y = got.split('\n'), i = x.findIndex((l, j) => l !== y[j]), at = Math.max(0, [...(x[i] || '')].findIndex((c, j) => c !== (y[i] || '')[j]) - 40), file = `/tmp/trees_bad${wrong}.sp`; fs.writeFileSync(file, src);
+    const x = want.split('\n'), y = got.split('\n'), i = x.findIndex((l, j) => l !== y[j]), at = Math.max(0, [...(x[i] || '')].findIndex((c, j) => c !== (y[i] || '')[j]) - 40), file = `/tmp/trees_bad${wrong}.spr`; fs.writeFileSync(file, src);
     if (wrong++ < 4) console.log(`WRONG ${what} (in ${file}), line ${i + 1}, from letter ${at}:\n  want ${(x[i] || '').slice(at, at + 160)}\n  got  ${(y[i] || '').slice(at, at + 160)}`);
   };
   const build = (what, src, js) => {       // (what goes round in a circle is never let go of natively: only counted references)

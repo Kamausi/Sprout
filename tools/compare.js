@@ -1,5 +1,5 @@
 // Run one program on every backend and say where they differ. Native runs under valgrind if it's installed.
-//   node tools/compare.js file.sp
+//   node tools/compare.js file.spr
 const S = require('../src/load.js'), { buildNative } = require('../src/native.js');
 const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process');
 const src = fs.readFileSync(process.argv[2], 'utf8'), have = (c) => cp.spawnSync(c, ['--version']).status === 0, readFile = (p) => { try { return new Uint8Array(fs.readFileSync(p)); } catch { return null; } };

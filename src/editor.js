@@ -39,7 +39,7 @@ const LANGUAGE = new Set(Object.keys(BUILTIN_DOCS));   // built-ins, and names t
 const err = (m) => { const e = new Error(m); e.plain = true; return e; };   // an answer for the person, not a crash
 
 module.exports = function editor(S, host) {
-  // host: { files(path) -> Map(module name -> { path, text }), the .sp files beside it; library(name, text) -> where to open it, or null; readFile(path) }
+  // host: { files(path) -> Map(module name -> { path, text }), the .spr files beside it; library(name, text) -> where to open it, or null; readFile(path) }
   const plain = S.plainName;
   const showT = (t) => !t ? '?' : t.k === 'arr' ? `[${showT(t.of)}]` : t.k === 'struct' || t.k === 'enum' ? (t.mod ? t.mod + '.' : '') + S.fullName(t.name)
     : t.k === 'map' && t.of && t.of.k !== 'any' ? `map[${showT(t.of)}]` : t.k === 'fn' ? `fn(${t.params.map(showT).join(', ')}) -> ${showT(t.ret)}` : t.c || t.k;

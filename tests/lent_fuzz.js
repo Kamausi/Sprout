@@ -289,10 +289,10 @@ fn f_() -> int { var xs = [mk_(1)]; for i in 0..60 { let e = mk_(i); try { xs[0]
   for (ran = -2; ran < N;) {
     const src = ran < 0 ? [HEAD, ...cases.filter((k) => ran > -2 || !k.src.includes('arena {')).map((k) => k.src)].join('\n') : program(why); if (!src) continue;
     const want = await js(src); if (want === null) { if (++long > 3 * N + 9) break; continue; }
-    ran++; const c = S.compile(src, { wasm: false, modules }), r = S.nativeReport(c.ast); if (!r.ok) { notNative++; fs.writeFileSync(`/tmp/lent_not${notNative}.sp`, src); console.log(`not native: ${r.reason}`); continue; }
+    ran++; const c = S.compile(src, { wasm: false, modules }), r = S.nativeReport(c.ast); if (!r.ok) { notNative++; fs.writeFileSync(`/tmp/lent_not${notNative}.spr`, src); console.log(`not native: ${r.reason}`); continue; }
     if (S.lentVars) { const of = S.lentVars({ counted: (t) => !['int', 'float', 'bool', 'void'].includes(t.k), structs: c.ast.structs, enums: c.ast.enums }); for (const f of c.ast.body) if (f.kind === 'Fn') lent += of(f).size; }
     const tell = (what, got) => {
-      const x = want.split('\n'), y = got.split('\n'), i = x.findIndex((l, j) => l !== y[j]), file = `/tmp/lent_bad${wrong}.sp`; fs.writeFileSync(file, src);
+      const x = want.split('\n'), y = got.split('\n'), i = x.findIndex((l, j) => l !== y[j]), file = `/tmp/lent_bad${wrong}.spr`; fs.writeFileSync(file, src);
       if (wrong++ < 3) console.log(`WRONG ${what}, ${ran > 0 ? `program ${ran}` : `case "${(cases[+(/^---- (\d+)$/.exec(x.slice(0, i + 1).reverse().find((l) => /^---- \d+$/.test(l)) || '') || [0, 0])[1]] || {}).what}"`} (in ${file}), line ${i + 1}:\n  want ${(x[i] || '').slice(0, 300)}\n  got  ${(y[i] || '').slice(0, 300)}`);
     };
     const far = [...r.ir.matchAll(/@sprout_pool, i64 (\d+)/g)].find((m) => +m[1] > S.POOLED); if (far) tell(`a box of ${far[1]} slots in a row that isn't there`, '');
@@ -304,7 +304,7 @@ fn f_() -> int { var xs = [mk_(1)]; for i in 0..60 { let e = mk_(i); try { xs[0]
   }
   // rows of a million pieces, with little room for calls inside each other, and little memory (Linux only)
   if (process.platform === 'linux' && !process.env.QUICK) {
-    const src = fs.readFileSync(path.join(__dirname, '../examples/long_rows.sp'), 'utf8'), out = []; await S.run(src, { wasm: false, out: (s) => out.push(s) });
+    const src = fs.readFileSync(path.join(__dirname, '../examples/long_rows.spr'), 'utf8'), out = []; await S.run(src, { wasm: false, out: (s) => out.push(s) });
     buildNative(S, S.nativeReport(S.compile(src, { wasm: false }).ast), exe); const x = cp.spawnSync('bash', ['-c', `ulimit -s 1024; ulimit -v 300000; exec ${exe}`], { encoding: 'utf8', timeout: 60000 });
     if (x.stdout.trim() !== out.join('\n').trim()) { wrong++; console.log(`WRONG: long rows (${x.signal || x.status}): ${x.stderr.slice(0, 200)}`); }
   }

@@ -14,8 +14,8 @@ while page.next() {
 ```
 
 ```
-bin/sprout build count.sp --page      # count.html: one file, nothing else needed
-bin/sprout run count.sp               # prints the page's first HTML, for a quick look or a test
+bin/sprout build count.spr --page      # count.html: one file, nothing else needed
+bin/sprout run count.spr               # prints the page's first HTML, for a quick look or a test
 ```
 
 The playground shows the page live while you type, with nothing to install: pick one of its two *Web page* examples.
@@ -51,7 +51,7 @@ while page.next() {
 
 ## Inside a page you already have
 
-`sprout build sky.sp --web` writes a JavaScript module with the program inside it as WebAssembly. What its functions make
+`sprout build sky.spr --web` writes a JavaScript module with the program inside it as WebAssembly. What its functions make
 stays in WebAssembly's memory between calls, so nothing is copied each time:
 
 ```nim

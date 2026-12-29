@@ -1,4 +1,4 @@
-# Contracts that ask about every number, or for one, on both sides of 2^53 (see far_counting.sp).
+# Contracts that ask about every number, or for one, on both sides of 2^53 (see far_counting.spr).
 fn all_below(a: int, b: int, top: int) -> bool
   requires forall i in a..b: i < top
 { true }

@@ -59,7 +59,7 @@ fn largest(xs: [int]) -> int
 ```
 
 ```
-$ sprout verify largest.sp
+$ sprout verify largest.spr
   ✓  largest: 8 obligations proven, and it always terminates
 ```
 
@@ -70,7 +70,7 @@ You need [Node](https://nodejs.org) 18 or later, and nothing else.
 ```
 git clone https://github.com/Kamausi/Sprout.git
 cd Sprout
-bin/sprout run examples/00.sp
+bin/sprout run examples/00.spr
 ```
 
 Or install nothing at all: download [`playground/index.html`](playground/index.html) and open it in a browser, on a
@@ -81,13 +81,13 @@ connection.
 
 | Command | What you get |
 |---|---|
-| `sprout run app.sp` | The program, running |
-| `sprout build app.sp` | A native program, tuned for your computer. `--portable` makes one for others too. Needs clang |
-| `sprout build app.sp --js` | One JavaScript file for Node or a web page |
-| `sprout build app.sp --page` | A whole web page as one HTML file ([how](docs/pages.md)) |
-| `sprout build app.sp --web` | WebAssembly for a page you already have ([how](docs/pages.md#inside-a-page-you-already-have)) |
-| `sprout verify app.sp` | Proofs, or an input that breaks what you said |
-| `sprout check app.sp`, `sprout fmt app.sp` | Mistakes found without running it; tidy code |
+| `sprout run app.spr` | The program, running |
+| `sprout build app.spr` | A native program, tuned for your computer. `--portable` makes one for others too. Needs clang |
+| `sprout build app.spr --js` | One JavaScript file for Node or a web page |
+| `sprout build app.spr --page` | A whole web page as one HTML file ([how](docs/pages.md)) |
+| `sprout build app.spr --web` | WebAssembly for a page you already have ([how](docs/pages.md#inside-a-page-you-already-have)) |
+| `sprout verify app.spr` | Proofs, or an input that breaks what you said |
+| `sprout check app.spr`, `sprout fmt app.spr` | Mistakes found without running it; tidy code |
 
 Whichever you choose, the program prints exactly the same, down to the last digit. Thousands of random programs are run
 every way there is to check that.
@@ -148,9 +148,9 @@ fn average(xs: [int]) -> int {
 ```
 
 ```
-$ sprout check average.sp
+$ sprout check average.spr
 error: integer '/' (divisor might be zero) can fail, and nothing here handles the failure
- --> average.sp:4:7
+ --> average.spr:4:7
   |
 4 |   sum / len(xs)
   |       ^
@@ -174,7 +174,7 @@ fn middle(lo: int, hi: int) -> int
 ```
 
 ```
-$ sprout verify middle.sp
+$ sprout verify middle.spr
 error: this addition can overflow: its result might not fit in a 64-bit int
 4 |   (lo + hi) / 2
   |       ^

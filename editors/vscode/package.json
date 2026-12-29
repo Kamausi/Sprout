@@ -2,7 +2,7 @@
   "name": "sprout-lang",
   "displayName": "Sprout",
   "description": "The Sprout programming language: live mistakes, suggestions, go to definition, safe renames, and running and proving programs. Nothing else to install.",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "publisher": "sprout",
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/kamausi/sprout" },
@@ -13,7 +13,7 @@
   "extensionKind": ["workspace"],
   "capabilities": { "untrustedWorkspaces": { "supported": "limited", "description": "Programs only run in folders you trust.", "restrictedConfigurations": ["sprout.path"] }, "virtualWorkspaces": false },
   "contributes": {
-    "languages": [{ "id": "sprout", "aliases": ["Sprout"], "extensions": [".sp"], "configuration": "./language.json" }],
+    "languages": [{ "id": "sprout", "aliases": ["Sprout"], "extensions": [".spr"], "configuration": "./language.json" }],
     "grammars": [{ "language": "sprout", "scopeName": "source.sprout", "path": "./grammar.json" }],
     "configuration": { "title": "Sprout", "properties": {
       "sprout.path": { "type": "string", "default": "", "scope": "machine-overridable", "markdownDescription": "Where another Sprout is (its `bin/sprout`), to use in place of the one inside this extension." }

@@ -209,7 +209,7 @@ const CASES = [
   const TOO_LONG = new Error('too long');
   const run = async (src, o) => { const L = []; try { await S.run(src, { steps: 400000, out: (s) => { L.push(s); if (L.length > 4000) throw TOO_LONG; }, ...o, host: { wasmStats: o.wasm === false ? {} : stats, $tooLong() { throw TOO_LONG; } } }); } catch (e) { if (e === TOO_LONG) return null; L.push(e.message); } return L.join('\n').trim(); };
   const tell = (what, src, want, got) => {
-    const x = want.split('\n'), y = got.split('\n'), i = x.findIndex((l, j) => l !== y[j]), file = `/tmp/structs_bad${wrong}.sp`; fs.writeFileSync(file, src);
+    const x = want.split('\n'), y = got.split('\n'), i = x.findIndex((l, j) => l !== y[j]), file = `/tmp/structs_bad${wrong}.spr`; fs.writeFileSync(file, src);
     if (wrong++ < 3) console.log(`WRONG ${what}, ${ran > 0 ? `program ${ran}` : `case "${cases[+(/^---- (\d+)$/.exec(x.slice(0, i + 1).reverse().find((l) => /^---- \d+$/.test(l)) || '') || [0, 0])[1]].what}"`} (in ${file}), line ${i + 1}:\n  want ${x[i]}\n  got  ${y[i]}`);
   };
   const cases = CASES.map(([what, kept, code], i) => ({ what, kept: kept.replace(/\w+/g, (n) => n + i), src: `print("---- ${i}")\n` + code.replace(/\b([A-Za-z]\w*)_\b/g, `$1${i}`) }));
@@ -224,7 +224,7 @@ const CASES = [
     if (ran === -1) for (const k of cases) for (const w of k.kept.split(' ')) if (S.flatStructs(c.ast).has(w.slice(0, -1)) !== (w.slice(-1) === '+')) { wrong++; console.log(`WRONG: case \"${k.what}\": ${w.slice(0, -1)} is${w.slice(-1) === '+' ? "n't" : ''} kept side by side`); }
     S.boxStructs = ran % 4 === 0; const f = S.flatStructs ? S.flatStructs(c.ast).size : 0; if (!S.boxStructs) { flat += f; boxes += c.ast.structs.size - f; }
     const r = S.nativeReport(c.ast); S.boxStructs = false; if (!r.ok) { if (/printing any/.test(r.reason)) { left++; continue; } wrong++;      // ([] == [] has no type)
-      console.log(`WRONG: not native: ${r.reason}`); fs.writeFileSync(`/tmp/structs_bad${wrong}.sp`, p.src); continue; }
+      console.log(`WRONG: not native: ${r.reason}`); fs.writeFileSync(`/tmp/structs_bad${wrong}.spr`, p.src); continue; }
     try { buildNative(S, r, exe, mem ? { portable: true, check: true } : {}); } catch (e) { tell('native doesn\'t build: ' + e.message.split('\n').slice(0, 3).join(' '), p.src, '-', ''); continue; }
     const x = mem ? cp.spawnSync('valgrind', ['-q', '--error-exitcode=9', '--leak-check=full', '--errors-for-leak-kinds=definite', exe], { encoding: 'utf8', timeout: 60000, maxBuffer: 1e9 }) : cp.spawnSync(exe, { encoding: 'utf8', timeout: 20000, maxBuffer: 1e9 });
     const got = (x.stdout.trim() + '\n' + x.stderr.trim()).trim(); if (got !== js) tell(`native${ran % 4 ? '' : ' with boxes'}${x.signal ? ` (${x.signal})` : ''}`, p.src, js, got);

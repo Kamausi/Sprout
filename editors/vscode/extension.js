@@ -138,7 +138,7 @@ function screen(title) {
 async function activate(c) {
   stopping = false; crashes = [];
   out = vscode.window.createOutputChannel('Sprout'); problems = vscode.languages.createDiagnosticCollection('sprout');
-  const w = vscode.workspace, watch = w.createFileSystemWatcher('**/*.sp'), moved = (uri) => tell('workspace/didChangeWatchedFiles', { changes: [{ uri: uri.toString(), type: 2 }] });
+  const w = vscode.workspace, watch = w.createFileSystemWatcher('**/*.spr'), moved = (uri) => tell('workspace/didChangeWatchedFiles', { changes: [{ uri: uri.toString(), type: 2 }] });
   const restart = async () => { crashes = []; const old = server; server = null; problems.clear(); if (old) await old.stop(); await start(); };
   c.subscriptions.push(out, problems, watch, watch.onDidChange(moved), watch.onDidCreate(moved), watch.onDidDelete(moved), ...providers(),
     w.onDidOpenTextDocument((d) => { if (ours(d)) opened(d); }),
