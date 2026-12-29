@@ -137,7 +137,7 @@
       for (const k in n) if (!SKIP.has(k) && !CONTRACT.has(k)) scan(n[k]);
     };
     try { scan(s); } catch (e) { if (e !== NO) throw e; return null; }
-    if (size > 1500) return null;
+    if (size > 5000) return null;
     // A while loop that counts: `while v < b { ...; v += step }` (or down, with > and -=), where that
     // last statement is the only thing in the nest that changes v. Inside the body v lies between
     // where it started and b. Uses of v anywhere else have no known range.
@@ -342,7 +342,7 @@
   // risks, within (for `owner` too), fixed; and sure(e): e can't fail anyway. Returns null, or { known } as planFast does.
   function planTry(e, o) {
     const was = o.risks(e, e.body); if (!was.mem && !was.maps) return null;
-    let size = 0; walk(e.body, () => { size++; }); if (size > 800 || V.resizes(e.body)) return null;
+    let size = 0; walk(e.body, () => { size++; }); if (size > 5000 || V.resizes(e.body)) return null;
     const given = V.givenByCalls(e.body), changed = new Set(), root = (x) => { while (x.kind === 'Field') x = x.obj; return x.kind === 'Ident' ? x.rec : null; }; if (!given) return null;
     walk(e.body, (n) => {
       if (n.kind === 'Assign') changed.add(root(n.target)); if (n.kind === 'Ref') changed.add(root(n.e));
@@ -350,7 +350,7 @@
     });
     const steady = (rec, len, before) => !!rec.type && (len ? isList(rec.type) : rec.type.k === 'int') && (!o.fixed || o.fixed(rec)) && (before || (!changed.has(rec) && !given.has(rec)));
     const known = askBefore(e.body, o, steady, e);
-    if (!known.length || known.length > 40) return null;
+    if (!known.length || known.length > 400) return null;
     const all = new Set(known.map((k) => k.n)), now = o.risks(e, e.body, (n) => all.has(n)); return now.mem || now.maps ? null : { known };
   }
   // A function that calls itself, and can only fail because a place isn't in one of the lists it was handed. A test at its start says that all of

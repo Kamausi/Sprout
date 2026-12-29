@@ -105,6 +105,25 @@ const CASES = {
   'the place before it': no('for j in 0..n { z[j] = z[j + 1] * 0.5 + x[j] }'),
   'the place in between': only('for j in 0..n { z[2 * j + 1] = z[2 * j] * 0.5 + x[j] }'),
   'one place too far': no('for j in 0..n { z[2 * j + 2] = z[2 * j] * 0.5 + x[j] }'),
+  // columns in one list: a place that another round of the same eight (or two) comes to mustn't be among them
+  'columns side by side': only('for j in 0..n { z[j + 16] = x[j] * z[j]; z[j + 32] = y[j] - z[j + 16]; z[j] += z[j + 48] }'),
+  'a column that is eight further on': only('for j in 0..n { z[j + 8] = z[j] * 0.5 + x[j] }'),
+  'a column that is seven further on': no('for j in 0..n { z[j + 7] = z[j] * 0.5 + x[j] }').concat(true),
+  'a column that is eight back': only('for j in 0..n { z[j] = z[j + 8] * 0.5 + x[j] }'),
+  'a column that is seven back': no('for j in 0..n { z[j] = z[j + 7] * 0.5 + x[j] }').concat(true),
+  'a column that is two further on': no('for j in 0..n { z[j + 2] = z[j] * 0.5 + x[j] }').concat(true),
+  'columns of every other place': only('for j in 0..n { z[2 * j + 16] = z[2 * j] * 0.5 + x[j]; z[2 * j + 1] = z[2 * j + 17] }'),
+  'columns of every other place, one round too close': no('for j in 0..n { z[2 * j + 14] = z[2 * j] * 0.5 + x[j] }').concat(true),
+  'columns of every other place that never meet': only('for j in 0..n { z[2 * j + 15] = z[2 * j] * 0.5 + x[j] }'),
+  'columns from the end': only('for j in 0..n { z[n - j] = z[n - j + 8] * 0.5 + x[j] }'),
+  'columns from the end, one round too close': no('for j in 0..n { z[n - j + 7] = z[n - j] * 0.5 + x[j] }').concat(true),
+  'columns of bytes': only('for j in 0..n { write_f32(b, 4 * j + 64, (read_f32(b, 4 * j) or 0.0) * 0.5 + x[j]); write_f32(b, 4 * j + 32, y[j]) }'),
+  'columns of bytes, one round too close': no('for j in 0..n { write_f32(b, 4 * j + 28, (read_f32(b, 4 * j) or 0.0) * 0.5 + x[j]) }').concat(true),
+  'columns of bytes, half a number too close': no('for j in 0..n { write_f32(b, 4 * j + 30, (read_f32(b, 4 * j) or 0.0) * 0.5 + x[j]) }').concat(true),
+  'columns of numbers wider than a step': no('for j in 0..n { write_f64(b, 4 * j, x[j] * u) }'),
+  'a column that the rest looks at': only('for j in 0..n { z[j + 8] = sin(x[j]); s = s * 0.5 + z[j] }'),
+  'a column that the rest looks at, one round too close': no('for j in 0..n { z[j + 7] = sin(x[j]); s = s * 0.5 + z[j] }').concat(true),
+  'a column that the rest looks at before it is written': no('for j in 0..n { z[j] = sin(x[j]); s = s * 0.5 + z[j + 7] }').concat(true),
   'the same place in every round': no('for j in 0..n { z[r] = z[r] * 0.5 + x[j] }'),
   'the same place in every round, written only': no('for j in 0..n { z[r] = x[j] * 2.0 }'),
   'a place from a list': only('for j in 0..n { z[max(m[j], 0)] = x[j] * u }'),
@@ -353,7 +372,7 @@ const num = () => pick(['0.5', '1.5', '-0.75', '3.1', '0.1', '2.0', '-1.0', '0.0
 function loop(k) {
   const v = { f: [], i: [], b: [] }, by = {}, L = { x: 'f', y: 'f', z: 'f', w: 'f', m: 'i', on: 'b' }, out = [], late = [], wild = () => rnd(14) === 0; let named = 0; const name = (t) => `${t}${named++}`;
   const base = {}, place = (l, own) => {      // a place in a list: `own` if this list is written to, which every round then has to do in a part of its own
-    if (!by[l]) by[l] = pick(own ? [1, 1, 1, 2, 3, 4, 5, -1, -2] : [1, 1, 1, 1, 2, 3, 4, 5, -1, -3]); if (!base[l]) base[l] = pick(['', '', '', ' + r', ' + 2 * r', ' + 1']); const n = Math.abs(by[l]), at = own && !wild() ? rnd(n) : rnd(6), step = own && !wild() ? by[l] : pick([by[l], by[l], 1]), q = Math.abs(step);
+    if (!by[l]) by[l] = pick(own ? [1, 1, 1, 2, 3, 4, 5, -1, -2] : [1, 1, 1, 1, 2, 3, 4, 5, -1, -3]); if (!base[l]) base[l] = pick(['', '', '', ' + r', ' + 2 * r', ' + 1']); const n = Math.abs(by[l]), at = own && !wild() ? rnd(n) + (rnd(4) ? 0 : pick([8, 8, 16, 24, 7, 2].filter((x) => x * n <= 48)) * n) : rnd(6), step = own && !wild() ? by[l] : pick([by[l], by[l], 1]), q = Math.abs(step);
     const go = step < 0 ? (q === 1 ? '(n - j)' : `${q} * (n - j)`) : q === 1 ? 'j' : pick([`${q} * j`, `j * ${q}`]), ints = v.i.filter((x) => x.at); if (!own && ints.length && rnd(4) === 0) return `${l}[${pick(ints).name}${at ? ` + ${at}` : ''}]`;
     return `${l}[${go}${own ? base[l] : pick(['', '', base[l]])}${at ? ` + ${at}` : ''}]`;
   };

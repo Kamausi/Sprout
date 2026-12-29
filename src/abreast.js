@@ -58,7 +58,7 @@
       if (!b || n.args.some((a) => a.ty && a.ty.k === 'fn')) { odd = true; return; }
       if (c.name === 'push') grows = true; else if (V.INTO_BYTES.has(c.name)) { if (n.args[0].kind === 'Ident') written.add(n.args[0].rec); else strange = true; } else if (c.name !== 'print' && !b.includes('pure')) odd = true;
     });
-    if (odd || size > 2500 || changed.has(s.rec)) return null;
+    if (odd || size > 5000 || changed.has(s.rec)) return null;
     const facts = { changed, own, written, grows, strange };
     for (const how of [{ early: true, ask: true }, { early: false, ask: true }, { early: true, ask: false }, { early: false, ask: false }]) { const p = attempt(s, o, facts, how); if (p) return p.work ? p : null; }
     return null;
@@ -273,11 +273,16 @@
     walk(rest, (y) => { if (y.kind !== 'Ident' || !y.rec || !isList(y.ty)) return; if (!stays(y.rec)) unknown = true; else { named.set(y.rec, true); if (!fine.has(y) && begins.has(y.rec)) unknown = true; } });
     if (unknown && touched.size && (begins.size || written.size)) return null;
     if (begins.size && (leaves || !o.quiet(rest))) return null;
-    // a list that somebody writes to: all its places move by the same number each round, and lie closer together than that
+    // A list that somebody writes to: all its places move by the same number each round, and none of the rounds that are done at once comes to a place of another.
+    // (Either they lie closer together than that number, as in a row of a table, or so far apart that only a later group gets there: columns, one after the other)
     for (const rec of touched) {
       if (!written.has(rec)) continue; const mine = [...places, ...late].filter((p) => p.rec === rec); if (mine.some((p) => !p.form)) return null;
-      const [p0] = mine, by = p0.form.by < 0n ? -p0.form.by : p0.form.by, low = mine.reduce((m, p) => (p.form.plus < m ? p.form.plus : m), p0.form.plus);
-      if (!by || mine.some((p) => along(p.form) !== along(p0.form) || p.form.plus + BigInt(p.wide) > low + by)) return null;
+      const [p0] = mine, by = size(p0.form.by), last = o.many - 1; if (!by || mine.some((p) => along(p.form) !== along(p0.form))) return null;
+      const spots = [...new Map(mine.map((p) => [`${p.form.plus}~${p.wide}`, { from: p.form.plus, wide: BigInt(p.wide) }])).values()].sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
+      for (let i = 0; i < spots.length; i++) for (let j = i; j < spots.length; j++) {
+        const p = spots[i], q = spots[j], apart = q.from - p.from; if (apart >= BigInt(last) * by + p.wide) break;
+        for (let m = 1; m <= last; m++) { const x = BigInt(m) * by; if (x > apart - p.wide && x < apart + q.wide) return null; }
+      }
       const start = places.filter((p) => p.rec === rec); if (start.some((p) => start.some((q) => p.name !== q.name && p.form.plus < q.form.plus + BigInt(q.wide) && q.form.plus < p.form.plus + BigInt(p.wide)))) return null;      // two places in one
     }
     const apart = [], lists = [...new Set([...touched, ...named.keys()])], like = (a, b) => a.type.k === b.type.k && (a.type.k === 'bytes' || a.type.of.k === b.type.of.k);
