@@ -135,7 +135,7 @@ const $same = (a, b) => a === b, $room = (xs, from, n, j, few) => { $claim(Numbe
 `;
 (async () => {
   let bad = 0, calls = 0, stops = 0, fails = 0, invalid = 0, inBlocks = 0, planned = 0, loops = 0; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'longer-'));
-  const wrong = (at, what, src) => { if (bad++ < 6 || process.env.ALL) { console.log(`WRONG, ${at}: ${what}`); if (src && bad < 4) fs.writeFileSync(`/tmp/longer_bad${bad}.sp`, src); } };
+  const wrong = (at, what, src) => { if (bad++ < 6 || process.env.ALL) { console.log(`WRONG, ${at}: ${what}`); if (src && bad < 4) fs.writeFileSync(`/tmp/longer_bad${bad}.spr`, src); } };
   // The same compiler, with blocks of a few rounds only
   const sharp = path.join(dir, 'sharp'); for (const d of ['src', 'std']) fs.cpSync(path.join(home, d), path.join(sharp, d), { recursive: true });
   { const p = path.join(sharp, 'src/longer.js'); let t = fs.readFileSync(p, 'utf8'); for (const [a, b] of [['BLOCK = 65536, FEW = 1024,', 'BLOCK = 11, FEW = 6,'], ['LEAST = 16,', 'LEAST = 4,']]) { if (t.split(a).length !== 2) { console.log(`src/longer.js no longer says: ${a}`); process.exit(1); } t = t.replace(a, b); } fs.writeFileSync(p, t); }
