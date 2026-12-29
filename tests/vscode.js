@@ -35,7 +35,7 @@ const load = Module._load; Module._load = (id, ...r) => (id === 'vscode' ? vscod
   cp.execFileSync('python3', ['-I', '-m', 'zipfile', '-e', vsix, path.join(dir, 'x')]);
   const home = path.join(dir, 'x', 'extension'), pkg = JSON.parse(fs.readFileSync(path.join(home, 'package.json'), 'utf8'));
   for (const f of [pkg.main, ...pkg.contributes.languages.map((l) => l.configuration), ...pkg.contributes.grammars.map((g) => g.path)]) ok(`${f} is inside`, fs.existsSync(path.join(home, f)));
-  const g = JSON.parse(fs.readFileSync(path.join(home, 'grammar.json'), 'utf8')); (function walk(p) { for (const x of p.patterns || []) { for (const k of ['match', 'begin', 'end']) if (x[k]) new RegExp(x[k]); walk(x); } })({ patterns: Object.values(g.repository) });
+  const g = JSON.parse(fs.readFileSync(path.join(home, 'syntaxes/sprout.tmLanguage.json'), 'utf8')); (function walk(p) { for (const x of p.patterns || []) { for (const k of ['match', 'begin', 'end']) if (x[k]) new RegExp(x[k]); walk(x); } })({ patterns: Object.values(g.repository) });
 
   const SHAPES = 'struct Box { w: int, h: int }\nfn area(b: Box) -> int { b.w * b.h }\n', MAIN = 'import shapes\nlet one = shapes.Box { w: 2, h: 3 }\nlet two = shapes.area(one)\nprint("é", two, two)\n';
   fs.writeFileSync(path.join(work, 'shapes.spr'), SHAPES); fs.writeFileSync(path.join(work, 'main.spr'), MAIN);

@@ -28,10 +28,12 @@ GitHub takes `.sp` for SourcePawn, and showed three.spr as written in that. Blak
 
 - **Old files still run.** A program that ends in `.sp` works as before, and `import` finds modules that do (`S.beside` in `src/load.js`; of two with one name, the `.spr` file counts). The editor
   extension only knows `.spr`, so that it leaves SourcePawn alone.
-- **GitHub doesn't list Sprout yet.** `.gitattributes` gives `.spr` files Nim's colours there, and keeps them out of the count of languages. To be listed, a language needs about 2,000 files that aren't
-  its author's, in many repositories, and requests for new languages without that are closed. When that day comes: a fork of `github-linguist/linguist` with an entry in `languages.yml`
-  (`type: programming`, `extensions: [".spr"]`, `tm_scope: source.sprout`, `ace_mode: text`), the grammar from `editors/vscode/grammar.json`, and programs from `examples/` as samples. Games keep pictures in
-  files that end in `.spr`, some of them as text, so it also needs a rule in `heuristics.yml` that knows a Sprout file by its lines (`^\s*(?:fn|let|var|struct|enum|import)\s+\w`).
+- **GitHub doesn't list Sprout yet**, and can't be asked to before other people use it: its list (Linguist) wants about 2,000 files that aren't the author's, in many repositories, closes requests for new
+  languages without that, and asks AI helpers not to open one before the conditions are met. So nothing has been sent. **All the rest is ready:** `python3 tools/linguist.py FOLDER` adds Sprout to a copy
+  of Linguist (its entry, sample programs, a rule that tells Sprout's files from the pictures that games keep in `.spr` files, a test for that rule) and prints the request with their form filled in,
+  with the link that counts the files. All their tools and tests passed with it (29 Dec 2026). The colours come from `editors/vscode/syntaxes/sprout.tmLanguage.json`, which has to stay in a folder of that name.
+- Until then `.gitattributes` gives `.spr` files Nim's colours on GitHub, and keeps them out of the count of languages, here and in the three libraries. That line has to go when Sprout is on the list: then
+  GitHub would call three.spr 35% Sprout.
 
 ## Before that: files in a program, on every backend
 

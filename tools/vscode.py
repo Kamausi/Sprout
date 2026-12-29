@@ -11,7 +11,7 @@ p = json.load(open('editors/vscode/package.json', encoding='utf-8'))
 version = open('src/index.js', encoding='utf-8').read().split("V.version = '")[1].split("'")[0]
 assert p['version'].split('-')[0] == version, f"package.json says {p['version']}, the compiler {version}"
 
-files = {f'extension/{f}': f'editors/vscode/{f}' for f in ['package.json', 'extension.js', 'language.json', 'grammar.json']}
+files = {f'extension/{f}': f'editors/vscode/{f}' for f in ['package.json', 'extension.js', 'language.json', 'syntaxes/sprout.tmLanguage.json']}
 files['extension/README.md'], files['extension/LICENSE.txt'] = 'editors/vscode/README.md', 'LICENSE'
 for top in ['bin', 'src', 'std']:
     for d, _, names in os.walk(top):
