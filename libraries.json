@@ -1,0 +1,5 @@
+{
+  "gsap": { "from": "Kamausi/GSAP.spr", "about": "movement on web pages" },
+  "react": { "from": "Kamausi/React.spr", "about": "web pages out of parts that change by themselves" },
+  "three": { "from": "Kamausi/three.spr", "about": "3D scenes in a web page" }
+}

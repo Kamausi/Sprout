@@ -14,12 +14,14 @@ while page.next() {
 ```
 
 ```
-bin/sprout build count.spr --page      # count.html: one file, nothing else needed
-bin/sprout run count.spr               # prints the page's first HTML, for a quick look or a test
+bin/sprout dev count.spr       # shows it, and anew whenever you save
+bin/sprout build count.spr     # count.html: one file, nothing else needed
+bin/sprout run count.spr       # prints the page's first HTML, for a quick look or a test
 ```
 
 The playground shows the page live while you type, with nothing to install: pick one of its two *Web page* examples.
-*Copy as HTML* there gives the same file as `--page`.
+*Copy as HTML* there gives the same file as `sprout build`. For larger pages there's [React.spr](https://github.com/Kamausi/React.spr)
+([how to use it](projects.md)): it's quicker, and a page made with it is WebAssembly throughout.
 
 There is no HTML, no JavaScript and nothing to subscribe to. Only what differs is changed on the real page, so
 what's typed, chosen or focused stays.
@@ -103,7 +105,7 @@ town, its map, a crowd and a small WebGPU renderer (`node examples/web/build.js`
 - **Typed functions run as WebAssembly**, as everywhere; describing the page is JavaScript. So heavy work belongs in
   typed functions, and thousands of elements a frame belong on a canvas.
 - A function that waits or can fail can't be handed to `tag`: do the waiting in `spawn`, handle the failure inside.
-- `run` and native builds have no page. `run` prints the first turn's HTML; a native build says to use `--page`.
+- `run` and native builds have no page. `run` prints the first turn's HTML; `sprout build` makes the page.
 - A small page is about 13 KB (5.5 zipped): what a program doesn't use is left out. A page's own content rules must allow inline
   scripts and WebAssembly.
 - Drawing is 2D. For WebGPU, use `sprout build --web` and `view()`, as `examples/web/` does.

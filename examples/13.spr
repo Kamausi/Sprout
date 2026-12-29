@@ -1,6 +1,5 @@
 # native-only
-# Wrapping battle-tested C libraries over the C ABI. Each official package below
-# (packages/libz, sqlite, webp, pdf, video: add one with `sprout add sqlite`) is plain Sprout:
+# Wrapping battle-tested C libraries over the C ABI. Each package below comes with Sprout, and is plain Sprout:
 # `extern "lib" { fn ... }` plus `unsafe { }` around the calls, with a safe Sprout API on top.
 # Build with:
 #   sprout build examples/07-c-libraries-sqlite-pdf-video-see-llvm-ir-.spr

@@ -131,7 +131,7 @@
       const to = n[at].map((s) => { if (s.kind !== 'For') return s; if (!known.has(s)) known.set(s, longer(s, id)); return known.get(s) || s; });
       if (to.some(Array.isArray)) { undo.push([n, at, n[at]]); n[at] = to.flat(); for (const x of to) if (Array.isArray(x)) apart = Math.max(apart, x.apart); }
     })(prog, null);
-    V.apart = apart;      // how many places apart the blocks need
-    try { return f(); } finally { V.apart = was; for (const [n, at, list] of undo) n[at] = list; }
+    V.apart = apart; V.treeChanged();      // how many places apart the blocks need
+    try { return f(); } finally { V.apart = was; for (const [n, at, list] of undo) n[at] = list; V.treeChanged(); }
   };
 })(globalThis.Sprout = globalThis.Sprout || {});

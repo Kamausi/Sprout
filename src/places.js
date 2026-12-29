@@ -23,18 +23,25 @@
   const isOdd = (n) => ODD.has(n.kind) || (n.kind === 'Call' && (n.callee.builtin ? !effects(n.callee) || effects(n.callee).includes('suspends') : !ownFn(n.callee) || (ownFn(n.callee).effects || []).includes('suspends')));
 
   // What calling a function can do to lists that others hold (make one longer or shorter), and which global variables it gives a new value (odd: any)
-  const deeds = new WeakMap();
-  function doesTo(fn) {
-    if (deeds.has(fn)) return deeds.get(fn);
-    const out = { longer: false, shorter: false, globals: new Set(), odd: false, kinds: new Set() }, seen = new Set([fn]), todo = [fn];      // (kinds: the types of the lists that it makes longer or shorter)
+  const deeds = new WeakMap(), doesHere = (body) => {
+    const out = { longer: false, shorter: false, globals: new Set(), odd: false, kinds: new Set(), calls: new Set() };
     const gives = (e) => { const r = root(e); if (r && r.global) out.globals.add(r); };
-    while (todo.length) walk(todo.pop().body, (n) => {
+    walk(body, (n) => {
       if (isOdd(n)) out.longer = out.shorter = out.odd = true;
       if (n.kind === 'Assign') gives(n.target); if (n.kind === 'Ref') gives(n.e);
       if (n.kind !== 'Call') return;
       if (n.callee.builtin) { const up = V.GROWS.has(n.callee.name), down = n.callee.name === 'pop'; if (up) out.longer = true; if (down) out.shorter = true; if (up || down) out.kinds.add(V.showType(n.args[0].ty)); return; }
-      const g = ownFn(n.callee); if (g && !seen.has(g)) { seen.add(g); todo.push(g); }
+      const g = ownFn(n.callee); if (g) out.calls.add(g);
     });
+    return out;
+  };
+  function doesTo(fn) {
+    if (deeds.has(fn)) return deeds.get(fn);
+    const out = { longer: false, shorter: false, globals: new Set(), odd: false, kinds: new Set() }, seen = new Set([fn]), todo = [fn];      // (kinds: the types of the lists that it makes longer or shorter)
+    while (todo.length) {
+      const d = V.ofPiece('deeds', todo.pop().body, doesHere); for (const k of ['longer', 'shorter', 'odd']) if (d[k]) out[k] = true; for (const k of ['globals', 'kinds']) for (const x of d[k]) out[k].add(x);
+      for (const g of d.calls) if (!seen.has(g)) { seen.add(g); todo.push(g); }
+    }
     deeds.set(fn, out); return out;
   }
 

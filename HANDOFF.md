@@ -2,11 +2,12 @@
 
 Written 29 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.6.2, on `main`. All 503 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.7.0, on `main`. All 503 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 - **three.spr:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.spr (its `CLAUDE.md` says how it works). It's a good test for the compiler: see the parts below. How it compares with C and with other engines is in its README.
 - **React.spr** and **GSAP.spr:** pages and movement, after React and GSAP, also asked for by Blake, being built in repositories of their own (https://github.com/Kamausi/React.spr and https://github.com/Kamausi/GSAP.spr).
+- **Physics.spr:** things that fall, bump and stack, asked for on 29 December 2026: https://github.com/Kamausi/Physics.spr. Springs, dragging and throwing belong in GSAP.spr.
 
 **On this branch only:** unfinished work, saved while it goes on. Loops that make a list longer go block by block (`src/longer.js`, `tests/longer_fuzz.js`): room first, then plain writing, so that everything that
 makes a loop fast works for them too. All 84 cases of its tester and a few random programs agree on every backend. Still to do: break each of its rules on purpose, all the other testers (`push_fuzz`'s
@@ -26,7 +27,21 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 | sort | 52 | 85 | 466 | 89 (Rust) |
 | words | 31 | 81 | 133 | 118 (C++) |
 
-## Newest: shorter programs for browsers
+## Newest: projects, libraries, and a page that's shown while it's written
+
+- **`sprout new`, `add`, `remove` and `dev`**, and `sprout build` of pages without a flag ([docs/projects.md](docs/projects.md); `src/projects.js`, `packages.js`, `make.js`, `dev.js`). What a project uses
+  stands in its `sprout.json`, with a hash of every byte; what's missing is fetched by itself. Nothing of a library runs when it's added. The editor knows libraries too.
+- **A library can draw pages** with a JavaScript file of its own (`page`, `script`, `check`), so `sprout build` and `sprout dev` know nothing about React.spr or three.spr.
+- **Building is two to three times as quick for programs that use libraries.** The compiler goes through a program several times until it knows what every function gives back, and made all the code each
+  time, only to throw it away. Three smaller things, too: whether a name is ever assigned to was looked up in the whole program for each name; what a function changes was found out by following
+  all its calls again for every caller (`V.ofPiece` keeps it now); and which numbers of a struct a function needs. A page of React.spr takes 0.29 s in a process that has done it before (0.86 s before
+  that), GSAP.spr 0.6 to 0.7 (2.2), three.spr 0.9 (2.0). JavaScript, WebAssembly and native code of all 191 programs here and in the libraries stayed the same to the last byte.
+- An empty file can be imported.
+
+Still to do: keep what a page remembers when it's shown anew (copy the fields of the program's struct over to the new one, as long as they have the same names and types); `sprout test`; building only what
+changed; `bin/sprout.cmd` was never tried on Windows. A real download showed what a stand-in on the same computer couldn't: a proxy leaves the line open, and breaks it off half a minute later.
+
+## Before that: shorter programs for browsers
 
 A library with a big struct that everything is handed (a page in React.spr, a stage in GSAP.spr) made long WebAssembly, and a browser compiles every function when it's first called. Two things in there
 nobody needed:
@@ -40,7 +55,7 @@ nobody needed:
   the call goes on. Whoever only hands it on would hand on the address, and only what a function reads itself would be loaded, once, at its start. The hard part is who writes that piece for a variable
   that changes, and that a loop that cleans up (`tidy.js`) knows about it.
 
-## Before that: long texts that got lost on their way out of WebAssembly
+## And before that: long texts that got lost on their way out of WebAssembly
 
 React.spr's browser test found a mistake that every release before 0.6.1 has: a function in WebAssembly that gave back a **list of long texts put together by joining** could lose the last ones, and nothing said so.
 Reading such a text wrote its letters out in the program's memory, that made the memory grow, and the code that was copying the list out went on reading where the memory had been.
@@ -50,7 +65,7 @@ Reading such a text wrote its letters out in the program's memory, that made the
   one text that grew letter by letter to 200,000 takes 5 ms, was 4.
 - `tests/texts_out.js` tests that, and notices each of its rules when it's broken; `examples/long_texts_in_lists.spr` is what went wrong.
 
-## And before that: Sprout's files end in `.spr`
+## Then: Sprout's files end in `.spr`
 
 GitHub takes `.sp` for SourcePawn, and showed three.spr as written in that. Blake asked for `.spr`, which no language on GitHub's list uses.
 
@@ -446,7 +461,7 @@ round keeps every version until the block ends.
    program gets its memory fresh from the system each time; measure that first, then try sorting inside the list itself.
 6. **Structs that hold a list or map of themselves** (`struct Node { kids: [Node] }`) aren't native yet: only an enum can. Their description would have no
    end; a letter in it for "look in the box" would do.
-7. **More of the page library:** storage, then WebGPU. After that: a debugger, and the package commands.
+7. **More of the page library:** storage, then WebGPU. After that: a debugger, `sprout test`, a web server, and a way to call JavaScript libraries.
 8. **Where Blood is ahead:** its smallest web program is smaller (1.3 KB against 2.3), its native `words` too (139 KB against 159: leaving out the parts of
    the C runtime that a program doesn't use, when linking, should win that back), and its property tests with shrinking are worth having.
 9. **Prove more.** `matrix`, `navmesh` and `crowd` still check their contracts as they run. `sprout verify --all` on any of them doesn't finish in 50 seconds: `matrix` is all `i * n + j` indexes, which need a better way to bound products. Enums, globals and `for &x in xs` can't be verified yet, and nothing is known about the size of a rounding error.
@@ -481,9 +496,11 @@ Smaller ideas for speed, not tried: lists of ints kept in 4 bytes where the rang
 - A contract that uses `old(...)`, `forall`, `exists` or reads an array blocks a native build until it's proven. WebAssembly now runs them, so the same could be done natively.
 - A call that passes `&ps[i]` along with a list that could hold the same struct stays on JavaScript, and so does a `for &x in ps` that replaces elements of `ps`'s type.
 - `old(xs[i])` inside a `forall` keeps a function on JavaScript, and so does reading a variable of the top level that changes.
-- Not in this repo: the package commands (`sprout add`, test, bench), sources for the bundled packages.
+- Not in this repo: sources for the bundled packages.
 - The Verse comparison (`benchmarks/verse/`) has never been compiled: it needs Fortnite's editor.
-- **Unanswered from Blake:** he wanted his starred GitHub repos checked for anything useful. They couldn't be read from the last environment. `gh api user/starred` works if `gh` is signed in as him.
+- **From Blake's starred repositories** (gone through in December 2026; ideas only, and code only where the licence allows it): Rattle's zlib unpacks 1.5 times as fast as libdeflate through tables in which one
+  entry holds two letters, or a whole match; Blaze (another new language) would be worth a race; camera-controls has a camera that glides and `fit`, for three.spr; Rapier and cannon-es are what Physics.spr
+  is measured against. RaySynapse, sent by Blake, has a good animation graph, hidden things left out and rain as a function of time, all under MIT: worth reading before three.spr gets characters.
 - Blake says Claude Duet has worked on Sprout too, so run `git pull` before starting.
 
 ## Setting up

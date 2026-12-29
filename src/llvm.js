@@ -1082,7 +1082,7 @@
 
     function externCall(e, rec) {
       const f = rec.fn; if (f.lib) libs.add(f.lib);
-      if (!f.lib && /^page_/.test(f.name) && (V.STDLIB.page || '').includes(`extern fn ${f.name}(`)) no('std/page needs a browser: build it with --page', e);
+      if (!f.lib && /^page_/.test(f.name) && (V.STDLIB.page || '').includes(`extern fn ${f.name}(`)) no('std/page needs a browser: `sprout build` without --portable makes a page of it', e);
       const cty = (vt, n) => (vt.c ? C_TYPES[vt.c] : ty(vt, n));
       const ps = f.params.map(p => cty(p.type, p));
       const rt = f.sig.ret && f.sig.ret.k !== 'void' ? cty(f.sig.ret, f) : 'void';
@@ -2964,7 +2964,7 @@ end:
       for (const k in n) if (!skip.has(k)) look(n[k], inside);
     };
     look(prog.body, false); const own = [...mine].filter((r) => !used.has(r));
-    for (const r of own) r.global = false; try { return f(); } finally { for (const r of own) r.global = true; }
+    for (const r of own) r.global = false; V.treeChanged(); try { return f(); } finally { for (const r of own) r.global = true; V.treeChanged(); }
   };
   function nativeReport(prog) {
     try { const { ir, libs } = V.withOwn(prog, () => V.withMiddles(prog, () => V.onlyCalled(prog, () => genLLVM(prog)))); return { ok: true, ir, libs }; }

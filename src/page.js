@@ -2,7 +2,7 @@
 // describes the page as a small tree; next() changes the real page only where the two differ, so what is
 // typed, chosen or focused stays. Without a page (in Node, or the playground) it prints the HTML and stops.
 (function (V) {
-  // This function's own text goes into the HTML files `sprout build --page` makes: it uses nothing from outside.
+  // This function's own text goes into the HTML files that `sprout build` makes: it uses nothing from outside.
   function pageHost(root, out) {
     const doc = root && root.ownerDocument, win = doc && doc.defaultView;
     const node = (tag, id) => ({ tag, id, set: new Map(), kids: [], on: new Set(), draw: null, value: null });

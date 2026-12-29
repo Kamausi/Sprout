@@ -2,7 +2,7 @@
   "name": "sprout-lang",
   "displayName": "Sprout",
   "description": "The Sprout programming language: live mistakes, suggestions, go to definition, safe renames, and running and proving programs. Nothing else to install.",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "publisher": "sprout",
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/kamausi/sprout" },

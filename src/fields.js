@@ -86,7 +86,7 @@
   const known = new WeakMap();
   V.withFields = function (prog, f) {
     if (V.noFields) return f(); if (!known.has(prog)) known.set(prog, plan(prog)); const steps = known.get(prog);
-    for (const [o, k, , to] of steps) o[k] = to;
-    try { return f(); } finally { for (const [o, k, was] of steps.slice().reverse()) o[k] = was; }
+    for (const [o, k, , to] of steps) o[k] = to; V.treeChanged();
+    try { return f(); } finally { for (const [o, k, was] of steps.slice().reverse()) o[k] = was; V.treeChanged(); }
   };
 })(globalThis.Sprout = globalThis.Sprout || {});

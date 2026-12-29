@@ -1,7 +1,5 @@
 # Formats: every file type is a library on top of raw bytes. Nothing here is built
-# into the compiler; each module below is written in Sprout. json is in the standard
-# library (lib/); the rest are official packages (packages/): a project adds one with
-# `sprout add image`, and the playground has them all.
+# into the compiler; each module below is written in Sprout and comes along with it.
 import json
 import toml
 import yaml

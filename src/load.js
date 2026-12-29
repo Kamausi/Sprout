@@ -16,9 +16,10 @@ for (const f of fs.existsSync(stdDir) ? fs.readdirSync(stdDir).filter((f) => f.e
 // ...and ones that use something the prover can't prove completely: their contracts are checked as they run
 const checkedDir = path.join(stdDir, 'checked');
 for (const f of fs.existsSync(checkedDir) ? fs.readdirSync(checkedDir).filter((f) => f.endsWith('.spr')) : []) S.STDLIB[f.slice(0, -4)] = fs.readFileSync(path.join(checkedDir, f), 'utf8');
-// The other Sprout files in a program's folder, by the names that `import` uses. (They ended in .sp once; those still count.)
+// The other Sprout files in a program's folder, by the names that `import` uses, and the libraries of the project it's in (sprout.json).
+// (Programs ended in .sp once; those still count.)
 S.beside = (file) => {
-  const dir = path.dirname(path.resolve(file)), found = {};
+  const dir = path.dirname(path.resolve(file)), project = (d) => fs.existsSync(path.join(d, 'sprout.json')) || (path.dirname(d) !== d && project(path.dirname(d))), found = project(dir) ? { ...require('./packages.js').modules(file).texts } : {};
   for (const end of ['.sp', '.spr']) for (const n of fs.readdirSync(dir)) if (n.endsWith(end) && n !== path.basename(file)) { try { found[n.slice(0, -end.length)] = fs.readFileSync(path.join(dir, n), 'utf8'); } catch { /* a folder */ } }
   return found;
 };
