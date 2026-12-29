@@ -116,7 +116,7 @@ const $live = (D, x) => {
   const out = (t, S, at, seen) => {
     if (t.k === 'bool') return S[at] !== 0;
     if (t.k === 'int' || t.k === 'float' || t.k === 'js') return S[at];
-    if (t.k === 'str') return $wa.str(S[at]); //@str
+    if (t.k === 'str') return $wa.str(S[at], seen); //@str
     if (t.k === 'bytes') { const p = S[at] / 4, d = $wa.I[p + 2] >>> 0; let u = seen.get(p); if (!u) { u = $wa.U.slice(d, d + $wa.I[p]); seen.set(p, u); } return u; } //@bytes
     if (t.k === 'struct') { const o = { $s: $nm(t.name) }; for (const [name, f, a] of t.fields) o[name] = out(f, S, at + a, seen); return o; } //@struct
     if (t.k === 'enum') { const [name, fs] = t.cases[S[at]], o = { $s: $nm(t.name), $v: name }; for (const [n, f, a] of fs) o[n] = out(f, S, at + a, seen); return o; } //@enum
@@ -267,7 +267,7 @@ const $live = (D, x) => {
     const names = new Set([...d.fns.map((f) => f.w), ...[...live.matchAll(/\bx\.(\w+)\(/g)].map((m) => m[1])]);
     const needs = prog.wasm.only(names).imports;
     if (needs.includes('full')) names.add('alloc');   // $wa.full makes room for the undo log
-    if (d.types.some((t) => t.k === 'str') || needs.some((n) => n.startsWith('x_'))) names.add('tnew').add('tflat');   // what $wa.made and $wa.str call
+    if (d.types.some((t) => t.k === 'str') || needs.some((n) => n.startsWith('x_'))) names.add('tnew');   // what $wa.made calls
     const { bytes, imports } = prog.wasm.only(names);
     return V.shrink(`${V.JS_RUNTIME}\n${V.WASM_RUNTIME}\n${live}
 return $wasmInit($chars(${V.wasmChars(bytes)}), ${JSON.stringify(prog.wasm.strs || [])}${prog.wasm.base ? `, ${prog.wasm.base}` : ''}).then((x) => { if (!x) throw new Error('this device has no WebAssembly'); return $live(${JSON.stringify(d)}, x); });`, imports);

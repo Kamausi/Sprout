@@ -1,0 +1,45 @@
+# A long text that was put together is a note of its two halves until somebody reads it. A list of those, given back by compiled
+# code, used to lose the last ones in a browser: reading one could make memory grow, and what came after it was read from nowhere.
+struct Card { front: str, back: str }
+
+fn doubled(i: int, most: int) -> str {
+  var s = char(97 + i % 26)
+  while len(s) < most { s = s + s }
+  s
+}
+fn list(n: int, most: int) -> [str] {
+  let all: [str] = []
+  for i in 0..n { push(all, doubled(i, most) + str(i)) }
+  all
+}
+fn cards(n: int, most: int) -> [Card] {
+  let all: [Card] = []
+  for i in 0..n { let s = doubled(i, most); push(all, Card { front: s + "!", back: "?" + s }) }
+  all
+}
+fn fill(all: [str], most: int) { for i in 0..len(all) { try { all[i] = "<" + doubled(i, most) + ">" } else { } } }
+# Every text it grew from, too: each begins with the one before it.
+fn steps(n: int) -> [str] {
+  let all: [str] = []
+  var s = ""
+  for i in 0..n { s += char(97 + i % 26); push(all, s) }
+  all
+}
+
+fn ends(all: [str]) -> str {
+  var letters = 0
+  for s in all { letters += len(s) }
+  let last = all[len(all) - 1] or ""
+  str(len(all)) + " texts, " + str(letters) + " letters, the last one ends in " + (slice(last, len(last) - 5, len(last)) or "")
+}
+
+print(ends(list(40, 8000)))
+print(ends(list(300, 3000)))
+print(ends(steps(3000)))
+let deck = cards(60, 20000)
+var letters = 0
+for c in deck { letters += len(c.front) + len(c.back) }
+print(str(letters) + " letters on " + str(len(deck)) + " cards, " + str(ends_with(deck[59].front or "", "h!")) + ", " + str(starts_with(deck[59].back or "", "?h")))
+let handed = array(50, "short")
+fill(handed, 9000)
+print(ends(handed))
