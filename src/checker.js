@@ -219,8 +219,8 @@
     function loadModule(scope, imp) {
       if (!imp.module) {
         const off = V.OFFICIAL && Object.prototype.hasOwnProperty.call(V.OFFICIAL, imp.name);
-        if (off) error(imp, `'${imp.name}' is an official package, not part of the standard library`, `run \`sprout add ${imp.name}\` in your project (no project yet? \`sprout init\` makes one). Standard modules: ${Object.keys(V.STDLIB || {}).join(', ')}`);
-        else error(imp, `no module named '${imp.name}'`, `standard modules: ${Object.keys(V.STDLIB || {}).join(', ')}${V.OFFICIAL ? `. Official packages (\`sprout add <name>\`): ${Object.keys(V.OFFICIAL).join(', ')}` : ''}`);
+        if (off) error(imp, `'${imp.name}' is one of the packages that come with Sprout, and they aren't allowed here`, 'compile it with `official: true`, as `sprout run` does');
+        else error(imp, `no module named '${imp.name}'`, `is ${imp.name}.spr beside this file? A library has to be added to the project first: \`sprout add ${imp.name}\`. What comes with Sprout: ${[...new Set([...Object.keys(V.STDLIB || {}), ...Object.keys(V.OFFICIAL || {})])].join(', ')}`);
         return;
       }
       if (imp.module.loading) { error(imp, `'${imp.name}' imports itself (directly or through other modules)`, 'move the shared part into a third module that both import'); return; }
@@ -942,11 +942,15 @@
   // Putting a new struct in the place of another counts too, and so does taking one off a list: a function that
   // runs as WebAssembly fills in the struct that JavaScript has there. `puts` holds the types of those, `fields` the fields that get
   // another value (`Point.x`), and `vars` the variables that do.
-  const written = new WeakMap(), HIDDEN = new Set(['Sync', 'Race', 'Rush', 'Branch', 'Spawn', 'Unsafe']);
-  function structsWritten(node) {
-    if (written.has(node)) return written.get(node);
-    const out = new Set(), seen = new Set(), todo = [node]; let all = false; out.puts = new Set(); out.fields = new Set(); out.vars = new Set();
-    const hits = (t, put) => { if (!t || t.k === 'any') all = true; else if (t.k === 'struct') { out.add(t.name); if (put) out.puts.add(t.name); } };
+  const written = new WeakMap(), HIDDEN = new Set(['Sync', 'Race', 'Rush', 'Branch', 'Spawn', 'Unsafe']), AROUND = new Set(['rec', 'ty', 'scope', 'module', 'sig', 'modRec', 'refs', 'fn', 'stuck']);
+  // What's found out about a piece of the tree by itself, without the functions it calls: that's looked at once, however many ask. The backends put other code in
+  // some places for a while (V.withInline and the like), and then it has to be looked at anew: whoever does that says so (V.treeChanged).
+  let facts = new Map(); V.treeChanged = () => { facts = new Map(); };
+  V.ofPiece = (what, node, look) => { let m = facts.get(what); if (!m) facts.set(what, m = new WeakMap()); if (!m.has(node)) m.set(node, look(node)); return m.get(node); };
+  // ... null: anything may change
+  function writesHere(node) {
+    const out = { structs: new Set(), puts: new Set(), fields: new Set(), vars: new Set(), calls: new Set() }; let all = false;
+    const hits = (t, put) => { if (!t || t.k === 'any') all = true; else if (t.k === 'struct') { out.structs.add(t.name); if (put) out.puts.add(t.name); } };
     const walk = (n) => {
       if (all || !n || typeof n !== 'object') return;
       if (Array.isArray(n)) { n.forEach(walk); return; }
@@ -959,15 +963,21 @@
         if (((c.ty && c.ty.effects) || []).includes('suspends')) all = true;
         else if (c.builtin) { if (c.name === 'pop') { const l = n.args[0] && n.args[0].ty; hits(l && (l.k === 'any' ? l : l.of), true); } }
         else {
-          if (!r || r.kind !== 'fn' || !r.fn || !r.fn.body) all = true;
-          else if (!seen.has(r.fn)) { seen.add(r.fn); todo.push(r.fn.body); }
+          if (!r || r.kind !== 'fn' || !r.fn || !r.fn.body) all = true; else out.calls.add(r.fn);
         }
       }
-      for (const k in n) if (!['rec', 'ty', 'scope', 'module', 'sig', 'modRec', 'refs', 'fn', 'stuck'].includes(k)) walk(n[k]);
+      for (const k in n) if (!AROUND.has(k)) walk(n[k]);
     };
-    while (todo.length && !all) walk(todo.pop());
-    written.set(node, all ? null : out);
-    return all ? null : out;
+    walk(node); return all ? null : out;
+  }
+  function structsWritten(node) {
+    if (written.has(node)) return written.get(node);
+    let out = new Set(); const seen = new Set(), todo = [node]; out.puts = new Set(); out.fields = new Set(); out.vars = new Set();
+    while (todo.length && out) {
+      const w = V.ofPiece('writes', todo.pop(), writesHere); if (!w) { out = null; break; }
+      for (const t of w.structs) out.add(t); for (const k of ['puts', 'fields', 'vars']) for (const x of w[k]) out[k].add(x); for (const g of w.calls) if (!seen.has(g)) { seen.add(g); todo.push(g.body); }
+    }
+    written.set(node, out); return out;
   }
   V.structsWritten = structsWritten;
   V.mayChange = (node, type, structs) => {

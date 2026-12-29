@@ -39,7 +39,8 @@ const LANGUAGE = new Set(Object.keys(BUILTIN_DOCS));   // built-ins, and names t
 const err = (m) => { const e = new Error(m); e.plain = true; return e; };   // an answer for the person, not a crash
 
 module.exports = function editor(S, host) {
-  // host: { files(path) -> Map(module name -> { path, text }), the .spr files beside it; library(name, text) -> where to open it, or null; readFile(path) }
+  // host: { files(path) -> Map(module name -> { path, text, lib }), the .spr files beside it, and those of libraries (lib: they aren't anybody's to change);
+  // library(name, text) -> where to open one that comes with Sprout, or null; readFile(path) }
   const plain = S.plainName;
   const showT = (t) => !t ? '?' : t.k === 'arr' ? `[${showT(t.of)}]` : t.k === 'struct' || t.k === 'enum' ? (t.mod ? t.mod + '.' : '') + S.fullName(t.name)
     : t.k === 'map' && t.of && t.of.k !== 'any' ? `map[${showT(t.of)}]` : t.k === 'fn' ? `fn(${t.params.map(showT).join(', ')}) -> ${showT(t.ret)}` : t.c || t.k;
@@ -370,7 +371,7 @@ module.exports = function editor(S, host) {
     },
     uses(path, text, d, only) {
       const out = [], local = only || !['fn', 'struct', 'enum', 'field', 'case'].includes(d.kind) || (d.kind === 'fn' && d.node.kind === 'Extern'), all = new Map([[path, text]]);
-      if (!local) for (const f of host.files(path).values()) all.set(f.path, f.text);
+      if (!local) for (const f of host.files(path).values()) if (!f.lib) all.set(f.path, f.text);
       for (const [p, t] of all) {
         const L = look(p, t);
         for (const [i, r] of L.refs()) if (same(r, d)) out.push({ path: p, range: tokRange(L.ix.toks[i]), decl: r === d && L.ix.toks[i].line - 1 === d.line && L.ix.toks[i].col - 1 === d.col && p === d.path });
@@ -383,7 +384,7 @@ module.exports = function editor(S, host) {
       if (!h.d || h.d.kind === 'result') return null;
       if (h.d.kind === 'module') throw err('rename the file to rename a module');
       if (h.d.kind === 'fn' && h.d.node.kind === 'Extern') throw err(`'${h.d.name}' is the name it has outside Sprout`);
-      if (h.d.path !== path && ![...h.L.files.values()].some((f) => f.path === h.d.path)) throw err(`'${h.d.name}' belongs to the library`);
+      if (h.d.path !== path && ![...h.L.files.values()].some((f) => !f.lib && f.path === h.d.path)) throw err(`'${h.d.name}' belongs to the library`);
       return { range: h.range, placeholder: h.d.name, h };
     },
     rename(path, text, pos, to) {
@@ -392,7 +393,7 @@ module.exports = function editor(S, host) {
       if (!/^[A-Za-z_]\w*$/.test(to) || S.lex(to)[0].type !== 'ident') throw err(`'${to}' can't be a name`);
       if (TYPES.includes(to)) throw err(`'${to}' is a type's name`);
       if (d.kind === 'struct' && !/^[A-Z]/.test(to)) throw err('a struct\'s name starts with a capital letter');
-      const texts = new Map([[path, text]]); for (const f of L.files.values()) texts.set(f.path, f.text);
+      const texts = new Map([[path, text]]); for (const f of L.files.values()) if (!f.lib) texts.set(f.path, f.text);
       const list = E.uses(path, text, d), edits = new Map();
       for (const p of new Set([path, ...list.map((u) => u.path)])) if (look(p, texts.get(p)).ix.errors.length) throw err('fix the syntax errors first: a name in code that can\'t be read would be missed');
       if (d.kind === 'field' || d.kind === 'case') for (const [p, t] of texts) { const X = look(p, t); X.refs(); const u = X.unknown.find((x) => x.name === d.name); if (u) throw err(`line ${X.ix.toks[u.i].line} uses '.${d.name}' on a value whose type isn't known, so it can't tell whether that's the same one`); }

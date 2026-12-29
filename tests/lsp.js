@@ -93,6 +93,17 @@ async function talk() {
   ds = await problems('main.spr', () => note('textDocument/didClose', { textDocument: { uri: uri('shapes.spr') } })); ok('and stop counting when it closes', ds.length === 0, ds);
   text = 'import math\nprint(math.gcd(4, 6))\n'; await change([{ text }]); d = await def(P('gcd')); ok('definition in the library opens a real file', d && fs.readFileSync(new URL(d.uri), 'utf8').split('\n')[d.range.start.line].includes('gcd'), d);
   ok("the library can't be renamed", !!(await raw('textDocument/rename', D('main.spr', { position: P('gcd'), newName: 'zz' }))).error);
+  // a library that the project uses: known like a file of one's own, but not anybody's to change
+  const lib = path.join(dir, 'libs', 'greet'); fs.mkdirSync(lib, { recursive: true }); const GREET = '# Says hello.\nfn hello(name: str) -> str { "Hello, " + name }\n';
+  fs.writeFileSync(path.join(lib, 'greet.spr'), GREET); fs.writeFileSync(path.join(lib, 'sprout.json'), '{ "name": "greet", "main": "greet.spr" }\n'); fs.writeFileSync(file('sprout.json'), '{ "main": "main.spr", "uses": { "greet": { "from": "./libs/greet" } } }\n');
+  const LIB = 'import greet\nlet hello = greet.hello("you")\nprint(hello)\n', inLib = pathToFileURL(path.join(lib, 'greet.spr')).href; text = LIB; ds = await change([{ text }]);
+  ok('a library is found', ds.length === 0, ds); ok('hover: what a library has', /fn greet\.hello\(name: str\) -> str[^]*Says hello\./.test(await hover(P('hello("you'))), await hover(P('hello("you')));
+  d = await def(P('hello("you')); ok('definition in a library', d && d.uri === inLib && d.range.start.line === 1, d);
+  { const r = await raw('textDocument/rename', D('main.spr', { position: P('hello("you'), newName: 'hi' })); ok("a library's names stay", r.error && /belongs to the library/.test(r.error.message), r); }
+  { const r = await req('textDocument/rename', D('main.spr', { position: P('hello ='), newName: 'words' })); ok('names of my own do not', Object.keys(r.changes).join() === uri('main.spr') && r.changes[uri('main.spr')].length === 2, r); }
+  { const l = await req('textDocument/references', D('main.spr', { position: P('hello("you'), context: { includeDeclaration: true } })); ok('references: in my own files', l.every((x) => x.uri === uri('main.spr') || x.uri === inLib) && l.filter((x) => x.uri === uri('main.spr')).length === 1, l); }
+  fs.writeFileSync(file('sprout.json'), '{ "main": '); ds = await change([{ text: LIB + '\n' }]); ok('somebody is writing sprout.json just now', ds.length > 0 && /no module|greet/.test(ds[0].message), ds); fs.writeFileSync(file('sprout.json'), '{ "main": "main.spr" }\n');
+  ds = await change([{ text: LIB }]); ok('a library that is gone', ds.length > 0 && /sprout add greet/.test(ds[0].message), ds);
   ok('an unknown request gets an error, not silence', (await raw('textDocument/nonsense', D('main.spr'))).error.code === -32601);
   ok('an unknown file gets nothing', (await req('textDocument/hover', D('gone.spr', { position: end }))) === null);
   await req('shutdown'); note('exit'); const code = await limit(new Promise((r) => p.on('exit', r)), 'exit');

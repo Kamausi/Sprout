@@ -3,7 +3,7 @@
 'use strict';
 const fs = require('fs'), path = require('path'), crypto = require('crypto');
 const { fileURLToPath, pathToFileURL } = require('url');
-const { cacheDir } = require('./native.js');
+const { cacheDir } = require('./native.js'), packages = require('./packages.js');
 
 const COLOURS = ['namespace', 'type', 'struct', 'enum', 'typeParameter', 'parameter', 'variable', 'property', 'enumMember', 'function', 'keyword', 'comment', 'string', 'number'];
 const SYNC = 2;                                   // the editor sends only what changed
@@ -17,7 +17,7 @@ function serve(S, input, output, exit, delay = 120) {
   const toUri = (p) => (open.has(p) ? open.get(p).uri : onDisk(p) ? pathToFileURL(p).href : p);
 
   const E = require('./editor.js')(S, {
-    // the .spr files beside this one: as they are in the editor, if they're open there
+    // the .spr files beside this one, as they are in the editor if they're open there, and those of the libraries that its project uses (lib: true)
     files(p) {
       const out = new Map(); if (!onDisk(p)) return out;
       const dir = path.dirname(p); let names = []; try { names = fs.readdirSync(dir); } catch { /* not saved yet */ }
@@ -25,6 +25,7 @@ function serve(S, input, output, exit, delay = 120) {
         if (!q.endsWith('.spr') || q === p) continue;
         try { out.set(path.basename(q, '.spr'), { path: q, text: open.has(q) ? open.get(q).text : fs.readFileSync(q, 'utf8') }); } catch { /* a folder, or gone */ }
       }
+      try { const m = packages.modules(p); for (const [n, q] of Object.entries(m.paths)) if (!out.has(n)) out.set(n, { path: q, text: open.has(q) ? open.get(q).text : m.texts[n], lib: true }); } catch { /* somebody is writing sprout.json just now */ }
       return out;
     },
     // library modules live inside the compiler: a copy is written out, so that "go to definition" has a file to open

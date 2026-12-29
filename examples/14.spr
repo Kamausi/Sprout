@@ -1,4 +1,4 @@
-# py (official package, `sprout add py`): use Python libraries from Sprout. Code goes in as text; values come back as text or JSON.
+# py (comes with Sprout): use Python libraries from Sprout. Code goes in as text; values come back as text or JSON.
 # Runs with `sprout run`, in native builds (linked to libpython) and here in the playground
 # (Python compiled to WebAssembly, loaded the first time; NumPy loads on demand).
 import py

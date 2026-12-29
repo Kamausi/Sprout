@@ -5,35 +5,52 @@ const fs = require('fs'), path = require('path'), cp = require('child_process');
 const S = require(path.join(__dirname, '..', 'src', 'load.js'));
 const USAGE = `sprout ${S.version}
 
+  sprout new name [library]             make a folder to begin in, with a first program: sprout new shop react
+  sprout add [library ...]              use a library: one on Sprout's list, owner/repository on GitHub, or ../a/folder
+                                        (without a name: get all that the project uses)
+  sprout remove library                 don't use it any more
+  sprout dev [file] [--port n]          show a page while you write it: it's new whenever you save
+             [--network]                ... to other devices in your network, too
+
   sprout run file.spr [--js]            run it (typed code as WebAssembly; --js: JavaScript only)
   sprout build file.spr [-o name]       make a native executable, tuned for this computer (needs clang)
                [--portable]             ... that runs on other computers too
   sprout build file.spr --js [-o x.js]  make one JavaScript file that Node and browsers run, no compiler inside
   sprout build file.spr --web [-o x.js] make a JavaScript module for web pages: the program as WebAssembly,
                                         its data kept there between calls, no compiler inside
-  sprout build file.spr --page [-o x.html]  make one HTML file of a program that uses std/page
+  sprout build file [-o x.html]         make one HTML file of a program that has a page, or of an HTML file with programs in it
   sprout check file.spr                 report errors without running
   sprout verify file.spr [--all]        prove contracts, overflow safety and termination
   sprout fmt file.spr [--check]         format in place (--check: only say if it would change)
   sprout lsp                            answer an editor's questions (docs/editors.md)
-  sprout version`;
+  sprout version
+
+In a project (a folder with a sprout.json), the file can be left out.`;
 const die = (msg, code = 1) => { console.error(msg); process.exit(code); };
 const [cmd, ...rest] = process.argv.slice(2);
 if (cmd === 'version' || cmd === '--version') { console.log(S.version); process.exit(0); }
 if (!cmd || cmd === 'help' || cmd === '--help') { console.log(USAGE); process.exit(0); }
 if (cmd === 'lsp') { require('../src/lsp.js').serve(S, process.stdin, process.stdout, (code) => process.exit(code)); return; }
-if (!['run', 'build', 'check', 'verify', 'fmt'].includes(cmd)) die(`unknown command: ${cmd}\n\n${USAGE}`);
+const known = { new: [], add: [], remove: [], dev: ['--network'], run: ['--js'], build: ['--portable', '--js', '--web', '--page'], check: [], verify: ['--all', '--js', '--z3'], fmt: ['--check'] }[cmd];
+if (!known) die(`unknown command: ${cmd}\n\n${USAGE}`);
 
-const has = (f) => rest.includes(f);
-let out = null;
-const oi = rest.indexOf('-o');
-if (oi >= 0) { out = rest[oi + 1]; if (!out) die('-o needs a name'); rest.splice(oi, 2); }
-const known = { run: ['--js'], build: ['--portable', '--js', '--web', '--page'], check: [], verify: ['--all', '--js', '--z3'], fmt: ['--check'] }[cmd];
+const has = (f) => rest.includes(f), sorry = (e) => die(String((e && e.message) || e)), packages = () => require('../src/packages.js');
+const value = (name, what) => { const i = rest.indexOf(name); if (i < 0) return null; const v = rest[i + 1]; if (!v) die(`${name} needs ${what}`); rest.splice(i, 2); return v; };
+const out = value('-o', 'a name'), port = cmd === 'dev' ? value('--port', 'a number') : null;
 const bad = rest.find((a) => a.startsWith('-') && !known.includes(a));
 if (bad) die(`sprout ${cmd} has no option ${bad}`);
-const files = rest.filter((a) => !a.startsWith('-'));
-if (files.length !== 1) die(`sprout ${cmd} takes one file\n\n${USAGE}`);
-const file = files[0];
+const files = rest.filter((a) => !a.startsWith('-')), tell = (s) => console.log(s);
+if (['new', 'add', 'remove'].includes(cmd)) { require('../src/projects.js')[cmd](S, files, tell).catch(sorry); return; }
+
+// The file that's named; without one, what the project says, or the only one that's there
+function meant() {
+  if (files.length > 1) die(`sprout ${cmd} takes one file\n\n${USAGE}`); if (files.length) return files[0];
+  let p; try { p = packages().find('.'); } catch (e) { sorry(e); } if (p && p.info.main) return path.relative('.', path.join(p.dir, p.info.main));
+  const all = fs.readdirSync('.').sort(), pages = ['dev', 'build'].includes(cmd) && all.includes('index.html'), some = pages ? ['index.html'] : all.filter((f) => f.endsWith('.spr')); if (some.length === 1) return some[0];
+  die(some.length ? `which file? For example: sprout ${cmd} ${some[0]}` : `sprout ${cmd} takes one file\n\n${USAGE}`);
+}
+const file = meant();
+if (cmd === 'dev') { require('../src/projects.js').dev(S, file, { port, network: has('--network'), say: tell, sprout: __filename }).catch(sorry); return; }
 if (cmd === 'verify') process.exit(cp.spawnSync(process.execPath, [path.join(__dirname, 'sprout-verify'), file, ...rest.filter((a) => a !== file)], { stdio: 'inherit' }).status ?? 1);
 let src;
 try { src = fs.readFileSync(file, 'utf8'); } catch (e) { die(`can't read ${file}: ${e.code || e.message}`); }
@@ -45,27 +62,31 @@ if (cmd === 'fmt') {
 }
 
 // `import name` finds name.spr beside the program; paths in the program are relative to where it runs
-const dir = path.dirname(path.resolve(file)), modules = S.beside(file), base = path.basename(file).replace(/\.spr?$/, '');
+const dir = path.dirname(path.resolve(file)), base = path.basename(file).replace(/\.(?:spr?|html?)$/i, '');
+// A library that isn't on this computer yet is fetched first
+const project = (() => { try { return packages().find(dir); } catch (e) { return sorry(e); } })();
+if (project && project.info.uses) packages().ready(project, (s) => console.error(s)).then(go).catch(sorry); else go();
+function go() {
+let modules, drawn = null; try { modules = S.beside(file); if (cmd === 'build') drawn = require('../src/make.js').kind(file); } catch (e) { sorry(e); }
 const { outside, script } = require('../src/script.js'), { print, flush, files: disk } = outside(fs);
 const showErrors = (errs) => { for (const e of errs) console.error(S.report(src, e, path.basename(file), modules) + '\n'); process.exit(1); };
 // a file that the program takes along (`embed`) is looked for beside it, and after that where the command was started
 const opts = { official: true, modules, readFile: (p) => disk.read(path.resolve(dir, p)) ?? disk.read(p) };
 
-if (cmd === 'run') {
+const size = (text) => `${Math.round(Buffer.byteLength(text) / 1024)} KB`;      // (the WebAssembly in it is written in letters that take two or three bytes)
+if (cmd === 'build' && (has('--page') || (drawn && !has('--js') && !has('--web') && !has('--portable')))) {
+  if (!drawn) die(`${file} doesn't describe a page: it needs \`import page\` and a loop, \`while page.next() { ... }\`, or a library that makes pages (sprout add react)`);
+  const to = out || base + (/\.html?$/i.test(file) ? '.built.html' : '.html');
+  require('../src/make.js').make(S, file).then((made) => { fs.writeFileSync(to, made.text); console.log(`built ${to} (${size(made.text)})`); }).catch(sorry);
+} else if (cmd === 'run') {
   S.run(src, { ...opts, fs: disk, out: print, wasm: has('--js') ? false : undefined })
     .then((r) => { if (r.errors.length) showErrors(r.errors); }, (e) => { flush(); die(String((e && e.message) || e), 3); });
 } else {
   const c = S.compile(src, { ...opts, wasm: false });   // the web builds below make their own WebAssembly; the others have no use for it
   if (c.errors.length) showErrors(c.errors);
-  const size = (text) => `${Math.round(Buffer.byteLength(text) / 1024)} KB`;      // (the WebAssembly in it is written in letters that take two or three bytes)
   const makesPage = (ast) => ast.body.some((s) => s.kind === 'Import' && s.name === 'page');
-  if (cmd === 'build' && has('--page')) {
-    if (!makesPage(c.ast)) die(`${file} doesn't describe a page: it needs \`import page\` and a loop, \`while page.next() { ... }\``);
-    const to = out || base + '.html', w = S.webPage(src, { ...opts, title: base });
-    fs.writeFileSync(to, w.text);
-    console.log(`built ${to} (${size(w.text)})`);
-  } else if (cmd === 'build' && has('--js')) {
-    if (makesPage(c.ast)) die(`${file} describes a page: build it with --page`);
+  if (cmd === 'build' && has('--js')) {
+    if (makesPage(c.ast)) die(`${file} describes a page: build it without --js`);
     const to = out || base + '.js', w = script(S, src, { ...opts, name: path.basename(file) });
     fs.writeFileSync(to, w.text);
     console.log(`built ${to} (${size(w.text)})`);
@@ -82,4 +103,5 @@ if (cmd === 'run') {
     try { require('../src/native.js').buildNative(S, rep, exe, { portable: has('--portable') }); } catch (e) { die(e.message); }
     console.log(`built ${exe}`);
   }
+}
 }

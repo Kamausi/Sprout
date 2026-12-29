@@ -205,7 +205,8 @@ print("meanwhile")                                              # meanwhile
 
 ## More than one file
 
-`import shapes` finds `shapes.spr` beside your file, or a module of the library. What's in it is called `shapes.something`.
+`import shapes` finds `shapes.spr` beside your file, a library that you've [added](projects.md) (`sprout add`), or one that
+comes with Sprout. What's in it is called `shapes.something`.
 Each file has its own types, so two may use the same name. (Sprout's files used to end in `.sp`. Those still run.)
 
 ```nim

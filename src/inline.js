@@ -316,8 +316,8 @@
   const planned = (prog) => { if (!plans.has(prog)) plans.set(prog, plan(prog)); return plans.get(prog); };
   // f(), while small functions stand in the loops of `prog` that call them. (The same way every time: what's found out about them is kept.)
   V.withInline = function (prog, f) {
-    if (V.noInline) return f(); const { steps } = planned(prog); for (const [o, k, , to] of steps) o[k] = to;
-    try { return f(); } finally { for (const [o, k, was] of steps.slice().reverse()) o[k] = was; }
+    if (V.noInline) return f(); const { steps } = planned(prog); for (const [o, k, , to] of steps) o[k] = to; V.treeChanged();
+    try { return f(); } finally { for (const [o, k, was] of steps.slice().reverse()) o[k] = was; V.treeChanged(); }
   };
   // f(), while only the functions count as reachable that code still calls. (For a program that's native altogether: JavaScript calls them as they're
   // written.) What nobody calls could be handed any number, and `push(xs, k)` in it would mean that anything may be in that list

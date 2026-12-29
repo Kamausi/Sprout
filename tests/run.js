@@ -190,7 +190,7 @@ function native(code) {
     { const said = []; await new Promise((ok) => { require('vm').runInNewContext(fs.readFileSync(path.join(d, 'main.js'), 'utf8'), { console: { log: (s) => { said.push(s); if (said.length === 2) ok(); } }, atob, TextEncoder, TextDecoder }); setTimeout(ok, 5000).unref(); }); expect('build --js in a page', said.join() === '42,hi false', said); }
     r = cli('build', 'many.spr', '--js', '-o', 'lines.js'); for (const x of [cli('run', 'many.spr'), cli('run', 'many.spr', '--js'), node('lines.js')]) expect('many lines, then a stop', x.code === 3 && x.out === lines && /^contract broken: requires i < 50000/.test(x.err), { code: x.code, length: x.out.length, err: x.err });
     fs.writeFileSync(path.join(d, 'paged.spr'), 'import page\nwhile page.next() { page.put("p", "hi") }\n');
-    r = cli('build', 'paged.spr', '--js'); expect('build --js of a page', r.code === 1 && /--page/.test(r.err), r);
+    r = cli('build', 'paged.spr', '--js'); expect('build --js of a page', r.code === 1 && /build it without --js/.test(r.err), r);
     if (cp.spawnSync('clang', ['--version']).status === 0) for (const k of ['first build', 'cached build', 'portable build']) {
       r = cli('build', 'main.spr', '-o', 'prog', ...(k === 'portable build' ? ['--portable'] : [])); const x = cp.spawnSync(path.join(d, 'prog'), { encoding: 'utf8', cwd: d });
       expect(k, r.code === 0 && x.stdout === '42\nhi false\n', { r, out: x.stdout });

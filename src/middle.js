@@ -127,7 +127,7 @@
       const to = n[at].map((s) => { if (s.kind !== 'For' || s.iter.kind !== 'Range' || s.iter.says) return s; if (!known.has(s)) known.set(s, split(s)); return known.get(s) || s; });
       if (to.some(Array.isArray)) { undo.push([n, at, n[at]]); n[at] = to.flat(); }
     };
-    if (!V.noMiddle) look(prog);
-    try { return f(); } finally { for (const [n, at, was] of undo) n[at] = was; }
+    if (!V.noMiddle) look(prog); V.treeChanged();
+    try { return f(); } finally { for (const [n, at, was] of undo) n[at] = was; V.treeChanged(); }
   }
 })(globalThis.Sprout = globalThis.Sprout || {});

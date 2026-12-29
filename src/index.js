@@ -4,25 +4,24 @@
 (function (V) {
   // opts.readFile(path) -> string | Uint8Array | null   (for embed / embed_bytes)
   // opts.modules { name: source }                        (extra importable modules)
-  // opts.official: true makes every official package importable without a sprout.toml, the way the
-  //   playground offers them (it has no package manager). Off by default: outside the playground
-  //   an official package comes in through `sprout add <name>`.
+  // opts.official: true makes the packages importable that come with Sprout besides its standard library, as the command line and the playground do.
   // A function without `-> T` gets its return type from its body. A call written above the function
   // it calls (or a chain of them) is checked before that body, so it saw an unknown (any) result and
   // the caller stayed untyped. When that happened, compile again, telling each function what the
   // last pass found it returns, until the answers stop changing. The first pass takes such a result to be
   // whatever the function's other ends give (LATER in checker.js): the next one finds out whether that holds.
+  // Only the last pass goes on to make code, which takes longer than everything before it.
   function compile(src, opts = {}) {
     if (opts.retHints !== undefined) return compileOnce(src, opts);
-    const ct = opts.ctCache || new Map();
-    const first = compileOnce(src, { ...opts, retHints: null, ctCache: ct }), plain = () => compileOnce(src, { ...opts, retHints: new Map(), ctCache: ct });
-    if (!first.ast || !first.ast.retPending) return first;
+    const ct = opts.ctCache || new Map(), look = (retHints) => compileOnce(src, { ...opts, retHints, ctCache: ct, noCode: true }), done = (r) => (r.errors.length || opts.checkOnly ? r : { ...r, ...codeOf(r.ast, opts) });
+    const first = look(null), plain = () => done(look(new Map()));
+    if (!first.ast || !first.ast.retPending) return done(first);
     let hints = first.ast.retInferred;
     for (let pass = 0; pass < 6; pass++) {
-      const r = compileOnce(src, { ...opts, retHints: hints, ctCache: ct });
+      const r = look(hints);
       if (!r.ast || !r.ast.retInferred) return plain();
       const now = r.ast.retInferred, same = [...now].every(([k, t]) => V.showType(t) === V.showType(hints.get(k) || { k: 'any' }));
-      if (same) return r;
+      if (same) return done(r);
       hints = now;
     }
     return plain();   // the answers kept changing: do without
@@ -50,8 +49,7 @@
     const cache = new Map();
     const loadMod = (name) => {
       if (cache.has(name)) return cache.get(name);
-      const text = (opts.modules && opts.modules[name]) || (V.STDLIB && V.STDLIB[name])
-        || (opts.official && V.OFFICIAL && V.OFFICIAL[name] ? V.OFFICIAL[name].source : undefined);
+      const own = (o) => (o && Object.hasOwn(o, name) ? o[name] : undefined), text = own(opts.modules) ?? own(V.STDLIB) ?? (opts.official ? (own(V.OFFICIAL) || {}).source : undefined);      // (a file with nothing in it is a module, too)
       if (text == null) { cache.set(name, null); return null; }
       let m; try { m = V.parse(text, name); } catch (e) { e.file = name; throw e; }
       // a standard module the test suite proves (std/*.spr): its own guarantees need no runtime
@@ -90,10 +88,14 @@
     ast.exportFns = !!opts.exports; ast.forWeb = !!opts.forWeb;
     ast.retHints = opts.retHints || null;
     const errors = V.check(ast).filter(e => { const k = `${e.file}:${e.line}:${e.col}:${e.message}`; return !seen.has(k) && seen.add(k); });
-    if (errors.length || opts.checkOnly) return { ast, errors };   // checkOnly: an editor wants the types, not the code
+    if (errors.length || opts.checkOnly || opts.noCode) return { ast, errors };   // checkOnly: an editor wants the types, not the code
+    return { ast, errors, ...codeOf(ast, opts) };
+  }
+  function codeOf(ast, opts) {
+    V.treeChanged();      // (by now, every node knows its type)
     // Mixed mode: typed numeric functions also compile to WebAssembly (opts.wasm === false turns it off).
     if (opts.wasm !== false && V.genWasm) { try { ast.wasm = V.genWasm(ast, { always: opts.wasm === 'always', noChunk: !!opts.wasmNoChunk, simd: opts.simd, text: opts.wasmText }); } catch (e) { ast.wasm = { bytes: null, fns: [], skipped: [], error: String(e && e.message || e) }; } }
-    return { ast, errors, js: V.toJS(ast, opts.comptimeDepth ? CT_STEPS : opts.steps || 0), wasm: ast.wasm };
+    return { js: V.toJS(ast, opts.comptimeDepth ? CT_STEPS : opts.steps || 0), wasm: ast.wasm };
   }
   // comptime: evaluate each `comptime <expr>` while compiling, by compiling and running a small
   // program made of this file's declarations plus that expression, then bake the value in as a
@@ -269,5 +271,5 @@
     return V.formatError(src, e, file);
   }
   V.report = report;
-  V.compile = compile; V.run = run; V.load = load; V.open = open; V.webModule = webModule; V.webPage = webPage; V.memoryFS = memoryFS; V.version = '0.6.2';
+  V.compile = compile; V.run = run; V.load = load; V.open = open; V.webModule = webModule; V.webPage = webPage; V.memoryFS = memoryFS; V.version = '0.7.0';
 })(globalThis.Sprout = globalThis.Sprout || {});

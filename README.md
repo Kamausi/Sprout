@@ -73,6 +73,14 @@ cd Sprout
 bin/sprout run examples/00.spr
 ```
 
+To begin with something of your own, put `bin` on your `PATH`, and:
+
+```
+sprout new shop react      # a folder with a first web page in it
+cd shop
+sprout dev                 # shows the page, and anew whenever you save
+```
+
 Or install nothing at all: download [`playground/index.html`](playground/index.html) and open it in a browser, on a
 phone too. The whole language is in that one file. It runs, proves and formats your code on the device, without a
 connection.
@@ -82,12 +90,12 @@ connection.
 | Command | What you get |
 |---|---|
 | `sprout run app.spr` | The program, running |
-| `sprout build app.spr` | A native program, tuned for your computer. `--portable` makes one for others too. Needs clang |
+| `sprout build app.spr` | A native program, tuned for your computer. `--portable` makes one for others too. Needs clang. If the program describes a page: that page as one HTML file ([how](docs/pages.md)) |
 | `sprout build app.spr --js` | One JavaScript file for Node or a web page |
-| `sprout build app.spr --page` | A whole web page as one HTML file ([how](docs/pages.md)) |
 | `sprout build app.spr --web` | WebAssembly for a page you already have ([how](docs/pages.md#inside-a-page-you-already-have)) |
 | `sprout verify app.spr` | Proofs, or an input that breaks what you said |
 | `sprout check app.spr`, `sprout fmt app.spr` | Mistakes found without running it; tidy code |
+| `sprout dev`, `sprout new`, `sprout add` | The page while you write it; a project to begin in; libraries ([how](docs/projects.md)) |
 
 Whichever you choose, the program prints exactly the same, down to the last digit. Thousands of random programs are run
 every way there is to check that.
@@ -249,7 +257,12 @@ one function for many types, memory for hot code, and calling C.
   device.
 - **Web pages:** `page`. **Files:** `json`, `csv`, `zlib`, `bin`. **Numbers:** `matrix`.
 - **Finding the way:** `navmesh` through a level, `crowd` for many people at once, round walls and each other.
-- **3D scenes**, in a repository of their own: [three.spr](https://github.com/Kamausi/three.spr), after the example of three.js.
+
+**Libraries**, each in a repository of its own, and in your project after `sprout add`:
+
+- `react`, web pages out of parts that change by themselves: [React.spr](https://github.com/Kamausi/React.spr), after the example of React.
+- `gsap`, movement on web pages: [GSAP.spr](https://github.com/Kamausi/GSAP.spr), after the example of GSAP.
+- `three`, 3D scenes: [three.spr](https://github.com/Kamausi/three.spr), after the example of three.js.
 
 **Your editor:** `sprout lsp` shows mistakes as you type, suggests names, jumps to where something is defined and renames
 safely. There's an extension for VS Code. [How to set it up](docs/editors.md).
@@ -257,18 +270,20 @@ safely. There's an extension for VS Code. [How to set it up](docs/editors.md).
 ## Not there yet
 
 - **Native programs** can't have functions without types, functions kept in variables, `sync`, `race` and `spawn`, or
-  structs that hold a list of themselves (enums can). `sprout run`, `--js` and `--page` do all of it.
+  structs that hold a list of themselves (enums can). `sprout run`, `--js` and pages do all of it.
 - **Proofs** know nothing yet about enums, variables outside functions or single letters of a text. What isn't proven is
   checked as the program runs.
-- **No packages yet:** `sprout add` isn't in this repository.
+- **Few libraries:** `sprout add` takes any from GitHub, but there are only three so far. There's no `sprout test` yet, no web
+  server, and Sprout can't call JavaScript libraries.
 - **Memory** is freed as soon as nothing uses it, natively. Data that leads back to itself, like a list inside itself,
   stays until the program ends. There's no checking of who owns what, as in Rust.
-- It's version 0.5: things can still change.
+- It's version 0.7: things can still change.
 
 ## More to read
 
 - [The guide](docs/guide.md): the language in ten minutes, and every built-in function
 - [Proofs](docs/verification.md): what you can promise, and what the prover knows
+- [Projects and libraries](docs/projects.md): `sprout new`, `add` and `dev`, and how to make a library
 - [Web pages](docs/pages.md): whole pages in Sprout, and Sprout inside a page
 - [Editors](docs/editors.md): VS Code, Neovim, Helix, Emacs
 - [Benchmarks](docs/benchmarks.md): every measurement, and how to repeat it

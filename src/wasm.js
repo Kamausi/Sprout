@@ -237,10 +237,10 @@
       }
     })(prog.body);
     // Top-level `let NAME = <number or bool>`: a constant, so compiled code can use it.
-    for (const body of [prog.body, ...[...mods].map(m => m.body)]) for (const s of body) {
+    let changed = null; for (const body of [prog.body, ...[...mods].map(m => m.body)]) for (const s of body) {
       if (s.kind !== 'Let' || s.mut || !s.rec || !sc(s.rec.type)) continue;
       const neg = s.value && s.value.kind === 'Unary' && s.value.op === '-', v = neg ? s.value.e : s.value;
-      if (v && (v.kind === 'Num' || (v.kind === 'Bool' && !neg)) && !tooBig(v) && !assigned(prog, s.rec, mods)) s.rec.wasmConst = { value: neg ? -v.value : v.value };
+      if (v && (v.kind === 'Num' || (v.kind === 'Bool' && !neg)) && !tooBig(v) && !(changed ||= assigned(prog, mods)).has(s.rec)) s.rec.wasmConst = { value: neg ? -v.value : v.value };
     }
     const skipped = [];
     // 1. Which functions fit the subset on their own, and whom they call.
@@ -347,23 +347,23 @@
     // it goes along), or a list that says of each number in it whether it's needed. Functions hand on what they were given, so this goes round until
     // nothing's new.
     const needed = new Map(list.map((f) => [f, f.params.map((p) => (opts.handAll || p.inout || p.byRef || !TOf(f).isStruct(p.type) ? null : TOf(f).tys(p.type).map(() => false)))]));
-    const looksAt = (f) => {
-      const T = TOf(f), mine = new Map(), given = needed.get(f); let more = false; f.params.forEach((p, i) => { if (given[i]) mine.set(p.rec, given[i]); }); if (!mine.size) return false;
+    const hands = [];      // [what a function was given, from which number of it on, what the one needs that it hands this on to]
+    for (const f of list) {
+      const T = TOf(f), mine = new Map(), given = needed.get(f); f.params.forEach((p, i) => { if (given[i]) mine.set(p.rec, given[i]); }); if (!mine.size) continue;
       const at = (e) => {      // a parameter, or a field of one: which of its numbers are that?
         if (e.kind === 'Ident') { const l = e.rec && mine.get(e.rec); return l ? { l, a: 0, b: l.length } : null; }
         if (e.kind !== 'Field' || e.modRec) return null; const o = at(e.obj); if (!o) return null; const [a, b] = T.fieldRange(e.obj.ty, e.name); return { l: o.l, a: o.a + a, b: o.a + b };
       };
-      const take = ({ l, a, b }, only) => { for (let i = a; i < b; i++) if (!l[i] && (!only || only[i - a])) l[i] = more = true; };
       const walk = (n) => {
         if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { n.forEach(walk); return; }
-        const here = at(n); if (here) { take(here); return; }
+        const here = at(n); if (here) { here.l.fill(true, here.a, here.b); return; }
         const g = n.kind === 'Call' && !n.callee.builtin && (crec(n.callee) || {}).fn;
-        if (g && needed.has(g)) { n.args.forEach((a, i) => { const x = at(a); if (x) take(x, needed.get(g)[i]); else walk(a); }); return; }
+        if (g && needed.has(g)) { n.args.forEach((a, i) => { const x = at(a), only = x && needed.get(g)[i]; if (!x) walk(a); else if (only) hands.push([x.l, x.a, only]); else x.l.fill(true, x.a, x.b); }); return; }
         for (const k in n) if (!NOT_CODE.has(k)) walk(n[k]);
       };
-      walk(f.requires); walk(f.ensures); walk(f.body); return more;
-    };
-    for (let more = true; more;) { more = false; for (const f of list) if (looksAt(f)) more = true; }
+      walk(f.requires); walk(f.ensures); walk(f.body);
+    }
+    for (let more = true; more;) { more = false; for (const [l, a, only] of hands) for (let i = 0; i < only.length; i++) if (only[i] && !l[a + i]) l[a + i] = more = true; }
     const needs = (f, i) => { const l = needed.get(f)[i]; return l && l.includes(false) ? l : null; };
     const sigOf = (f, all) => ({
       params: f.params.flatMap((p, i) => { const only = all ? null : needs(f, i), ts = TOf(f).tys(p.type); return only ? ts.filter((_, k) => only[k]) : ts; }),
@@ -441,17 +441,17 @@
       swaps: new Set(list.flatMap(f => [...info.get(f).swaps])), typesOf: TOf, types: J, strs: [...strs.keys()], base: heap0 === HEAP0 ? 0 : heap0, text: anyText ? inMemory.size : 0, memory: list.filter((f) => inMemory.has(f)).map((f) => f.name), growing: [...(env.growing || [])], hands: Object.fromEntries(list.map((f) => [f.name, f.params.map((p, i) => { const all = TOf(f).tys(p.type).length, only = needs(f, i); return only ? `${only.filter(Boolean).length} of ${all}` : all; })])), pairs: env.pairs || 0, rows: env.rows || 0, abreast: env.abreast || [], wide: env.wide || 0, stretches: env.stretches || 0, fast: env.fast || 0, turns: env.turns ? env.turns.size : 0, firms: env.firms || 0, words: list.reduce((n, f) => n + wordVars(f, env.R).size, 0), nests: env.nests || 0, small: env.small ? env.small.size : 0 };
   }
 
-  // Is this top-level name ever assigned? (A `let` can't be, but check anyway: a constant must stay one.)
-  function assigned(prog, rec, mods) {
-    let hit = false;
+  // Which names are ever assigned to? (A `let` can't be, but check anyway: a constant must stay one.)
+  function assigned(prog, mods) {
+    const found = new Set(), AROUND = new Set(['rec', 'ty', 'scope', 'module', 'sig', 'modRec', 'refs', 'fn', 'checked', 'wasm', 'wasmTy']);
     const walk = (n) => {
-      if (hit || !n || typeof n !== 'object') return;
+      if (!n || typeof n !== 'object') return;
       if (Array.isArray(n)) { n.forEach(walk); return; }
-      if (n.kind === 'Assign' && n.target && n.target.kind === 'Ident' && n.target.rec === rec) { hit = true; return; }
-      for (const k in n) if (!['rec', 'ty', 'scope', 'module', 'sig', 'modRec', 'refs', 'fn', 'checked', 'wasm', 'wasmTy'].includes(k)) walk(n[k]);
+      if (n.kind === 'Assign' && n.target && n.target.kind === 'Ident') found.add(n.target.rec);
+      for (const k in n) if (!AROUND.has(k)) walk(n[k]);
     };
     walk(prog.body); for (const m of mods) walk(m.body);
-    return hit;
+    return found;
   }
 
   // Contracts that weren't proven are checked as the code runs. A clause that doesn't hold (or reads
