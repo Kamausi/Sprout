@@ -249,7 +249,7 @@ one function for many types, memory for hot code, and calling C.
   device.
 - **Web pages:** `page`. **Files:** `json`, `csv`, `zlib`, `bin`. **Numbers:** `matrix`.
 - **Finding the way:** `navmesh` through a level, `crowd` for many people at once, round walls and each other.
-- **3D scenes**, in a repository of their own: [three.sp](https://github.com/Kamausi/three.sp), after the example of three.js.
+- **3D scenes**, in a repository of their own: [three.spr](https://github.com/Kamausi/three.spr), after the example of three.js.
 
 **Your editor:** `sprout lsp` shows mistakes as you type, suggests names, jumps to where something is defined and renames
 safely. There's an extension for VS Code. [How to set it up](docs/editors.md).

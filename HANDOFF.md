@@ -5,8 +5,8 @@ Written 29 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work;
 - **Version:** 0.6.0, on `main`. All 499 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
-- **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.sp (its `CLAUDE.md` says how it works). It's a good test for the compiler: see the parts below. How it compares with C and with other engines is in its README.
-- **react.sp** and **gsap.sp:** pages and movement, after React and GSAP, also asked for by Blake, being built in repositories of their own (https://github.com/Kamausi/react.sp and https://github.com/Kamausi/gsap.sp).
+- **three.spr:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.spr (its `CLAUDE.md` says how it works). It's a good test for the compiler: see the parts below. How it compares with C and with other engines is in its README.
+- **React.spr** and **GSAP.spr:** pages and movement, after React and GSAP, also asked for by Blake, being built in repositories of their own (https://github.com/Kamausi/React.spr and https://github.com/Kamausi/GSAP.spr).
 
 ## Speed today
 
@@ -24,7 +24,7 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 
 ## Newest: Sprout's files end in `.spr`
 
-GitHub takes `.sp` for SourcePawn, and showed three.sp as written in that. Blake asked for `.spr`, which no language on GitHub's list uses.
+GitHub takes `.sp` for SourcePawn, and showed three.spr as written in that. Blake asked for `.spr`, which no language on GitHub's list uses.
 
 - **Old files still run.** A program that ends in `.sp` works as before, and `import` finds modules that do (`S.beside` in `src/load.js`; of two with one name, the `.spr` file counts). The editor
   extension only knows `.spr`, so that it leaves SourcePawn alone.
@@ -35,7 +35,7 @@ GitHub takes `.sp` for SourcePawn, and showed three.sp as written in that. Blake
 
 ## Before that: files in a program, on every backend
 
-three.sp reads models with their pictures from files now, and a page has to carry them. No syntax changed.
+three.spr reads models with their pictures from files now, and a page has to carry them. No syntax changed.
 
 - **`embed_bytes("car.glb")`** works natively and in WebAssembly too; until now a function with one in it stayed on JavaScript. The file lies among the program's constants, and every call gives back a copy
   of its own. `embed("words.txt")` is a text like any other from the start, so whatever is quick with a text is quick with that.
@@ -45,7 +45,7 @@ three.sp reads models with their pictures from files now, and a page has to carr
 
 ## Before that: contracts, remainders and lengths in quick loops, and memory that's kept
 
-Blake wants three.sp to beat C, its relatives and the other 3D engines. This is what its next version asked of the compiler; the tables are in its own repository. No syntax changed.
+Blake wants three.spr to beat C, its relatives and the other 3D engines. This is what its next version asked of the compiler; the tables are in its own repository. No syntax changed.
 
 - **More loops do several rounds at once** (`src/abreast.js`): the start of a round may also hold what a contract asks for, what a division of the counter leaves (`i % 250`, `i / 250`) and how
   long a list is. If a contract doesn't hold in one of the rounds, the loop as written does those rounds, and says what's wrong. 1,000 rounds with a contract in them went from 1.40 to 0.27
@@ -63,7 +63,7 @@ All 41 benchmark programs print the same with the old compiler and the new one. 
 
 ## Before that: small functions in loops, and web files half as large
 
-This is the compiler's second half of the answer to C (see the next heading for the first). three.sp's frame is written anew over there.
+This is the compiler's second half of the answer to C (see the next heading for the first). three.spr's frame is written anew over there.
 
 - **Small functions that a loop calls stand in the loop itself** (`src/inline.js`, `tests/inline_fuzz.js`), and small structs that it works with are plain variables there, because everything that
   makes a loop fast has to see what a round does. A library can be written in small functions, as it should be, and a program that uses it pays nothing for them. Natively, what nobody calls after
@@ -71,7 +71,7 @@ This is the compiler's second half of the answer to C (see the next heading for 
 - **A list that a loop makes longer** keeps its length and end in registers meanwhile, in WebAssembly (`growing` in `wasm.js`, `tests/push_fuzz.js`).
 - **Places by parts:** `w.moved[i >> 6]`, `i % 64` and `i / 64` are known to be there when `i` is.
 - **Tests before loops ask everything once** (`testing` in `fastloops.js`), and tests that can never hold together are left out.
-- **Web files got much smaller again.** All those copies of loops had made a page of three.sp three times as large. A loop with much in it is written only once now, and every finished function is made
+- **Web files got much smaller again.** All those copies of loops had made a page of three.spr three times as large. A loop with much in it is written only once now, and every finished function is made
   shorter (`src/slim.js`, `tests/slim_fuzz.js`): what's put into a variable and taken out at once stays where it is, and variables that are never needed at once share a place. In the file, the bytes
   that there are most of are one plain letter each (`toChars` in `wasm.js`). That page went from 1,060 to 324 KB, or 96 zipped; three.js's own code for the same scene has 572 and 143. The town in
   `examples/web/` has 281 KB, or 88 zipped: the last release made 698 and 190 of it.
@@ -82,7 +82,7 @@ This is the compiler's second half of the answer to C (see the next heading for 
 
 ## Before that: loops that do eight rounds at once, whatever is in them
 
-Blake wants three.sp to be faster than C, C++, C# and Objective-C, natively and in the browser. `bench/` over there measures it: eight kinds of work with 50,000 things, against careful
+Blake wants three.spr to be faster than C, C++, C# and Objective-C, natively and in the browser. `bench/` over there measures it: eight kinds of work with 50,000 things, against careful
 C that does the same (`node bench/run.js`). At the start C was ahead by 1.7 to 13 times. This is the compiler's half of the answer (`src/abreast.js`, `tests/abreast_fuzz.js`):
 
 - **A loop whose rounds start with sums of their own does that start for eight rounds at once natively, and for two in WebAssembly:** sines and cosines, conditions, rows of numbers that go
@@ -111,7 +111,7 @@ C that does the same (`node bench/run.js`). At the start C was ahead by 1.7 to 1
 
 ## Before that: lists in structs
 
-three.sp keeps its world in one struct of lists, as most programs would, and that was up to 20 times slower than the same loop over lists with a name of their own: everything that
+three.spr keeps its world in one struct of lists, as most programs would, and that was up to 20 times slower than the same loop over lists with a name of their own: everything that
 makes a loop fast only looked at those. Now such a loop gets a variable for each list and number that stays the same while it runs (`src/fields.js`, `tests/fields_fuzz.js`).
 The same two programs written in different ways, in milliseconds, before and after (natively, then on the web):
 
@@ -149,8 +149,8 @@ as Clang's by independent measurements; its builds take a fifteenth to a thirtie
 - **WebAssembly is no longer made where nobody uses it** (`bin/sprout`): a web build of that program takes 2.4 s instead of 3.6, a native one 0.2 s less.
 - **Large programs as one JavaScript file: a minute became 2.4 s** (`text` in `src/shrink.js`). It asked the text it was putting together for its last letter at every word, and for that
   Node has to copy all of it. The file is the same to the byte.
-- **`tan` works natively** (`examples/slopes.spr`). three.sp was the first to need it.
-- **What three.sp taught:** a long loop that writes to lists inside one `try` notes down every write for undoing. A small `try` in each round instead, which the compiler can test
+- **`tan` works natively** (`examples/slopes.spr`). three.spr was the first to need it.
+- **What three.spr taught:** a long loop that writes to lists inside one `try` notes down every write for undoing. A small `try` in each round instead, which the compiler can test
   beforehand, made its frames twice as fast (29 to 15 ms for 50,000 things). The compiler could do that by itself where the `else` is empty.
 
 ## Then: raw bytes, and functions that can fail
@@ -423,7 +423,7 @@ round keeps every version until the block ends.
 10. **Maps everywhere in WebAssembly's memory:** as parameters, results, and inside lists and structs.
 11. **More library:** FFT, primes.
 
-A message about something that went wrong names the line but not the file, and the line may be in a module: `(line 167)` of `three.sp`, say. The nodes know it (`file`; for a contract's
+A message about something that went wrong names the line but not the file, and the line may be in a module: `(line 167)` of `three.spr`, say. The nodes know it (`file`; for a contract's
 clause, `clause.expr.file`). Lines of module number k could count from k million up, and a table of names put that right where a message is written, in all three backends.
 
 Ideas for quicker builds, measured on `examples/43.spr` but not built: clang's last step (writing machine code, 1.3 of its 3 s) could run on all cores; a build without optimizing takes clang 0.2 s, good for trying things out; `src/places.js` is the slowest of our own passes (0.24 s).
