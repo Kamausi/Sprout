@@ -14,7 +14,7 @@
   "capabilities": { "untrustedWorkspaces": { "supported": "limited", "description": "Programs only run in folders you trust.", "restrictedConfigurations": ["sprout.path"] }, "virtualWorkspaces": false },
   "contributes": {
     "languages": [{ "id": "sprout", "aliases": ["Sprout"], "extensions": [".spr"], "configuration": "./language.json" }],
-    "grammars": [{ "language": "sprout", "scopeName": "source.sprout", "path": "./grammar.json" }],
+    "grammars": [{ "language": "sprout", "scopeName": "source.sprout", "path": "./syntaxes/sprout.tmLanguage.json" }],
     "configuration": { "title": "Sprout", "properties": {
       "sprout.path": { "type": "string", "default": "", "scope": "machine-overridable", "markdownDescription": "Where another Sprout is (its `bin/sprout`), to use in place of the one inside this extension." }
     } },

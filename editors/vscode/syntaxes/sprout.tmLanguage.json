@@ -1,4 +1,6 @@
 {
+  "name": "Sprout",
+  "fileTypes": ["spr"],
   "scopeName": "source.sprout",
   "patterns": [{ "include": "#code" }],
   "repository": {

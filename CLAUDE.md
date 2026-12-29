@@ -52,6 +52,7 @@ One source file goes lexer → parser → names → checker, then to a backend. 
 | `src/floatfacts.js` | What the prover knows about floats. Every fact must be true of every float: a false one lets it prove anything |
 | `src/editor.js`, `src/lsp.js` | The language server (`sprout lsp`): what an editor asks, and the protocol. Node only, so not in `load.js` or the playground |
 | `editors/vscode/` | The VS Code extension; `tools/vscode.py` packs it with the compiler inside. Its version must match the compiler's |
+| `tools/linguist.py` | Adds Sprout to a copy of GitHub's list of languages, for the day when enough people use it (HANDOFF says what's needed) |
 | `src/index.js`, `src/load.js` | The API (`compile`, `run`, `load`, `open`, `webModule`) and the Node loader. `beside` in the latter finds the other files in a program's folder; programs ended in `.sp` once, and those still count |
 | `std/*.spr` | Library modules that must prove completely: their checks are then dropped |
 | `std/checked/*.spr` | Library modules that don't prove completely: contracts are checked as they run |
