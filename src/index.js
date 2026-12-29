@@ -70,6 +70,8 @@
           if (d != null) n.embedded = n.callee.name === 'embed'
             ? (typeof d === 'string' ? d : new TextDecoder().decode(d))
             : toB64(typeof d === 'string' ? new TextEncoder().encode(d) : d);
+          // a file's text is a text like any other from here on (an editor still wants to know that it was `embed`)
+          if (d != null && n.callee.name === 'embed' && n.args.length === 1 && !opts.checkOnly) { n.kind = 'Str'; n.value = n.embedded; delete n.callee; delete n.args; delete n.embedded; return; }
         }
         for (const k in n) if (k !== 'module' && k !== 'rec' && k !== 'scope') walk(n[k]);
       })(tree.body);
@@ -247,10 +249,10 @@
     if (r.errors.length) return r;
     return Object.assign(await new Function('$out', '$host', '$fs', V.liveJS(r.ast, { slack }))(out, Object.assign(defaultHost(out), host), memoryFS()), { errors: [] });
   }
-  // The same as a JavaScript module for a web page, with no compiler in it: { errors, text, skipped }.
+  // The same as a JavaScript module for a web page, with no compiler in it: { errors, text, skipped, fns }. fns: the names of all functions that are in it, those of modules too.
   function webModule(src, { name = 'main.sp', ...opts } = {}) {
     const r = compile(src, { ...opts, wasm: 'always', exports: true });
-    return r.errors.length ? { errors: r.errors } : { errors: [], text: V.webText(r.ast, name), skipped: (r.ast.wasm.skipped || []).filter((s) => r.ast.body.some((f) => f.kind === 'Fn' && f.name === s.name)) };
+    return r.errors.length ? { errors: r.errors } : { errors: [], text: V.webText(r.ast, name), skipped: (r.ast.wasm.skipped || []).filter((s) => r.ast.body.some((f) => f.kind === 'Fn' && f.name === s.name)), fns: r.ast.wasm.fns };
   }
   // One HTML file with the program in it, for one that uses std/page: { errors, text }.
   // preview: for showing it in a frame inside another page, as the playground does (see V.pageText).

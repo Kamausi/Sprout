@@ -49,7 +49,8 @@ const dir = path.dirname(path.resolve(file)), modules = {};
 for (const n of fs.readdirSync(dir)) if (n.endsWith('.sp') && n !== path.basename(file)) { try { modules[n.slice(0, -3)] = fs.readFileSync(path.join(dir, n), 'utf8'); } catch {} }
 const { outside, script } = require('../src/script.js'), { print, flush, files: disk } = outside(fs);
 const showErrors = (errs) => { for (const e of errs) console.error(S.report(src, e, path.basename(file), modules) + '\n'); process.exit(1); };
-const opts = { official: true, modules, readFile: disk.read };
+// a file that the program takes along (`embed`) is looked for beside it, and after that where the command was started
+const opts = { official: true, modules, readFile: (p) => disk.read(path.resolve(dir, p)) ?? disk.read(p) };
 
 if (cmd === 'run') {
   S.run(src, { ...opts, fs: disk, out: print, wasm: has('--js') ? false : undefined })

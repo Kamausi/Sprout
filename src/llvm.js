@@ -246,6 +246,16 @@
       return strings.get(s);
     }
 
+    // a file that the program carries (`embed_bytes`), just as it is -> where it lies, and how long it is
+    const files = new Map();
+    function fileConst(b64) {
+      if (!files.has(b64)) {
+        const all = atob(b64), g = `@.file.${files.size}`; let hex = ''; for (let i = 0; i < all.length; i++) hex += '\\' + all.charCodeAt(i).toString(16).padStart(2, '0');
+        globals.push(`${g} = private unnamed_addr constant [${all.length} x i8] c"${hex}", align 16`); files.set(b64, [g, all.length]);
+      }
+      return files.get(b64);
+    }
+
     // ---------------- per-function state
     let F;
     const newF = (ret, fails, main) => ({ entry: [], body: [], ret, fails, loops: [], live: [], had: [], failTo: [], failArenas: [], arenas: [], region: 0, open: [], heads: new Map(), headOf: new Map(), fn: null, term: false, counted: main ? null : [] });
@@ -1174,6 +1184,7 @@
         }
         case 'now': declare('declare double @sprout_now()'); emit(`${r} = call double @sprout_now()`); return { v: r, t: 'double' };
         case 'new_bytes': return { v: call('ptr', '@sprout_bytes_new', `i64 ${A(0).v}`), t: 'ptr', own: true };
+        case 'embed_bytes': { const [g, size] = fileConst(e.embedded); return { v: call('ptr', '@sprout_bytes_from_ptr', `ptr ${g}, i64 ${size}`), t: 'ptr', own: true }; }
         case 'bytes_from': return { v: call('ptr', '@sprout_bytes_from_arr', `ptr ${A(0).v}`), t: 'ptr', own: true };
         case 'f32_bytes': case 'f64_bytes': {   // little-endian IEEE float, 4 or 8 bytes
           const x = A(0); const w = name === 'f32_bytes' ? 4 : 8;

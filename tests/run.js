@@ -23,7 +23,7 @@ function check(name, got) {
   fail++; console.log(`FAIL ${name}\n--- expected\n${want}\n--- got\n${got}`);
 }
 function native(code) {
-  const c = S.compile(code, { official: true }); if (c.errors.length) return null;
+  const files = sample(), c = S.compile(code, { official: true, readFile: (p) => files[p] || null }); if (c.errors.length) return null;
   const rep = S.nativeReport(c.ast); if (!rep.ok) return null;
   const d = fs.mkdtempSync('/tmp/sprout-');
   fs.writeFileSync(d + '/p.ll', rep.ir); fs.writeFileSync(d + '/rt.c', S.C_RUNTIME);
@@ -191,6 +191,14 @@ function native(code) {
       expect(k, r.code === 0 && x.stdout === '42\nhi false\n', { r, out: x.stdout });
       if (k === 'cached build') { fs.rmSync(path.join(d, 'a-name-that-grows-'.repeat(9) + '0123456789-0123456789and-seventeen-now')); r = cli('build', 'names.sp', '-o', 'names'); const y = cp.spawnSync(path.join(d, 'names'), { encoding: 'utf8', cwd: d }); expect('a file name that grew, natively', r.code === 0 && y.stdout === 'there\n', { r, out: y.stdout }); }
     }
+    // a file that a program takes along lies beside it, wherever it's started from; or else where it's started. It's in there on every backend, on the web without a detour
+    fs.mkdirSync(path.join(d, 'deep')); fs.writeFileSync(path.join(d, 'deep', 'words.txt'), 'taken along'); fs.writeFileSync(path.join(d, 'here.txt'), 'here'); fs.writeFileSync(path.join(d, 'deep', 'here.txt'), 'beside it'); fs.writeFileSync(path.join(d, 'start.txt'), 'at the start');
+    fs.writeFileSync(path.join(d, 'deep', 'takes.sp'), 'fn size() -> int { len(embed_bytes("words.txt")) }\nprint(embed("words.txt"), size(), embed("here.txt"), embed("start.txt"), comptime len(read_file("words.txt") or new_bytes(0)))\n'); const taken = 'taken along 11 beside it at the start 11\n';
+    r = cli('run', 'deep/takes.sp'); expect('a file taken along', r.code === 0 && r.out === taken, r); r = cli('verify', 'deep/takes.sp'); expect('verify finds it too', r.code === 0, r);
+    r = cli('build', 'deep/takes.sp', '--js', '-o', 'takes.js'); expect('and it is in what was built', r.code === 0 && node('takes.js').out === taken, [r, node('takes.js')]);
+    if (cp.spawnSync('clang', ['--version']).status === 0) { r = cli('build', 'deep/takes.sp', '-o', 'takes'); const x = cp.spawnSync(path.join(d, 'takes'), { encoding: 'utf8', cwd: os.tmpdir() }); expect('and natively', r.code === 0 && x.stdout === taken, { r, out: x.stdout }); }
+    { const code = 'fn size() -> int { len(embed_bytes("a.bin")) }\nfn at(i: int) -> int { embed_bytes("a.bin")[i] or -1 }\nfn other() -> int { size() }', o = { readFile: () => new Uint8Array([7, 8, 9]) }, web = await S.open(code, o), m = S.webModule(code, o);
+      expect('and on the web', web.skipped.length === 0 && web.fns.size() === 3 && web.fns.at(2) === 9 && m.skipped.length === 0 && ['size', 'at', 'other'].every((n) => m.fns.includes(n)), [web.skipped, m.skipped, m.fns]); }
     fs.rmSync(d, { recursive: true, force: true });
   }
   console.log(`${pass} passed, ${fail} failed${hasClang ? '' : ' (no clang: native builds skipped)'}`);

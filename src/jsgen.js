@@ -896,7 +896,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             if ((n === 'min' || n === 'max') && e.args.every(isInt)) return `$i${n}(${each(e.args, expr).join(', ')})`;
             if (n === 'float' && (k0 === 'int' || k0 === 'float')) return k0 === 'int' ? num(expr(e.args[0]), e.args[0]) : expr(e.args[0]);
             if (n === 'embed') return JSON.stringify(e.embedded);
-            if (n === 'embed_bytes') return `$b64(${JSON.stringify(e.embedded)})`;
+            if (n === 'embed_bytes') return `$new($b64(${JSON.stringify(e.embedded)}))`;
             if (n === 'push') return `$b.push(${each(e.args, (a, i) => (i ? cpVal(a) : expr(a))).join(', ')})`;
             if (suspends(ft)) return `(await $b.${n}($t, ${callArgs(e).join(', ')}))`;
             const got = `${held(e, `$b.${n}`)}(${callArgs(e).join(', ')})`;

@@ -2,14 +2,14 @@
 //   node tools/compare.js file.sp
 const S = require('../src/load.js'), { buildNative } = require('../src/native.js');
 const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process');
-const src = fs.readFileSync(process.argv[2], 'utf8'), have = (c) => cp.spawnSync(c, ['--version']).status === 0;
+const src = fs.readFileSync(process.argv[2], 'utf8'), have = (c) => cp.spawnSync(c, ['--version']).status === 0, readFile = (p) => { try { return new Uint8Array(fs.readFileSync(p)); } catch { return null; } };
 (async () => {
-  const run = async (o) => { const L = []; let stop = ''; try { const r = await S.run(src, { official: true, out: (s) => L.push(s), ...o }); if (r.errors.length) { console.log(r.errors.map((e) => `${e.line}: ${e.message}`).join('\n')); process.exit(1); } } catch (e) { stop = e.message; } return L.join('\n').trim() + (stop ? '\n[stopped: ' + stop + ']' : ''); };
+  const run = async (o) => { const L = []; let stop = ''; try { const r = await S.run(src, { official: true, readFile, out: (s) => L.push(s), ...o }); if (r.errors.length) { console.log(r.errors.map((e) => `${e.line}: ${e.message}`).join('\n')); process.exit(1); } } catch (e) { stop = e.message; } return L.join('\n').trim() + (stop ? '\n[stopped: ' + stop + ']' : ''); };
   const js = await run({ wasm: false }); console.log(js); let bad = 0;
   const say = (name, got) => { const same = got === js; bad += !same; console.log(`-- ${name}: ${same ? 'same' : 'DIFFERS\n' + got}`); };
   say('mixed', await run({})); say('all WebAssembly', await run({ wasm: 'always' }));
-  const c = S.compile(src, { official: true, wasm: 'always' }), sk = c.wasm.skipped || []; if (sk.length) console.log('-- stay on JavaScript: ' + sk.map((s) => `${s.name} (${s.reason})`).join('; '));
-  const rep = S.nativeReport(S.compile(src, { official: true }).ast);
+  const c = S.compile(src, { official: true, readFile, wasm: 'always' }), sk = c.wasm.skipped || []; if (sk.length) console.log('-- stay on JavaScript: ' + sk.map((s) => `${s.name} (${s.reason})`).join('; '));
+  const rep = S.nativeReport(S.compile(src, { official: true, readFile }).ast);
   if (!rep.ok) console.log(`-- native: can't build it (line ${rep.line}: ${rep.reason})`);
   else if (!have('clang')) console.log('-- native: needs clang');
   else {

@@ -2675,7 +2675,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             if ((n === 'min' || n === 'max') && e.args.every(isInt)) return `$i${n}(${each(e.args, expr).join(', ')})`;
             if (n === 'float' && (k0 === 'int' || k0 === 'float')) return k0 === 'int' ? num(expr(e.args[0]), e.args[0]) : expr(e.args[0]);
             if (n === 'embed') return JSON.stringify(e.embedded);
-            if (n === 'embed_bytes') return `$b64(${JSON.stringify(e.embedded)})`;
+            if (n === 'embed_bytes') return `$new($b64(${JSON.stringify(e.embedded)}))`;
             if (n === 'push') return `$b.push(${each(e.args, (a, i) => (i ? cpVal(a) : expr(a))).join(', ')})`;
             if (suspends(ft)) return `(await $b.${n}($t, ${callArgs(e).join(', ')}))`;
             const got = `${held(e, `$b.${n}`)}(${callArgs(e).join(', ')})`;
@@ -3440,7 +3440,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         case 'Call': {
           const c = e.callee, a = e.args; if (!c.builtin) { const f = called(c); return f && f.kind === 'fn' ? pot(f) : LOST; }
           if (c.name === 'array' || c.name === 'dict' || c.name === 'keys' || c.name === 'split') return pot(e);
-          if (c.name === 'slice' || c.name === 'values') return potOf(a[0]);
+          if (c.name === 'slice' || c.name === 'values' || c.name === '$room') return potOf(a[0]);
           if (c.name === 'concat') return join(potOf(a[0]), potOf(a[1]));
           if (c.name === 'pop') return inside(potOf(a[0]));
         }
@@ -3456,7 +3456,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       for (const f of (prog.structs.get(t.name) || { fields: [] }).fields) { if (isInt(f.type)) give(`${t.name}.${f.name}`, { e: null, fixed: [0, 0] }); zero(f.type); }
     };
     // These only look at the lists they're given
-    const LOOKS = new Set(['print', 'str', 'len', 'keys', 'has', 'remove', 'sort', 'join', 'bytes_from', 'slice', 'values', 'concat', 'pop', ...V.INTO_BYTES.keys()]);
+    const LOOKS = new Set(['print', 'str', 'len', 'keys', 'has', 'remove', 'sort', 'join', 'bytes_from', 'slice', 'values', 'concat', 'pop', '$room', '$longer', '$same', ...V.INTO_BYTES.keys()]);
     const changed = (n) => (n.op === '=' ? { e: n.value } : { e: { kind: 'Bin', op: n.op.slice(0, -1), l: n.target, r: n.value, idiv: true, ty: n.target.ty } });
     function also(n, fn) {
       if (isList(n.ty)) potOf(n);      // (`(a or b)[0]`: that's one of two lists, so these are together, also if it's only read)
@@ -3853,7 +3853,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
   // A list made by a function, that's never stored anywhere, nor handed to a function that keeps it: only the function's own
   // variables lead to it. Variables that may stand for the same list are one group. Bytes count as a list, and a slice of them is
   // the same bytes.
-  const NEW = new Set(['array', 'split', 'keys', 'values', 'concat', 'slice', 'new_bytes', 'bytes_of', 'bytes_from', 'f32_bytes', 'f64_bytes', 'read_file']);      // these give back a new list, or new bytes
+  const NEW = new Set(['array', 'split', 'keys', 'values', 'concat', 'slice', 'new_bytes', 'bytes_of', 'bytes_from', 'f32_bytes', 'f64_bytes', 'read_file', 'embed_bytes', '$room']);      // these give back a new list, or new bytes
   // function -> { kept: which parameters it keeps (or gives back), own: variable -> its group, from: for a variable whose list the function made, or was
   // handed: the numbers of the parameters it may be }
   const facts = new WeakMap();
@@ -4155,7 +4155,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       if (n.kind === 'Call' && n.callee.builtin) {
         const t = n.args[0] && n.args[0].ty, fx = effects(n.callee), name = n.callee.name;
         if (name === 'pop') return inside(t && t.of); if (name === 'remove') return new Set(['str', ...inside(t && t.of)]);
-        return !fx || fx.includes('suspends') || fx.includes('unsafe') || (fx.includes('mut') && name !== 'push' && name !== 'sort' && !V.INTO_BYTES.has(name)) ? ALL : NONE;
+        return !fx || fx.includes('suspends') || fx.includes('unsafe') || (fx.includes('mut') && !V.GROWS.has(name) && name !== '$room' && name !== 'sort' && !V.INTO_BYTES.has(name)) ? ALL : NONE;
       }
       return (n.kind === 'Call' && !ownFn(n)) || ODD.has(n.kind) ? ALL : NONE;
     }
@@ -4326,7 +4326,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       if (isOdd(n)) out.longer = out.shorter = out.odd = true;
       if (n.kind === 'Assign') gives(n.target); if (n.kind === 'Ref') gives(n.e);
       if (n.kind !== 'Call') return;
-      if (n.callee.builtin) { if (n.callee.name === 'push') out.longer = true; if (n.callee.name === 'pop') out.shorter = true; if (['push', 'pop'].includes(n.callee.name)) out.kinds.add(V.showType(n.args[0].ty)); return; }
+      if (n.callee.builtin) { const up = V.GROWS.has(n.callee.name), down = n.callee.name === 'pop'; if (up) out.longer = true; if (down) out.shorter = true; if (up || down) out.kinds.add(V.showType(n.args[0].ty)); return; }
       const g = ownFn(n.callee); if (g && !seen.has(g)) { seen.add(g); todo.push(g); }
     });
     deeds.set(fn, out); return out;
@@ -4482,7 +4482,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
         if (n.kind === 'Assign' || n.kind === 'Ref') { const r = root(n.kind === 'Assign' ? n.target : n.e); if (r && (of.has(r) || ((r.inout || r.byRef) && [...of].some((x) => x.global || x.inout || x.byRef)))) hit = true; }      // (what a reference leads to isn't a variable of this function)
         if (n.kind === 'Call') {
           const g = ownFn(n.callee), d = g && doesTo(g); if (d) for (const r of of) if (r.global && (d.odd || d.globals.has(r))) hit = true;
-          if (long && (d ? d.longer || d.shorter : n.callee.name === 'push' || n.callee.name === 'pop')) hit = true;
+          if (long && (d ? d.longer || d.shorter : V.GROWS.has(n.callee.name) || n.callee.name === 'pop')) hit = true;
         }
       }); return hit;
     };
@@ -4593,6 +4593,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     // This place isn't sure, but may be known to lie between certain sums: `within` can ask. (Kept by the index, because copy_bytes looks up two places.)
     const close = (s, obj, idx, most, low) => { if (obj.kind === 'Ident' && (loops.length || tries || again)) page.near.set(idx, { s: copy(s), most, low }); };
     function place(e, s) {     // after its list and its index were worked out: the check itself
+      if (e.there) { mark(e, true); return; }      // (longer.js saw to it)
       const p = isList(e.obj) ? pathOf(e.obj) : null; if (p === null || !still(e.idx)) { mark(e, false); return; }
       const len = one('#' + p), most = ends(s, e.idx, true), low = ends(s, e.idx, false);
       const ok = most.some((m) => holds(s, m, len, -1)) && low.some((m) => holds(s, num(0), m, 0)); mark(e, ok);
@@ -4668,6 +4669,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
           if (!c.builtin) { called(s, e); return; }
           const p = !moved && e.args.length && isList(e.args[0]) ? pathOf(e.args[0]) : null, len = p !== null && one('#' + p);
           if (c.name === 'push') { if (moved) return; grow(s, e.args[0], 1); }
+          if (c.name === '$longer') resize(s, (t) => maybe(t, e.args[0]), true, false, Infinity);
           if (c.name === 'pop') { mark(e, !!len && holds(s, num(1), len, 0)); if (len) learn(s, num(1), len, 0); grow(s, e.args[0], -1); }
           if (c.name === 'slice') { const a = len && still(e) && sum(e.args[1]), b = a && sum(e.args[2]); mark(e, !!b && holds(s, num(0), a, 0) && holds(s, a, b, 0) && holds(s, b, len, 0)); if (b) { learn(s, num(0), a, 0); learn(s, a, b, 0); learn(s, b, len, 0); } }
           // (these look their bytes up when all that's in the brackets is known: `moved` says that they're still the ones, and still(e) that the numbers are)
@@ -4820,7 +4822,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
       if (n.kind === 'Assign' && n.target.kind === 'Ident') not.add(n.target.rec); if (n.kind === 'Ref') not.add(root(n.e));
       if (n.kind === 'Call') {
         if (!n.callee.builtin) { const d = doesTo(ownFn(n.callee)); if (d.odd) { odd = true; return; } for (const k of d.kinds) kinds.add(k); }
-        else if (n.callee.name === 'push' && here && n.args[0].kind === 'Ident' && n.args[0].rec) found.add(n.args[0].rec); else if (['push', 'pop'].includes(n.callee.name)) kinds.add(V.showType(n.args[0].ty));
+        else if (n.callee.name === 'push' && here && n.args[0].kind === 'Ident' && n.args[0].rec) found.add(n.args[0].rec); else if (V.GROWS.has(n.callee.name) || n.callee.name === 'pop') kinds.add(V.showType(n.args[0].ty));
       }
       for (const k in n) if (!SKIP.has(k)) look(n[k], here && !((n.kind === 'Try' && k === 'body') || (n.kind === 'Or' && k === 'l') || (n.kind === 'If' && k === 'cond' && (n.bind || n.condFails))));
     })(s, true);
@@ -4833,7 +4835,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     let hit = false;
     walk(node, (n) => {
       if (isOdd(n)) hit = true; if (n.kind !== 'Call') return;
-      if (n.callee.builtin) { if (n.callee.name === 'push' || n.callee.name === 'pop') hit = true; return; }
+      if (n.callee.builtin) { if (V.GROWS.has(n.callee.name) || n.callee.name === 'pop') hit = true; return; }
       const g = ownFn(n.callee), d = g && doesTo(g); if (d && (d.longer || d.shorter)) hit = true;
     });
     return hit;
@@ -7315,7 +7317,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
   // f(), while every loop in `prog` that has something to gain by it is in parts. What's worked out in there about the program (see ranges.js,
   // places.js) stays true of the program as written, but knows more about these loops than that would.
   const known = new WeakMap();
-  V.withMiddles = (prog, f) => V.withInline(prog, () => V.withFields(prog, () => withParts(prog, f)));      // (by then, small functions stand in the loops that call them: src/inline.js. And what the loops use of structs has a name of its own: src/fields.js)
+  V.withMiddles = (prog, f) => V.withInline(prog, () => V.withFields(prog, () => withParts(prog, () => V.withLonger(prog, f))));      // (by then, small functions stand in the loops that call them: src/inline.js. And what the loops use of structs has a name of its own: src/fields.js. After that, loops that make a list longer go a block at a time: src/longer.js)
   function withParts(prog, f) {
     const undo = [], seen = new Set();
     const look = (n) => {
@@ -7328,6 +7330,143 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
     if (!V.noMiddle) look(prog);
     try { return f(); } finally { for (const [n, at, was] of undo) n[at] = was; }
   }
+})(globalThis.Sprout = globalThis.Sprout || {});
+// Loops that make a list longer: shared by the native and WebAssembly backends.
+//
+//   for x in xs { push(out, x * x) }
+//
+// A push has to look whether there's room, say how long the list is now, and note how long it was, in case a failure has to undo it. With that in
+// every round, no two rounds can be done together. But before such a loop starts, it's known how many rounds there will be, and so how many places
+// it needs at most. So while the backends are at work, it goes through its rounds a block at a time: it makes room for all that a block can add,
+// writes it there as into any list, and only then says how long the list is.
+//
+//   let b = len(xs)
+//   if b >= 16 && !$same(out, xs) {
+//     var at = 0
+//     while at < b {
+//       let end = min(at + BLOCK, b)
+//       let t = $room(out, at, end - at, 0, false)       # place number i of t is where what round i adds belongs
+//       for i in at..end { let x = xs[i]; t[i] = x * x }
+//       $longer(out, t, at, end - at, false)
+//       at = end
+//     }
+//   } else { for x in xs { push(out, x * x) } }
+//
+// Where a round may add nothing (`if x > 0.0 { push(out, x) }`), a variable counts what's there already: `t[k] = x; k += 1`. Then nobody knows how
+// much room the list will need. So if there isn't enough, such a block writes to a place of its own (that's what the `true` is for), and what it
+// wrote is copied from there.
+//
+// Nobody looks at the list meanwhile: the loop doesn't mention it, every other list of its type in there has a name of its own, and `$same` asks
+// whether one of those is that very list. And if a round fails, or stops the program, then nobody looks at what it added: a failure takes that back.
+// JavaScript, the prover and the editor see the loop as written.
+(function (V) {
+  'use strict';
+  // The rounds in a block, and in one where a round may add nothing. As many lists, and pushes in a round, as there's room for in the places of such a block's own
+  const BLOCK = 65536, FEW = 1024, LISTS = 4, PUSHES = 4;
+  const LEAST = 16, SIZE = 250, FAR = 2 ** 31 - 2 ** 20;      // a loop with fewer rounds stays as it is, one with more in it too, and one whose numbers don't fit in 32 bits
+  const SHARED = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'stuck']), CLAUSES = new Set(['invariants', 'decreases']);
+  const NOT_HERE = new Set(['For', 'While', 'Break', 'Return', 'Lambda', 'Fn', 'Arena', 'Unsafe', 'Sync', 'Race', 'Rush', 'Branch', 'Spawn', 'Match', 'Quant', 'Old', 'Comptime', 'ComptimeBlock']);      // a loop with one of these in it stays as it is
+  const INT = { k: 'int' }, BOOL = { k: 'bool' }, VOID = { k: 'void' }, PLAIN = new Set(['int', 'float', 'bool', 'void', 'bytes', 'fn', 'never']);
+  // (No program can name these, so nobody has to hear of them.)
+  const OURS = { $room: [null, { k: 'any' }, ['mut']], $longer: [null, VOID, ['mut']], $same: [null, BOOL, ['pure']] };
+  for (const n in OURS) Object.defineProperty(V.BUILTINS, n, { value: OURS[n] });
+  V.GROWS = new Set(['push', '$longer']);             // the built-in functions that make a list longer
+  V.AHEAD = { few: FEW * PUSHES, lists: LISTS };      // numbers in a block's own place, and how many such places there are
+  const walk = (n, f) => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) walk(x, f); return; } if (n.kind && f(n) === false) return; for (const k in n) if (!SHARED.has(k)) walk(n[k], f); };
+  const pushOf = (s) => (s.kind === 'ExprStmt' && s.expr.kind === 'Call' && s.expr.callee.builtin && s.expr.callee.name === 'push' ? s.expr : null), partOf = (s) => (s.kind === 'ExprStmt' ? s.expr : { kind: null });
+  const named = (e) => e.kind === 'Ident' && !!e.rec && !e.rec.kind && !!e.rec.type && !e.rec.global && !e.rec.inout && !e.rec.byRef && !e.rec.packed;
+  const isList = (t) => !!t && t.k === 'arr' && !!t.of && (t.of.k === 'int' || t.of.k === 'float');
+  const known = new WeakMap(); let made = 0; V.apart = 0;
+
+  // What stands in the place of the loop s, or null if it has to stay as it is. id: the function it's in
+  function longer(s, id) {
+    const range = s.iter.kind === 'Range' ? s.iter : null; if (s.byRef || s.edge || !s.rec || (s.invariants || []).some((c) => !c.proven)) return null;
+    if (!range && !(named(s.iter) && (isList(s.iter.ty) || (s.iter.ty && s.iter.ty.k === 'bytes')))) return null;
+    const fixed = (e) => (e.kind === 'Unary' && e.op === '-' && e.e.kind === 'Num' ? -e.e.value : e.kind === 'Num' && Number.isInteger(e.value) ? e.value : null), lo = range ? fixed(range.lo) : 0, hi = range ? fixed(range.hi) : null;
+    if ((lo !== null && (lo < 0 || lo > FAR)) || (hi !== null && hi > FAR) || (lo !== null && hi !== null && hi - lo < 2 * LEAST)) return null;
+    // ---- what a round does
+    const grows = new Set(), others = new Set(), own = new Map([[s.rec, null]]), NO = {}; let size = 0, skips = false;
+    const list = (b) => { if (b.kind !== 'Block') throw NO; for (const x of b.stmts) st(x); };      // (a push may stand where a statement does. Anywhere else, it's part of something larger)
+    const st = (x) => {
+      const p = pushOf(x), e = partOf(x);
+      if (p) { if (!named(p.args[0]) || !isList(p.args[0].ty)) throw NO; grows.add(p.args[0].rec); look(p.args[1]); return; }
+      if (e.kind === 'If') { if (e.bind) own.set(e.rec, null); look(e.cond); list(e.then); if (e.else) list(e.else); return; }
+      if (e.kind === 'Block') { list(e); return; } if (x.kind === 'Continue') { skips = true; return; } look(x);
+    };
+    const look = (n) => walk(n, (x) => {
+      if (++size > SIZE || NOT_HERE.has(x.kind) || x.kind === 'Continue') throw NO; if ((x.kind === 'Let' || x.bind) && x.rec) own.set(x.rec, null);
+      if (x.kind === 'Assign' && x.target.kind === 'Ident' && !PLAIN.has(x.target.rec.type.k)) throw NO;
+      if (x.kind === 'Call') {      // (nothing in a block may take memory: see `$room` in wasm.js)
+        const fx = x.callee.builtin && Object.hasOwn(V.BUILTINS, x.callee.name) ? V.BUILTINS[x.callee.name][2] : null;
+        if (!fx || !(fx.every((f) => f === 'pure' || f === 'fails') || V.INTO_BYTES.has(x.callee.name)) || !x.ty || !PLAIN.has(x.ty.k) || x.ty.k === 'bytes') throw NO; x.args.forEach(look); return false;
+      }
+      if (!x.ty || PLAIN.has(x.ty.k)) return !(x.kind === 'Field' && x.modRec);
+      if (!isList(x.ty) || !named(x)) throw NO; others.add(x.rec); return true;
+    });
+    try { list(s.body); } catch (e) { if (e !== NO) throw e; return null; }
+    if (!range && isList(s.iter.ty)) others.add(s.iter.rec);
+    if (!grows.size || grows.size > LISTS || [...grows].some((r) => others.has(r)) || [...grows, ...others].some((r) => own.has(r))) return null;      // (a list with a name that a round gives it: which one that is, nobody knows before)
+    // How many times does each list get a push in a round? null: that depends
+    const times = (b, r) => {
+      let n = 0;
+      for (const x of b.stmts) {
+        const p = pushOf(x), e = partOf(x); if (p) { if (p.args[0].rec === r) n++; } else if (e.kind === 'Block') { const k = times(e, r); if (k === null) return null; n += k; }
+        else if (e.kind === 'If') { const k = times(e.then, r); if (k === null || k !== (e.else ? times(e.else, r) : 0)) return null; n += k; }
+      } return n;
+    };
+    const most = (b, r) => b.stmts.reduce((n, x) => { const p = pushOf(x), e = partOf(x); return n + (p ? +(p.args[0].rec === r) : e.kind === 'Block' ? most(e, r) : e.kind === 'If' ? Math.max(most(e.then, r), e.else ? most(e.else, r) : 0) : 0); }, 0);
+
+    // ---- the same, a block at a time
+    const p = { line: s.line, col: s.col }, fresh = (name, type, mut, more) => ({ name: `${V.plainName(name)}$l${++made}`, type, mut, global: false, fnId: id === null ? 0 : id, ...more });
+    const num = (v) => ({ ...p, kind: 'Num', value: v, raw: String(v), isFloat: false, ty: INT }), ident = (r) => ({ ...p, kind: 'Ident', name: r.name, rec: r, ty: r.type }), bin = (op, l, r, ty = INT) => ({ ...p, kind: 'Bin', op, l, r, fails: false, ty });
+    const call = (name, args, ty) => ({ ...p, kind: 'Call', callee: { ...p, kind: 'Ident', name, builtin: true, ty: { k: 'fn', params: [], ret: ty, effects: V.BUILTINS[name][2] } }, args, target: 'builtin', fails: false, ty });
+    const say = (expr) => ({ ...p, kind: 'ExprStmt', expr }), put = (r, value) => ({ ...p, kind: 'Let', name: r.name, mut: r.mut, type: null, value, rec: r }), set = (r, op, value) => ({ ...p, kind: 'Assign', target: ident(r), op, value }), block = (stmts) => ({ ...p, kind: 'Block', stmts, ty: VOID });
+    const by = (k, e) => (k === 1 ? e : e.kind === 'Num' ? num(k * e.value) : bin('*', num(k), e)), plus = (e, k) => (k ? bin('+', e, num(k)) : e);
+    const lists = [...grows].map((r) => { const each = skips ? null : times(s.body, r); return { rec: r, each, max: most(s.body, r), view: fresh(r.name, r.type, false, { view: true }), k: each === null ? fresh('k', INT, true) : null }; }), of = new Map(lists.map((l) => [l.rec, l]));
+    const width = Math.max(...lists.map((l) => l.max)), far = Math.floor(FAR / width), steady = lists.every((l) => !l.k); if ((!steady && width > PUSHES) || (hi !== null && hi > far) || (lo !== null && lo > far)) return null;
+    const a = lo !== null ? null : fresh('from', INT, false), b = hi !== null ? null : fresh('to', INT, false), at = fresh('at', INT, true), end = fresh('end', INT, false), from = () => (a ? ident(a) : num(lo)), to = () => (b ? ident(b) : num(hi));
+    for (const r of own.keys()) own.set(r, r === s.rec && !range ? { name: r.name, type: r.type, mut: false, global: false, fnId: r.fnId } : { ...r });
+    const i = range ? own.get(s.rec) : fresh('i', INT, false, { loopVar: true });
+    // A copy of a round, with variables of its own. here: how many pushes came before this one, for each list that gets the same number of them every time
+    const plain = (v) => { const q = Object.getPrototypeOf(v); return q === Object.prototype || q === null; };
+    const copy = (n) => { const o = { ...n }; if (n.rec && own.has(n.rec)) o.rec = own.get(n.rec); for (const k in n) { const v = n[k]; if (SHARED.has(k) || CLAUSES.has(k) || !v || typeof v !== 'object') continue; o[k] = Array.isArray(v) ? v.map((x) => (x && typeof x === 'object' ? copy(x) : x)) : plain(v) ? copy(v) : v; } return o; };
+    const stmts = (all, here) => all.flatMap((x) => {
+      const q = pushOf(x), e = partOf(x);
+      if (q) {
+        const l = of.get(q.args[0].rec), j = here.get(l), w = { line: x.line, col: x.col }, place = l.k ? ident(l.k) : plus(by(l.each, ident(i)), j); here.set(l, j + 1);
+        return [{ ...w, kind: 'Assign', target: { ...w, kind: 'Index', obj: ident(l.view), idx: place, fails: false, there: true, ty: l.rec.type.of }, op: '=', value: copy(q.args[1]) }, ...(l.k ? [set(l.k, '+=', num(1))] : [])];
+      }
+      if (e.kind === 'If') { const mine = new Map(here), o = { ...e, cond: copy(e.cond), then: side(e.then, here), else: e.else ? side(e.else, mine) : e.else }; if (e.bind) o.rec = own.get(e.rec); return [{ ...x, expr: o }]; }
+      return [e.kind === 'Block' ? { ...x, expr: side(e, here) } : copy(x)];
+    });
+    const side = (b, here) => ({ ...b, stmts: stmts(b.stmts, here) });
+    const body = side(s.body, new Map(lists.map((l) => [l, 0]))); if (!range) body.stmts.unshift({ ...p, kind: 'Let', name: s.name, mut: false, type: null, value: { ...p, kind: 'Index', obj: ident(s.iter.rec), idx: ident(i), fails: false, there: true, ty: s.rec.type }, rec: own.get(s.rec) });
+    const much = () => bin('-', ident(end), ident(at)), start = (l) => (l.k ? num(0) : by(l.each, ident(at)));
+    const inner = { ...s, name: i.name, rec: i, iter: { ...p, kind: 'Range', lo: ident(at), hi: ident(end), says: range && range.says ? range.says : { ...p, kind: 'Range', lo: from(), hi: to() } }, invariants: [], body, left: to() };      // left: the last block ends there
+    const round = [put(end, call('min', [bin('+', ident(at), num(steady ? BLOCK : FEW)), to()], INT)), ...lists.map((l, j) => put(l.view, call('$room', [ident(l.rec), start(l), by(l.max, much()), num(j), { ...p, kind: 'Bool', value: !!l.k, ty: BOOL }], l.rec.type))),
+      ...lists.filter((l) => l.k).map((l) => put(l.k, num(0))), inner, ...lists.map((l) => say(call('$longer', [ident(l.rec), ident(l.view), start(l), l.k ? ident(l.k) : by(l.each, much()), { ...p, kind: 'Bool', value: !!l.k, ty: BOOL }], VOID))), set(at, '=', ident(end))];
+    // ---- when that can be done (none of these sums can be too large, one after the other)
+    const all = [...grows], same = all.flatMap((r, x) => [...others, ...all.slice(x + 1)].filter((o) => V.showType(o.type) === V.showType(r.type)).map((o) => ({ ...p, kind: 'Unary', op: '!', e: call('$same', [ident(r), ident(o)], BOOL), fails: false, ty: BOOL })));
+    const asks = [...(a ? [bin('>=', from(), num(0), BOOL)] : []), ...(b ? [bin('<', to(), num(far), BOOL)] : []), ...(a && b ? [bin('>=', to(), num(LEAST), BOOL), bin('>=', bin('-', to(), from()), num(LEAST), BOOL)] : a ? [bin('<=', from(), num(hi - LEAST), BOOL)] : b ? [bin('>=', to(), num(lo + LEAST), BOOL)] : []), ...same];
+    const quick = [put(at, from()), { ...p, kind: 'While', cond: bin('<', ident(at), to(), BOOL), invariants: [], decreases: [], body: block(round), blocks: true }], slow = { ...s, edge: true, ...(range ? { iter: { ...range, lo: from(), hi: to() } } : {}) };
+    const out = [...(a ? [put(a, range.lo)] : []), ...(b ? [put(b, range ? range.hi : call('len', [ident(s.iter.rec)], INT))] : []),
+      ...(asks.length ? [say({ ...p, kind: 'If', bind: null, cond: asks.reduce((x, y) => bin('&&', x, y, BOOL)), then: block(quick), else: block([slow]), condFails: false, ty: VOID })] : quick)];
+    out.apart = steady ? 0 : lists.length; return out;
+  }
+
+  // f(), while the loops in `prog` that make a list longer go a block at a time
+  V.withLonger = function (prog, f) {
+    if (V.noLonger) return f(); const undo = [], seen = new Set(), was = V.apart; let apart = 0;
+    (function look(n, id) {
+      if (!n || typeof n !== 'object' || seen.has(n)) return; seen.add(n); if (Array.isArray(n)) { for (const x of n) look(x, id); return; }
+      if (n.kind === 'Import') { look(n.module, null); return; } if (n.fnId !== undefined) id = n.fnId; for (const k in n) if (!SHARED.has(k)) look(n[k], id);
+      const at = n.kind === 'Program' ? 'body' : 'stmts'; if (!Array.isArray(n[at])) return;
+      const to = n[at].map((s) => { if (s.kind !== 'For') return s; if (!known.has(s)) known.set(s, longer(s, id)); return known.get(s) || s; });
+      if (to.some(Array.isArray)) { undo.push([n, at, n[at]]); n[at] = to.flat(); for (const x of to) if (Array.isArray(x)) apart = Math.max(apart, x.apart); }
+    })(prog, null);
+    V.apart = apart;      // how many places apart the blocks need
+    try { return f(); } finally { V.apart = was; for (const [n, at, list] of undo) n[at] = list; }
+  };
 })(globalThis.Sprout = globalThis.Sprout || {});
 // Which places in lists and bytes a loop nest can look at once, before it starts: shared by the native and WebAssembly backends.
 (function (V) {
@@ -8942,8 +9081,9 @@ fn btext(b) -> i32 {
     starts_with: ['ss', 'b', 'tstarts'], ends_with: ['ss', 'b', 'tends'], char: ['i', 's', 'tchar'], code: ['s', 'n', 'tcode', true], find: ['ss', 'n', 'tfind', true],
     has: ['ms', 'b', 'mfind'], remove: ['ms', '', 'mdel'], dict: ['', 'm', 'mnew'], keys: ['m', 'a', 'mlist'], values: ['m', 'a', 'mlist'],
   };
-  // Memory: [0, LOG0) unused, [LOG0, LOG_END) the undo log (16 bytes an entry), then the text in the program, then the heap.
-  const LOG0 = 64, LOG_END = LOG0 + 16 * 65536, HEAP0 = LOG_END;
+  // Memory: [0, LOG0) mostly unused, [LOG0, LOG_END) the undo log (16 bytes an entry), then the places apart that longer.js speaks of, if the program needs any, the text in the program, and the heap.
+  // VIEWS: the headers of the lists that `$room` gives. There are never two such loops under way at once.
+  const VIEWS = 64, LOG0 = VIEWS + 16 * V.AHEAD.lists, LOG_END = LOG0 + 16 * 65536, HEAP0 = LOG_END;
   // In the unused part: where the log starts and ends (it moves when it grows), and where the innermost
   // failure context that writes memory began in it.
   const LOG_AT = 16, LOG_TO = 20, LOG_MARK = 24, LOG_MAX = 2 ** 27;
@@ -9242,19 +9382,21 @@ fn btext(b) -> i32 {
     const n = list.length, base = IMPORTS.length;
     const index = new Map(list.map((f, i) => [f, base + i]));
     const H = {}; // helper functions, after the shims
-    const HELPERS = ['alloc', 'room', 'least', 'tidyfrom', 'tidynext', 'tidymove', 'tidydone', 'grow', 'newarr', 'newzero', 'refill', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'note64', 'note8', 'notes8', 'logall', 'hold', 'top', 'guard', 'sortfit', 'sortback', 'sortrange', 'sorted', 'sortcount', 'sortdeal', 'sortnext', 'sortless', 'sortout', 'sortstarts', 'sortshare', 'sortints', 'sine', 'cosine', ...Object.keys(V.wasmText.TYPES)];
+    const HELPERS = ['alloc', 'room', 'least', 'tidyfrom', 'tidynext', 'tidymove', 'tidydone', 'grow', 'widen', 'ahead', 'added', 'newarr', 'newzero', 'refill', 'log64', 'log32', 'unwind', 'enter', 'chk', 'log8', 'note64', 'note8', 'notes8', 'logall', 'hold', 'top', 'guard', 'sortfit', 'sortback', 'sortrange', 'sorted', 'sortcount', 'sortdeal', 'sortnext', 'sortless', 'sortout', 'sortstarts', 'sortshare', 'sortints', 'sine', 'cosine', ...Object.keys(V.wasmText.TYPES)];
     HELPERS.forEach((h, i) => { H[h] = base + 2 * n + i; });
     const strs = new Map();
-    const texts = new Map(); let textEnd = HEAP0;   // the text in the program -> where it lies
+    const TEXT0 = HEAP0 + 8 * V.AHEAD.few * V.apart, texts = new Map(); let textEnd = TEXT0;   // the text in the program -> where it lies
     const textAt = (s) => { if (!texts.has(s)) { texts.set(s, { at: textEnd, bytes: V.wasmText.constant(s) }); textEnd += texts.get(s).bytes.length; } return texts.get(s).at; };
     // Numbers that loops need in both halves of a register lie there too, by their 64 bits. (Written in the code, V8 makes them anew in every round that may leave the loop before it
     // comes to them, in three steps each. A sine alone has 26)
+    // Files that the program carries (`embed_bytes`) lie there as well, just as they are; what the function gives back is a copy.
+    const files = new Map(), fileAt = (name, bytes) => { if (!files.has(name)) { files.set(name, textEnd); texts.set({}, { at: textEnd, bytes: [...bytes, ...Array(-bytes.length & 15).fill(0)] }); textEnd += bytes.length + 15 & ~15; } return files.get(name); };
     const numAt = (bits) => { if (!texts.has(bits)) { texts.set(bits, { at: textEnd, bytes: [...new Uint8Array(new BigInt64Array([bits]).buffer)] }); textEnd += 8; } return texts.get(bits).at; };
     // what's known about a function's code: places that are always there (places.js), and what a failure has to put back (undo.js)
     const known = new Map(), about = (g) => { if (!known.has(g)) known.set(g, { sure: (e) => V.places(prog, g).sure.has(e), maps: TOf(g).text }); return known.get(g); };
-    const env = { TOf, about, deeds: V.callDeeds(about), R: V.ranges(prog), simd: opts.simd !== false && hasSimd(), anyText: inMemory.size > 0, textAt, numAt, index, H, typeOf, sigOf, needs, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
+    const env = { TOf, about, deeds: V.callDeeds(about), R: V.ranges(prog), simd: opts.simd !== false && hasSimd(), anyText: inMemory.size > 0, textAt, numAt, fileAt, index, H, typeOf, sigOf, needs, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
     const helperTypes = {
-      alloc: [[I32], [I32]], room: [[], []], least: [[I32], []], tidyfrom: [[I32], [I32]], tidynext: [[I32], [I32]], tidymove: [[I32, I32], [I32]], tidydone: [[], []], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], newzero: [[I32, I32], [I32]], refill: [[I32, I32, I32], []], log64: [[I32], []], log32: [[I32], []],
+      alloc: [[I32], [I32]], room: [[], []], least: [[I32], []], tidyfrom: [[I32], [I32]], tidynext: [[I32], [I32]], tidymove: [[I32, I32], [I32]], tidydone: [[], []], grow: [[I32, I32], [I32]], widen: [[I32, I32], []], ahead: [[I32, I32, I32, I32], [I32]], added: [[I32, I32, I32, I32], []], newarr: [[I32, I32], [I32]], newzero: [[I32, I32], [I32]], refill: [[I32, I32, I32], []], log64: [[I32], []], log32: [[I32], []],
       unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], note64: [[I32, I32, I32], []], note8: [[I32, I32, I32], []], notes8: [[I32, I32, I32], []], logall: [[I32, I32], []], hold: [[I32, I32], [I32]], top: [[], [I32]], guard: [[], []],
       sine: [[F64], [F64]], cosine: [[F64], [F64]], ...V.wasmText.TYPES,
       sortfit: [[I32, I32, I32, I64, I32], [I32]], sortback: [[I32, I32, I64], []], sortrange: [[I32, I32, I32], []], sorted: [[I32, I32], [I32]], sortcount: [[I32, I32, I32, I32, I32, I32], []], sortdeal: [[I32, I32, I32, I32, I32], []],
@@ -9294,7 +9436,7 @@ fn btext(b) -> i32 {
         ...section(1, vec([...has.keys()].map((k) => types[k]))), ...section(2, vec(imports)), ...section(3, vec(kinds)),
         ...section(5, vec([[0x00, ...uleb(pages)]])), ...section(6, vec(globals)),
         ...section(7, vec([[...str('mem'), 0x02, 0], ...names.map(([nm, fi]) => [...str(nm), 0x00, ...num(fi)])])), ...section(10, vec(code)),
-        ...(data.length ? section(11, vec([[0x00, 0x41, ...sleb(HEAP0), 0x0b, ...uleb(data.length), ...data]])) : [])]);
+        ...(data.length ? section(11, vec([[0x00, 0x41, ...sleb(TEXT0), 0x0b, ...uleb(data.length), ...data]])) : [])]);
       return { bytes, imports: ins.map(fi => IMPORTS[fi][0]) };
     };
     const glue = ['enter', 'chk', 'alloc', 'top', 'guard', 'unwind', ...(anyText ? ['tnew', 'tflat'] : [])].map(h => [h, H[h]]), shims = list.map((f, i) => [f.wasmName, base + n + i]).filter(([nm]) => nm);
@@ -9378,6 +9520,7 @@ fn btext(b) -> i32 {
     const bytesFit = (e) => {
       const n = e.callee.name, a = e.args, first = a[0] && a[0].ty, int = (x) => { if (!x.ty || x.ty.k !== 'int') throw new Skip(`${n}() with a number that isn't an int`, x); };
       if (n === 'new_bytes') { int(a[0]); made(); }
+      else if (n === 'embed_bytes') made();
       else if (n === 'bytes_from') { typed(a[0], { k: 'arr', of: { k: 'int' } }); const t = a[0].wasmTy || first; if (!T.isArr(t) || t.of.k !== 'int') throw new Skip('bytes_from() of something that isn\'t a list of ints', e); made(); }
       else if (n === 'f32_bytes' || n === 'f64_bytes') { if (!sc(first) || first.k === 'bool') throw new Skip(`${n}() of something that isn't a number`, e); made(); }
       else if (n === 'bytes_of') { if (!T.text || !T.isText(first)) throw new Skip('bytes_of() where strings stay on JavaScript', e); made(); }
@@ -9482,6 +9625,7 @@ fn btext(b) -> i32 {
               if (c.name === 'remove') facts.maps = true;
               return;
             }
+            if (c.name === '$room' || c.name === '$longer' || c.name === '$same') { if (!T.isArr(a[0].ty)) throw new Skip('a list of another kind', e); if (c.name !== '$same') changes(a[0]); a.forEach(ex); return; }
             if (c.name === 'push' || c.name === 'pop') {
               if (!T.isArr(a[0].ty)) throw new Skip(`${c.name}() on something that isn't an array of numbers or structs`, e);
               changes(a[0]); if (c.name === 'pop') swaps(a[0].ty.of); if (a[1]) typed(a[1], a[0].ty.of); a.forEach(ex); return;
@@ -10259,7 +10403,7 @@ fn btext(b) -> i32 {
     const makes = (n) => {   // could it take memory that's soon no longer needed?
       if (!n || typeof n !== 'object') return false;
       if (Array.isArray(n)) return n.some(makes);
-      if (n.kind === 'Array' || (n.kind === 'Call' && !(n.callee.builtin && ['len', 'has', 'code', 'starts_with', 'ends_with', 'find', 'push', 'pop', 'sort', 'remove', ...V.FROM_BYTES.keys(), ...V.INTO_BYTES.keys()].includes(n.callee.name) && !n.args.some(makes)) && !(n.callee.builtin && CALLS.has(n.callee.name) && !n.args.some(makes)))) return true;
+      if (n.kind === 'Array' || (n.kind === 'Call' && !(n.callee.builtin && ['len', 'has', 'code', 'starts_with', 'ends_with', 'find', 'push', 'pop', 'sort', 'remove', '$room', '$longer', '$same', ...V.FROM_BYTES.keys(), ...V.INTO_BYTES.keys()].includes(n.callee.name) && !n.args.some(makes)) && !(n.callee.builtin && CALLS.has(n.callee.name) && !n.args.some(makes)))) return true;
       if ((n.kind === 'Bin' && n.op === '+' && T.isText(n.ty)) || (n.kind === 'Index' && T.isText(n.obj.ty)) || (n.kind === 'EnumLit' && n.args.length && T.isBoxed(n.ty))) return true;
       for (const k in n) if (!NOT_CODE.has(k) && makes(n[k])) return true;
       return false;
@@ -10517,6 +10661,10 @@ fn btext(b) -> i32 {
         const l = into(a[0], I64); get(l); op(0x42, ...sleb64(2 ** 30), 0x55); bailIf();
         get(l); op(0x42, 0); get(l); op(0x42, 0, 0x55, 0x1b, 0xa7, 0x41, 1); call(H.bnew); return true;
       }
+      if (n === 'embed_bytes') {      // a copy of what lies among the constants
+        const all = Uint8Array.from(atob(e.embedded), (c) => c.charCodeAt(0)), p = fresh(all.length);
+        get(p); op(0x41, 16, 0x6a, 0x41, ...sleb(env.fileAt(e.embedded, all)), 0x41, ...sleb(all.length), 0xfc, 10, 0, 0); get(p); return true;
+      }
       if (n === 'bytes_from') {
         if (a[0].kind !== 'Array') { expr(a[0]); call(H.bfrom); return true; }
         const ls = a[0].items.map((x) => { const l = newLocal(I64); as(x, I64); set(l); return l; }), p = fresh(ls.length); ls.forEach((l, i) => { get(p); get(l); op(0x3c, 0, ...uleb(16 + i)); }); get(p); return true;
@@ -10592,6 +10740,21 @@ fn btext(b) -> i32 {
           leaves.forEach((l, k) => storeLeaf(p, 8 * k, l.k, vals[k], true));   // logged: after a pop, the old last element is still there
           if (quick) end();
           return;
+        }
+        // A loop that makes a list longer, a block of its rounds at a time (longer.js). `$room`: a list whose place number `from` is where the first of the block's numbers goes. (Where that's before the
+        // list's own first place, its address goes round past 0, and back when the place is looked up)
+        if (n === '$same') { expr(args[0]); expr(args[1]); op(0x46); return; }
+        if (n === '$room' || n === '$longer') {
+          const last = args[args.length - 1].value, noted = args[0].kind === 'Ident' && quiet(args[0].rec) ? 0 : 1, word = (e) => { as(e, I64); op(0xa7); };
+          if (n === '$longer') {
+            const a = newLocal(I32); expr(args[0]); set(a);
+            if (last) { get(a); expr(args[1]); op(0x28, 2, 8); word(args[2]); op(0x41, 3, 0x74, 0x6a); word(args[3]); op(0x41, noted); call(H.added); return; }
+            if (noted) { get(a); gget(G_NEW); op(0x49, 0x04, EMPTY); labels.push(null); get(a); call(H.log32); end(); }
+            get(a); get(a); op(0x28, 2, 0); word(args[3]); op(0x6a, 0x36, 2, 0); return;
+          }
+          const j = Number(args[3].value), h = VIEWS + 16 * j, from = newLocal(I32), p = newLocal(I32), put = (off, f) => { op(0x41, ...sleb(h)); f(); op(0x36, 2, off); };
+          word(args[1]); set(from); expr(args[0]); word(args[2]); tee(p); op(0x41, ...sleb(last ? HEAP0 + 8 * V.AHEAD.few * j : 0), 0x41, noted); const many = newLocal(I32); get(p); set(many); call(H.ahead); set(p);
+          for (const off of [0, 4]) put(off, () => { get(from); get(many); op(0x6a); }); put(8, () => { get(p); get(from); op(0x41, 3, 0x74, 0x6b); }); put(NOTED, () => op(0x41, 0)); op(0x41, ...sleb(h)); return;
         }
         if (n === 'sort') {   // ints here, if they lie close enough together (sortints); the rest in JavaScript, on this memory
           const at = args[0].ty, stride = arrStride(at), a = newLocal(I32), i = newLocal(I32);
@@ -11876,7 +12039,7 @@ fn btext(b) -> i32 {
     // It can be told to leave between any two rounds ('any'), or, if it holds no loop itself, only be asked before
     // it starts ('ahead'), so that its rounds stay as quick as they were.
     function mayBeLong(s) {
-      if (s.edge || (nest && nest.second) || (s.kind === 'For' && s.iter.kind === 'Range' && known(s.iter.hi) - known(s.iter.lo) < 4096)) return null;
+      if (s.edge || s.blocks || (nest && nest.second) || (s.kind === 'For' && s.iter.kind === 'Range' && known(s.iter.hi) - known(s.iter.lo) < 4096)) return null;
       let loops = 0, size = 0; V.laneWalk(s.body, (n) => { size++; if (n.kind === 'While' || n.kind === 'For') loops++; });
       if (loops) return 'any';
       return s.kind === 'For' || climb(s) ? 'ahead' : size > 60 ? 'any' : null;
@@ -11920,7 +12083,7 @@ fn btext(b) -> i32 {
         if (!around) { op(0x41, ...sleb(INLINE_ROUNDS)); set(B); }
         if (ahead) {
           if (s.kind === 'While') { const { from, to, step } = climb(s); expr(to); expr(from); op(0x7d); expr(step); op(0x42, ...sleb64(INLINE_ROUNDS), 0x7e, 0x55); }   // 2^53 times 2^14 may wrap: no matter
-          else if (ctx.v !== undefined) { get(ctx.h); get(ctx.v); op(0x7d, 0x42, ...sleb64(INLINE_ROUNDS * (ctx.every ? ctx.every.by : 1)), 0x55); }
+          else if (ctx.v !== undefined) { if (s.left) as(s.left, I64); else get(ctx.h); get(ctx.v); op(0x7d, 0x42, ...sleb64(INLINE_ROUNDS * (ctx.every ? ctx.every.by : 1)), 0x55); }
           else { if (ctx.text !== undefined) get(ctx.letters); else { get(ctx.map !== undefined ? ctx.map : ctx.a); op(0x28, 2, ctx.map !== undefined ? 4 : 0); } op(0x41, ...sleb(INLINE_ROUNDS), 0x4b); }
           op(0x0d, ...uleb(depthTo(more)));
         }
@@ -12318,6 +12481,8 @@ fn btext(b) -> i32 {
     // for (; p < end; p += step) body
     const each = (p, end, step, body) => { op(0x02, EMPTY, 0x03, EMPTY); get(p); get(end); op(0x4f, 0x0d, 1); body(); if (step) { get(p); i32(step); op(0x6a); set(p); } op(0x0c, 0, 0x0b, 0x0b); };
     const lost = () => { if (env.anyText) { i32(0); gset(G_KEEP); } };   // the undo log moved to the end of memory: nothing there can go
+    // in `ahead` and `added`: note what's in so many places (n) from the one after the last (4) on. A pop may have left it there, for a failure to bring back
+    const old = (n) => { get(3); get(0); op(0x28, 2, 8); gget(G_NEW); op(0x49, 0x71, 0x04, EMPTY); get(0); op(0x28, 2, 8); get(4); i32(3); op(0x74, 0x6a); tee(6); get(n); i32(3); op(0x74, 0x6a); set(5); each(6, 5, 8, () => { get(6); call(H.log64); }); op(0x0b); };
     let locals = V.wasmText.helper(name, { op, get, set, tee, i32, call, H, IMP, gget, gset, G_HEAP, G_NEW, G_KEEP, GLOBALS: { HEAP: G_HEAP, NEW: G_NEW, KEEP: G_KEEP }, sleb64, uleb }) || [];
     switch (name) {
       case 'sine': case 'cosine': {      // (x) -> x's sine: the steps of sines.js. Far out, JavaScript's
@@ -12384,6 +12549,27 @@ fn btext(b) -> i32 {
         get(0); get(2); i32(1); op(0x6a); op(0x36, 2, 0);
         get(0); op(0x28, 2, 8); get(2); get(1); op(0x6c); op(0x6a);
         break;
+      }
+      case 'widen':     // (header, how many): room for that many numbers in all, or more
+        locals = [I32, I32];        // 2: twice the room there was, 3: new data
+        get(0); op(0x28, 2, 4); i32(1); op(0x74); tee(2); i32(4); get(2); i32(4); op(0x4f, 0x1b); tee(2); get(1); get(2); get(1); op(0x4f, 0x1b); set(1);
+        if (env.anyText) { get(0); gget(G_KEEP); op(0x49, 0x04, EMPTY); get(0); gset(G_KEEP); op(0x0b); }
+        get(1); i32(3); op(0x74); call(H.alloc); tee(3); get(0); op(0x28, 2, 8); get(0); op(0x28, 2, 0); i32(3); op(0x74, 0xfc, 10, 0, 0);
+        get(0); gget(G_NEW); op(0x49, 0x04, EMPTY); get(0); i32(4); op(0x6a); call(H.log32); get(0); i32(8); op(0x6a); call(H.log32); op(0x0b);
+        get(0); get(1); op(0x36, 2, 4); get(0); get(3); op(0x36, 2, 8); break;
+      case 'ahead':     // (header, n, a place apart or 0, does a failure have to put something back?) -> where the next n numbers of this list go (see longer.js)
+        locals = [I32, I32, I32];   // 4: its length, 5: is there room?, 6: here
+        get(0); op(0x28, 2, 0); set(4); get(0); op(0x28, 2, 4); get(4); op(0x6b); get(1); op(0x4f); set(5); get(3); get(0); gget(G_NEW); op(0x49, 0x71); set(3);
+        get(2); op(0x04, EMPTY); get(3); get(5); op(0x45, 0x72, 0x04, EMPTY); get(2); op(0x0f, 0x0b, 0x0b);
+        get(5); op(0x45, 0x04, EMPTY); get(0); get(4); get(1); op(0x6a); call(H.widen);
+        op(0x05); old(1); op(0x0b); get(0); op(0x28, 2, 8); get(4); i32(3); op(0x74, 0x6a); break;
+      case 'added': {   // (header, where they are, n, does a failure have to put something back?): the list has these now
+        locals = [I32, I32, I32];   // as in `ahead`
+        get(2); op(0x45, 0x04, EMPTY, 0x0f, 0x0b); get(0); op(0x28, 2, 0); set(4); get(3); get(0); gget(G_NEW); op(0x49, 0x71); set(3);
+        const next = () => { get(0); op(0x28, 2, 8); get(4); i32(3); op(0x74, 0x6a); }; get(1); next(); op(0x47, 0x04, EMPTY);
+        get(0); op(0x28, 2, 4); get(4); op(0x6b); get(2); op(0x49, 0x04, EMPTY); get(0); get(4); get(2); op(0x6a); call(H.widen); op(0x05); old(2); op(0x0b);
+        next(); get(1); get(2); i32(3); op(0x74, 0xfc, 10, 0, 0, 0x0b);
+        get(3); op(0x04, EMPTY); get(0); call(H.log32); op(0x0b); get(0); get(4); get(2); op(0x6a, 0x36, 2, 0); break;
       }
       case 'note64': case 'note8':      // (header, address, stride): something in this list changes for the first time since the innermost context began, or nearly. Many notes, and all of it is remembered
         locals = [I32];                  // 3: NOTED, one less from now on
@@ -14154,6 +14340,16 @@ end:
       return strings.get(s);
     }
 
+    // a file that the program carries (`embed_bytes`), just as it is -> where it lies, and how long it is
+    const files = new Map();
+    function fileConst(b64) {
+      if (!files.has(b64)) {
+        const all = atob(b64), g = `@.file.${files.size}`; let hex = ''; for (let i = 0; i < all.length; i++) hex += '\\' + all.charCodeAt(i).toString(16).padStart(2, '0');
+        globals.push(`${g} = private unnamed_addr constant [${all.length} x i8] c"${hex}", align 16`); files.set(b64, [g, all.length]);
+      }
+      return files.get(b64);
+    }
+
     // ---------------- per-function state
     let F;
     const newF = (ret, fails, main) => ({ entry: [], body: [], ret, fails, loops: [], live: [], had: [], failTo: [], failArenas: [], arenas: [], region: 0, open: [], heads: new Map(), headOf: new Map(), fn: null, term: false, counted: main ? null : [] });
@@ -14258,7 +14454,7 @@ end:
     // In the copy of a function that can't fail, its calls to that copy can't either (V.planFirm)
     const firmly = (e) => !!F.firm && F.firm.calls.has(e), cant = (e) => ({ ...allDeeds(e), fails: false, dirty: false }), deeds = (e) => (firmly(e) ? cant(e) : allDeeds(e));
     // A variable that needs no reference of its own (lent.js): what it stands for is somebody else's
-    const lentOf = V.lentVars({ counted: (type) => !!cnt(type), structs: structDefs, enums: enumDefs }), lent = (rec) => !!F.borrowed && F.borrowed.has(rec);
+    const lentOf = V.lentVars({ counted: (type) => !!cnt(type), structs: structDefs, enums: enumDefs }), lent = (rec) => !!rec && (!!rec.view || (!!F.borrowed && F.borrowed.has(rec)));      // (view: see $room)
     // a variable gets its value where it's declared
     const begin = (rec, sl, x) => { if (!cnt(rec.type) || lent(rec)) { emit(`store ptr ${x.v}, ptr ${sl}`); return; } setSlot(sl, x, rec.type); declared(rec, sl); };
     // owner: the `try`, `or` or `if` that takes over when something in `node` fails
@@ -15082,6 +15278,7 @@ end:
         }
         case 'now': declare('declare double @sprout_now()'); emit(`${r} = call double @sprout_now()`); return { v: r, t: 'double' };
         case 'new_bytes': return { v: call('ptr', '@sprout_bytes_new', `i64 ${A(0).v}`), t: 'ptr', own: true };
+        case 'embed_bytes': { const [g, size] = fileConst(e.embedded); return { v: call('ptr', '@sprout_bytes_from_ptr', `ptr ${g}, i64 ${size}`), t: 'ptr', own: true }; }
         case 'bytes_from': return { v: call('ptr', '@sprout_bytes_from_arr', `ptr ${A(0).v}`), t: 'ptr', own: true };
         case 'f32_bytes': case 'f64_bytes': {   // little-endian IEEE float, 4 or 8 bytes
           const x = A(0); const w = name === 'f32_bytes' ? 4 : 8;
@@ -15134,6 +15331,19 @@ end:
           if (ec || !(e.args[0].kind === 'Ident' && quiet(e.args[0].rec, true))) txLog(4, a.v, 0, ec ? cc(e.args[0].ty.of) : 0);   // length + the slot a pop may have left
           if (ec) call('void', '@sprout_arr_set_desc', `ptr ${a.v}, ptr ${strConst(desc(e.args[0].ty.of))}`);
           call('void', boolArr(e.args[0].ty) ? '@sprout_arr_push_b' : '@sprout_arr_push', `ptr ${a.v}, i64 ${toBits(conv(x.v, x.t, et, e), et)}`); return { v: null, t: 'void' };
+        }
+        // A loop that makes a list longer, a block of its rounds at a time (longer.js). `$room`: a list whose place number `from` is where the first of the block's numbers goes. Only its header is one
+        // of its own, and LLVM takes that apart
+        case '$same': { const x = A(0), y = A(1), r = t(); emit(`${r} = icmp eq ptr ${x.v}, ${y.v}`); return { v: r, t: 'i1' }; }
+        case '$room': {
+          const a = A(0), from = A(1), n = A(2), noted = !(e.args[0].kind === 'Ident' && quiet(e.args[0].rec, true)), apart = e.args[4].value ? Number(e.args[3].value) : -1, ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; };
+          const p = call('ptr', '@sprout_arr_ahead', `ptr ${a.v}, i64 ${n.v}, i64 ${apart}, i1 zeroext ${noted}`), at = alloca('%VAF'), len = ins(`add i64 ${from.v}, ${n.v}`), data = ins(`getelementptr i64, ptr ${p}, i64 ${ins(`sub i64 0, ${from.v}`)}`);
+          [`i64 ${len}`, `i64 ${len}`, `ptr ${data}`, null, null, `i64 ${2n ** 62n}`].forEach((v, k) => { if (v) emit(`store ${v}, ptr ${ins(`getelementptr %VAF, ptr ${at}, i32 0, i32 ${k}`)}`); }); return { v: at, t: 'ptr' };
+        }
+        case '$longer': {
+          const a = A(0), v = A(1), from = A(2), n = A(3), ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; };
+          if (e.args[4].value) { call('void', '@sprout_arr_added', `ptr ${a.v}, ptr ${ins(`getelementptr i64, ptr ${adata(v.v)}, i64 ${from.v}`)}, i64 ${n.v}, i1 zeroext ${!(e.args[0].kind === 'Ident' && quiet(e.args[0].rec, true))}`); return { v: null, t: 'void' }; }
+          emit(`store i64 ${ins(`add i64 ${alen(a.v)}, ${n.v}`)}, ptr ${ins(`getelementptr %VA, ptr ${a.v}, i32 0, i32 0`)}`); return { v: null, t: 'void' };
         }
         case 'pop': {
           if (K(0) !== 'arr') no('pop from non-arrays isn\'t native', e);
@@ -16816,7 +17026,7 @@ end:
       'declare i64 @sprout_arena_enter()', 'declare void @sprout_arena_exit(i64)', 'declare ptr @sprout_arena_keep(ptr, i8, i1)', 'declare void @sprout_field_init(ptr, i64, ptr, i8, i1)', 'declare void @sprout_set_out(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged_keep(ptr, ptr, i8, i1, ptr)',
       'declare void @sprout_retain(ptr, i8)', 'declare void @sprout_release(ptr, i8)', 'declare void @sprout_set(ptr, ptr, i8, i1)', 'declare void @sprout_set_logged(ptr, ptr, i8, i1, ptr)',
       'declare void @sprout_set_elem(ptr, i64, ptr, i8, i1)', 'declare void @sprout_arr_set_desc(ptr, ptr)', 'declare ptr @sprout_arr_fill_c(i64, ptr, ptr)', 'declare i64 @sprout_arr_pop_c(ptr, i8)', 'declare ptr @sprout_arr_new(i64)', 'declare ptr @sprout_arr_fill(i64, i64)', 'declare void @sprout_arr_push(ptr, i64)',
-      'declare ptr @sprout_arr_new_w(i64, i64)', 'declare ptr @sprout_arr_fill_w(i64, i64, i64)', 'declare void @sprout_arr_push_b(ptr, i64)', 'declare void @sprout_arr_room(ptr, i64)', 'declare ptr @sprout_arr_fill_n(i64, ptr, i64)', 'declare i64 @sprout_bits_fill(ptr, i64, i64, i64, i1 zeroext)', 'declare ptr @sprout_bits_open(ptr, i64)', 'declare ptr @sprout_arr_as_bools(ptr)',
+      'declare ptr @sprout_arr_new_w(i64, i64)', 'declare ptr @sprout_arr_fill_w(i64, i64, i64)', 'declare void @sprout_arr_push_b(ptr, i64)', 'declare void @sprout_arr_room(ptr, i64)', 'declare ptr @sprout_arr_ahead(ptr, i64, i64, i1 zeroext)', 'declare void @sprout_arr_added(ptr, ptr, i64, i1 zeroext)', 'declare ptr @sprout_arr_fill_n(i64, ptr, i64)', 'declare i64 @sprout_bits_fill(ptr, i64, i64, i64, i1 zeroext)', 'declare ptr @sprout_bits_open(ptr, i64)', 'declare ptr @sprout_arr_as_bools(ptr)',
       '@sprout_tx_depth = external global i64', '@sprout_tx_inner = external global i64', 'declare i64 @sprout_tx_enter()', 'declare void @sprout_tx_ok()', 'declare void @sprout_tx_undo(i64)', 'declare void @sprout_arr_whole(ptr)', 'declare void @sprout_tx_log(i32, ptr, i64, i8) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_bytes(ptr, ptr, i64) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_piece(ptr, ptr, i64)', 'declare void @sprout_tx_log_slots(i32, ptr, i64, i64) memory(read, inaccessiblemem: readwrite) nounwind', 'declare void @sprout_tx_log_push(ptr, i64) memory(read, inaccessiblemem: readwrite) nounwind',
       'declare i64 @sprout_to_int(ptr, ptr)', 'declare double @sprout_to_float(ptr, ptr)',
       // strings, maps, text of values (the text runtime)
@@ -17577,6 +17787,32 @@ void sprout_tx_log_push(VA *a, int64_t k){
   if (!sprout_tx_depth || VA_FRESH(a)) return;
   if (a->len < a->cap) sprout_tx_log_slots(2, a, a->len * k, k);
   sprout_tx_log(3, a, 0, 0);
+}
+/* A loop that makes a list of numbers longer goes a block of its rounds at a time (src/longer.js). Before each there's room made for all that it can add: where does the first of those go? apart is -1 if the
+   block adds that many for sure. Otherwise nobody knows how long the list will get, and this is a number for it. If there isn't enough room then, or a failure would have to put back what's there now, the
+   numbers go to a place apart first. */
+static int64_t sprout_apart[${V.AHEAD.lists}][${V.AHEAD.few}];
+static void sprout_arr_least(VA *a, int64_t n){      /* room for n numbers in all, or more */
+  size_t was = (size_t)a->cap * 8, w; if (!a->cap) a->w = 8; a->cap = a->cap ? a->cap * 2 : 4; if (a->cap < n) a->cap = n; w = (size_t)a->cap * 8;
+  if (was <= SPROUT_SMALL) { int64_t *d = sprout_take(w); if (was) { memcpy(d, a->data, was); sprout_give(a->data, was); } a->data = d; return; }
+  a->data = realloc(a->data, w + 16); if (!a->data) sprout_no_memory();
+  sprout_huge(a->data, w);
+}
+int64_t *sprout_arr_ahead(VA *a, int64_t n, int64_t apart, _Bool noted){
+  int64_t room = a->cap - a->len; _Bool note = noted && TXD && !VA_FRESH(a);
+  if (apart >= 0 && (note || room < n)) return sprout_apart[apart];
+  if (note) { sprout_tx_log_slots(2, a, a->len, room < n ? room : n); sprout_tx_log(3, a, 0, 0); }      /* (a pop may have left something there: see sprout_tx_log_push) */
+  if (room < n) sprout_arr_least(a, a->len + n);
+  return a->data + a->len;
+}
+/* and that's how many the block added */
+void sprout_arr_added(VA *a, int64_t *at, int64_t n, _Bool noted){
+  if (!n) return;
+  if (at < sprout_apart[0] || at >= sprout_apart[0] + sizeof sprout_apart / 8) { a->len += n; return; }
+  int64_t room = a->cap - a->len;
+  if (noted && TXD && !VA_FRESH(a)) { sprout_tx_log_slots(2, a, a->len, room < n ? room : n); sprout_tx_log(3, a, 0, 0); }
+  if (room < n) sprout_arr_least(a, a->len + n);
+  memcpy(a->data + a->len, at, (size_t)n * 8); a->len += n;
 }
 static char utx_code(const char *ed){ return ed && counted_desc(ed) ? *ed : 0; }
 /* A list as it is now, in a block: when it was made, how long and how wide it is, how many places come along, and what's in them. */
@@ -21486,6 +21722,8 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
           if (d != null) n.embedded = n.callee.name === 'embed'
             ? (typeof d === 'string' ? d : new TextDecoder().decode(d))
             : toB64(typeof d === 'string' ? new TextEncoder().encode(d) : d);
+          // a file's text is a text like any other from here on (an editor still wants to know that it was `embed`)
+          if (d != null && n.callee.name === 'embed' && n.args.length === 1 && !opts.checkOnly) { n.kind = 'Str'; n.value = n.embedded; delete n.callee; delete n.args; delete n.embedded; return; }
         }
         for (const k in n) if (k !== 'module' && k !== 'rec' && k !== 'scope') walk(n[k]);
       })(tree.body);
@@ -21663,10 +21901,10 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
     if (r.errors.length) return r;
     return Object.assign(await new Function('$out', '$host', '$fs', V.liveJS(r.ast, { slack }))(out, Object.assign(defaultHost(out), host), memoryFS()), { errors: [] });
   }
-  // The same as a JavaScript module for a web page, with no compiler in it: { errors, text, skipped }.
+  // The same as a JavaScript module for a web page, with no compiler in it: { errors, text, skipped, fns }. fns: the names of all functions that are in it, those of modules too.
   function webModule(src, { name = 'main.sp', ...opts } = {}) {
     const r = compile(src, { ...opts, wasm: 'always', exports: true });
-    return r.errors.length ? { errors: r.errors } : { errors: [], text: V.webText(r.ast, name), skipped: (r.ast.wasm.skipped || []).filter((s) => r.ast.body.some((f) => f.kind === 'Fn' && f.name === s.name)) };
+    return r.errors.length ? { errors: r.errors } : { errors: [], text: V.webText(r.ast, name), skipped: (r.ast.wasm.skipped || []).filter((s) => r.ast.body.some((f) => f.kind === 'Fn' && f.name === s.name)), fns: r.ast.wasm.fns };
   }
   // One HTML file with the program in it, for one that uses std/page: { errors, text }.
   // preview: for showing it in a frame inside another page, as the playground does (see V.pageText).
