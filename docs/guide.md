@@ -387,7 +387,7 @@ Those marked *fails* need `or`, `if let`, `try` or `<fails>` around them.
 | `write_f32(b, i, x)`, `write_f64(b, i, x)`, `write_i32(b, i, n)` | puts one there, and *fails* the same way; of a larger `n`, the lowest 32 bits |
 | `copy_bytes(to, i, from, j, n)` | `n` bytes at once, also within the same bytes; *fails* when they aren't all there |
 | `f32_bytes(x)`, `f64_bytes(x)` | a float as new bytes |
-| `embed(path)`, `embed_bytes(path)` | a file put into the program while compiling |
+| `embed(path)`, `embed_bytes(path)` | a file beside the program, put into it while compiling: text, or bytes |
 
 **The rest**
 

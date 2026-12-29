@@ -2675,7 +2675,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             if ((n === 'min' || n === 'max') && e.args.every(isInt)) return `$i${n}(${each(e.args, expr).join(', ')})`;
             if (n === 'float' && (k0 === 'int' || k0 === 'float')) return k0 === 'int' ? num(expr(e.args[0]), e.args[0]) : expr(e.args[0]);
             if (n === 'embed') return JSON.stringify(e.embedded);
-            if (n === 'embed_bytes') return `$b64(${JSON.stringify(e.embedded)})`;
+            if (n === 'embed_bytes') return `$new($b64(${JSON.stringify(e.embedded)}))`;
             if (n === 'push') return `$b.push(${each(e.args, (a, i) => (i ? cpVal(a) : expr(a))).join(', ')})`;
             if (suspends(ft)) return `(await $b.${n}($t, ${callArgs(e).join(', ')}))`;
             const got = `${held(e, `$b.${n}`)}(${callArgs(e).join(', ')})`;
@@ -3853,7 +3853,7 @@ try { return { v: $main({ c: false, p: null }) }; } catch (e) { return e === $FA
   // A list made by a function, that's never stored anywhere, nor handed to a function that keeps it: only the function's own
   // variables lead to it. Variables that may stand for the same list are one group. Bytes count as a list, and a slice of them is
   // the same bytes.
-  const NEW = new Set(['array', 'split', 'keys', 'values', 'concat', 'slice', 'new_bytes', 'bytes_of', 'bytes_from', 'f32_bytes', 'f64_bytes', 'read_file']);      // these give back a new list, or new bytes
+  const NEW = new Set(['array', 'split', 'keys', 'values', 'concat', 'slice', 'new_bytes', 'bytes_of', 'bytes_from', 'f32_bytes', 'f64_bytes', 'read_file', 'embed_bytes']);      // these give back a new list, or new bytes
   // function -> { kept: which parameters it keeps (or gives back), own: variable -> its group, from: for a variable whose list the function made, or was
   // handed: the numbers of the parameters it may be }
   const facts = new WeakMap();
@@ -9249,10 +9249,12 @@ fn btext(b) -> i32 {
     const textAt = (s) => { if (!texts.has(s)) { texts.set(s, { at: textEnd, bytes: V.wasmText.constant(s) }); textEnd += texts.get(s).bytes.length; } return texts.get(s).at; };
     // Numbers that loops need in both halves of a register lie there too, by their 64 bits. (Written in the code, V8 makes them anew in every round that may leave the loop before it
     // comes to them, in three steps each. A sine alone has 26)
+    // Files that the program carries (`embed_bytes`) lie there as well, just as they are; what the function gives back is a copy.
+    const files = new Map(), fileAt = (name, bytes) => { if (!files.has(name)) { files.set(name, textEnd); texts.set({}, { at: textEnd, bytes: [...bytes, ...Array(-bytes.length & 15).fill(0)] }); textEnd += bytes.length + 15 & ~15; } return files.get(name); };
     const numAt = (bits) => { if (!texts.has(bits)) { texts.set(bits, { at: textEnd, bytes: [...new Uint8Array(new BigInt64Array([bits]).buffer)] }); textEnd += 8; } return texts.get(bits).at; };
     // what's known about a function's code: places that are always there (places.js), and what a failure has to put back (undo.js)
     const known = new Map(), about = (g) => { if (!known.has(g)) known.set(g, { sure: (e) => V.places(prog, g).sure.has(e), maps: TOf(g).text }); return known.get(g); };
-    const env = { TOf, about, deeds: V.callDeeds(about), R: V.ranges(prog), simd: opts.simd !== false && hasSimd(), anyText: inMemory.size > 0, textAt, numAt, index, H, typeOf, sigOf, needs, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
+    const env = { TOf, about, deeds: V.callDeeds(about), R: V.ranges(prog), simd: opts.simd !== false && hasSimd(), anyText: inMemory.size > 0, textAt, numAt, fileAt, index, H, typeOf, sigOf, needs, strs, outlined: [], scans: 0, prog, outlinedBase: base + 2 * n + HELPERS.length };
     const helperTypes = {
       alloc: [[I32], [I32]], room: [[], []], least: [[I32], []], tidyfrom: [[I32], [I32]], tidynext: [[I32], [I32]], tidymove: [[I32, I32], [I32]], tidydone: [[], []], grow: [[I32, I32], [I32]], newarr: [[I32, I32], [I32]], newzero: [[I32, I32], [I32]], refill: [[I32, I32, I32], []], log64: [[I32], []], log32: [[I32], []],
       unwind: [[I32], []], enter: [[I32], []], chk: [[I32, I32], [I32]], log8: [[I32], []], note64: [[I32, I32, I32], []], note8: [[I32, I32, I32], []], notes8: [[I32, I32, I32], []], logall: [[I32, I32], []], hold: [[I32, I32], [I32]], top: [[], [I32]], guard: [[], []],
@@ -9378,6 +9380,7 @@ fn btext(b) -> i32 {
     const bytesFit = (e) => {
       const n = e.callee.name, a = e.args, first = a[0] && a[0].ty, int = (x) => { if (!x.ty || x.ty.k !== 'int') throw new Skip(`${n}() with a number that isn't an int`, x); };
       if (n === 'new_bytes') { int(a[0]); made(); }
+      else if (n === 'embed_bytes') made();
       else if (n === 'bytes_from') { typed(a[0], { k: 'arr', of: { k: 'int' } }); const t = a[0].wasmTy || first; if (!T.isArr(t) || t.of.k !== 'int') throw new Skip('bytes_from() of something that isn\'t a list of ints', e); made(); }
       else if (n === 'f32_bytes' || n === 'f64_bytes') { if (!sc(first) || first.k === 'bool') throw new Skip(`${n}() of something that isn't a number`, e); made(); }
       else if (n === 'bytes_of') { if (!T.text || !T.isText(first)) throw new Skip('bytes_of() where strings stay on JavaScript', e); made(); }
@@ -10516,6 +10519,10 @@ fn btext(b) -> i32 {
       if (n === 'new_bytes') {      // below 0: none; too many for memory: JavaScript says so
         const l = into(a[0], I64); get(l); op(0x42, ...sleb64(2 ** 30), 0x55); bailIf();
         get(l); op(0x42, 0); get(l); op(0x42, 0, 0x55, 0x1b, 0xa7, 0x41, 1); call(H.bnew); return true;
+      }
+      if (n === 'embed_bytes') {      // a copy of what lies among the constants
+        const all = Uint8Array.from(atob(e.embedded), (c) => c.charCodeAt(0)), p = fresh(all.length);
+        get(p); op(0x41, 16, 0x6a, 0x41, ...sleb(env.fileAt(e.embedded, all)), 0x41, ...sleb(all.length), 0xfc, 10, 0, 0); get(p); return true;
       }
       if (n === 'bytes_from') {
         if (a[0].kind !== 'Array') { expr(a[0]); call(H.bfrom); return true; }
@@ -14154,6 +14161,16 @@ end:
       return strings.get(s);
     }
 
+    // a file that the program carries (`embed_bytes`), just as it is -> where it lies, and how long it is
+    const files = new Map();
+    function fileConst(b64) {
+      if (!files.has(b64)) {
+        const all = atob(b64), g = `@.file.${files.size}`; let hex = ''; for (let i = 0; i < all.length; i++) hex += '\\' + all.charCodeAt(i).toString(16).padStart(2, '0');
+        globals.push(`${g} = private unnamed_addr constant [${all.length} x i8] c"${hex}", align 16`); files.set(b64, [g, all.length]);
+      }
+      return files.get(b64);
+    }
+
     // ---------------- per-function state
     let F;
     const newF = (ret, fails, main) => ({ entry: [], body: [], ret, fails, loops: [], live: [], had: [], failTo: [], failArenas: [], arenas: [], region: 0, open: [], heads: new Map(), headOf: new Map(), fn: null, term: false, counted: main ? null : [] });
@@ -15082,6 +15099,7 @@ end:
         }
         case 'now': declare('declare double @sprout_now()'); emit(`${r} = call double @sprout_now()`); return { v: r, t: 'double' };
         case 'new_bytes': return { v: call('ptr', '@sprout_bytes_new', `i64 ${A(0).v}`), t: 'ptr', own: true };
+        case 'embed_bytes': { const [g, size] = fileConst(e.embedded); return { v: call('ptr', '@sprout_bytes_from_ptr', `ptr ${g}, i64 ${size}`), t: 'ptr', own: true }; }
         case 'bytes_from': return { v: call('ptr', '@sprout_bytes_from_arr', `ptr ${A(0).v}`), t: 'ptr', own: true };
         case 'f32_bytes': case 'f64_bytes': {   // little-endian IEEE float, 4 or 8 bytes
           const x = A(0); const w = name === 'f32_bytes' ? 4 : 8;
@@ -21486,6 +21504,8 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
           if (d != null) n.embedded = n.callee.name === 'embed'
             ? (typeof d === 'string' ? d : new TextDecoder().decode(d))
             : toB64(typeof d === 'string' ? new TextEncoder().encode(d) : d);
+          // a file's text is a text like any other from here on (an editor still wants to know that it was `embed`)
+          if (d != null && n.callee.name === 'embed' && n.args.length === 1 && !opts.checkOnly) { n.kind = 'Str'; n.value = n.embedded; delete n.callee; delete n.args; delete n.embedded; return; }
         }
         for (const k in n) if (k !== 'module' && k !== 'rec' && k !== 'scope') walk(n[k]);
       })(tree.body);
@@ -21663,10 +21683,10 @@ char *sprout_py_error(void){ const char *e = sprout_py_last ? sprout_py_last : "
     if (r.errors.length) return r;
     return Object.assign(await new Function('$out', '$host', '$fs', V.liveJS(r.ast, { slack }))(out, Object.assign(defaultHost(out), host), memoryFS()), { errors: [] });
   }
-  // The same as a JavaScript module for a web page, with no compiler in it: { errors, text, skipped }.
+  // The same as a JavaScript module for a web page, with no compiler in it: { errors, text, skipped, fns }. fns: the names of all functions that are in it, those of modules too.
   function webModule(src, { name = 'main.sp', ...opts } = {}) {
     const r = compile(src, { ...opts, wasm: 'always', exports: true });
-    return r.errors.length ? { errors: r.errors } : { errors: [], text: V.webText(r.ast, name), skipped: (r.ast.wasm.skipped || []).filter((s) => r.ast.body.some((f) => f.kind === 'Fn' && f.name === s.name)) };
+    return r.errors.length ? { errors: r.errors } : { errors: [], text: V.webText(r.ast, name), skipped: (r.ast.wasm.skipped || []).filter((s) => r.ast.body.some((f) => f.kind === 'Fn' && f.name === s.name)), fns: r.ast.wasm.fns };
   }
   // One HTML file with the program in it, for one that uses std/page: { errors, text }.
   // preview: for showing it in a frame inside another page, as the playground does (see V.pageText).

@@ -48,7 +48,7 @@ const src = fs.readFileSync(file, 'utf8');
 // modules written beside the program, as `sprout run` finds them
 const dir = path.dirname(path.resolve(file)), modules = {};
 for (const n of fs.readdirSync(dir)) if (n.endsWith('.sp') && n !== path.basename(file)) { try { modules[n.slice(0, -3)] = fs.readFileSync(path.join(dir, n), 'utf8'); } catch {} }
-const r = V.compile(src, { official: true, modules });
+const file_ = (p) => { try { return new Uint8Array(fs.readFileSync(p)); } catch { return null; } }, r = V.compile(src, { official: true, modules, readFile: (p) => file_(path.resolve(dir, p)) ?? file_(p) });
 if (r.errors.length) { for (const e of r.errors) console.error(red(V.report(src, e, path.basename(file), modules)) + '\n'); process.exit(1); }
 const out = V.verifyAll(r.ast, src, path.basename(file), Object.assign(rest.includes('--z3') ? { solveAll: z3All } : {}, { all: rest.includes('--all') }));
 if (rest.includes('--js')) { console.log(V.toJS(r.ast)); process.exit(0); }

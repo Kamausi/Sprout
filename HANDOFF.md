@@ -1,11 +1,11 @@
 # Handoff
 
-Written 28 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
+Written 29 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.5.0, on `main`. All 486 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.5.0, on `main`. All 495 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
-- **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.sp (its `CLAUDE.md` says how it works). It's a good test for the compiler: see "Newest". How it compares with C and with other engines is in its README.
+- **three.sp:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.sp (its `CLAUDE.md` says how it works). It's a good test for the compiler: see the two newest parts below. How it compares with C and with other engines is in its README.
 
 ## Speed today
 
@@ -21,7 +21,17 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 | sort | 52 | 85 | 466 | 89 (Rust) |
 | words | 31 | 81 | 133 | 118 (C++) |
 
-## Newest: contracts, remainders and lengths in quick loops, and memory that's kept
+## Newest: files in a program, on every backend
+
+three.sp reads models with their pictures from files now, and a page has to carry them. No syntax changed.
+
+- **`embed_bytes("car.glb")`** works natively and in WebAssembly too; until now a function with one in it stayed on JavaScript. The file lies among the program's constants, and every call gives back a copy
+  of its own. `embed("words.txt")` is a text like any other from the start, so whatever is quick with a text is quick with that.
+- **A mistake that older versions have:** the message says that such a path is relative to the program, but the commands looked where they were started. They look beside the program first now, and
+  then there. `sprout verify` couldn't find any. Tested in the command line part of `tests/run.js`, and `examples/carried.sp` runs on every backend.
+- `S.webModule` also says which functions are in there, those of modules too (`fns`), so that whoever builds a page can leave out what it won't need.
+
+## Before that: contracts, remainders and lengths in quick loops, and memory that's kept
 
 Blake wants three.sp to beat C, its relatives and the other 3D engines. This is what its next version asked of the compiler; the tables are in its own repository. No syntax changed.
 
