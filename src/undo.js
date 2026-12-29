@@ -278,5 +278,22 @@
     };
     return stmt(s);
   }
-  Object.assign(V, { ownLists, lostLists, risks, callDeeds, withoutTries });
+  // ---- functions that something around them can take back ----
+  // Those that are called while a `try`, an `or` or an `if` with a condition that can fail is open, or by one of these; those that can fail themselves (somebody catches that); and those that
+  // are kept in a variable, because nobody knows who calls them. What all the others write, only a `try` of their own ever puts back.
+  const opens = (n, k) => (n.kind === 'Try' && k === 'body') || (n.kind === 'Or' && k === 'l') || (n.kind === 'If' && k === 'cond' && (!!n.bind || !!n.condFails)), answers = new WeakMap();
+  function takenBack(prog) {
+    if (answers.has(prog)) return answers.get(prog); const all = new Set(), todo = [], files = new Set(), add = (r) => { const f = r && r.kind === 'fn' && r.fn; if (f && !all.has(f)) { all.add(f); todo.push(f); } };
+    const look = (n, inside) => {
+      if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) look(x, inside); return; }
+      if (n.kind === 'Import') { if (!files.has(n.module)) { files.add(n.module); look(n.module.body, false); } return; }
+      if (n.kind === 'Fn') { if ((n.effects || []).includes('fails')) add(n.rec); look(n.body, false); return; }
+      if (n.kind === 'Call') { if (!ownFn(n)) look(n.callee, inside); else if (inside) add(recOf(n.callee)); look(n.args, inside); return; }
+      if (n.kind === 'Ident' || (n.kind === 'Field' && n.modRec)) { add(n.kind === 'Ident' ? n.rec : n.modRec); return; }
+      for (const k in n) if (!SKIP.has(k)) look(n[k], inside || ODD.has(n.kind) || opens(n, k));
+    };
+    look(prog.body, false); while (todo.length) look(todo.pop().body, true); answers.set(prog, all); return all;
+  }
+
+  Object.assign(V, { ownLists, lostLists, risks, callDeeds, withoutTries, takenBack });
 })(globalThis.Sprout = globalThis.Sprout || {});

@@ -2,7 +2,7 @@
 
 Written 29 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.6.1, on `main`. All 503 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.6.2, on `main`. All 503 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 - **three.spr:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.spr (its `CLAUDE.md` says how it works). It's a good test for the compiler: see the parts below. How it compares with C and with other engines is in its README.
@@ -22,7 +22,21 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 | sort | 52 | 85 | 466 | 89 (Rust) |
 | words | 31 | 81 | 133 | 118 (C++) |
 
-## Newest: long texts that got lost on their way out of WebAssembly
+## Newest: shorter programs for browsers
+
+A library with a big struct that everything is handed (a page in React.spr, a stage in GSAP.spr) made long WebAssembly, and a browser compiles every function when it's first called. Two things in there
+nobody needed:
+
+- **Values that nobody looks at** (`src/slim.js`): reading one number of a struct in a list loaded all of its numbers, and threw the others away.
+- **Notes for undoing where nothing can be taken back** (`takenBack` in `src/undo.js`): a function that no `try`, `or` or failing function ever reaches, on any way, writes to lists without asking whether
+  to make a note. Natively that was so before.
+- The WebAssembly of React.spr is 15% shorter, that of GSAP.spr 10%, that of three.spr 5%; the benchmark programs, which have few structs, stay as they were.
+  One of them (`records`: it sorts and adds up structs) takes a quarter less time on the web, 86 ms instead of 113; none is slower.
+- **What's left there:** a quarter of all code hands over the fields of structs, one by one, at every call. A struct with many fields could go as one address of a piece of memory that nobody changes while
+  the call goes on. Whoever only hands it on would hand on the address, and only what a function reads itself would be loaded, once, at its start. The hard part is who writes that piece for a variable
+  that changes, and that a loop that cleans up (`tidy.js`) knows about it.
+
+## Before that: long texts that got lost on their way out of WebAssembly
 
 React.spr's browser test found a mistake that every release before 0.6.1 has: a function in WebAssembly that gave back a **list of long texts put together by joining** could lose the last ones, and nothing said so.
 Reading such a text wrote its letters out in the program's memory, that made the memory grow, and the code that was copying the list out went on reading where the memory had been.
@@ -32,7 +46,7 @@ Reading such a text wrote its letters out in the program's memory, that made the
   one text that grew letter by letter to 200,000 takes 5 ms, was 4.
 - `tests/texts_out.js` tests that, and notices each of its rules when it's broken; `examples/long_texts_in_lists.spr` is what went wrong.
 
-## Before that: Sprout's files end in `.spr`
+## And before that: Sprout's files end in `.spr`
 
 GitHub takes `.sp` for SourcePawn, and showed three.spr as written in that. Blake asked for `.spr`, which no language on GitHub's list uses.
 
@@ -45,7 +59,7 @@ GitHub takes `.sp` for SourcePawn, and showed three.spr as written in that. Blak
 - Until then `.gitattributes` gives `.spr` files Nim's colours on GitHub, and keeps them out of the count of languages, here and in the three libraries. That line has to go when Sprout is on the list: then
   GitHub would call three.spr 35% Sprout.
 
-## And before that: files in a program, on every backend
+## Before that: files in a program, on every backend
 
 three.spr reads models with their pictures from files now, and a page has to carry them. No syntax changed.
 
