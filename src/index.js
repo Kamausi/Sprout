@@ -271,5 +271,5 @@
     return V.formatError(src, e, file);
   }
   V.report = report;
-  V.compile = compile; V.run = run; V.load = load; V.open = open; V.webModule = webModule; V.webPage = webPage; V.memoryFS = memoryFS; V.version = '0.7.0';
+  V.compile = compile; V.run = run; V.load = load; V.open = open; V.webModule = webModule; V.webPage = webPage; V.memoryFS = memoryFS; V.version = '0.7.1';
 })(globalThis.Sprout = globalThis.Sprout || {});

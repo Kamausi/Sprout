@@ -1,8 +1,8 @@
 # Handoff
 
-Written 29 December 2026. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
+Written 2 January 2027. Read [CLAUDE.md](CLAUDE.md) first for how things work; this is where they stand.
 
-- **Version:** 0.7.0, on `main`. All 503 checks in `tests/run.js` pass, and every random tester was clean when last run.
+- **Version:** 0.7.1, on `main`. All 511 checks in `tests/run.js` pass, and every random tester was clean when last run.
 - **Playground artifact:** https://claude.ai/artifact/CiPispq2skQmwL51K8z6TF (private to Blake; matches `playground/index.html` as of this handoff)
 - **Town page artifact:** https://claude.ai/artifact/NGmxv8D8Yt1uhyowCFuGpz (private to Blake; built from `examples/web/`)
 - **three.spr:** 3D scenes in Sprout after three.js, asked for by Blake, in a repository of its own: https://github.com/Kamausi/three.spr (its `CLAUDE.md` says how it works). It's a good test for the compiler: see the parts below. How it compares with C and with other engines is in its README.
@@ -23,7 +23,21 @@ Milliseconds for the whole command, the best of many runs (`docs/benchmarks.md`)
 | sort | 52 | 85 | 466 | 89 (Rust) |
 | words | 31 | 81 | 133 | 118 (C++) |
 
-## Newest: projects, libraries, and a page that's shown while it's written
+## Newest: hashes, named numbers, longer loops
+
+All of it came from building Physics.spr, and from writing the land generator of a world of blocks in Sprout (the same blocks as in JavaScript, 6 times as fast).
+
+- **`>>>`** is a shift that fills up with zeros: `x >>> 0` is the lowest 32 bits as a number from 0 to 4294967295.
+- **Sums for hashes stay in 32 bits** (`src/bits.js`): a variable with a `wrap_…` sum that only bit operations look at may be as large as it likes. Before, a product beyond 2^53 stopped a program whose data
+  stays in WebAssembly's memory. Left out: such a variable that gets its value from an `if … else …`.
+- **Numbers with a name cost nothing** (`let SHIFT = 6` outside all functions): they stand where they're used while the backends work. Natively that made Physics.spr up to nearly twice as fast.
+- **Longer loops, and columns side by side in one list** (`xs[i * 64 + 3]`), are done several rounds at once.
+- **The cache of built programs asks what the processor can do**, because two machines in a cloud had the same name, and the program built on one stopped on the other ("Illegal instruction").
+
+What a world of blocks needs next, in this order: saving built into the language (being built: one function for any struct, with versions), work in the background on a second core, drawing blocks in
+three.spr and standing on them in Physics.spr, three.spr and React.spr on one page, `sprout test` with a real start of the page, maps with whole numbers as keys.
+
+## Before that: projects, libraries, and a page that's shown while it's written
 
 - **`sprout new`, `add`, `remove` and `dev`**, and `sprout build` of pages without a flag ([docs/projects.md](docs/projects.md); `src/projects.js`, `packages.js`, `make.js`, `dev.js`). What a project uses
   stands in its `sprout.json`, with a hash of every byte; what's missing is fetched by itself. Nothing of a library runs when it's added. The editor knows libraries too.
