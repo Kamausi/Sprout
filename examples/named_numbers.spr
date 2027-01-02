@@ -1,0 +1,48 @@
+# Numbers with a name, outside functions: the backends put the number itself wherever the name stands, and everything has to come to the same
+let ZERO = 0
+let MINUS = -1
+let BIG = 9007199254740991
+let MANY = 40
+let BACK = -3
+let THREE = 3
+let HALF = 0.5
+let LESS = -0.0
+let HUGE = 1.0e308
+let YES = true
+let NO = false
+let ROW = 4
+var moving = 7
+
+fn part(x: int) -> int { x / ZERO or 99 }
+fn rest(x: int) -> int { x % ZERO or 98 }
+fn turned(x: int) -> int { x / MINUS or 97 }
+fn third(x: int) -> int { (x / THREE or 0) * 100 + (x % THREE or 0) }
+fn back(x: int) -> int { (x / BACK or 0) * 100 + (x % BACK or 0) }
+fn shifted(x: int) -> int { (x << THREE) + (x >> THREE) + (x << ROW) }
+fn far(x: int) -> int { (x << MANY) + (x >> MANY) }
+fn off(x: int) -> int { x << MINUS }
+fn sum(n: int) -> int { var s = 0; for i in ZERO..n { s += i * THREE + BACK }; s }
+fn sum2() -> int { var s = 0; for i in BACK..MANY { s += i }; s }
+fn zero(x: float) -> float { 1.0 / (x * LESS) }
+fn over(x: float) -> float { x * HUGE * 10.0 }
+fn choose(x: int) -> int { if YES && !NO { x } else { -x } }
+fn place(xs: [int], i: int) -> int { xs[i * ROW + THREE] or MINUS }
+fn first(xs: [int]) -> int { xs[MINUS] or xs[ZERO] or BACK }
+fn held(x: int) -> int requires x > BACK ensures result >= ZERO { x + THREE }
+fn shadow(THREE: int) -> int { let ROW = THREE + 1; ROW * 10 + THREE }
+fn big(x: int) -> int { BIG - x }
+fn change() { moving += ROW }
+fn columns(w: [float], n: int) {
+  try { for j in 0..n { w[j + ROW * 64] = w[j] * HALF + w[j + 64] * LESS + w[j + THREE * 64] } } else { print("no") }
+}
+
+fn main() {
+  for x in [0, 7, -7, 1000000] { print(x, part(x), rest(x), turned(x), third(x), back(x), shifted(x), far(x), off(x), choose(x), big(x)) }
+  print(sum(1000), sum2(), zero(1.0), zero(-1.0), over(2.0), held(4), shadow(5))
+  let xs = [1, 2, 3, 4, 5, 6, 7, 8]
+  print(place(xs, 0), place(xs, 1), place(xs, 2), first(xs), first([]))
+  change(); change(); print(moving, -THREE, THREE - 1, ROW * -THREE, MINUS * MINUS, HALF + 1.0, YES == NO)
+  let w = array(64 * 6, 1.5); columns(w, 64); print(w[256] or 0.0, w[319] or 0.0, w[320] or 0.0)
+  columns(w, 128); columns(w, 129)
+}
+main()

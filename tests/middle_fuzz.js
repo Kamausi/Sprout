@@ -81,7 +81,7 @@ function program() {
 const each = (n, f, seen = new Set()) => { if (!n || typeof n !== 'object' || seen.has(n)) return; seen.add(n); if (Array.isArray(n)) { n.forEach((x) => each(x, f, seen)); return; } f(n); for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'stuck'].includes(k)) each(n[k], f, seen); };
 // While `parts` is on, JavaScript is made of the parts too, and every round looks whether the counter lies where its part says
 let parts = false, apart = 0, edges = 0; const toJS = S.toJS;
-S.toJS = (ast, steps) => (!parts ? toJS(ast, steps) : S.withMiddles(ast, () => {
+S.toJS = (ast, steps) => (!parts ? toJS(ast, steps) : S.withNumbers(ast, () => S.withMiddles(ast, () => {
   const had = [];
   each(ast.body, (n) => {
     if (n.kind === 'For' && n.iter.says) {
@@ -90,7 +90,7 @@ S.toJS = (ast, steps) => (!parts ? toJS(ast, steps) : S.withMiddles(ast, () => {
     }
   });
   try { return toJS(ast, steps); } finally { for (const [b, stmts] of had) b.stmts = stmts; }
-}));
+})));
 (async () => {
   let bad = 0, calls = 0, stops = 0, invalid = 0; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'middle-'));
   const wrong = (at, what, src) => { if (bad++ < 6) { console.log(`WRONG, ${at}: ${what}`); if (bad < 4) fs.writeFileSync(`/tmp/middle_bad${bad}.spr`, src); } };

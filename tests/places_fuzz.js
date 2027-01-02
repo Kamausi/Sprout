@@ -16,7 +16,7 @@ const $there = (f, at, o, n) => (...a) => { if (o && !(a[1] >= 0 && $big(a[1]) +
 const $begin = (l) => { const all = l.every((x) => x && x[0] >= 0n && x[1] < x[2]); globalThis.$tries[all ? 0 : 1]++; return l; };\n`;
 const seen = { whole: 0, sure: 0, placed: 0, near: 0, other: 0, own: 0, lost: 0, tries: 0 }; globalThis.$tries = [0, 0];
 let dice = 7; const chance = (n) => { dice = (dice * 48271) % 2147483647; return dice % n; };
-const toJS = S.toJS; S.toJS = (ast, steps) => (!ast.structs && !ast.body ? toJS(ast, steps) : S.withMiddles(ast, () => checked(ast, steps)));       // (in the backends, a loop that asks about its edges is in parts: middle.js)
+const toJS = S.toJS; S.toJS = (ast, steps) => (!ast.structs && !ast.body ? toJS(ast, steps) : S.withNumbers(ast, () => S.withMiddles(ast, () => checked(ast, steps))));       // (in the backends, a loop that asks about its edges is in parts: middle.js)
 const checked = (ast, steps) => {
   const about = new Map(), meanwhile = new Map(), fns = [];
   const walk = (n, f) => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { for (const x of n) walk(x, f); return; } if (n.kind) f(n); for (const k in n) if (!['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'callee', 'stuck'].includes(k)) walk(n[k], f); };

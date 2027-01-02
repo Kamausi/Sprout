@@ -143,12 +143,12 @@ const text = (e) => (e.kind === 'Ident' ? e.name : e.kind === 'Index' ? `${text(
 let R = null, sites = [], claim = ''; const toJS = S.toJS;
 S.toJS = (ast, steps) => {
   if (!R || !ast.body) return toJS(ast, steps);
-  return S.withMiddles(ast, () => {
+  return S.withNumbers(ast, () => S.withMiddles(ast, () => {
     const r = S.withOwn(ast, () => S.ranges(ast, true)), at = new Map(); sites = [];
     let l = null; S.laneWalk({ kind: 'Block', stmts: ast.body }, (n) => { if (n.kind === 'Call' && n.callee.builtin && n.callee.name === 'print') l = n.args[0]; }); claim = l && l.ty && l.ty.k === 'int' ? r.of(l).join('..') : '';
     S.watch = (e, js) => { let k = at.get(e); if (k === undefined) { const [lo, hi] = r.of(e); at.set(e, k = sites.length); sites.push({ e, lo, hi, min: Infinity, max: -Infinity }); } return `$site(${k}, ${js})`; };
     try { return `const $site = (k, x) => globalThis.$whole(k, x);\n${toJS(ast, steps)}`; } finally { S.watch = null; }
-  });
+  }));
 };
 async function look(src, at, opts) {
   let out = [], stop = ''; const over = new Set(); R = true;

@@ -2941,6 +2941,25 @@ end:
   // The code outside functions is a function too: `main`. What it declares is there for every function, but a variable that no function
   // mentions is as good as one of main's own, and while f runs, that's what it is.
   V.mainOf = (prog) => ({ kind: 'Fn', name: 'main', params: [], effects: [], body: { kind: 'Block', stmts: prog.body.filter((s) => !['Fn', 'Struct', 'Enum', 'Import'].includes(s.kind)) } });
+  // `let WIDE = 64` outside functions, here or in a module: while the backends are at work, the number itself stands wherever that name does. Everything that
+  // makes a loop fast has to know it (`xs[j + 3 * WIDE]`). The checker has made sure that nobody uses the name before its line has run.
+  V.withNumbers = (prog, f) => {
+    const known = new Map(), bodies = [prog.body], undo = [], AROUND = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'stuck']);
+    for (const body of bodies) for (const s of body) {      // (`bodies` grows as modules turn up)
+      if (s.kind === 'Import' && s.module && !bodies.includes(s.module.body)) bodies.push(s.module.body);
+      if (s.kind !== 'Let' || s.mut || !s.rec || !s.rec.type || !s.value || !['int', 'float', 'bool'].includes(s.rec.type.k)) continue;
+      const neg = s.value.kind === 'Unary' && s.value.op === '-', v = neg ? s.value.e : s.value;
+      if ((v.kind === 'Num' && (v.isFloat || Number.isSafeInteger(Number(v.value)))) || (v.kind === 'Bool' && !neg)) known.set(s.rec, s.value);
+    }
+    const put = (n) => {
+      if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { n.forEach(put); return; }
+      const value = n.kind === 'Ident' ? known.get(n.rec) : n.kind === 'Field' ? known.get(n.modRec) : null;
+      if (!value) { for (const k in n) if (!AROUND.has(k)) put(n[k]); return; }
+      const was = { ...n }; undo.push([n, was]); for (const k in n) delete n[k]; Object.assign(n, value, value.e ? { e: { ...value.e, line: was.line, col: was.col } } : null, { line: was.line, col: was.col });
+    };
+    if (known.size) { bodies.forEach(put); V.treeChanged(); }
+    try { return f(); } finally { for (const [n, was] of undo) { for (const k in n) delete n[k]; Object.assign(n, was); } if (known.size) V.treeChanged(); }
+  };
   V.withOwn = (prog, f) => {
     const used = new Set(), mine = new Set(), skip = new Set(['rec', 'scope', 'module', 'modRec', 'sig', 'ty', 'refs', 'fn', 'stuck']);
     const look = (n, inside) => {
@@ -2954,7 +2973,7 @@ end:
     for (const r of own) r.global = false; V.treeChanged(); try { return f(); } finally { for (const r of own) r.global = true; V.treeChanged(); }
   };
   function nativeReport(prog) {
-    try { const { ir, libs } = V.withOwn(prog, () => V.withMiddles(prog, () => V.onlyCalled(prog, () => genLLVM(prog)))); return { ok: true, ir, libs }; }
+    try { const { ir, libs } = V.withNumbers(prog, () => V.withOwn(prog, () => V.withMiddles(prog, () => V.onlyCalled(prog, () => genLLVM(prog))))); return { ok: true, ir, libs }; }
     catch (e) { if (e instanceof NotNative) return { ok: false, reason: e.message, line: e.line, file: e.file }; throw e; }
   }
 
