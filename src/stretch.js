@@ -245,6 +245,7 @@
               case '*': return check(e, times(x, y));
               case '/': return { r: x.r, a: x.a / Number(e.r.value) };
               case '%': return plain(Math.min(Number(e.r.value) - 1, x.r > NO ? Infinity : x.a));
+              case '>>>': return plain(e.r.kind === 'Num' && e.r.value >= 0 && e.r.value < 32 ? 2 ** (32 - Number(e.r.value)) : 2 ** 32);
             }
             return plain(2 ** 32);
           }

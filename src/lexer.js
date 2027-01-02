@@ -5,7 +5,7 @@
     'fn', 'let', 'var', 'if', 'else', 'while', 'for', 'in', 'return', 'break', 'continue',
     'struct', 'extern', 'true', 'false', 'fail', 'try', 'or', 'spawn', 'sync', 'race', 'unsafe', 'import', 'null', 'comptime',
   ]);
-  const OPS = ['->', '..', '==', '!=', '<<', '>>', '<=', '>=', '=>', '&&', '||', '+=', '-=', '*=', '&', '|', '^',
+  const OPS = ['->', '..', '==', '!=', '<<', '>>>', '>>', '<=', '>=', '=>', '&&', '||', '+=', '-=', '*=', '&', '|', '^',
     '+', '-', '*', '/', '%', '<', '>', '=', '!', '(', ')', '{', '}', '[', ']', ',', ':', '.', ';'];
 
   class SproutError extends Error {

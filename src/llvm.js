@@ -863,7 +863,7 @@
     // The low half of a whole number: 32 bits, all that a bit operation looks at. What only goes into those is worked out in 32 bits too: a
     // variable's low half is read out of its place (when nobody wants the rest, LLVM keeps no more of it than that), and the low half of a
     // sum hangs on nothing but the low halves of what's in it. A sum that may be too large for 64 bits is worked out in full, to notice.
-    const BITS = { '&': 'and', '|': 'or', '^': 'xor', '<<': 'shl', '>>': 'ashr' };
+    const BITS = { '&': 'and', '|': 'or', '^': 'xor', '<<': 'shl', '>>': 'ashr', '>>>': 'lshr' };
     function low(e) {
       const ins = (x) => { const r = t(); emit(`${r} = ${x}`); return r; }, sure = () => !!quick || tested(e);
       if (e.kind === 'Num' && e.ty && e.ty.k === 'int') return String(BigInt.asIntN(32, BigInt(e.raw || e.value)));
@@ -872,7 +872,7 @@
       if (e.kind === 'Bin' && e.l.ty && e.l.ty.k === 'int' && e.r.ty && e.r.ty.k === 'int') {
         const bits = BITS[e.op], sum = { '+': 'add', '-': 'sub', '*': 'mul' }[e.op];
         if (bits || (sum && (sure() || fits(R.bin(e.op, e.l, e.r))))) {      // (how far to shift counts mod 32, as on the other backends)
-          const x = low(e.l), y = low(e.r); return ins(`${bits || sum} i32 ${x}, ${e.op === '<<' || e.op === '>>' ? ins(`and i32 ${y}, 31`) : y}`);
+          const x = low(e.l), y = low(e.r); return ins(`${bits || sum} i32 ${x}, ${['<<', '>>', '>>>'].includes(e.op) ? ins(`and i32 ${y}, 31`) : y}`);
         }
       }
       const x = expr(e); if (x.t !== 'i64') no('bits of something that is no whole number', e); return ins(`trunc i64 ${x.v} to i32`);
@@ -918,7 +918,7 @@
         const a = expr(e.l), b = expr(e.r); const c = call('i1', '@sprout_bytes_eq', `ptr ${a.v}, ptr ${b.v}`);
         if (e.op === '==') return { v: c, t: 'i1' }; const r = t(); emit(`${r} = xor i1 ${c}, 1`); return { v: r, t: 'i1' };
       }
-      if (BITS[e.op]) { const r = t(), x = low(e); emit(`${r} = sext i32 ${x} to i64`); return { v: r, t: 'i64' }; }
+      if (BITS[e.op]) { const r = t(), x = low(e); emit(`${r} = ${e.op === '>>>' ? 'zext' : 'sext'} i32 ${x} to i64`); return { v: r, t: 'i64' }; }
       let a = expr(e.l), b = expr(e.r);
       const isF = a.t === 'double' || b.t === 'double';
       if (a.t !== b.t && [a.t, b.t].some((x) => x !== 'i64' && x !== 'double')) no(`'${e.op}' on two different types of value`, e);
@@ -1589,10 +1589,10 @@
         const cmp = { '==': ['eq', 'oeq'], '!=': ['ne', 'une'], '<': ['slt', 'olt'], '<=': ['sle', 'ole'], '>': ['sgt', 'ogt'], '>=': ['sge', 'oge'] }[e.op];
         if (cmp) return { v: op2(isF ? `fcmp ${cmp[1]}` : `icmp ${cmp[0]}`, vt(a.t), a.v, b.v), t: 'i1' };
         if (isF) return { v: op2(fop[e.op], vt('double'), a.v, b.v), t: 'double' };
-        const bits = { '&': 'and', '|': 'or', '^': 'xor', '<<': 'shl', '>>': 'ashr' }[e.op];
+        const bits = BITS[e.op];
         if (bits) {      // on 32 bits, as everywhere
-          const I32 = vt('i32'), cut = (v) => { const r = t(); emit(`${r} = trunc ${vt('i64')} ${v} to ${I32}`); return r; }, x = cut(a.v); let y = cut(b.v); if (bits === 'shl' || bits === 'ashr') y = op2('and', I32, y, lit('i32', 31));
-          const z = op2(bits, I32, x, y), r = t(); emit(`${r} = sext ${I32} ${z} to ${vt('i64')}`); return { v: r, t: 'i64' };
+          const I32 = vt('i32'), cut = (v) => { const r = t(); emit(`${r} = trunc ${vt('i64')} ${v} to ${I32}`); return r; }, x = cut(a.v); let y = cut(b.v); if (['shl', 'ashr', 'lshr'].includes(bits)) y = op2('and', I32, y, lit('i32', 31));
+          const z = op2(bits, I32, x, y), r = t(); emit(`${r} = ${bits === 'lshr' ? 'zext' : 'sext'} ${I32} ${z} to ${vt('i64')}`); return { v: r, t: 'i64' };
         }
         if (e.op === '/' || e.op === '%') { const up = R.of(e.l)[0] >= 0; return { v: op2(e.op === '/' ? (up ? 'udiv' : 'sdiv') : up ? 'urem' : 'srem', vt('i64'), a.v, b.v), t: 'i64' }; }      // by a fixed number: LLVM knows the quick ways
         return { v: iop(e.op, a.v, b.v, m, e, R.bin(e.op, e.l, e.r)), t: 'i64' };
@@ -2973,7 +2973,7 @@ end:
     for (const r of own) r.global = false; V.treeChanged(); try { return f(); } finally { for (const r of own) r.global = true; V.treeChanged(); }
   };
   function nativeReport(prog) {
-    try { const { ir, libs } = V.withNumbers(prog, () => V.withOwn(prog, () => V.withMiddles(prog, () => V.onlyCalled(prog, () => genLLVM(prog))))); return { ok: true, ir, libs }; }
+    try { const { ir, libs } = V.withNumbers(prog, () => V.withBits(prog, () => V.withOwn(prog, () => V.withMiddles(prog, () => V.onlyCalled(prog, () => genLLVM(prog)))))); return { ok: true, ir, libs }; }
     catch (e) { if (e instanceof NotNative) return { ok: false, reason: e.message, line: e.line, file: e.file }; throw e; }
   }
 

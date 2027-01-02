@@ -1,0 +1,32 @@
+# A shift to the right that fills up with zeros, and sums for hashes: they may have
+# 64 bits, but of a variable that only bit operations look at, 32 are enough
+fn zeros(x: int, n: int) -> int { x >>> n }
+fn sign(x: int, n: int) -> int { x >> n }
+fn turned(x: int, n: int) -> int { (x << n) | (x >>> (32 - n)) }
+
+# three numbers in, one between 0 and 1 out
+fn spread(x: int, y: int, seed: int) -> float {
+  let n = wrap_add(wrap_mul(x, 374761393), wrap_add(wrap_mul(y, 668265263), seed))
+  let m = wrap_mul(n ^ (n >>> 13), 1274126177)
+  float((m ^ (m >>> 16)) >>> 0) / 4294967295.0
+}
+
+# FNV-1a
+fn hash(s: str) -> int {
+  var h = 2166136261
+  for b in bytes_of(s) { h = wrap_mul(h ^ b, 16777619) }
+  h >>> 0
+}
+
+# looked at in full as well: this one keeps all its bits
+fn whole(x: int) -> int {
+  let n = wrap_mul(x, 1274126177)
+  if n > 1000000000000 { n >>> 4 } else { n & 15 }
+}
+
+for x in [1, -1, 2147483647, -2147483648, 4294967296, -4294967299, 9007199254740991] {
+  print(x, zeros(x, 0), zeros(x, 1), zeros(x, 31), zeros(x, 32), sign(x, 1), turned(x, 7), whole(x))
+}
+print(spread(3, 4, 5), spread(-2000000000, 2000000000, -1))
+print(hash(""), hash("a"), hash("hello, world"))
+print(1 >>> 0 + 1, 7 & 15 >>> 1, -8 >> 1 >>> 28)

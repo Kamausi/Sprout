@@ -35,6 +35,8 @@ const CASES = {
   'one that never ends for three in eight': ['fn g(a: int) -> int { var x = a; var k = 0; while x > 0 { x = x / 2 + 5; k += 1 }; k }', loop('let s = g(if i % 8 < 3 { 3 } else { 0 - i }); t = mixed(t, s)'), [[1, 0, 0], [40, 0, 0]]],
   'one that never ends, in another': ['fn g(a: int) -> int { var x = a; var k = 0; while x > 0 { var y = x; while y != 7 { y = if y > 7 { y / 2 } else { y + 1 }; k += 1; if x == 30 { y = 9 } }; x -= 3; k += 1 }; k }', loop(SUM), [[25, 0, 0], [60, 0, 0]]],
   'without a counter': ['fn g(a: int) -> int { var x = a; while x != 1 { x = if x % 2 == 0 { x / 2 } else { 3 * x + 1 } }; x }', loop('let s = g(i) + i; t = mixed(t, s)')],
+  'bits, filled with zeros': ['fn g(a: int) -> int { var x = a; var k = 0; while x != 1 && k < 90 { x = if (x & 1) == 1 { (x >>> 1) ^ -306674912 } else { x >>> 1 }; k += 1 }; k * 1000 + (x >>> 5) % 1000 }', loop('let s = g(i * 7919 - 90000); t = mixed(t, s)')],
+  'bits, filled with zeros, by 32 and more': ['fn g(a: int) -> int { var x = a; var k = 0; while x != 1 && k < 90 { x = ((x >>> 33) ^ (x >>> 0)) + (x >>> (k + 20)) - k; k += 1 }; k * 1000 + (x >>> 32) % 1000 }', loop('let s = g(i * 7919 - 90000); t = mixed(t, s)')],
   'bits taken away one by one': ['fn g(a: int) -> int { var x = a; var n = 0; while x != 0 { x = x & (x - 1); n += 1 }; n }', loop('let s = g(i * 7919); t = mixed(t, s)')],
   'one that never ends, without a counter': ['fn g(a: int) -> int { var x = a; while x > 0 { x = x / 2 + 5 }; x }', loop('let s = g(if i % 8 < 5 { 3 } else { 0 - i }); t = mixed(t, s)'), [[1, 0, 0], [40, 0, 0]]],
   'one with a float that never ends': ['fn g(a: int) -> int { var x = float(a); var k = 0; while x > 0.5 { x = x * 0.5 + 1.0; k += 1 }; k }', loop(SUM), [[1, 0, 0], [40, 0, 0]]],
@@ -97,7 +99,7 @@ const num = () => pick(['0', '1', '2', '3', '5', '7', '16', '255', '1000', '6553
 function E(v, d) {       // a whole number
   if (d <= 0) return rnd(5) ? pick(v.i) : num(); const e = () => E(v, d - 1), small = () => pick(['& 1023', '% 256', '& 65535', '% 4096', '/ 16', '>> 3']);
   return pick([() => `(${e()} ${pick(['+', '-'])} ${e()})`, () => `(${e()} ${pick(['+', '-'])} ${e()})`, () => `(${e()} ${small()})`, () => `(${e()} ${small()})`, () => `(${E(v, 0)} * ${pick(['3', '5', '0 - 3', '17', '1000003', pick(v.i)])})`, () => `(${e()} ${pick(['&', '|', '^'])} ${e()})`,
-    () => `(${e()} ${pick(['<<', '>>'])} ${rnd(35)})`, () => `(${e()} ${pick(['/', '%'])} ${pick([1, 2, 4, 8, 1024])})`, () => `${pick(['min', 'max'])}(${e()}, ${e()})`, () => `(if ${B(v, d - 1)} { ${e()} } else { ${e()} })`, () => E(v, 0)])();
+    () => `(${e()} ${pick(['<<', '>>', '>>>'])} ${rnd(35)})`, () => `(${e()} ${pick(['/', '%'])} ${pick([1, 2, 4, 8, 1024])})`, () => `${pick(['min', 'max'])}(${e()}, ${e()})`, () => `(if ${B(v, d - 1)} { ${e()} } else { ${e()} })`, () => E(v, 0)])();
 }
 function B(v, d) { return pick([() => `${E(v, d)} ${pick(['<', '<=', '>', '>=', '==', '!='])} ${E(v, d)}`, () => `${E(v, d)} ${pick(['<', '>', '!='])} ${E(v, d)}`, () => `${pick(v.i)} % 2 == ${rnd(2)}`, () => (d > 0 ? `(${B(v, d - 1)} ${pick(['&&', '||'])} ${B(v, d - 1)})` : `${pick(v.i)} != 1`)])(); }
 let id = 0;

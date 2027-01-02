@@ -2,7 +2,7 @@
 //   const Sprout = require('./src/load.js')
 const fs = require('fs'), path = require('path');
 delete globalThis.Sprout;
-for (const m of ['lexer', 'parser', 'names', 'checker', 'sines', 'jsgen', 'comptime', 'ranges', 'calls', 'undo', 'lent', 'places', 'lanes', 'abreast', 'rows', 'small', 'stretch', 'vectors', 'inline', 'fields', 'middle', 'fastloops', 'low', 'tidy', 'text', 'slim', 'wasm', 'shrink', 'live', 'page', 'flat', 'boxes', 'llvm', 'floatfacts', 'verify', 'smt', 'fmt', 'lint', 'index'])
+for (const m of ['lexer', 'parser', 'names', 'checker', 'sines', 'jsgen', 'comptime', 'ranges', 'calls', 'undo', 'lent', 'places', 'lanes', 'abreast', 'rows', 'small', 'stretch', 'vectors', 'bits', 'inline', 'fields', 'middle', 'fastloops', 'low', 'tidy', 'text', 'slim', 'wasm', 'shrink', 'live', 'page', 'flat', 'boxes', 'llvm', 'floatfacts', 'verify', 'smt', 'fmt', 'lint', 'index'])
   (0, eval)(fs.readFileSync(path.join(__dirname, m + '.js'), 'utf8'));
 (0, eval)(fs.readFileSync(path.join(__dirname, 'stdlib_bundle.js'), 'utf8'));
 // standard modules written as files (std/*.spr), each proven by the test suite

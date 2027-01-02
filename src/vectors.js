@@ -157,6 +157,7 @@
         }
         case '&': if (!low(l) && !low(r) && !(half(l) && half(r))) throw NO; int(l); int(r); sd(AND); return;
         case '|': case '^': if (!half(l) || !half(r)) throw NO; int(l); int(r); sd(o === '|' ? OR : XOR); return;
+        case '>>>': { const by = r.kind === 'Num' ? Number(r.value) : -1; if (!(by >= 0 && by < 32)) throw NO; int(l); get(num(2 ** 32 - 1)); sd(AND); if (by) { i32(by); sd(USHR); } return; }
         case '<<': case '>>': {
           const by = r.kind === 'Num' ? Number(r.value) : -1; if (!(by >= 0 && by < 32) || !half(l) || (o === '<<' && !(bounds.get(l) * 2 ** by < 2 ** 31))) throw NO;
           int(l); if (by) { i32(by); sd(o === '<<' ? SHL : fromZero(l) ? USHR : SHR); } return;

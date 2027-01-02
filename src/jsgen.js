@@ -629,7 +629,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
           }
           emit(`if ($D && ${a}.$tx !== $TX) $lg(${a}, ${i});`);
           // bytes: a number past 2^53 is a BigInt, which they don't take
-          const small = (e) => (e.kind === 'Num' && Math.abs(e.value) <= Number.MAX_SAFE_INTEGER) || (e.kind === 'Bin' && ['&', '|', '^', '<<', '>>'].includes(e.op)) || (e.kind === 'Index' && !!e.obj.ty && e.obj.ty.k === 'bytes');
+          const small = (e) => (e.kind === 'Num' && Math.abs(e.value) <= Number.MAX_SAFE_INTEGER) || (e.kind === 'Bin' && ['&', '|', '^', '<<', '>>', '>>>'].includes(e.op)) || (e.kind === 'Index' && !!e.obj.ty && e.obj.ty.k === 'bytes');
           emit(`${a}[${i}] = ${t.obj.ty.k === 'bytes' && !(s.op === '=' && small(s.value)) ? `$low8(${v})` : v};`);
         } else if (mapped(t)) emit(`$sm(${a}, ${i}, ${rhs(`$im(${a}, ${i})`)});`);
         else emit(`$set(${a}, ${i}, ${rhs(`$idx(${a}, ${i})`)});`);
@@ -847,7 +847,7 @@ const $spawn = (t, f) => { $tasks.push(f({ c: false, p: null }).catch(e => { if 
             if (e.op === '+') return `${P}add(${a}, ${b}${at})`;
             if (e.op === '-') return `${P}sub(${a}, ${b}${at})`;
             if (e.op === '*') return `${P}mul(${a}, ${b}${at})`;
-            if (['&', '|', '^', '<<', '>>'].includes(e.op)) return `($bits(${a}) ${e.op} $bits(${b}))`;
+            if (['&', '|', '^', '<<', '>>', '>>>'].includes(e.op)) return `($bits(${a}) ${e.op} $bits(${b}))`;
           }
           // an int beyond 2^53 is a BigInt, which doesn't mix with floats
           const ff = (k) => (k.ty && k.ty.k) === 'float', f = (x, k, other) => (isInt(k) && k.kind !== 'Num' && ff(other) ? num(x, k) : x);

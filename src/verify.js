@@ -438,7 +438,7 @@
               case '==': return `(= ${a} ${b})`; case '!=': return `(distinct ${a} ${b})`;
               case '<': return `(< ${a} ${b})`; case '<=': return `(<= ${a} ${b})`;
               case '>': return `(> ${a} ${b})`; case '>=': return `(>= ${a} ${b})`;
-              case '&': case '|': case '^': case '<<': case '>>': return no(`bit operations ('${e.op}') aren't verifiable yet`, e);
+              case '&': case '|': case '^': case '<<': case '>>': case '>>>': return no(`bit operations ('${e.op}') aren't verifiable yet`, e);
             }
             return no(`operator '${e.op}' isn't verifiable yet`, e);
           }

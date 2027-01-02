@@ -34,6 +34,7 @@
       case '&': return small(a) ? [0, small(b) ? Math.min(a[1], b[1]) : a[1]] : small(b) ? [0, b[1]] : INT32;
       case '|': case '^': return small(a) && small(b) ? [0, 2 ** (32 - Math.clz32(Math.max(a[1], b[1]))) - 1] : INT32;
       case '>>': return small(a) ? [0, a[1]] : INT32;
+      case '>>>': { const by = b[0] === b[1] && b[0] >= 0 && b[0] < 32 ? b[0] : 0; return [0, small(a) ? Math.floor(a[1] / 2 ** by) : 2 ** (32 - by) - 1]; }      // (the sign is a bit like the others here)
       case '<<': return INT32;
     }
     return ANY;
@@ -291,7 +292,7 @@
         case 'Bin': {
           const a = val(x.l, env), b = val(x.r, env); if (k !== 'int') return zero;
           if (['+', '-', '*'].includes(x.op)) return check(x, R.bin(x.op, x.l, x.r), sum(x.op, a, b), env);
-          if (['&', '|', '^', '<<', '>>'].includes(x.op)) return plain(1n << 31n);
+          if (['&', '|', '^', '<<', '>>'].includes(x.op)) return plain(1n << 31n); if (x.op === '>>>') return plain(1n << 32n);
           if (x.r.kind !== 'Num' || !(Number(x.r.value) > 0)) throw NO;      // could fail
           const c = BigInt(x.r.value); return x.op === '/' ? { at: (m) => a.at(m) / c, vars: a.vars } : plain(c - 1n);
         }

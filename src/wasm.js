@@ -24,7 +24,7 @@
 // Results must match the JS backend exactly, because the same program may run either way:
 //  - JavaScript keeps ints in doubles, exact up to 2^53; when an int would leave that range the
 //    call bails out and runs again on JavaScript (compiled functions have no outside effects);
-//  - int '/' truncates and fails on zero; '&' '|' '^' '<<' '>>' work on 32-bit ints;
+//  - int '/' truncates and fails on zero; '&' '|' '^' '<<' '>>' '>>>' work on 32-bit ints;
 //  - sin, pow, round and friends call JavaScript's Math, so they give identical results.
 // A function outside the subset simply stays on JavaScript; `skipped` says why.
 (function (V) {
@@ -767,7 +767,7 @@
   class Gone extends Error { constructor() { super('internal: a function needs more of a parameter than it says'); } }
   // Variables for whole numbers that always fit in 32 bits, and that the program mostly uses where 32 bits are enough: in bit operations, as an index,
   // compared with others like them. Those are kept in 32 bits, and made wider each time something needs all 64.
-  const words = new WeakMap(), WORD = 2 ** 31, word = (r) => r[0] >= -WORD && r[1] < WORD, BIT_OPS = ['&', '|', '^', '<<', '>>'], EQUAL = ['==', '!='], ORDER = ['<', '>', '<=', '>='];
+  const words = new WeakMap(), WORD = 2 ** 31, word = (r) => r[0] >= -WORD && r[1] < WORD, BIT_OPS = ['&', '|', '^', '<<', '>>', '>>>'], EQUAL = ['==', '!='], ORDER = ['<', '>', '<=', '>='];
   function wordVars(f, R) {
     if (words.has(f)) return words.get(f);
     const gain = new Map(), out = new Set(), int = (e) => !!e && !!e.ty && e.ty.k === 'int', small = (e) => int(e) && word(R.of(e)); words.set(f, out);
@@ -783,7 +783,7 @@
         case 'Num': return true;
         case 'Bin': {
           const two = (l) => { const a = use(e.l, w, l), b = use(e.r, w, l); return l && (a || b); };
-          if (BIT_OPS.includes(e.op)) { two(true); return true; }
+          if (BIT_OPS.includes(e.op)) { two(true); return e.op !== '>>>' || small(e); }
           if (!int(e.l) || !int(e.r)) return two(false);
           if (['+', '-', '*'].includes(e.op)) return two(low || small(e));
           if (EQUAL.includes(e.op) || ORDER.includes(e.op)) { two(small(e.l) && small(e.r)); return false; }
@@ -839,9 +839,9 @@
     const flagLen = (rec) => { const sl = recSlot(rec); if (sl.flags === undefined) sl.flags = newLocal(I64); return sl.flags; };
     const recSlot = (rec) => { if (!slot.has(rec)) slot.set(rec, { locals: isWord(rec) ? [newWord()] : viewed(rec, T.tys(rec.type).map(t => newLocal(t))) }); return slot.get(rec); };
     // The locals that hold a whole number in 32 bits (wordVars). `get`, `set` and `tee` work with 64 bits for these too, and `low32` takes that back where
-    // only the low half is wanted: 0xac is what makes 64 bits of 32, and no other instruction with a whole number for its answer ends in that byte.
+    // only the low half is wanted: 0xac and 0xad are what makes 64 bits of 32, and no other instruction with a whole number for its answer ends in those bytes.
     const thin = new Set(), newWord = () => { const l = newLocal(I32); thin.add(l); return l; }, isWord = (rec) => wordVars(f, env.R).has(rec) || placed.some((p) => wordVars(p.fn, env.R).has(rec));
-    const low32 = () => { if (code[code.length - 1] === 0xac) code.pop(); else op(0xa7); };
+    const low32 = () => { if (code[code.length - 1] === 0xac || code[code.length - 1] === 0xad) code.pop(); else op(0xa7); };
     const op = (...b) => code.push(...b);
     let fails = [], outl = null;
     const local = (o) => (i) => { if (i === GONE) throw new Gone(); if (outl) code.push({ o, i }); else op(o, ...uleb(i)); };   // an outlined loop numbers its own
@@ -957,7 +957,7 @@
     // The low half of a whole number (an i32): all that a bit operation looks at. What only goes into those is worked out in 32 bits too: the
     // low half of a sum hangs on nothing but the low halves of what's in it, however large it gets, as long as the program itself could
     // still work it out (64 bits hold it).
-    const BITS = { '&': 0x71, '|': 0x72, '^': 0x73, '<<': 0x74, '>>': 0x75 };
+    const BITS = { '&': 0x71, '|': 0x72, '^': 0x73, '<<': 0x74, '>>': 0x75, '>>>': 0x76 };
     function low(e) {
       if (e.kind === 'Num' && !e.isFloat) { op(0x41, ...sleb(e.value | 0)); return; }
       if (e.kind === 'Bin' && intBin(e, [e.op])) {
@@ -978,15 +978,22 @@
     const in32 = (...es) => es.every((e) => cheap(e) && word(env.R.of(e))) && es.some((e) => e.kind !== 'Num');
     const inWord = (n) => n > 0 && n < 32;
     // `(x << k) | ((x >> (32 - k)) & ((1 << k) - 1))`: 32 bits turned round, which a processor does at once. Also the other way round, with the
-    // parts in any order, or with numbers in place of k. -> { x, by, right } or null
+    // parts in any order, or with numbers in place of k. `(x << k) | (x >>> (32 - k))` is the same without a mask (k may be 0: then only `|` will do).
+    // -> { x, by, right } or null
     function turned(e) {
       if (!['|', '^', '+'].includes(e.op)) return null;
       const is = (x, o) => x.kind === 'Bin' && x.op === o && !oldAt.has(x), num = (x, n) => x.kind === 'Num' && x.value === n;
       const same = (a, b) => a.kind === b.kind && !oldAt.has(a) && !oldAt.has(b) && (a.kind === 'Num' ? a.value === b.value : a.kind === 'Ident' ? !!a.rec && a.rec === b.rec : a.kind === 'Field' ? !a.modRec && a.name === b.name && same(a.obj, b.obj) : is(a, '-') && b.op === '-' && num(a.l, 32) && num(b.l, 32) && same(a.r, b.r));
-      const [a, b] = is(e.l, '<<') ? [e.l, e.r] : [e.r, e.l]; if (!is(a, '<<') || !is(b, '&')) return null;
+      const [a, b] = is(e.l, '<<') ? [e.l, e.r] : [e.r, e.l]; if (!is(a, '<<')) return null;
+      const less = (x, y) => is(x, '-') && num(x.l, 32) && same(x.r, y) && y.kind !== 'Bin';
+      if (is(b, '>>>') && ['Ident', 'Field'].includes(a.l.kind) && same(a.l, b.l)) {
+        const up = a.r, down = b.r; if (up.kind === 'Num' && down.kind === 'Num') return inWord(up.value) && up.value + down.value === 32 ? { x: a.l, by: up, right: false } : null;
+        return e.op !== '|' ? null : less(down, up) ? { x: a.l, by: up, right: false } : less(up, down) ? { x: a.l, by: down, right: true } : null;
+      }
+      if (!is(b, '&')) return null;
       const [c, m] = is(b.l, '>>') ? [b.l, b.r] : [b.r, b.l]; if (!is(c, '>>') || !['Ident', 'Field'].includes(a.l.kind) || !same(a.l, c.l)) return null;
       const up = a.r, down = c.r, all = (n) => (n.kind === 'Num' && num(m, 2 ** n.value - 1)) || (is(m, '-') && num(m.r, 1) && is(m.l, '<<') && num(m.l.l, 1) && same(m.l.r, n));      // the mask: as many ones as x goes up
-      if (!all(up)) return null; const less = (x, y) => is(x, '-') && num(x.l, 32) && same(x.r, y) && y.kind !== 'Bin';
+      if (!all(up)) return null;
       if (up.kind === 'Num' && down.kind === 'Num') return inWord(up.value) && up.value + down.value === 32 ? { x: a.l, by: up, right: false } : null;
       return less(down, up) ? { x: a.l, by: up, right: false } : less(up, down) ? { x: a.l, by: down, right: true } : null;
     }
@@ -1587,7 +1594,7 @@
       }
       const cmp = { '<': [0x53, 0x63], '>': [0x55, 0x64], '<=': [0x57, 0x65], '>=': [0x59, 0x66] }[o];
       if (cmp) { if (ints && in32(e.l, e.r)) { low(e.l); low(e.r); op({ '<': 0x48, '>': 0x4a, '<=': 0x4c, '>=': 0x4e }[o]); } else if (ints) { exact(e.l); exact(e.r); op(cmp[0]); } else { as(e.l, F64); as(e.r, F64); op(cmp[1]); } return; }
-      if (BITS[o] || (ints && in32(e))) { low(e); op(0xac); return; }
+      if (BITS[o] || (ints && in32(e))) { low(e); op(o === '>>>' ? 0xad : 0xac); return; }
       if (t === I64) {
         if (e.idiv) return divide(e, o === '%');
         const tested = nest && nest.nsw.has(node);   // its whole range was tested before the loop
@@ -1815,7 +1822,7 @@
         case 'If': return !!V.sidesOf(e, true, env.R, easy) && easy(e.cond);
         case 'Bin': {
           ops++; const cmp = ['<', '>', '<=', '>=', '==', '!='].includes(e.op); if (T.tys(e.l.ty)[0] !== I64 || T.tys(e.r.ty)[0] !== I64 || !easy(e.l) || !easy(e.r) || [e.l, e.r].some((x) => x.kind === 'If' && !whole(x))) return false;
-          return cmp || unchecked(e) || (whole(e.l) && whole(e.r) && (['&', '|', '^', '<<', '>>'].includes(e.op) || (['/', '%'].includes(e.op) && e.r.kind === 'Num' && e.r.value > 0)));
+          return cmp || unchecked(e) || (whole(e.l) && whole(e.r) && (BIT_OPS.includes(e.op) || (['/', '%'].includes(e.op) && e.r.kind === 'Num' && e.r.value > 0)));
         }
       }
       return false;
@@ -4163,6 +4170,6 @@ const $wa = { held: 0, base: ${HEAP0}, mem: null, stats: ($host && $host.wasmSta
   };
   const layoutsJS = (T) => T && T.layouts ? [...T.layouts.values()].join('\n') : '';
 
-  V.genWasm = (prog, opts) => { V.takenBack(prog); return V.withNumbers(prog, () => V.withMiddles(prog, () => { try { return genWasm(prog, opts); } catch (e) { if (!(e instanceof Gone) || V.sayGone) throw e; return genWasm(prog, { ...opts, handAll: true }); } })); }; V.WASM_RUNTIME = WASM_RUNTIME; V.wasmB64 = toB64; V.wasmChars = toChars; V.wasmType = vt;
+  V.genWasm = (prog, opts) => { V.takenBack(prog); return V.withNumbers(prog, () => V.withBits(prog, () => V.withMiddles(prog, () => { try { return genWasm(prog, opts); } catch (e) { if (!(e instanceof Gone) || V.sayGone) throw e; return genWasm(prog, { ...opts, handAll: true }); } }))); }; V.WASM_RUNTIME = WASM_RUNTIME; V.wasmB64 = toB64; V.wasmChars = toChars; V.wasmType = vt;
   V.wasmWrapper = wrapper; V.wasmLayouts = layoutsJS;
 })(globalThis.Sprout = globalThis.Sprout || {});

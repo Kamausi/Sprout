@@ -11,8 +11,9 @@ function runtimeObject(runtime, portable, check) {
   const FLAGS = [...flags(portable), ...(check ? ['-DSPROUT_NO_POOL'] : [])];
   const v = cp.spawnSync('clang', ['--version'], { encoding: 'utf8' });
   if (v.status !== 0) fail('clang', v);
-  // -march=native means the object only suits this kind of CPU: the CPU is part of the key
-  const key = crypto.createHash('sha256').update([runtime, v.stdout, FLAGS.join(' '), os.arch(), portable ? '' : (os.cpus()[0] || {}).model || ''].join('\0')).digest('hex').slice(0, 24);
+  // -march=native means the object only suits this kind of CPU: the CPU is part of the key, and on Linux also what it can do, because in a cloud many call themselves the same
+  const can = () => { try { return (/^(flags|Features)\s*:.*$/m.exec(fs.readFileSync('/proc/cpuinfo', 'latin1')) || [''])[0]; } catch { return ''; } };
+  const key = crypto.createHash('sha256').update([runtime, v.stdout, FLAGS.join(' '), os.arch(), portable ? '' : ((os.cpus()[0] || {}).model || '') + can()].join('\0')).digest('hex').slice(0, 24);
   let dir = cacheDir();
   try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); fs.accessSync(dir, fs.constants.W_OK); } catch { dir = null; }
   const obj = dir && path.join(dir, `runtime-${key}.o`);

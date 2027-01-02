@@ -30,7 +30,8 @@ print(2 > 1 && !(3 == 4))               # true
   with a wrong number. (`wrap_add`, `wrap_sub` and `wrap_mul` wrap round on purpose, for hashes and the like.)
 - **`float`** is a number with a fraction, 64 bits. An `int` becomes one by itself where a `float` is wanted.
 - **`bool`** is `true` or `false`, **`str`** is text.
-- `&`, `|`, `^`, `<<` and `>>` work on the bits of 32-bit numbers.
+- `&`, `|`, `^`, `<<`, `>>` and `>>>` work on the lowest 32 bits of a number. `>>` keeps the sign, `>>>` fills up with zeros, so
+  `x >>> 0` is those 32 bits as a number from 0 to 4294967295.
 
 ## Functions
 

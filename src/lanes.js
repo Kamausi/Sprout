@@ -79,7 +79,7 @@
     const sets = (r) => { let c = 0; walk(start, (x) => { if (x.kind === 'Assign' && x.target.rec === r) c++; }); return c; };     // how many places set it
     return { start, rest, own, used, same, sets, wants: laneWants(start, used) };
   }
-  const BITS = new Set(['&', '|', '^', '<<', '>>']), fixed = (e) => e.kind === 'Num' && Number(e.value) >= 1 && Number(e.value) <= 2 ** 30, shifts = (e) => fixed(e) && Number.isInteger(Math.log2(Number(e.value)));      // (dividing by those is only shifting)
+  const BITS = new Set(['&', '|', '^', '<<', '>>', '>>>']), fixed = (e) => e.kind === 'Num' && Number(e.value) >= 1 && Number(e.value) <= 2 ** 30, shifts = (e) => fixed(e) && Number.isInteger(Math.log2(Number(e.value)));      // (dividing by those is only shifting)
   // Does it hang on what the loop works out how long it goes on? Not if it's a counter alone: then LLVM knows as well as anybody how many rounds there are.
   function chain(n) {
     if (laneBreaks(n.body.stmts)) return true; const moved = new Set();

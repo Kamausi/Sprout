@@ -63,7 +63,7 @@ is built anew and the browser loads it again, where it was. What was typed into 
 good page stays, with the mistake under it. Other files of the project, such as pictures, are there under their names. An
 address that isn't a file's shows the main page, so that a program can make something of it.
 
-It takes 0.3 to 1 second from saving until the page is ready, depending on the library.
+It takes half a second to one and a half seconds from saving until the page is ready, depending on the library.
 
 ## What runs, and who can look
 

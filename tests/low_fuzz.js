@@ -62,6 +62,44 @@ const CASES = {
   'a shift without its sign': ['((a >> 5) & 134217727) * 3 + ((a >> 1) & 2147483647) + ((a >> 31) & 1)'],
   'a shift with a little of its sign': ['((a >> 5) & 268435455) * 3 + ((a >> 1) & 4294967295) + ((a >> 31) & 3)'],
   'a shift by 0, or by 32': ['((a >> 0) & 4294967295) + ((b >> 32) & 0) + ((a >> 33) & 2147483647)'],
+  'filled with zeros': ['(a >>> 5) * 3 + (b >>> 31) + (c >>> 1)'],
+  'filled with zeros, by anything': ['(a >>> k) ^ (b >>> (k + 1)) + (c >>> -k)'],
+  'filled with zeros, by 0 and by 32: what 32 bits are without a sign': ['(a >>> 0) * 1000 + (b >>> 32) % 1000 + (c >>> 64) / 1000000'],
+  'filled with zeros, and compared': ['(if a >>> 0 > b >>> 0 { 1 } else { 0 }) + (if a >>> 31 == 1 { 2 } else { 0 }) + (if (c >>> k) < 16 { 4 } else { 0 }) + (if (b >>> 1) >= (a >>> 1) { 8 } else { 0 })'],
+  'filled with zeros, and kept': ['let x = a >>> 0; let y = b >>> 1; let z = c >>> 20; var w = a & 255; w = w ^ (x >>> 24); (x ^ y) + z * 3 + (x >>> 16) + (y >>> 16) + x / 7 + w', 0, 3],
+  'filled with zeros, in one another': ['((a >>> 3) >>> 4) + (a >>> 3 >> 4) + ((a >> 3) >>> 4) + ((a << 3) >>> 4) + ((a >>> 0) >> 0) + -(b >>> 9)'],
+  'filled with zeros, as a float, and as text': ['floor(float(a >>> 0) / 4294967295.0 * 1000.0) * 100 + len(str(b >>> 0)) + floor(float(c >>> 8) * 0.25)'],
+  'filled with zeros, where in a list': ['let xs = [a, b, c, 4, 5, 6, 7, 8]; ((xs[a >>> 29] or 1) ^ (xs[b >>> 28] or 2) ^ (xs[c >>> 0] or 3)) & 65535'],
+  'filled with zeros, one of two': ['var x = a & -1; for i in 0..(k & 15) { if (x & 1) == 1 { x = (x >>> 1) ^ -306674912 } else { x = x >>> 1 } }; x >>> 0'],
+  'filled with zeros, right at the limits': ['let x = a >>> 1; let y = b >>> 33; let z = ((c & 127) | 896) >>> 1; (if x * 2 > 5 { 1 } else { 0 }) + (if y * 2 > 5 { 2 } else { 0 }) + (if z * 8421504 > 5 { 4 } else { 0 }) + ((x ^ y ^ z) & 1016)', 0, 2],
+  'turned round without a mask': ['(a << 7) | (a >>> 25)', 1],
+  'turned round without a mask, the other way round': ['(b >>> 3) | (b << 29)', 1],
+  'turned round without a mask, with ^ and +': ['((a << 9) ^ (a >>> 23)) + (((b << 1) + (b >>> 31)) & -1)', 2],
+  'turned round without a mask, by a variable': ['(a << k) | (a >>> (32 - k))', 1],
+  'turned round without a mask, by a variable, to the right': ['(a >>> k) | (a << (32 - k))', 1],
+  'without a mask, by a variable that may be 0, with ^': ['(a << k) ^ (a >>> (32 - k))'],
+  'without a mask, 33 in all': ['(a << 8) | (a >>> 25)'],
+  'without a mask, two different numbers': ['(a << 7) | (b >>> 25)'],
+  'without a mask, by 0 and by 32': ['(a << 0) | (a >>> 32)'],
+  // variables of which only the lowest 32 bits count
+  'a product that only bits look at': ['let n = wrap_mul(a, 1274126177); n ^ (n >>> 16)', 0, 1],
+  'one after the other': ['let x = wrap_add(wrap_mul(a, 374761393), wrap_mul(b, 668265263)); let y = wrap_mul(x ^ (x >>> 13), 1274126177); let z = wrap_sub(y, x); (y ^ (y >>> 16) ^ z) >>> 0', 0, 3],
+  'one that changes': ['var h = 2166136261; for i in 0..(k & 15) { h = wrap_mul(h ^ ((a >> i) & 255), 16777619) }; h >>> 0'],
+  'one that is looked at in full once': ['let n = wrap_mul(a, 1274126177); (n ^ (n >>> 16)) & 1023 + (if n > b { 1 } else { 0 })'],
+  'one that goes into another that is looked at in full': ['let n = wrap_mul(a, 77); let m = wrap_mul(n, 99); (n & 255) + m % 1000'],
+  'one that goes into another by itself': ['let n = wrap_mul(a, 77); let m = n; var o = 5; o = m; (n & 255) + (o & 1023)'],
+  'one that goes into another by itself, in full': ['let n = wrap_mul(a, 77); let m = n; (n & 255) + m % 1000'],
+  'one that is added to': ['var n = wrap_mul(a % 1000003, 1274126177); n += 5; n & 1023'],
+  'one that is added to, maybe too much': ['var n = wrap_mul(a, 1274126177); n *= 1000003; n & 1023'],
+  'one that is divided, and what is left of it': ['var n = wrap_mul(a % 1000003, 77777777); n = n / 3; var m = wrap_mul(b % 1000003, 77777777); m = m % 1000003; (n & 1023) + (m & 1023)'],
+  'one that goes into another later, in full': ['let n = wrap_mul(a % 1000003, 77777777); var o = 5; if k > 3 { o = n }; (n & 255) + o % 1000'],
+  'one that a function looks at in full': ['let n = wrap_mul(a % 1000003, 77777777); let m = wrap_mul(b % 1000003, 77777777); (min(n, 1000) & 255) + (max(m, 7) >>> 3)'],
+  'one that sometimes is something else': ['var n = b; if a > 0 { n = wrap_mul(a, 1274126177) } else if a < -5 { n = wrap_add(a, b) }; n >>> 7'],
+  'one in a list': ['let n = wrap_mul(a % 1000003, 65537); let xs = [n, 5]; (xs[0] or 1) % 1000 + (n & 7)'],
+  'one that is handed on': ['let n = wrap_mul(a % 1000003, 65537); turn(n, 3) + mixed(n, 5) % 1000'],
+  'one that is given back': ['let n = wrap_mul(a, 77); if (n & 1) == 1 { return n }; n & 255'],
+  'one as a place': ['let xs = [3, 4, 5, 6]; let n = wrap_mul(a, 77); (xs[n & 3] or 1) + (xs[n] or 2)'],
+  'one that a failure undoes': ['var n = wrap_mul(a, 77); try { n = wrap_mul(n, 99); if (n & 3) == 1 { fail } } else { n = wrap_add(n, 1) }; n & 65535'],
   'sums that only bits look at': ['(a + b + c) & 65535'],
   'sums that are looked at in full': ['(a % 1000003 + b % 1000003 * 4097) + ((a % 1000003 + b % 1000003 * 4097) & 255)'],
   'products': ['((a & 1048575) * (b & 1048575) + (c & 65535) * -3) ^ k'],
@@ -134,11 +172,12 @@ const ONES = [1, 2, 4, 7, 8, 9, 15, 16, 17, 24, 25, 30, 31];
 function round(v, d) {       // 32 bits turned round, or nearly
   const x = pick(v.i), y = rnd(6) ? x : pick(v.i), n = pick(ONES), m = rnd(6) ? n : pick(ONES), f = rnd(6) ? 32 : pick([31, 33]), o = pick(['|', '|', '|', '^', '+']);
   return pick([() => `${pick(['turn', 'left'])}(${E(v, d - 1)}, ${COUNT()})`, () => `(((${x} >> ${n}) & ${2 ** (32 - m) - 1}) ${o} (${y} << ${f - n}))`, () => `((${x} << ${n}) ${o} (${2 ** m - 1} & (${y} >> ${f - n})))`,
-    () => `(((${x} >> k) & ((1 << (${f} - k)) - 1)) ${o} (${y} << (32 - k)))`, () => `((${x} << k) ${o} ((${y} >> (32 - k)) & ((1 << k) - ${rnd(6) ? 1 : 2})))`, () => `((${x} >> ${n}) & ${2 ** (32 - m) - 1})`])();
+    () => `(((${x} >> k) & ((1 << (${f} - k)) - 1)) ${o} (${y} << (32 - k)))`, () => `((${x} << k) ${o} ((${y} >> (32 - k)) & ((1 << k) - ${rnd(6) ? 1 : 2})))`, () => `((${x} >> ${n}) & ${2 ** (32 - m) - 1})`,
+    () => `((${x} << ${n}) ${o} (${y} >>> ${f - n}))`, () => `((${x} ${rnd(2) ? '<<' : '>>>'} k) ${o} (${y} ${rnd(2) ? '>>>' : '<<'} (${f} - k)))`])();
 }
 function E(v, d) {
   if (d <= 0) return rnd(4) ? pick(v.i) : NUM(); const e = () => E(v, d - 1), small = () => `(${e()} ${pick(['& 1023', '% 1000', '& 65535', '% 4096', '& 1048575'])})`;
-  return pick([() => `(${e()} ${pick(['&', '|', '^'])} ${e()})`, () => `(${e()} ${pick(['&', '|', '^'])} ${e()})`, () => `(${e()} ${pick(['<<', '>>'])} ${COUNT()})`, () => `(${e()} ${pick(['<<', '>>'])} ${rnd(32)})`, () => round(v, d), () => round(v, d),
+  return pick([() => `(${e()} ${pick(['&', '|', '^'])} ${e()})`, () => `(${e()} ${pick(['&', '|', '^'])} ${e()})`, () => `(${e()} ${pick(['<<', '>>', '>>>'])} ${COUNT()})`, () => `(${e()} ${pick(['<<', '>>', '>>>'])} ${rnd(32)})`, () => round(v, d), () => round(v, d),
     () => `((${e()} ${pick(['+', '-'])} ${e()}) & ${pick([-1, 255, 65535, 4294967295, 2147483647])})`, () => `(${small()} ${pick(['+', '-', '*'])} ${small()})`, () => `(${small()} * ${pick(['31', '16807', '-3', '1000003'])} + ${small()})`, () => `((${e()} & -1) * ${pick([3, 5, 31, 33, 16777619])} ${pick(['&', '^', '|'])} ${e()})`,
     () => `((${e()} >> ${rnd(32)}) & ${pick([1, 3, 7, 255])})`, () => `(-${small()})`, () => `(if ${B(v, d - 1)} { ${e()} } else { ${e()} })`, () => `(${e()} ${pick(['/', '%'])} ${pick([2, 3, 16, 1000, 65536, 4294967296])})`, () => `(xs[${e()} & 7] or ${pick(v.i)})`, () => `${pick(['min', 'max'])}(${e()}, ${e()})`,
     () => `(${pick(['wrap_add', 'wrap_sub', 'wrap_mul'])}(${e()}, ${e()})${pick([' & -1', ' & 65535', ' & 281474976710655', ' % 1000003', ''])})`, () => E(v, 0)])();
@@ -146,9 +185,10 @@ function E(v, d) {
 function B(v, d) { return pick([() => `(${E(v, d)} & ${pick([1, 2, 255, 2147483648])}) ${pick(['==', '!='])} 0`, () => `${E(v, d)} ${pick(['<', '<=', '>', '>=', '==', '!='])} ${E(v, d)}`, () => `(${E(v, 0)} ^ ${E(v, 0)}) ${pick(['<', '>='])} ${pick(['0', '1', pick(v.i)])}`])(); }
 let id = 0;
 function stmts(v, deep) {
-  const w = { i: [...v.i], s: [...v.s] }, o = [], fit = (t) => pick([`(${t}) & -1`, `(${t}) & -1`, `(${t}) % 1000003`, `(${t}) ^ ${pick(v.i)}`]);
+  const w = { i: [...v.i], s: [...v.s] }, o = [], fit = (t) => pick([`(${t}) & -1`, `(${t}) & -1`, `(${t}) % 1000003`, `(${t}) ^ ${pick(v.i)}`, `(${t}) >>> ${rnd(3)}`]), wrap = () => `${pick(['wrap_mul', 'wrap_mul', 'wrap_add', 'wrap_sub'])}(${E(w, 1)}, ${rnd(2) ? E(w, 1) : pick(['1274126177', '374761393', '16777619', '-1640531535'])})`;
   for (let n = 1 + rnd(3); n; n--) pick([
     () => o.push(`${pick(w.s)} = ${fit(E(w, 2))}`), () => o.push(`${pick(w.s)} = ${fit(E(w, 2))}`), () => { const x = 'l' + id++; o.push(`let ${x} = ${E(w, 2)}`); w.i.push(x); }, () => { const x = 'l' + id++; o.push(`let ${x} = ${pick(w.s)} % 1000003 + (${E(w, 1)} & 65535) + (${E(w, 1)} & 4095) * 7`); w.i.push(x, x); },
+    () => { const x = 'h' + id++; o.push(`let ${x} = ${wrap()}`); o.push(`${pick(w.s)} = ${x} ^ (${x} >>> ${rnd(32)})${rnd(4) ? '' : ` ^ ${x} % 77`}`); }, () => { const x = 'h' + id++, t = () => `${x} = wrap_mul(${x} ^ ${E(w, 0)}, 16777619)`; o.push(`var ${x} = ${rnd(2) ? '2166136261' : wrap()}`); o.push(pick([() => `for i${id} in 0..${1 + rnd(5)} { ${t()} }`, () => `if ${B(w, 0)} { ${t()} }`, t])()); o.push(`${pick(w.s)} = ${pick([`${x} >>> ${rnd(32)}`, `${x} & 1023`, `(${x} >> 3) ^ ${x}`, `${x} % 1000`])}`); },
     () => o.push(`if ${B(w, 1)} { ${stmts(w, deep - 1)} }${rnd(2) ? ` else { ${stmts(w, deep - 1)} }` : ''}`), () => o.push(`${pick(w.s)} = ${fit(round(w, 1))}`),
     () => { if (deep < 1) return; const i = 'i' + id++; o.push(`for ${i} in ${rnd(3)}..${pick([3, 5, 9, 17, '(k & 7)'])} { ${stmts({ i: [...w.i, i], s: w.s }, deep - 1)} }`); },
     () => { if (deep < 1) return; const x = pick(w.s); o.push(`try { ${x} = ${fit(E(w, 1))}; if ${B(w, 0)} { fail }; ${stmts(w, 0)} } else { ${x} = ${fit(E(w, 1))} }`); },

@@ -3,7 +3,7 @@
   const TIGHT = new Set([',', ')', ']', '.', ':', ';', '..']), OPEN = new Set(['(', '[', '{']), CLOSE = new Set([')', ']', '}']);
   const VALUE = new Set(['ident', 'int', 'float', 'string', 'true', 'false', 'null', ')', ']', '}']);      // what a value ends with: a `-` after it takes something away
   const EFFECTS = new Set(['fails', 'suspends', 'pure', 'unsafe']), CLAUSES = new Set(['requires', 'ensures', 'invariant', 'decreases']), WORDS = new Set([...CLAUSES, 'match', 'assert']);
-  const JOINS = new Set(['|', '^', '&', '<<', '>>', '==', '!=', '<', '<=', '>', '>=', '&&', '||', '+', '-', '*', '/', '%', 'or', '..', '=', '+=', '-=', '*=', '->', '=>', ':', '.']);
+  const JOINS = new Set(['|', '^', '&', '<<', '>>', '>>>', '==', '!=', '<', '<=', '>', '>=', '&&', '||', '+', '-', '*', '/', '%', 'or', '..', '=', '+=', '-=', '*=', '->', '=>', ':', '.']);
 
   const isValue = (t) => VALUE.has(t.type) && !(t.type === 'ident' && WORDS.has(t.value));
   // Does it belong to what comes after it (-x, !x, &x), and not to both sides (a - x)?
